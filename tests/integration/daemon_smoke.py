@@ -45,8 +45,8 @@ def main():
             lease = rpc(stream, {"op": "acquire_lease", "device_id": "local", "ttl_ms": 5000, "actor_id": "smoke"})
             assert lease["ok"], lease
             fence = lease["data"]["fence"]
-            action = rpc(stream, {"op": "execute", "lease_id": fence, "fence": fence, "action": {"tap": {"x": 10, "y": 20}}})
-            assert action == {"ok": False, "data": {"error": "invalid_request"}}, action
+            action = rpc(stream, {"op": "execute", "lease_id": fence, "fence": fence, "action": {"action": "tap", "params": {"x": 10, "y": 20}}})
+            assert action["ok"] and "executed" in action["data"], action
             takeover = rpc(stream, {"op": "take_over", "device_id": "local"})
             assert takeover["ok"] and takeover["data"]["owner"] == "human"
             late = rpc(stream, {"op": "execute", "lease_id": fence, "fence": fence, "action": {"tap": {"x": 10, "y": 20}}})

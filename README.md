@@ -19,7 +19,8 @@ Android input/mirror/UI tree: not implemented. iPhone and HarmonyOS: experimenta
 Install Rust stable and `just`, then run:
 
 ```sh
-just check
+# Supply a budget derived from actual free space and measured task artifact peak.
+MGO_TASK_BUDGET_MIB=<measured-budget> just check
 ```
 
 Run the mock daemon on loopback:

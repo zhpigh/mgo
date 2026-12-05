@@ -13,7 +13,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: taiki-e/install-action@just
-      - run: just check
+      - run: MGO_TASK_BUDGET_MIB=2048 just check
       - name: Record exact checked head
         run: printf 'checked_sha=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
   merge-candidate:
@@ -27,6 +27,6 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: taiki-e/install-action@just
-      - run: just check
+      - run: MGO_TASK_BUDGET_MIB=2048 just check
       - name: Record exact merge candidate
         run: printf 'merge_candidate_sha=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"

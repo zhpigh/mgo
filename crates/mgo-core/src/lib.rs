@@ -10,6 +10,7 @@ use std::{
 use thiserror::Error;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "action", content = "params", rename_all = "snake_case")]
 pub enum Action {
     Tap { x: u32, y: u32 },
     Swipe { x1: u32, y1: u32, x2: u32, y2: u32 },
@@ -120,6 +121,7 @@ impl Controller {
     pub fn release_human(&self) {
         let mut s = self.state.lock().unwrap();
         if s.owner == Owner::Human {
+            self.fence.fetch_add(1, Ordering::SeqCst);
             s.owner = Owner::None;
         }
     }
@@ -136,6 +138,7 @@ impl Controller {
             || l.expires <= Instant::now()
             || s.lease.as_ref().map(|x| x.fence) != Some(l.fence)
             || s.lease.as_ref().map(|x| x.id) != Some(l.id)
+            || s.lease.as_ref().is_none_or(|x| x.expires <= Instant::now())
         {
             return Err(ControlError::InvalidLease);
         }
