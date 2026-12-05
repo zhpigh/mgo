@@ -1,9 +1,35 @@
-# mgo
+# mgo — Phase 0 prototype
 
-mgo 的目标是让人和 AI Harness 通过本机 Phone Control Daemon 与手机镜像共享一个受控设备会话。手机动作应直接注入设备，而不是让 AI 点击电脑窗口或抢占主机鼠标键盘。
+mgo aims to let humans and AI Harnesses share phone control through a local Phone Control Daemon. **This is not a usable phone controller yet.** The current runnable vertical slice is a Rust JSON-lines daemon and mock control core. Android is read-only capability detection only; real device injection, frames, UI tree and production mirror are not implemented. Never let an AI use desktop-window coordinates, host mouse/keyboard automation, or focus-stealing for phone control.
 
-当前仓库处于初始化阶段，没有已验证的真机能力或性能结论。Phase 0 将先验证 Android 镜像、设备级输入、UI tree、人类接管、lease、终止性、延迟和支持矩阵；iPhone 与鸿蒙在独立真机证据出现前保持未验证状态。
+## Current capability
 
-产品与 RSI 方案基线：`mgo-human-ai-phone-control-rsi-plan.md`（由项目负责人提供；方案不等于实现）。
+| Level | Meaning | Current result |
+|---|---|---|
+| L0 | Code path exists | Mock daemon/core and Android tool/device probe |
+| L1 | Mock/sandbox tests pass | Lease, fencing, takeover, serialization tests (after `just check`) |
+| L2 | Named real device verified | Not reached |
+| L3 | Recurrent device regression | Not reached |
+| L4 | Released supported product | Not reached |
 
-Phase 0 跟踪：[GitHub issue #1](https://github.com/zhpigh/mgo/issues/1)。
+Android input/mirror/UI tree: not implemented. iPhone and HarmonyOS: experimental/unverified. Latency values in the project plan are targets, not current claims. See [capability matrix](docs/device-capabilities.md), [security](docs/security.md), and [device evidence](evidence/device-probe.md).
+
+## Build and check
+
+Install Rust stable and `just`, then run:
+
+```sh
+just check
+```
+
+Run the mock daemon on loopback:
+
+```sh
+cargo run -p mgo-daemon -- 127.0.0.1:8787
+```
+
+Send a JSON-lines request with a TCP client, e.g. `{"op":"list_devices"}`. `--stdio` enables stdin/stdout JSON-lines for harness integration. The CLI is an offline request/format prototype and is not yet wired to the running daemon. `apps/mgo-desktop/index.html` is a visual stub only; no device frames are shown and it is not connected to daemon transport yet.
+
+## Safety and limitations
+
+Default only loopback is accepted. No real-device controls are exposed. Tests use mock backends; never input sensitive content. No real account/message/data side effect tests were run. Review exact-head CI and the evidence report before making capability claims.

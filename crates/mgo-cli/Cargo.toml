@@ -1,0 +1,9 @@
+[package]
+name = "mgo-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mgo-core.workspace = true
+mgo-protocol.workspace = true
+serde_json.workspace = true

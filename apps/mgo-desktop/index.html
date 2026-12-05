@@ -1,0 +1,13 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>mgo observation prototype</title>
+<style>body{font:16px system-ui;background:#10141c;color:#e8edf7;max-width:820px;margin:4rem auto;padding:1rem}button,input{font:inherit;padding:.6rem;margin:.3rem}section{border:1px solid #46536a;border-radius:12px;padding:1rem;margin:1rem 0}#screen{aspect-ratio:9/19;background:#202a3c;display:grid;place-items:center;border-radius:16px;max-width:320px;margin:auto}</style>
+<h1>mgo Phase 0</h1><p>Observation and human-input prototype. No host pointer capture, no desktop-coordinate AI control. Frame stream is not implemented; this surface shows daemon status only.</p>
+<section><label>Lease fence <input id="fence" value="1"></label><label>X <input id="x" value="20" size="4"></label><label>Y <input id="y" value="20" size="4"></label><button id="send">Send device-level tap</button></section>
+<section><div id="screen">No device frame: mock backend</div><button id="takeover">Human takeover</button><button id="release">Release human</button></section><pre id="out"></pre>
+<script>
+const daemon='http://127.0.0.1:8787';
+async function rpc(body){const r=await fetch(daemon,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const data=await r.json();document.querySelector('#out').textContent=JSON.stringify(data,null,2);return data}
+document.querySelector('#send').onclick=()=>rpc({op:'execute',lease_id:Number(fence.value),fence:Number(fence.value),action:{tap:{x:Number(x.value),y:Number(y.value)}}});
+document.querySelector('#takeover').onclick=()=>rpc({op:'take_over',device_id:'local'});
+document.querySelector('#release').onclick=async()=>{const r=await rpc({op:'acquire_lease',device_id:'local',ttl_ms:5000,actor_id:'desktop-prototype'});fence.value=r.data?.fence??''};
+rpc({op:'list_devices'});
+</script></html>
