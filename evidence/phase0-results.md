@@ -13,5 +13,5 @@
 ## File lifecycle
 
 - Retained: all mgo sources/docs/tests/evidence, existing `target/` (159 MiB observed, not removed), `.agent/`, Git/worktree state.
-- Removed: only the task-created `scripts/__pycache__/check_disk.cpython-311.pyc` (2,493 bytes) and its empty directory after evidence retention. The disk preflight test now disables bytecode writes.
+- Removed: only task-created `scripts/__pycache__/check_disk.cpython-311.pyc` (2,493 bytes), its empty directory, and `pr-body.md` / `pr-evidence-comment.md` after their content was posted to PR #2 and evidence retained. The disk preflight test now disables bytecode writes.
 - No emo or Orca artifacts were inspected, modified, or removed. No existing build or temporary data was cleaned.
