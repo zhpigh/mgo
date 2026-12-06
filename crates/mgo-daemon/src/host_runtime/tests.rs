@@ -3969,15 +3969,11 @@ fn frozen_wp1_activation_and_fence_rules_are_consumed_without_reimplementation()
     let integration = include_str!("peer_integration.rs");
     assert!(integration.contains("validate_peer_request(request)"));
     assert!(integration.contains("reply.validate().map_err(Self::contract_error)"));
-    let frozen_peer = include_str!(
-        "/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/src/peer_ports.rs"
-    );
+    let frozen_peer = include_str!("../../../mgo-core/src/peer_ports.rs");
     assert!(frozen_peer.contains("request.observed_at < request.lease.issued_at"));
     assert!(frozen_peer.contains("request.receipt.activated_at < authorization.issued_at"));
     assert!(frozen_peer.contains("authorization.expires_at <= request.receipt.activated_at"));
-    let frozen_target = include_str!(
-        "/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/src/phase1/target.rs"
-    );
+    let frozen_target = include_str!("../../../mgo-core/src/phase1/target.rs");
     assert!(frozen_target.contains("TargetAction::EmergencyFence"));
     assert!(frozen_target.contains("self.emergency_only"));
 }
