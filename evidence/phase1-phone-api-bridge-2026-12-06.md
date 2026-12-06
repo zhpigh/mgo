@@ -69,6 +69,38 @@ Two failures, both in tests whose own file header states they "were never compil
 
 These are the first executions of these tests anywhere in the tree. They are not in the owned `phone_api/**` surface, and the `mgo-desktop-host` and `desktop_runtime/**` sources are byte-identical between this branch and the integration head `f004f98057f8dea7dd113595d28f4b0d8a46dcd2` for `crates/mgo-desktop-host/src/lib.rs`, `src/tests.rs` and `Cargo.toml`, and for `crates/mgo-daemon/src/desktop_runtime/runtime.rs` and `model.rs`. The upstream integration branch `zhpigh/phase1-integration` carries commit `da53264f` ("fix(daemon): validate the session before the fence in fence and heartbeat"), which is not on this branch and which changes exactly the desktop fence and heartbeat precedence that these two tests exercise.
 
+#### These two failures are pre-existing upstream, not caused by this branch
+
+The upstream integration head `1d5762fbd9c4974f34b6c2f719bc225334ff6f0a` — which contains `da53264f`, `aea9f86` and this branch's whole phone API line — was itself tested in hosted run <https://github.com/zhpigh/mgo/actions/runs/47643343150> and failed with the **identical** two failures, at the identical file and line numbers, with the identical messages:
+
+```
+thread 'tests::native_host_fails_closed_for_every_input' panicked at crates/mgo-desktop-host/src/tests.rs:416:80:
+called `Result::unwrap()` on an `Err` value: Authority(OwnershipUncertain)
+
+thread 'tests::one_desktop_authority_per_lineage_is_shared_by_every_platform' panicked at crates/mgo-desktop-host/src/tests.rs:348:5:
+  left: LedgerUnavailable
+ right: StaleSession
+```
+
+In that run the `mgo-daemon` library is 90 passed / 0 failed (it carries two extra upstream regression tests), and `mgo-desktop-host` is 1 passed / 2 failed. The lane stops at the same place on both heads. This branch did not introduce the defect; the phone API fix merely let the workspace test step reach a crate whose tests had never been executed.
+
+#### Root cause 1 — `native_host_fails_closed_for_every_input`
+
+`DesktopAuthorityRuntime::new` loads the shared store snapshot and derives its admission status with `initial_status` (`crates/mgo-daemon/src/desktop_runtime/runtime.rs:153-155`, `:779-811`). `initial_status` reports `OwnershipUncertain` whenever the snapshot holds any claim in state `Granted`, `Reserved` or `Uncertain`, or any session in state `Open`, `Ready` or `Degraded` (`:795-807`).
+
+The test builds one `Harness` over one shared store and then, inside `for platform in DesktopPlatform::ALL`, constructs a fresh `DesktopHost` per platform (`crates/mgo-desktop-host/src/tests.rs:109-118`, `:390-418`). `DesktopHost::new` creates a new `DesktopAuthorityRuntime` over the same store, so from the second platform onward the runtime is constructed with a snapshot that already contains a live claim and a live session from the previous platform's connect and activate. Its status is therefore `OwnershipUncertain` before the platform has done anything, and `ensure_admission` (`runtime.rs:218-226`) refuses every non-safety mutation with `ErrorCode::OwnershipUncertain` (`:223`). The connect at `tests.rs:416` is refused and the `.unwrap()` panics.
+
+The status is computed once at construction and is never re-derived from the store as it advances, so a runtime that starts `OwnershipUncertain` can never admit work again, and a runtime that starts `Available` keeps that status even after another runtime on the same store creates a claim.
+
+#### Root cause 2 — `one_desktop_authority_per_lineage_is_shared_by_every_platform`
+
+This test deliberately drives two runtimes over one store, so it hits the revision check. `DesktopAuthorityRuntime::apply` caches the store revision in its own `RuntimeState` (`runtime.rs:255`) and passes it to `store.apply(expected_revision, command)`. `MockDesktopAuthorityStore::apply` rejects any command whose expected revision is not the store's current revision (`crates/mgo-daemon/src/desktop_runtime/mock_store.rs:134-139`), and `DesktopRuntimeError::error_code` maps `RevisionConflict` to `ErrorCode::LedgerUnavailable` (`crates/mgo-daemon/src/desktop_runtime/model.rs:972-974`).
+
+The test fences the Linux platform at `tests.rs:297-308` and then, on the same store, has a Windows runtime connect and activate at `tests.rs:310-324`. The Windows runtime was constructed earlier and cached the revision from before the fence, so its first `apply` carries a stale expected revision, the store rejects it with `RevisionConflict`, and the runtime reports `LedgerUnavailable` where the test expects `StaleSession` at `tests.rs:348`.
+
+There is no revision-refresh path: nothing in `DesktopAuthorityRuntime` re-reads the store's revision before an apply, and no upstream commit on any branch adds one.
+
+
 ## Frozen crate verification
 
 `git diff --name-only e526ac3a227ac710c47093f28547139b37b05a07 -- crates/mgo-core crates/mgo-protocol` prints nothing, both before staging and after staging, for every commit on this branch in this lane. A per-file comparison of the HEAD blobs against the baseline git objects across both frozen crates printed exactly:
@@ -82,7 +114,7 @@ The historical file `docs/reviews/wp1-current-33-file-manifest-sha256.txt` recor
 ## Privacy gate
 
 - Tracked-tree grep for `/(Users|home)/[A-Za-z0-9._-]+/` across `git ls-files`: no matches.
-- `bash scripts/check_privacy.sh`: exit 0, "366 file scans clean; redaction regression present in source; no tracked .env files". All eight Phase 1 scopes were scanned.
+- `bash scripts/check_privacy.sh`: exit 0, "367 file scans clean; redaction regression present in source; no tracked .env files". All eight Phase 1 scopes were scanned.
 - The redaction commits `01aa0a9`, `a907cc2` and `adf8efc` are ancestors of this branch head.
 
 ## Provenance
