@@ -356,8 +356,13 @@ fn connect(
     }
     request.backend_exclusivity.validate()?;
     let ttl = request.requested_claim_ttl_ms;
+    // `DesktopAuthorityConfig::validate` requires `heartbeat_interval_ms +
+    // claim_safety_margin_ms < claim_ttl_ms`. Accepting equality here would
+    // issue a claim whose safe-until is exactly the first heartbeat instant,
+    // so a caller following the documented cadence would always be refused by
+    // `check_claim` with `OwnershipUncertain` on its first renewal.
     if ttl
-        < state
+        <= state
             .config
             .heartbeat_interval_ms
             .checked_add(state.config.claim_safety_margin_ms)
