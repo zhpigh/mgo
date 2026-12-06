@@ -7,7 +7,7 @@
 - Fresh independent reviewed/frozen head: `63ff8d7be29ecb0cbc6527911ffd2a856a3f8deb`.
 - Fix branch: `zhpigh/mgo-phase0`; PR: <https://github.com/zhpigh/mgo/pull/2>.
 - Prior full-gate-tested source head: `02eaa7c89b434c4d0f3ed8cbfeb1b48aa5458f01`. Exact-head and merge-candidate CI passed on this source/evidence commit.
-- Fresh-review remediation full-gate-tested source head: `21b3006be0d270865251e01acf1eea5b6a854338`. Its final evidence-only head and CI are reported after the evidence commit is pushed.
+- Fresh-review remediation full-gate-tested source head: `21b3006be0d270865251e01acf1eea5b6a854338`. Verified evidence-only head before this CI-evidence docs correction: `1f87748d25a4017e038de3d524a8ee8efd8fe7f5`. PR workflow <https://github.com/zhpigh/mgo/actions/runs/47615098998> passed exact `head-check` and synthetic-merge `merge-candidate`; push workflow <https://github.com/zhpigh/mgo/actions/runs/47615096347> passed exact `head-check`, with `merge-candidate` skipped for the push event.
 - Verified evidence-only head before the 63ff8d7 docs-only correction: `2ade815f121c6848561ea8e6c36d62972fe83ff2`. PR workflow <https://github.com/zhpigh/mgo/actions/runs/47611818887> passed exact `head-check` and synthetic-merge `merge-candidate`; push workflow <https://github.com/zhpigh/mgo/actions/runs/47611814618> passed exact `head-check`, with `merge-candidate` skipped for the push event.
 - Fresh-review remediation task / dispatch: `task_8b7fecb82611` / `ctx_6cfed827b0d4`.
 - Prior resumed task / dispatch: `task_45abae1a210e` / `ctx_b0da1a613e13`.
@@ -52,7 +52,8 @@ The independent review at `63ff8d7be29ecb0cbc6527911ffd2a856a3f8deb` confirmed F
 - The monitor recorded maximum `rustc` jobs `2`, linker drivers `1`, Cargo processes `1`, aggregate compiler jobs `3` (two `rustc` plus one `clang` linker child), and build tools `4`. The mgo peak sample is `19998 just → 20104 cargo → 20109/20110 rustc`; raw PID/PPID evidence is at `../target/mgo-heavy-monitor-134612.json`.
 - The 13:46:27 CST after-sample reported load `7.01/9.62/8.37`, swap `67.346%`, memory free `41%` by the host sample (`42%` by the resource script), and Data about `91062 MiB` free. Disk preflight passed. Resource preflight failed closed on another heavy process tree, `20588:just` and `20622:cargo`, which was not the mgo gate (`19998 just`, `20104 cargo`). The failed after-sample is retained at `../target/mgo-resource-after-134612.json` and was reported rather than hidden.
 - Emo identified the overlap as the osprey/X PR #32 worker and confirmed its owner stopped that tree at 13:47:50 CST. Heavy work remains held until at least 13:49:50 CST and until fresh preflight and explicit emo release. No outside process was killed.
-- The full-gate-tested remediation source commit is `21b3006be0d270865251e01acf1eea5b6a854338`. PR #2 item 63 remains open for a new independent exact-head review after push and CI.
+- The full-gate-tested remediation source commit is `21b3006be0d270865251e01acf1eea5b6a854338`. The evidence-only head `1f87748d25a4017e038de3d524a8ee8efd8fe7f5` passed exact-head CI on push and PR events, and the PR event passed synthetic-merge `merge-candidate`. PR #2 remained `OPEN`, `CLEAN` and `MERGEABLE`; no merge was performed.
+- PR #2 item 63 remains open for a new independent exact-head review after this CI-evidence docs correction is pushed and its exact-head/merge-candidate CI completes.
 
 ## Implemented mock-only vertical slice
 

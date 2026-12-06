@@ -7,6 +7,7 @@
 - Base branch / base SHA: `master` / `1b10bbe5661cf3290ed180b661acf9483dd52b1a`.
 - Independent reviewed/frozen head: `63ff8d7be29ecb0cbc6527911ffd2a856a3f8deb`.
 - Remediation full-gate-tested source head: `21b3006be0d270865251e01acf1eea5b6a854338`.
+- Verified evidence-only head before this CI-evidence docs correction: `1f87748d25a4017e038de3d524a8ee8efd8fe7f5`.
 - Prior full-gate-tested source head: `02eaa7c89b434c4d0f3ed8cbfeb1b48aa5458f01`; its evidence-only head was `63ff8d7be29ecb0cbc6527911ffd2a856a3f8deb`.
 - Task / dispatch: `task_8b7fecb82611` / `ctx_6cfed827b0d4`.
 - Worker Orca session: `8eb87631-e795-4e48-acba-b2906aa637bb`.
@@ -96,6 +97,12 @@ The monitor recorded maximum `rustc` jobs `2`, linker drivers `1`, Cargo process
 The immediate host sample at 13:46:27 CST reported load `7.01/9.62/8.37`, swap `2758.50/4096 MiB`, memory free `41%`, and Data available `93,247,924 KiB` (about `91,062 MiB`). Disk preflight passed with `91062 MiB` free. The resource script reported memory free `42%`, Data `91062.41 MiB` free, renderer `null`, and **failed closed** because another heavy process tree was active: `20588:just` and `20622:cargo`. Those PIDs were not the mgo gate, which used `19998 just` and `20104 cargo`. Raw evidence is retained at `../target/mgo-remediation-host-after-134612.txt`, `../target/mgo-disk-after-134612.txt`, `../target/mgo-resource-after-134612.json`, `../target/mgo-resource-after-134612.err` and `../target/mgo-remediation-ps-after-134612.txt`.
 
 The anomaly was reported to emo and the coordinator rather than hidden or converted into a passing after-sample. Emo identified the overlap as the osprey/X PR #32 worker and confirmed that its owner stopped that process tree at 13:47:50 CST. A full cooldown remains in effect until at least 13:49:50 CST and until fresh preflight is below all redlines; no further heavy work is authorized until emo explicitly releases the slot. No process outside the owning worker was killed.
+
+## Exact-head and merge-candidate CI
+
+The evidence-only head `1f87748d25a4017e038de3d524a8ee8efd8fe7f5` was pushed to `zhpigh/mgo-phase0`. Push workflow <https://github.com/zhpigh/mgo/actions/runs/47615096347> passed exact `head-check`; its `merge-candidate` job was skipped for the push event. PR workflow <https://github.com/zhpigh/mgo/actions/runs/47615098998> passed both exact `head-check` and synthetic-merge `merge-candidate`. PR #2 remained `OPEN`, `CLEAN` and `MERGEABLE` against `master`; Greptile Security was neutral. Raw CI metadata and logs are retained at `../target/mgo-ci-1f87748-push.json`, `../target/mgo-ci-1f87748-push.log`, `../target/mgo-ci-1f87748-pr.json`, `../target/mgo-ci-1f87748-pr.log` and `../target/mgo-pr-1f87748-state.json`.
+
+This docs-only correction records those results. Its own pushed head still requires exact-head and merge-candidate CI verification before the final worker report; PR #2 item 63 remains open for a new independent review.
 
 ## Preservation and capability boundary
 
