@@ -167,3 +167,228 @@ impl SurfaceOwnershipPort for SurfaceRegistry {
         tokens.len() as u64
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mgo_core::phase1::identity::{DeviceId, FenceEpoch, SessionId};
+
+    fn scope() -> ObservationScope {
+        ObservationScope {
+            authority_scope: "authority-surface".into(),
+            target_id: "target-surface".into(),
+            device_id: DeviceId::new("device-surface").unwrap(),
+            session_id: SessionId::new("session-surface").unwrap(),
+            fence_epoch: FenceEpoch::new(1),
+        }
+    }
+
+    fn scope_with(target_id: &str) -> ObservationScope {
+        let mut scope = scope();
+        scope.target_id = target_id.into();
+        scope
+    }
+
+    fn token(value: &str) -> SurfaceTokenId {
+        SurfaceTokenId::new(value).unwrap()
+    }
+
+    struct MockGpu {
+        registry: SurfaceRegistry,
+        scope: ObservationScope,
+    }
+
+    impl GpuPort for MockGpu {
+        fn capabilities(&self) -> GpuCapabilities {
+            GpuCapabilities {
+                available: true,
+                hardware_decode: false,
+                zero_copy_surface: false,
+            }
+        }
+
+        fn acquire_surface(
+            &mut self,
+            token: SurfaceTokenId,
+            generation: u64,
+        ) -> ObservationResult<GpuSurfaceLease> {
+            self.registry
+                .validate(&token, &self.scope, Some(generation))?;
+            Ok(GpuSurfaceLease {
+                surface_token_id: token,
+                surface_generation: generation,
+                decoded_handle: None,
+            })
+        }
+
+        fn release(&mut self, lease: &GpuSurfaceLease) -> ObservationResult<()> {
+            self.registry.validate(
+                &lease.surface_token_id,
+                &self.scope,
+                Some(lease.surface_generation),
+            )?;
+            self.registry.revoke(&lease.surface_token_id);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn surface_registry_binds_a_token_to_one_scope_and_generation() {
+        let mut registry = SurfaceRegistry::new(2);
+        let surface = token("surface-main");
+        assert!(registry.is_empty());
+
+        registry.register(surface.clone(), scope(), 3).unwrap();
+        assert_eq!(registry.len(), 1);
+        assert!(registry.is_current(&surface, &scope()));
+        registry.validate(&surface, &scope(), Some(3)).unwrap();
+        registry.validate(&surface, &scope(), None).unwrap();
+
+        assert_eq!(
+            registry.validate(&surface, &scope(), Some(4)).unwrap_err(),
+            ObservationError::ScopeMismatch
+        );
+        assert_eq!(
+            registry
+                .validate(&surface, &scope_with("other-target"), None)
+                .unwrap_err(),
+            ObservationError::ScopeMismatch
+        );
+        assert_eq!(
+            registry
+                .validate(&token("missing"), &scope(), None)
+                .unwrap_err(),
+            ObservationError::Stale
+        );
+
+        assert!(registry.revoke(&surface));
+        assert!(!registry.revoke(&surface));
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn surface_registry_is_bounded_and_rejects_reused_tokens() {
+        let mut registry = SurfaceRegistry::new(1);
+        let first = token("surface-1");
+        registry.register(first.clone(), scope(), 1).unwrap();
+        assert_eq!(
+            registry.register(first.clone(), scope(), 1).unwrap_err(),
+            ObservationError::InvalidRequest
+        );
+        assert_eq!(
+            registry
+                .register(token("surface-2"), scope(), 1)
+                .unwrap_err(),
+            ObservationError::PolicyLimitExceeded
+        );
+
+        let mut zero_capacity = SurfaceRegistry::new(0);
+        assert_eq!(
+            zero_capacity
+                .register(token("surface-3"), scope(), 1)
+                .unwrap_err(),
+            ObservationError::InvalidRequest
+        );
+
+        let mut defaulted = SurfaceRegistry::default();
+        assert_eq!(
+            defaulted
+                .register(token("surface-4"), scope(), 1)
+                .unwrap_err(),
+            ObservationError::InvalidRequest
+        );
+
+        let mut generation_zero = SurfaceRegistry::new(1);
+        assert_eq!(
+            generation_zero
+                .register(token("surface-5"), scope(), 0)
+                .unwrap_err(),
+            ObservationError::InvalidRequest
+        );
+    }
+
+    #[test]
+    fn a_reconnected_surface_token_is_never_reused_across_generations() {
+        let mut registry = SurfaceRegistry::new(2);
+        let surface = token("surface-reconnect");
+        registry.register(surface.clone(), scope(), 1).unwrap();
+        assert!(registry.revoke(&surface));
+
+        registry.register(surface.clone(), scope(), 2).unwrap();
+        assert_eq!(
+            registry.validate(&surface, &scope(), Some(1)).unwrap_err(),
+            ObservationError::ScopeMismatch
+        );
+        registry.validate(&surface, &scope(), Some(2)).unwrap();
+    }
+
+    #[test]
+    fn revoke_scope_removes_only_one_exact_scope() {
+        let mut registry = SurfaceRegistry::new(4);
+        let first = token("surface-a");
+        let second = token("surface-b");
+        let foreign = token("surface-c");
+        registry.register(first.clone(), scope(), 1).unwrap();
+        registry.register(second.clone(), scope(), 1).unwrap();
+        registry
+            .register(foreign.clone(), scope_with("target-2"), 1)
+            .unwrap();
+
+        assert_eq!(registry.revoke_scope(&scope()), 2);
+        assert_eq!(registry.len(), 1);
+        assert!(!registry.is_current(&first, &scope()));
+        assert!(!registry.is_current(&second, &scope()));
+        assert!(registry.is_current(&foreign, &scope_with("target-2")));
+    }
+
+    #[test]
+    fn gpu_port_cannot_mint_a_surface_lease_without_registry_authority() {
+        let mut gpu = MockGpu {
+            registry: SurfaceRegistry::new(4),
+            scope: scope(),
+        };
+        let surface = token("gpu-surface");
+        assert_eq!(
+            gpu.acquire_surface(surface.clone(), 1).unwrap_err(),
+            ObservationError::Stale
+        );
+
+        gpu.registry.register(surface.clone(), scope(), 1).unwrap();
+        let lease = gpu.acquire_surface(surface.clone(), 1).unwrap();
+        assert_eq!(lease.surface_token_id, surface);
+        assert_eq!(lease.surface_generation, 1);
+        assert!(lease.decoded_handle.is_none());
+        assert_eq!(
+            gpu.acquire_surface(surface.clone(), 2).unwrap_err(),
+            ObservationError::ScopeMismatch
+        );
+
+        gpu.release(&lease).unwrap();
+        assert!(!gpu.registry.is_current(&surface, &scope()));
+        assert_eq!(
+            gpu.capabilities(),
+            GpuCapabilities {
+                available: true,
+                hardware_decode: false,
+                zero_copy_surface: false,
+            }
+        );
+    }
+
+    #[test]
+    fn decoded_frame_handle_is_bounded_to_an_opaque_identifier() {
+        assert_eq!(
+            DecodedFrameHandle::new("decoded-1").unwrap().as_str(),
+            "decoded-1"
+        );
+        assert!(DecodedFrameHandle::new("d".repeat(256)).is_ok());
+        assert_eq!(
+            DecodedFrameHandle::new("d".repeat(257)).unwrap_err(),
+            ObservationError::InvalidRequest
+        );
+        assert_eq!(
+            DecodedFrameHandle::new(String::new()).unwrap_err(),
+            ObservationError::InvalidRequest
+        );
+    }
+}
