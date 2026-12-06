@@ -14,7 +14,7 @@ It proves two different things, and keeps them distinct:
   authority runtime. A success carries the route's own outcome tag and payload
   (``connected``, ``activated``, ``lease_changed``, ``submitted``,
   ``audit_summary``, ``fenced``, ``released``, ``recovered``,
-  ``capabilities``, ``status``); a daemon authority refusal carries
+  ``capabilities``, ``status``, ``heartbeat``); a daemon authority refusal carries
   ``delivery == response_received``. A ``backend_disconnected`` or a
   ``not_sent`` delivery is a failure here, not a pass. The daemon's closed wire
   contract is also proven on what the daemon itself receives: an unknown field,
@@ -29,13 +29,14 @@ It proves two different things, and keeps them distinct:
 
 **Expected lane refusals, asserted rather than hidden.** Phase 1 has no desktop
 human credential provider, so ``human_takeover`` always returns the distinct
-``human_action_not_authorized`` refusal. The ``heartbeat`` route is served but
-cannot succeed in Phase 1: the mock store moves ``expires_at`` without moving
-``issued_at``, so snapshot validation refuses it with
-``invalid_request``/``desktop_runtime_invalid_request``. Both arrive with
-``delivery == response_received``, which is exactly the point: the route reached
-the daemon's authority runtime and the authority refused it. This contract is
-NOT evidence that desktop takeover or heartbeat works.
+``human_action_not_authorized`` refusal. The ``heartbeat`` route is a working
+authority transition in the deterministic mock-backend lane: after a nonzero
+elapsed interval the renewal is accepted with a positive ``expires_at``, and a
+heartbeat carrying a claim epoch the authority never granted is refused with
+``stale_claim``. The policy refusal arrives with ``delivery == response_received``,
+which keeps it apart from a transport failure. This contract proves the SDK
+path reaches the daemon authority for both outcomes; it is NOT evidence that a
+real desktop session heartbeats correctly or that desktop takeover works.
 
 The daemon runs the mock desktop backend with the in-memory store. No real
 desktop session, device, credential, account, or external network service is
@@ -54,6 +55,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from harness import ROOT
@@ -91,6 +93,7 @@ DESKTOP_ROUTES = (
     "recover",
 )
 OPERATION_STALE = "00000000-0000-4000-8000-000000000104"
+OPERATION_HEARTBEAT = "00000000-0000-4000-8000-000000000105"
 MAX_REQUEST_BYTES = 65_536  # mirrors MAX_DESKTOP_API_REQUEST_BYTES
 SEEN_ROUTES: set[str] = set()
 
@@ -455,6 +458,26 @@ def sdk_route_walk() -> None:
             )
         )
         heartbeat = wire_body(heartbeat_request(suffix, claim_id, claim_epoch))
+        # A heartbeat must follow a nonzero elapsed interval: the old defect
+        # was hidden by a same-instant renewal, and PR #26 now requires the
+        # new expiry to strictly exceed the previous one.
+        time.sleep(0.05)
+        after_heartbeat = wire_body(
+            submit_request(
+                suffix,
+                claim_id,
+                claim_epoch,
+                fence_epoch,
+                session_generation,
+                OPERATION_HEARTBEAT,
+                "idempotency-sdk-heartbeat",
+            )
+        )
+        # Negative: the route is not unconditionally accepted. A claim epoch
+        # the daemon never granted is refused by the authority itself.
+        stale_epoch_heartbeat = wire_body(
+            heartbeat_request(suffix, claim_id, claim_epoch + 1)
+        )
         summary = wire_body(audit_request(suffix, ACTOR))
         takeover = wire_body(takeover_request(suffix))
         fence = wire_body(
@@ -478,6 +501,8 @@ def sdk_route_walk() -> None:
             leased,
             submitted,
             heartbeat_result,
+            after_heartbeat_result,
+            stale_epoch_result,
             summary_result,
             takeover_result,
             fenced,
@@ -490,6 +515,8 @@ def sdk_route_walk() -> None:
                 call("lease", "lease", lease),
                 call("submit", "submit", submit),
                 call("heartbeat", "heartbeat", heartbeat),
+                call("after_heartbeat", "submit", after_heartbeat),
+                call("stale_epoch_heartbeat", "heartbeat", stale_epoch_heartbeat),
                 call("audit_summary", "audit_summary", summary),
                 call("human_takeover", "human_takeover", takeover),
                 call("fence", "fence", fence),
@@ -520,14 +547,27 @@ def sdk_route_walk() -> None:
         assert record["original_scope"]["claim_epoch"] == claim_epoch, record
         assert record["original_scope"]["fence_epoch"] == fence_epoch, record
 
-        # DEFECT (item 156 finding): the route is served, but the daemon refuses
-        # every heartbeat with invalid_request/desktop_runtime_invalid_request.
-        # delivery=response_received proves the refusal came from the authority,
-        # not from the transport.
-        assert reached(heartbeat_result)["ok"] is False, heartbeat_result
-        assert heartbeat_result["code"] == "invalid_request", heartbeat_result
-        assert heartbeat_result["retryable"] is False, heartbeat_result
-        assert heartbeat_result["delivery"] == "response_received", heartbeat_result
+        # PR #26 fixed the heartbeat renewal arithmetic: the mock store slides
+        # the whole claim window, so the route now succeeds in this lane. The
+        # success outcome and positive expiry prove the daemon's authority
+        # accepted the renewal, not that a real desktop session was observed.
+        assert reached(heartbeat_result)["ok"] is True, heartbeat_result
+        heartbeat_outcome = heartbeat_result["outcome"]
+        assert heartbeat_outcome["outcome"] == "heartbeat", heartbeat_outcome
+        expires_at = heartbeat_outcome["expires_at"]
+        assert isinstance(expires_at, int) and expires_at > 0, heartbeat_outcome
+
+        # The renewed claim is still usable for real work through the SDK.
+        assert reached(after_heartbeat_result)["ok"] is True, after_heartbeat_result
+        assert after_heartbeat_result["outcome"]["outcome"] == "submitted", after_heartbeat_result
+        assert after_heartbeat_result["outcome"]["disposition"] == "dispatched", after_heartbeat_result
+
+        # A heartbeat against an ungranted epoch is an authority refusal, with
+        # delivery=response_received keeping it apart from a transport failure.
+        assert reached(stale_epoch_result)["ok"] is False, stale_epoch_result
+        assert stale_epoch_result["code"] == "stale_claim", stale_epoch_result
+        assert stale_epoch_result["retryable"] is False, stale_epoch_result
+        assert stale_epoch_result["delivery"] == "response_received", stale_epoch_result
 
         assert reached(summary_result)["ok"] is True, summary_result
         assert summary_result["outcome"]["outcome"] == "audit_summary", summary_result
@@ -582,8 +622,10 @@ def main() -> None:
         "wrong api_version and an oversized raw line on the wire and created no "
         "authority; unknown field, oversized body and wrong api_version were "
         "refused locally by the SDK before the wire (retryable=false, "
-        "delivery=not_sent); human_takeover and heartbeat are asserted as the "
-        "expected Phase 1 refusals, NOT as working features"
+        "delivery=not_sent); heartbeat is asserted as a working authority "
+        "renewal in the mock lane plus a response_received stale-epoch "
+        "refusal, and human_takeover as the expected policy refusal; no real "
+        "desktop session was observed"
     )
 
 

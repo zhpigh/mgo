@@ -119,6 +119,7 @@ backend:
 No real device, real desktop session, credential, or account was contacted, and
 no external network service was used. The desktop transport is not a production
 transport, and the desktop API grants no human identity (takeover is a policy
-refusal) and has no durable store. Desktop human takeover and heartbeat
-success are not claimed. See
+refusal) and has no durable store. Desktop human takeover is not available. The
+heartbeat route is asserted as a successful mock-backend authority renewal and
+a stale-epoch refusal; it is not evidence of a real desktop session. See
 `docs/reports/phase1-mobile-native-and-sdk-2026-12-06.md`.
