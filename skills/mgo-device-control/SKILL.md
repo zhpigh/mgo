@@ -37,8 +37,9 @@ ships no phone human credential provider. Every `mgo_phase1_human_takeover`
 that reaches credential verification is refused by the daemon with
 `broker_unavailable` (the reply carries `outcome: "human_takeover"` with
 `decision: "rejected"`); earlier prerequisite failures—a stale session or
-lease, wrong credential scope, or audit or fence unavailability—are refused
-with their own codes. **No grant is ever issued**. Because no grant can exist,
+lease, an expired or mismatched claim (`stale_claim`), wrong credential scope,
+or audit or fence unavailability—are refused with their own codes. **No grant
+is ever issued**. Because no grant can exist,
 `mgo_phase1_submit_human` and `mgo_phase1_release_human_grant` are refused with
 `human_action_not_authorized` once a session is present (with no session the
 code is `stale_session`). They stay listed as served because the routes

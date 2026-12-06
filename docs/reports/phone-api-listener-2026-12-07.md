@@ -114,10 +114,27 @@ invariant.
 - `human_takeover` is served but refused on the intended path: a credential
   that reaches credential verification returns `broker_unavailable`. The
   runtime checks prerequisites first and refuses an earlier failure with its own
-  code (`fence_journal_unavailable`, `audit_unavailable`, `invalid_request`,
-  `ownership_uncertain`, `stale_session`, or `human_credential_wrong_scope`).
-  This is a daemon authority decision, not a transport failure, and no grant is
-  created.
+  code. The complete set of codes it can return before the verifier is reached
+  is:
+  - `fence_journal_unavailable` — the fence journal refuses admission;
+  - `audit_unavailable` — audit admission is denied, or an earlier audit
+    failure is still sticky;
+  - `invalid_request` — the request's monotonic clock regresses;
+  - `stale_session` — the runtime holds no session or lease at all;
+  - `human_credential_wrong_scope` — the actor class, or the credential's scope
+    or validity window, does not match the session and lease;
+  - `ownership_uncertain` — the claim authority is not `Available`, an earlier
+    fence is still pending, or the claim has entered its safety margin or lacks
+    backend exclusivity;
+  - `stale_claim` — a claim is registered but no longer usable: it is absent
+    for the device, it no longer matches the session's lease or is not
+    cleanup-confirmed, it is not currently granted (reserved, revoked, or
+    expired), or the fixed 15 s claim lease has expired.
+
+  So `stale_session` means there is no session or lease to check, while
+  `stale_claim` means the session and lease are present but the claim they name
+  is stale. This is a daemon authority decision, not a transport failure, and no
+  grant is created.
 - `submit_human` and `release_human_grant` are served but refuse an unknown
   grant with `human_action_not_authorized` once a session is present; with no
   session present the code is `stale_session`.
