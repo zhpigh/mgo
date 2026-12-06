@@ -9,6 +9,13 @@ use thiserror::Error;
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
+/// Documented in `docs/architecture.md`: the CLI transport deadline is
+/// `max(3s, action_timeout) + 5s`, beyond the daemon's end-to-end action
+/// deadline. The +5s margin keeps the client from timing out before the
+/// daemon can answer with its own structured error.
+const BASE_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(3);
+const TRANSPORT_OVERHEAD: Duration = Duration::from_secs(5);
+
 fn read_response_limited<R: BufRead>(reader: &mut R, max: usize) -> io::Result<Option<String>> {
     let mut line = Vec::with_capacity(max.min(8 * 1024));
     loop {
@@ -67,7 +74,7 @@ impl DaemonClient {
     pub fn new(addr: SocketAddr) -> Self {
         Self {
             addr,
-            timeout: Duration::from_secs(3),
+            timeout: BASE_TRANSPORT_TIMEOUT,
         }
     }
 
@@ -87,9 +94,10 @@ impl DaemonClient {
     }
 
     pub fn request(&self, request: &Request) -> Result<Response, ClientError> {
-        let mut stream = TcpStream::connect_timeout(&self.addr, self.timeout)?;
-        stream.set_read_timeout(Some(self.timeout))?;
-        stream.set_write_timeout(Some(self.timeout))?;
+        let timeout = request_timeout(request, self.timeout);
+        let mut stream = TcpStream::connect_timeout(&self.addr, timeout)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
         let mut wire = serde_json::to_vec(request).map_err(|_| ClientError::InvalidResponse)?;
         wire.push(b'\n');
         std::io::Write::write_all(&mut stream, &wire)?;
@@ -105,5 +113,58 @@ impl DaemonClient {
             Err(error) => return Err(ClientError::Io(error)),
         };
         serde_json::from_str(&line).map_err(|_| ClientError::InvalidResponse)
+    }
+}
+
+/// `max(base, action_timeout) + 5s`, the transport deadline documented in
+/// `docs/architecture.md`. The action timeout is the one carried by the
+/// request, so a 10,000 ms action gets a 15-second deadline instead of the
+/// old fixed three seconds. The extra margin lets the daemon answer with its
+/// own structured error before the client gives up.
+fn request_timeout(request: &Request, base: Duration) -> Duration {
+    let action_timeout = match request {
+        Request::Execute { timeout_ms, .. } | Request::HumanInput { timeout_ms, .. } => {
+            Duration::from_millis(*timeout_ms)
+        }
+        _ => Duration::ZERO,
+    };
+    base.max(action_timeout) + TRANSPORT_OVERHEAD
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_timeout_outlives_the_daemon_action_deadline() {
+        let execute: Request = serde_json::from_value(serde_json::json!({
+            "op": "execute",
+            "device_id": "local",
+            "lease_id": 1,
+            "fence": 1,
+            "session_id": 1,
+            "action": {"action": "tap", "params": {"x": 1, "y": 2}},
+            "timeout_ms": 10_000
+        }))
+        .unwrap();
+        let timeout = request_timeout(&execute, BASE_TRANSPORT_TIMEOUT);
+        assert_eq!(timeout, Duration::from_secs(15));
+        assert!(timeout > Duration::from_millis(10_000));
+
+        let human: Request = serde_json::from_value(serde_json::json!({
+            "op": "human_input",
+            "device_id": "local",
+            "action": {"action": "tap", "params": {"x": 1, "y": 2}},
+            "timeout_ms": 10_000
+        }))
+        .unwrap();
+        assert_eq!(
+            request_timeout(&human, BASE_TRANSPORT_TIMEOUT),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            request_timeout(&Request::ListDevices, BASE_TRANSPORT_TIMEOUT),
+            Duration::from_secs(8)
+        );
     }
 }

@@ -51,7 +51,18 @@ report() {
   FAILURES=$((FAILURES + 1))
 }
 
-LIST="$(mktemp -t mgo-privacy-files)"
+# Portable across BSD and GNU mktemp. GNU mktemp treats `-t` as a prefix and
+# requires at least three X's; the BSD form fails there and leaves the list
+# empty, which used to turn this gate into a silent no-op. A template with an
+# explicit X run works on both.
+if ! LIST="$(mktemp "${TMPDIR:-/tmp}/mgo-privacy-files.XXXXXX")"; then
+  printf 'privacy: could not create the temporary file list\n' >&2
+  exit 1
+fi
+if [ -z "$LIST" ] || [ ! -f "$LIST" ]; then
+  printf 'privacy: temporary file list was not created; refusing to report a result\n' >&2
+  exit 1
+fi
 trap 'rm -f "$LIST"' EXIT
 
 # Tracked files plus untracked, non-ignored files.
@@ -63,11 +74,21 @@ if [ ! -s "$LIST" ]; then
   exit 1
 fi
 
+echo "privacy: scanning tracked and untracked (non-ignored) repository files" >&2
+
 while IFS= read -r -d '' file; do
   if [ -f "$file" ] && [ -r "$file" ] && [ -s "$file" ]; then
     SCANNED=$((SCANNED + 1))
   fi
 done < "$LIST"
+
+# A privacy gate that scans zero files must never look like a pass. State the
+# count unconditionally and fail when it is zero.
+printf 'privacy: %s repository files in scan scope\n' "$SCANNED" >&2
+if [ "$SCANNED" -eq 0 ]; then
+  report "no repository files were found to scan"
+  exit 1
+fi
 
 # Scan one regular expression over every file in scope.
 scan() {
@@ -90,8 +111,6 @@ scan() {
     FAILURES=$((FAILURES + 1))
   fi
 }
-
-echo "privacy: scanning tracked and untracked (non-ignored) repository files" >&2
 
 # 1. Local absolute home-directory paths in tracked files.
 scan "absolute home directory path" '/(Users|home)/[A-Za-z0-9._-]+/'
