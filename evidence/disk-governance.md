@@ -2,6 +2,34 @@
 
 This record concerns only mgo Phase 0 work in this worktree. It does not authorize cleanup of existing workspace or user artifacts.
 
+## Fresh-review remediation increment
+
+| Field | Recorded value |
+|---|---|
+| Task / dispatch | `task_8b7fecb82611` / `ctx_6cfed827b0d4` |
+| Temporary-copy owner | This worker (Orca session `8eb87631-e795-4e48-acba-b2906aa637bb`) |
+| Reviewed head | `63ff8d7be29ecb0cbc6527911ffd2a856a3f8deb` |
+| Full-gate-tested source head | `21b3006be0d270865251e01acf1eea5b6a854338` |
+| Budget | `MGO_TASK_BUDGET_MIB=2048` for each heavy check stage; not a universal threshold |
+| Retention / cleanup owner | All task artifacts retained in place; no cleanup is authorized |
+| Permitted evidence destination | `evidence/phase0-results.md`, `evidence/review-fixes-63ff8d7.md`, this file, PR #2 |
+| Preflight policy | Disk fails closed below 2x task budget (4,096 MiB); local resource preflight fails closed on missing required macOS metrics, another heavy task, paired high load, memory/swap/Data/renderer thresholds, or job caps above two. `orca_renderer_percent: null` means not identifiable / no renderer process observed; it is not treated as zero or as a missing required metric. |
+| Existing artifacts removed | None; sources, `target/`, Git/worktree, `.agent/`, evidence and pre-existing untracked files are retained |
+| Task-created temporary copies removed | None |
+| Task-created temporary artifacts | This increment's `mgo-remediation-*`, failed/successful `mgo-just-check-*`, `mgo-heavy-*`, resource/disk/host/PS samples and stop sentinels under `target/`; retained in place |
+
+Chronology and metrics:
+
+- The 13:39:23 CST preflight passed with `91156 MiB` free, load `6.71/5.15/5.05`, swap `2676.31/4096 MiB` (65.34%), memory free `42%`, Data `91156.45 MiB` free, active heavy processes `0`, caps `2`, and renderer `null`. The 13:39:35–13:39:37 CST gate then failed at Clippy with exit `101`; raw output is retained at `../target/mgo-just-check-133935.log`. Its after-sample passed with active heavy processes `0`.
+- Emo denied the slot at 13:41:35 and 13:41:39 CST with load1 `22.81 / 21.15`; no heavy command ran. After three samples below eight (`7.11`, `6.49`, `5.84`), emo assigned one slot.
+- Fresh preflight at 13:46:01–13:46:02 CST passed with `91203 MiB` free, load `7.9004/9.9541/8.4595`, swap `2758.5/4096 MiB` (67.346%), memory free `43%`, Data `91203.01 MiB` free, active heavy processes `0`, caps `2`, and renderer `null`.
+- The authorized full gate ran at 13:46:12–13:46:27 CST (15 seconds), exit `0`, with `MGO_TASK_BUDGET_MIB=2048 CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 CMAKE_BUILD_PARALLEL_LEVEL=2 MAKEFLAGS=-j2 PYTHONDONTWRITEBYTECODE=1 just check`. It passed 45 workspace unit tests and all eight integration/preflight scripts. Raw output and monitor evidence are retained at `../target/mgo-just-check-134612.log` and `../target/mgo-heavy-monitor-134612.json`.
+- The monitor recorded maximum `rustc` jobs `2`, linker drivers `1`, Cargo processes `1`, aggregate compiler jobs `3` (two `rustc` plus one `clang` linker child), and build tools `4`. The mgo peak process tree was `19998 just → 20104 cargo → 20109/20110 rustc`; the system-wide second `just` was the external overlap described below.
+- The 13:46:27 CST after-sample reported load `7.01/9.62/8.37`, swap `67.346%`, memory free `41%` by the host sample (`42%` by the resource script), and Data about `91062 MiB` free. Disk preflight passed. Resource preflight failed closed on `20588:just` and `20622:cargo`, which were not the mgo gate PIDs. The failed after-sample is retained at `../target/mgo-resource-after-134612.json` and `../target/mgo-resource-after-134612.err`.
+- Emo identified the overlap as the osprey/X PR #32 worker and confirmed its owner stopped that tree at 13:47:50 CST. Heavy work remains held until at least 13:49:50 CST and until fresh preflight plus explicit emo release. No outside process was killed.
+- Before/after free-space delta across the successful gate was about `-141 MiB` (`91203.01 MiB` resource preflight to `91062.41 MiB` resource after-sample; independent disk script reported `91203 MiB` before and `91062 MiB` after). This spans mixed task/other-system activity and is not attributed solely to mgo.
+- Over-budget count: `0` against the declared 2,048 MiB stage budget. ENOSPC/blocking events: `0` observed. Evidence-retention compliance: all current raw artifacts retained. Authorized-cleanup count: `0`; this increment removed nothing.
+
 ## Resumed performance-release increment
 
 | Field | Recorded value |
@@ -12,10 +40,10 @@ This record concerns only mgo Phase 0 work in this worktree. It does not authori
 | Budget | `MGO_TASK_BUDGET_MIB=2048` for the single heavy check stage, derived from the 01:26:58 CST observation of 139,299 MiB free and a 376,904 KiB (about 368.1 MiB) existing `target/`, with rebuild headroom; not a universal threshold |
 | Retention | Retained in place for the resumed task; latest coordinator/emo instruction explicitly prohibits cleaning or deleting evidence |
 | Cleanup owner | None for this resumed increment under the current no-cleanup instruction |
-| Permitted evidence destination | `evidence/phase0-results.md`, `evidence/review-fixes-a41ceb7.md`, this file, PR #2 |
+| Permitted evidence destination | `evidence/phase0-results.md`, `evidence/review-fixes-a41ceb7.md`, `evidence/review-fixes-63ff8d7.md`, this file, PR #2 |
 | 01:26:58 CST preflight | 139,299 MiB free; load `3.45/3.08/6.32`; swap `1854.75/3072 MiB` (60.4%); memory free `56%`; active heavy processes `0`; configured Cargo/test/CMake jobs `2`; Orca renderer metric unavailable (`null`, not zero) |
 | Preflight command | `MGO_TASK_BUDGET_MIB=2048 python3 scripts/check_disk.py` and `python3 scripts/check_resources.py`; the same budget is supplied to `just check` |
-| Preflight policy | Disk fails closed below 2x task budget (4,096 MiB); local resource preflight fails closed on missing metrics, another heavy task, paired high load, memory/swap/Data/renderer thresholds, or job caps above two |
+| Preflight policy | Disk fails closed below 2x task budget (4,096 MiB); local resource preflight fails closed on missing required macOS metrics, another heavy task, paired high load, memory/swap/Data/renderer thresholds, or job caps above two. `orca_renderer_percent: null` means not identifiable / no renderer process observed; it is not treated as zero or as a missing required metric. |
 | Existing artifacts removed | None; sources, `target/`, Git/worktree, `.agent/`, evidence and pre-existing untracked files are retained |
 | Task-created temporary copies removed | None so far |
 | Task-created temporary artifacts | `target/mgo-heavy-start.txt`, `target/mgo-heavy-monitor.py`, all attempts' check/monitor/resource/disk/time/exit logs and stop sentinels, and `target/mgo-resource-state.json`; 30,502 bytes observed in total after the successful 13:07:37 CST run |
