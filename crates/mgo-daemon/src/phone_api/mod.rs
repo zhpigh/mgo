@@ -121,12 +121,17 @@ impl From<ActionValidationError> for PhoneApiError {
     }
 }
 
+/// The admission outcome of an AI submission.
+///
+/// The terminal duplicate carries the frozen operation result and is boxed so
+/// the enum's inline size stays bounded. `Box<T>` is transparent for serde, so
+/// the response bytes are unchanged.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "admission", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PhoneApiAdmission {
     Admitted { operation_id: OperationId },
     DuplicateInProgress { operation_id: OperationId },
-    DuplicateTerminal { result: OperationResult },
+    DuplicateTerminal { result: Box<OperationResult> },
 }
 
 /// Read-only response values. Frozen result/session/grant types are reused here
@@ -218,7 +223,7 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> PhoneApiDispatcher<S,
                 }))
             }
             PhoneApiRequest::SubmitAi { request, .. } => {
-                let envelope = request.into_envelope(context.now, context.at)?;
+                let envelope = (*request).into_envelope(context.now, context.at)?;
                 if &envelope.authority_scope != self.runtime.authority_scope() {
                     return Err(PhoneApiError::invalid());
                 }
@@ -231,7 +236,7 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> PhoneApiDispatcher<S,
                         PhoneApiAdmission::DuplicateInProgress { operation_id }
                     }
                     AdmissionOutcome::DuplicateTerminal { result } => {
-                        PhoneApiAdmission::DuplicateTerminal { result: *result }
+                        PhoneApiAdmission::DuplicateTerminal { result }
                     }
                 };
                 Ok(PhoneApiResponse::new(PhoneApiOutcome::AiAdmission {
@@ -247,7 +252,7 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> PhoneApiDispatcher<S,
             PhoneApiRequest::HumanTakeover { request, .. } => {
                 let decision = self
                     .runtime
-                    .human_takeover(request.into_domain(context.at)?, context.now);
+                    .human_takeover((*request).into_domain(context.at)?, context.now);
                 Ok(PhoneApiResponse::new(PhoneApiOutcome::HumanTakeover {
                     decision,
                 }))
