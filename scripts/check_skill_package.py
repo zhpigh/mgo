@@ -54,6 +54,11 @@ SOURCE_FILES = (
     "crates/mgo-mcp/src/main.rs",
     "crates/mgo-cli/src/phase1.rs",
     "crates/mgo-harness/src/phase1.rs",
+    "crates/mgo-harness/src/desktop.rs",
+    "crates/mgo-mcp/src/desktop.rs",
+    "crates/mgo-cli/src/desktop.rs",
+    "crates/mgo-desktop-runtime/src/api/mod.rs",
+    "crates/mgo-daemon/src/main.rs",
     "crates/mgo-core/src/phase1/version.rs",
 )
 

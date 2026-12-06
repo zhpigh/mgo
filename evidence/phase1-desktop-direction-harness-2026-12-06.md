@@ -121,6 +121,8 @@ The machine-wide heavy-slot guard passed before the local heavy commands:
 | `MGO_TASK_BUDGET_MIB=2048 just check-fast` | pass (disk, resources, docs, skill package, source drop, privacy) |
 | `CARGO_BUILD_JOBS=2 python3 scripts/check_cross_target.py` | pass (Windows and macOS target-gated crates compile and are lint clean) |
 | `python3 scripts/check_skill_package.py` | pass: 14 phone tools, 12 desktop tools, 12 legacy tools, 14 phone commands, 12 desktop commands, 46 CLI flags |
+| `python3 tests/integration/mock_contract.py` | pass: 8 fixtures, 20 phone API tests, 19 relocated desktop runtime tests |
+| `python3 tests/integration/skill_package_contract.py` | pass: real tree verified; phone and desktop tool/command/flag/version drift and unparseable source all rejected |
 
 The hosted `exact-head-and-merge-candidate` workflow remains the compile/test
 channel of record; the lane totals for the exact head are reported on the
