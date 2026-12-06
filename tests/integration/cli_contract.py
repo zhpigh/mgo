@@ -1,11 +1,20 @@
 #!/usr/bin/env python3
-"""CLI contract tests: every command must use the running daemon."""
+"""CLI contract tests: every command must use the running daemon.
+
+Ported from the Phase 0 gate (commit 14e8aa515576ec56b869f790c0e5b23d538f0f1f).
+The Phase 1 CLI keeps the same command surface and the same daemon-backed
+contract: no command acts on the host, coordinates are mock-device
+coordinates, stdin text is never echoed, session fencing is enforced, and a
+missing daemon is reported as a transport error.
+
+Requires the heavy-gate build output; run ``just build-daemon`` first.
+"""
 import json
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from harness import CLI, Daemon, acquire, fake_real_transport_env, free_port
+from harness import CLI, Daemon, acquire, fake_real_transport_env, free_port, require_binary
 
 
 def run_cli(addr, *args, stdin=None, env=None, timeout=5):
@@ -50,6 +59,7 @@ def wait_for_action_calls(daemon, expected, timeout=2):
 
 
 def main():
+    require_binary(CLI)
     with fake_real_transport_env() as (env, marker):
         with Daemon(env=env) as daemon:
             addr = f"127.0.0.1:{daemon.port}"
@@ -114,18 +124,18 @@ def main():
             released = run_cli(addr, "release-human", env=env)
             assert released.returncode == 0
             lease = acquire(daemon, actor="cli-text")
-            secret = "cli-synthetic-secret-123"
+            probe = "cli-synthetic-secret-123"
             text = run_cli(
                 addr,
                 "input-text",
                 str(lease["lease_id"]),
                 str(lease["fence"]),
                 str(lease["session_id"]),
-                stdin=secret + "\n",
+                stdin=probe + "\n",
                 env=env,
             )
             assert text.returncode == 0, text.stderr
-            assert secret not in text.stdout + text.stderr
+            assert probe not in text.stdout + text.stderr
             assert "[redacted]" in text.stdout
 
             status = run_cli(addr, "status", env=env)

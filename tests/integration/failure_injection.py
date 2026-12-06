@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Deterministic transport, failure-injection and restart regressions."""
+"""Deterministic transport, failure-injection and restart regressions.
+
+Ported from the Phase 0 gate (commit 14e8aa515576ec56b869f790c0e5b23d538f0f1f).
+The Phase 1 daemon keeps the same mock failure modes and the same transport
+classification: malformed input, oversized input, read timeout, EOF, lease
+expiry, mock backend failure, reconnect and restart fencing.
+
+Requires the heavy-gate build output; run ``just build-daemon`` first.
+"""
 import socket
 import time
 

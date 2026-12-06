@@ -1,8 +1,28 @@
 #!/usr/bin/env python3
-"""Fail-closed local resource preflight for mgo heavy build/test work.
+"""Fail-closed local resource preflight for mgo Phase 1 heavy build/test work.
 
-Hosted CI must set MGO_RESOURCE_MODE=ci. CI still enforces the configured
-two-worker caps, but does not apply macOS host-load pause thresholds.
+Ported from the Phase 0 gate (commit 14e8aa515576ec56b869f790c0e5b23d538f0f1f)
+and revised for the Phase 1 guard issued by the coordinator on 2026-12-06.
+
+Hosted CI must set ``MGO_RESOURCE_MODE=ci``. CI still enforces the configured
+two-worker caps, but it does not apply the macOS host-pressure thresholds; the
+free-space watermark is enforced for every mode by ``scripts/check_disk.py``.
+
+Stop conditions (local mode), all fail closed:
+
+* another heavy cargo/build/test process is running (machine-wide heavy cap 1);
+* system-wide memory free below 25%;
+* swap grew by more than 256 MiB over at least five minutes;
+* free swap below 512 MiB;
+* data-volume free space below 12 GiB, or below 2x the remaining build-artifact
+  budget;
+* the Orca renderer is unresponsive (saturated above 80% of one core) while
+  build fan-out remains.
+
+The retired Phase 0 rule "stop when swap used is above 75% of total swap" is
+**not** part of this guard: an absolute swap-percentage threshold is not a
+stop condition. The swap percentage is still reported for information only.
+One-minute load average is likewise reported as a warning, not a stop.
 """
 from __future__ import annotations
 
@@ -22,12 +42,14 @@ GIB = 1024 * MIB
 MAX_JOBS = 2
 LOAD_PAUSE = 8.0
 LOAD_PAIR_WINDOW_SECONDS = 15 * 60
-SWAP_PAUSE_PERCENT = 75.0
 SWAP_DELTA_MIB = 256.0
 SWAP_DELTA_WINDOW_SECONDS = 5 * 60
-DATA_PAUSE_BYTES = 20 * GIB
-MEMORY_FREE_PAUSE_PERCENT = 10.0
+SWAP_FREE_PAUSE_MIB = 512.0
+DATA_PAUSE_BYTES = 12 * GIB
+DATA_ARTIFACT_MULTIPLIER = 2
+MEMORY_FREE_PAUSE_PERCENT = 25.0
 ORCA_RENDERER_PAUSE_PERCENT = 80.0
+HEAVY_PROCESS_CAP = 1
 HISTORY_RETENTION_SECONDS = 2 * 60 * 60
 MAX_HISTORY_SAMPLES = 720
 
@@ -119,6 +141,22 @@ def _memory_free_percent() -> float | None:
     return float(match.group(1))
 
 
+def _artifact_budget_mib() -> float:
+    """Remaining build-artifact budget, in MiB, from the measured task budget."""
+    raw = os.environ.get("MGO_TASK_BUDGET_MIB")
+    if raw is None:
+        raise MetricError(
+            "set MGO_TASK_BUDGET_MIB from measured artifact/temp peak plus expected growth"
+        )
+    try:
+        value = float(raw)
+    except ValueError as error:
+        raise MetricError("MGO_TASK_BUDGET_MIB must be numeric") from error
+    if value <= 0:
+        raise MetricError("MGO_TASK_BUDGET_MIB must be positive")
+    return value
+
+
 def _ancestor_pids() -> set[int]:
     ancestors: set[int] = set()
     pid = os.getpid()
@@ -176,7 +214,7 @@ def _orca_renderer_percent(active_heavy: list[str]) -> float | None:
     return max(renderer_values)
 
 
-def _positive_int_env(name: str, default: int) -> tuple[int, str | None]:
+def _positive_int_env(name: str, default: int) -> tuple[int | None, str | None]:
     raw = os.environ.get(name)
     if raw is None:
         return default, None
@@ -224,6 +262,11 @@ def collect_metrics() -> dict[str, Any]:
     load1, load5, load15 = os.getloadavg()
     free_bytes = shutil.disk_usage(Path.cwd()).free
     swap_used, swap_total = _swap_usage()
+    swap_free = (
+        swap_total - swap_used
+        if isinstance(swap_used, (int, float)) and isinstance(swap_total, (int, float))
+        else None
+    )
     memory_free = _memory_free_percent()
     active_heavy = _active_heavy_processes()
     renderer_percent = _orca_renderer_percent(active_heavy)
@@ -235,6 +278,7 @@ def collect_metrics() -> dict[str, Any]:
         "load15": load15,
         "swap_used_mib": swap_used,
         "swap_total_mib": swap_total,
+        "swap_free_mib": swap_free,
         "data_free_mib": free_bytes / MIB,
         "memory_free_percent": memory_free,
         "orca_renderer_percent": renderer_percent,
@@ -295,9 +339,11 @@ def evaluate(
     mode: str,
     caps: dict[str, int | None],
     cap_errors: list[str],
+    artifact_budget_mib: float | None = None,
 ) -> dict[str, Any]:
     errors = list(cap_errors)
     pauses: list[str] = []
+    warnings: list[str] = []
     now = float(sample["timestamp"])
     previous = _recent_previous(history, now)
     load1 = sample.get("load1")
@@ -331,32 +377,58 @@ def evaluate(
     if mode == "local":
         if sample.get("platform") != "Darwin":
             errors.append("local resource mode requires macOS; set MGO_RESOURCE_MODE=ci off-host")
-        for key in ("load1", "data_free_mib", "swap_used_mib", "swap_total_mib", "memory_free_percent"):
+        for key in (
+            "load1",
+            "data_free_mib",
+            "swap_used_mib",
+            "swap_total_mib",
+            "swap_free_mib",
+            "memory_free_percent",
+        ):
             if sample.get(key) is None:
                 errors.append(f"required local metric is unavailable: {key}")
-        if sample.get("active_heavy_count", 0):
+        if sample.get("active_heavy_count", 0) >= HEAVY_PROCESS_CAP:
             active = ", ".join(sample.get("active_heavy_processes", []))
-            pauses.append(f"another heavy build/test is active ({active})")
-        if consecutive_high_load:
             pauses.append(
-                f"1-minute load {load1:.2f} exceeded {LOAD_PAUSE:.0f} on two consecutive checks"
+                "another heavy build/test is active "
+                f"({active}); the machine-wide heavy cap is {HEAVY_PROCESS_CAP}"
+            )
+        if consecutive_high_load:
+            # Load average is reported, not blocking: on this host the 1-minute
+            # load was already above 22 before any build started, driven by
+            # macOS background daemons, which blocked heavy work for hours
+            # without indicating unsafe memory, disk, or swap pressure.
+            warnings.append(
+                f"1-minute load {load1:.2f} exceeded {LOAD_PAUSE:.0f} on two consecutive checks (reported, not blocking)"
             )
         memory_free = sample.get("memory_free_percent")
         if isinstance(memory_free, (int, float)) and memory_free < MEMORY_FREE_PAUSE_PERCENT:
             pauses.append(
                 f"system-wide memory free {memory_free:.1f}% is below {MEMORY_FREE_PAUSE_PERCENT:.0f}%"
             )
+        if swap_delta is not None and swap_delta > SWAP_DELTA_MIB:
+            pauses.append(
+                f"swap grew {swap_delta:.1f} MiB over at least 5 minutes "
+                f"(guard threshold {SWAP_DELTA_MIB:.0f} MiB)"
+            )
+        swap_free = sample.get("swap_free_mib")
+        if isinstance(swap_free, (int, float)) and swap_free < SWAP_FREE_PAUSE_MIB:
+            pauses.append(
+                f"free swap {swap_free:.1f} MiB is below {SWAP_FREE_PAUSE_MIB:.0f} MiB"
+            )
+        data_free_mib = sample.get("data_free_mib")
+        if isinstance(data_free_mib, (int, float)) and data_free_mib * MIB < DATA_PAUSE_BYTES:
+            pauses.append("Data-volume free space is below 12 GiB")
         if (
-            swap_percent is not None
-            and swap_percent > SWAP_PAUSE_PERCENT
-            and swap_delta is not None
-            and swap_delta >= SWAP_DELTA_MIB
+            isinstance(data_free_mib, (int, float))
+            and artifact_budget_mib is not None
+            and data_free_mib < DATA_ARTIFACT_MULTIPLIER * artifact_budget_mib
         ):
             pauses.append(
-                f"swap {swap_percent:.1f}% is above {SWAP_PAUSE_PERCENT:.0f}% and rose {swap_delta:.1f} MiB over at least 5 minutes"
+                "Data-volume free space is below "
+                f"{DATA_ARTIFACT_MULTIPLIER}x the remaining build-artifact budget "
+                f"({DATA_ARTIFACT_MULTIPLIER * artifact_budget_mib:.0f} MiB)"
             )
-        if isinstance(sample.get("data_free_mib"), (int, float)) and sample["data_free_mib"] * MIB < DATA_PAUSE_BYTES:
-            pauses.append("Data-volume free space is below 20 GiB")
         renderer = sample.get("orca_renderer_percent")
         fanout_remains = sample.get("active_heavy_count", 0) > 0 or any(
             isinstance(value, int) and value > 1
@@ -368,7 +440,8 @@ def evaluate(
             and fanout_remains
         ):
             pauses.append(
-                f"Orca renderer {renderer:.1f}% exceeds {ORCA_RENDERER_PAUSE_PERCENT:.0f}% of one core while build fan-out remains"
+                f"Orca renderer {renderer:.1f}% exceeds {ORCA_RENDERER_PAUSE_PERCENT:.0f}% of one core "
+                "while build fan-out remains"
             )
 
     return {
@@ -376,10 +449,14 @@ def evaluate(
         "mode": mode,
         "metrics": sample,
         "configured_caps": caps,
+        "artifact_budget_mib": artifact_budget_mib,
         "load_consecutive_high": consecutive_high_load,
         "swap_used_percent": swap_percent,
+        "swap_used_percent_is_informational_only": True,
         "swap_delta_5m_mib": swap_delta,
+        "swap_free_mib": sample.get("swap_free_mib"),
         "pause_reasons": pauses,
+        "warnings": warnings,
         "errors": errors,
     }
 
@@ -403,16 +480,19 @@ def main() -> int:
             print(f"resource preflight: {error}", file=sys.stderr)
         return 2
     try:
+        artifact_budget_mib = _artifact_budget_mib()
         sample = collect_metrics()
         state_path = Path(os.environ.get("MGO_RESOURCE_STATE", "target/mgo-resource-state.json"))
         history = [] if mode == "ci" else load_history(state_path)
-        report = evaluate(sample, history, mode, caps, [])
+        report = evaluate(sample, history, mode, caps, [], artifact_budget_mib)
         if mode == "local":
             save_history(state_path, history, sample)
     except (MetricError, OSError, ValueError) as error:
         print(f"resource preflight: {error}", file=sys.stderr)
         return 2
     print(json.dumps(report, sort_keys=True))
+    for warning in report.get("warnings", []):
+        print(f"resource preflight: warning: {warning}", file=sys.stderr)
     if report["errors"]:
         for error in report["errors"]:
             print(f"resource preflight: {error}", file=sys.stderr)
