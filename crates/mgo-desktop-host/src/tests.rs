@@ -1,0 +1,462 @@
+//! Deterministic regressions for the single desktop authority host.
+//!
+//! These regressions reuse the item 109 `MockDesktopAuthorityStore`,
+//! `DesktopAuthorityRuntime` and `ManualDesktopClock` from `mgo-daemon`. The
+//! host adds no second authority: it only binds one platform backend to the
+//! one shared runtime.
+//!
+//! The regressions were written as source only. They were never compiled or
+//! executed.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use mgo_core::phase1::{
+    action::ActionPayload,
+    audit::FenceTrigger,
+    capability::{EvidenceKind, EvidenceReference, Sha256},
+    domain::AuthorityScope,
+    error::ErrorCode,
+    human::ActorIdentity,
+    idempotency::{CanonicalRequestHash, OriginalOperationScope},
+    identity::{
+        ActorId, AppId, BackendInstanceId, BootId, ClaimEpoch, ClaimId, CorrelationId,
+        DaemonInstanceId, FenceEpoch, IdempotencyKey, MonotonicMillis, OperationId, RequestId,
+        SessionGeneration, SessionId, TargetId, TargetLineageId, TimestampMs, TransportGeneration,
+    },
+    result::WasDispatched,
+    target::{TargetAction, TargetActionEnvelope, TargetSessionState},
+    version::{ProtocolVersion, SchemaVersion},
+};
+use mgo_daemon::desktop_runtime::{
+    NoopDesktopAuditSink,
+    mock_store::MockDesktopAuthorityStore,
+    model::{
+        DesktopActivateCommand, DesktopAuthorityConfig, DesktopAuthorityOutcome,
+        DesktopAuthorityStore, DesktopBackendBinding, DesktopConnectRequest, DesktopFenceCommand,
+        DesktopInputOutcome, DesktopRequestContext, DesktopReserveCommand,
+    },
+    runtime::ManualDesktopClock,
+};
+
+use crate::{DesktopBackendMode, DesktopHost, DesktopPlatform, HostCapabilityStatus};
+
+fn scope_for(suffix: &str) -> AuthorityScope {
+    AuthorityScope::local_desktop(
+        TargetLineageId::new(format!("lineage-desktop-{suffix}")).unwrap(),
+        TargetId::new(format!("target-desktop-{suffix}")).unwrap(),
+        AppId::new(format!("app-desktop-{suffix}")).unwrap(),
+    )
+}
+
+fn context(suffix: &str) -> DesktopRequestContext {
+    DesktopRequestContext {
+        request_id: RequestId::new(format!("request-desktop-{suffix}")).unwrap(),
+        correlation_id: CorrelationId::new(format!("correlation-desktop-{suffix}")).unwrap(),
+    }
+}
+
+fn evidence(seed: u8) -> EvidenceReference {
+    EvidenceReference {
+        evidence_id: mgo_core::phase1::identity::EvidenceId::new(format!(
+            "evidence-desktop-{seed}"
+        ))
+        .unwrap(),
+        kind: EvidenceKind::MockContract,
+        source: "deterministic-test".into(),
+        source_version: "1".into(),
+        observed_at: TimestampMs(1_000),
+        hash: Sha256::from_bytes([seed; 32]),
+        interpretation: "test-only evidence".into(),
+    }
+}
+
+fn binding(
+    scope: &AuthorityScope,
+    session: &str,
+    backend: &str,
+    transport_generation: u64,
+) -> DesktopBackendBinding {
+    DesktopBackendBinding {
+        authority_scope: scope.clone(),
+        session_id: SessionId::new(session).unwrap(),
+        daemon_boot_id: BootId::new("boot-desktop-1").unwrap(),
+        daemon_instance_id: DaemonInstanceId::new("daemon-desktop-1").unwrap(),
+        backend_instance_id: BackendInstanceId::new(backend).unwrap(),
+        transport_generation: TransportGeneration::new(transport_generation),
+        destination_epoch: 0,
+    }
+}
+
+struct Harness {
+    store: Arc<MockDesktopAuthorityStore>,
+    clock: Arc<ManualDesktopClock>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        Self {
+            store: Arc::new(
+                MockDesktopAuthorityStore::new(DesktopAuthorityConfig::DEFAULT).unwrap(),
+            ),
+            clock: Arc::new(ManualDesktopClock::new(
+                TimestampMs(1_000),
+                MonotonicMillis(10_000),
+            )),
+        }
+    }
+
+    fn host(&self, platform: DesktopPlatform, mode: DesktopBackendMode) -> DesktopHost {
+        DesktopHost::new(
+            self.store.clone(),
+            Arc::new(NoopDesktopAuditSink),
+            self.clock.clone(),
+            platform,
+            mode,
+        )
+        .unwrap()
+    }
+
+    fn live_session_count(&self) -> usize {
+        let snapshot = self.store.load().unwrap().expect("a durable snapshot");
+        snapshot
+            .sessions
+            .values()
+            .filter(|session| {
+                matches!(
+                    session.state,
+                    TargetSessionState::Open
+                        | TargetSessionState::Ready
+                        | TargetSessionState::Degraded
+                )
+            })
+            .count()
+    }
+
+    fn claim_count(&self) -> usize {
+        let snapshot = self.store.load().unwrap().expect("a durable snapshot");
+        snapshot.claims.len()
+    }
+}
+
+fn connect(
+    harness: &Harness,
+    host: &DesktopHost,
+    binding: &DesktopBackendBinding,
+    claim_id: &str,
+    context_suffix: &str,
+) -> Result<DesktopAuthorityOutcome, mgo_daemon::desktop_runtime::model::DesktopRuntimeError> {
+    host.runtime().connect(DesktopConnectRequest {
+        binding: binding.clone(),
+        claim_id: ClaimId::new(claim_id).unwrap(),
+        actor_id: ActorId::new("actor-desktop-1").unwrap(),
+        allowed_actions: BTreeSet::from([
+            TargetAction::Observe,
+            TargetAction::Act,
+            TargetAction::HumanTakeover,
+            TargetAction::EmergencyFence,
+        ]),
+        capability_evidence_hash: Sha256::from_bytes([1; 32]),
+        backend_exclusivity: evidence(1),
+        requested_claim_ttl_ms: DesktopAuthorityConfig::DEFAULT.claim_ttl_ms,
+        wall_at: harness.clock.wall_at(),
+        monotonic_at: harness.clock.monotonic_at(),
+        context: context(context_suffix),
+    })
+}
+
+fn activate(
+    harness: &Harness,
+    host: &DesktopHost,
+    binding: &DesktopBackendBinding,
+    claim_id: &str,
+    claim_epoch: u64,
+    fence_epoch: u64,
+    context_suffix: &str,
+) {
+    let outcome = host
+        .runtime()
+        .activate(DesktopActivateCommand {
+            binding: binding.clone(),
+            claim_id: ClaimId::new(claim_id).unwrap(),
+            claim_epoch: ClaimEpoch::new(claim_epoch),
+            fence_epoch: FenceEpoch::new(fence_epoch),
+            wall_at: harness.clock.wall_at(),
+            monotonic_at: harness.clock.monotonic_at(),
+            context: context(context_suffix),
+        })
+        .unwrap();
+    let DesktopAuthorityOutcome::Activated { .. } = outcome else {
+        panic!("activation must succeed");
+    };
+}
+
+fn envelope(
+    binding: &DesktopBackendBinding,
+    actor: &ActorIdentity,
+    claim_id: &str,
+    session_generation: SessionGeneration,
+    claim_epoch: ClaimEpoch,
+    fence_epoch: FenceEpoch,
+    suffix: &str,
+) -> TargetActionEnvelope {
+    let original_scope = OriginalOperationScope {
+        authority: binding.authority_scope.clone(),
+        actor_id: actor.actor_id.clone(),
+        claim_scope: None,
+        claim_id: ClaimId::new(claim_id).unwrap(),
+        session_id: binding.session_id.clone(),
+        session_generation,
+        claim_epoch,
+        fence_epoch,
+    };
+    TargetActionEnvelope {
+        authority_scope: binding.authority_scope.clone(),
+        session_id: binding.session_id.clone(),
+        session_generation,
+        claim_id: ClaimId::new(claim_id).unwrap(),
+        claim_epoch,
+        fence_epoch,
+        daemon_boot_id: binding.daemon_boot_id.clone(),
+        daemon_instance_id: binding.daemon_instance_id.clone(),
+        backend_instance_id: binding.backend_instance_id.clone(),
+        protocol_version: ProtocolVersion::CURRENT,
+        schema_version: SchemaVersion::PROTOCOL_V1,
+        operation_id: OperationId::new(format!("00000000-0000-4000-8000-{suffix}")).unwrap(),
+        actor: actor.clone(),
+        action: ActionPayload::Tap { x: 1, y: 2 },
+        original_scope,
+        idempotency_key: IdempotencyKey::new(format!("key-desktop-{suffix}")).unwrap(),
+        canonical_hash: CanonicalRequestHash::from_bytes([2; 32]),
+        payload_hash: CanonicalRequestHash::from_bytes([3; 32]),
+        remote_lease_id: None,
+    }
+}
+
+#[test]
+fn one_desktop_authority_per_lineage_is_shared_by_every_platform() {
+    let harness = Harness::new();
+    let scope = scope_for("shared");
+    let actor = ActorIdentity::ai_or_untrusted_same_user(ActorId::new("actor-desktop-1").unwrap());
+
+    let linux = harness.host(DesktopPlatform::Linux, DesktopBackendMode::Mock);
+    let linux_binding = binding(&scope, "desktop-linux-session-1", "backend-linux-1", 1);
+    assert!(matches!(
+        connect(&harness, &linux, &linux_binding, "claim-linux-1", "1").unwrap(),
+        DesktopAuthorityOutcome::Connected { .. }
+    ));
+    activate(&harness, &linux, &linux_binding, "claim-linux-1", 1, 1, "1");
+
+    // A second platform on the same lineage and the same store is refused:
+    // the shared authority already owns the lineage. There is no second
+    // claim, session, lease, fence, idempotency ledger, audit trail or human
+    // state machine for the second platform.
+    let macos = harness.host(DesktopPlatform::MacOs, DesktopBackendMode::Mock);
+    let macos_binding = binding(&scope, "desktop-macos-session-1", "backend-macos-1", 2);
+    let error = connect(&harness, &macos, &macos_binding, "claim-macos-1", "2")
+        .expect_err("a second platform must not take the lineage while the claim is live");
+    assert_eq!(error.error_code(), ErrorCode::OwnershipUncertain);
+    assert_eq!(harness.claim_count(), 1);
+    assert_eq!(harness.live_session_count(), 1);
+
+    // The single authority keeps working for the platform that owns it.
+    let dispatched = envelope(
+        &linux_binding,
+        &actor,
+        "claim-linux-1",
+        SessionGeneration::new(1),
+        ClaimEpoch::new(1),
+        FenceEpoch::new(1),
+        "000000000001",
+    );
+    let outcome = linux
+        .runtime()
+        .input(DesktopReserveCommand {
+            envelope: dispatched,
+            wall_at: harness.clock.wall_at(),
+            monotonic_at: harness.clock.monotonic_at(),
+            context: context("3"),
+        })
+        .unwrap();
+    let DesktopInputOutcome::Dispatched { .. } = outcome else {
+        panic!("the owning platform must dispatch through the shared authority");
+    };
+    assert_eq!(
+        linux.mock().expect("the mock handle").event_count(),
+        1,
+        "only the owning platform reaches the host"
+    );
+    assert_eq!(
+        macos.mock().expect("the mock handle").event_count(),
+        0,
+        "the refused platform never reaches the host"
+    );
+
+    // After the owner fences the lineage, the next platform may take it over,
+    // and there is still exactly one claim and one live session.
+    linux
+        .runtime()
+        .fence(DesktopFenceCommand {
+            binding: linux_binding.clone(),
+            expected_fence_epoch: FenceEpoch::new(1),
+            next_fence_epoch: FenceEpoch::new(2),
+            trigger: FenceTrigger::EmergencyFence,
+            wall_at: harness.clock.wall_at(),
+            monotonic_at: harness.clock.monotonic_at(),
+            context: context("4"),
+        })
+        .unwrap();
+
+    let windows = harness.host(DesktopPlatform::Windows, DesktopBackendMode::Mock);
+    let windows_binding = binding(&scope, "desktop-windows-session-1", "backend-windows-1", 3);
+    assert!(matches!(
+        connect(&harness, &windows, &windows_binding, "claim-windows-1", "5").unwrap(),
+        DesktopAuthorityOutcome::Connected { .. }
+    ));
+    activate(
+        &harness,
+        &windows,
+        &windows_binding,
+        "claim-windows-1",
+        2,
+        3,
+        "5",
+    );
+    assert_eq!(harness.claim_count(), 1);
+    assert_eq!(harness.live_session_count(), 1);
+
+    // The fenced platform can no longer dispatch through the shared
+    // authority.
+    let stale = envelope(
+        &linux_binding,
+        &actor,
+        "claim-linux-1",
+        SessionGeneration::new(1),
+        ClaimEpoch::new(1),
+        FenceEpoch::new(1),
+        "000000000002",
+    );
+    let error = linux
+        .runtime()
+        .input(DesktopReserveCommand {
+            envelope: stale,
+            wall_at: harness.clock.wall_at(),
+            monotonic_at: harness.clock.monotonic_at(),
+            context: context("6"),
+        })
+        .expect_err("the fenced platform must not be able to dispatch");
+    assert_eq!(error.error_code(), ErrorCode::StaleSession);
+    assert_eq!(
+        linux.mock().expect("the mock handle").event_count(),
+        1,
+        "the fenced platform must not reach the host again"
+    );
+}
+
+#[test]
+fn every_platform_reports_the_same_capability_vocabulary() {
+    let harness = Harness::new();
+    for platform in DesktopPlatform::ALL {
+        let mock = harness.host(platform, DesktopBackendMode::Mock);
+        let rows = mock.capability_rows();
+        assert!(
+            rows.iter()
+                .any(|row| row.status == HostCapabilityStatus::Implemented)
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.status == HostCapabilityStatus::Blocked)
+        );
+        assert!(!mock.blocked_capabilities().is_empty());
+        assert!(
+            mock.blocked_capabilities()
+                .iter()
+                .all(|row| row.fails_closed)
+        );
+        assert!(rows.iter().all(|row| row.platform == platform));
+
+        // On the native surface nothing is claimed as verified on hardware.
+        let native = harness.host(platform, DesktopBackendMode::Native);
+        let native_rows = native.capability_rows();
+        assert!(
+            native_rows
+                .iter()
+                .all(|row| row.status != HostCapabilityStatus::Implemented)
+        );
+        assert!(
+            native_rows
+                .iter()
+                .any(|row| row.status == HostCapabilityStatus::NotRealDeviceVerified)
+        );
+        assert!(native.mock().is_none());
+    }
+}
+
+#[test]
+fn native_host_fails_closed_for_every_input() {
+    let harness = Harness::new();
+    for platform in DesktopPlatform::ALL {
+        let scope = scope_for(platform.as_str());
+        let host = harness.host(platform, DesktopBackendMode::Native);
+        let platform_binding = binding(
+            &scope,
+            match platform.as_str() {
+                "macos" => "desktop-macos-session-1",
+                "windows" => "desktop-windows-session-1",
+                _ => "desktop-linux-session-1",
+            },
+            match platform.as_str() {
+                "macos" => "backend-macos-1",
+                "windows" => "backend-windows-1",
+                _ => "backend-linux-1",
+            },
+            1,
+        );
+        assert!(matches!(
+            connect(&harness, &host, &platform_binding, "claim-native-1", "1").unwrap(),
+            DesktopAuthorityOutcome::Connected { .. }
+        ));
+        activate(
+            &harness,
+            &host,
+            &platform_binding,
+            "claim-native-1",
+            1,
+            1,
+            "1",
+        );
+        let actor =
+            ActorIdentity::ai_or_untrusted_same_user(ActorId::new("actor-desktop-1").unwrap());
+        let native_envelope = envelope(
+            &platform_binding,
+            &actor,
+            "claim-native-1",
+            SessionGeneration::new(1),
+            ClaimEpoch::new(1),
+            FenceEpoch::new(1),
+            "000000000001",
+        );
+        let outcome = host
+            .runtime()
+            .input(DesktopReserveCommand {
+                envelope: native_envelope,
+                wall_at: harness.clock.wall_at(),
+                monotonic_at: harness.clock.monotonic_at(),
+                context: context("2"),
+            })
+            .unwrap();
+        let DesktopInputOutcome::Dispatched { record } = outcome else {
+            panic!("a platform-blocked rejection is still committed by the shared runtime");
+        };
+        let terminal = record
+            .target_terminal_result
+            .as_ref()
+            .expect("a committed terminal result");
+        assert_eq!(
+            terminal.error,
+            Some(ErrorCode::UnsupportedCapability),
+            "the native scaffold must fail closed"
+        );
+        assert_eq!(terminal.was_dispatched, WasDispatched::False);
+    }
+}
