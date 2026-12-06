@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 mgo-client.workspace = true
+mgo-harness.workspace = true
 mgo-core.workspace = true
 mgo-protocol.workspace = true
 serde.workspace = true
