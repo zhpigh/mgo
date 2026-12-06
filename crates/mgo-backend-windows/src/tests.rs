@@ -9,7 +9,7 @@
 //! executed.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use mgo_core::phase1::{
     action::ActionPayload,
@@ -40,10 +40,13 @@ use mgo_daemon::desktop_runtime::{
 
 use crate::{
     adapter::WindowsDesktopInputAdapter,
-    capability::{CapabilityStatus, WindowsPermission},
-    mock::{MockWindowsBackend, WindowsRecordedAction},
-    native::NativeWindowsBackend,
-    port::WindowsBackendError,
+    capability::{CapabilityStatus, PermissionState, WindowsPermission},
+    mock::{MAX_TEXT_BYTES, MockWindowsBackend, WindowsRecordedAction},
+    native::{
+        DisplayGeometry, DisplayPoint, EventInjector, NativeWindowsBackend, PermissionProber,
+        VirtualKey, key_for,
+    },
+    port::{WindowsAction, WindowsBackendError, WindowsDesktopPort},
 };
 
 fn scope() -> AuthorityScope {
@@ -348,6 +351,13 @@ fn capability_matrix_distinguishes_implemented_blocked_and_unverified() {
             .iter()
             .any(|row| row.native_status == CapabilityStatus::NotRealDeviceVerified)
     );
+    // The native input path exists in source and is deterministically tested,
+    // but no Windows host was available, so no row may claim host verification.
+    assert!(
+        matrix
+            .iter()
+            .any(|row| row.native_status == CapabilityStatus::NativeImplemented)
+    );
     assert!(
         matrix
             .iter()
@@ -376,25 +386,439 @@ fn capability_matrix_distinguishes_implemented_blocked_and_unverified() {
     );
 }
 
+#[cfg(not(target_os = "windows"))]
 #[test]
-fn native_scaffold_fails_closed_for_every_action() {
+fn native_fallback_fails_closed_off_windows() {
     let fixture = Fixture::new();
+    let backend = NativeWindowsBackend::new();
+    assert_eq!(
+        backend.permission_state(WindowsPermission::InputInjection),
+        PermissionState::NotDetermined
+    );
+    assert_eq!(
+        backend.execute(&WindowsAction::Click { x: 1, y: 2 }),
+        Err(WindowsBackendError::Unsupported)
+    );
+    assert_eq!(
+        backend.execute(&WindowsAction::Text("hello".to_string())),
+        Err(WindowsBackendError::Unsupported)
+    );
+    assert_eq!(
+        backend.cancel_and_confirm(),
+        Err(WindowsBackendError::Unsupported)
+    );
+
     let adapter = WindowsDesktopInputAdapter::new(Arc::new(NativeWindowsBackend::new()));
     let envelope = fixture.envelope("000000000005");
     let dispatch = adapter
         .dispatch(&envelope, fixture.clock.wall_at(), fixture.clock.wall_at())
-        .expect("a platform-blocked rejection is a committed no-effect result");
+        .expect("an unsupported rejection is a committed no-effect result");
     assert_eq!(dispatch.result.was_dispatched, WasDispatched::False);
     assert_eq!(
         dispatch.result.error,
         Some(ErrorCode::UnsupportedCapability)
     );
-    // A native backend that cannot confirm cancellation leaves the shared
-    // runtime uncertain instead of claiming a clean stop.
-    assert!(
-        adapter
-            .cancel_and_confirm(&fixture.binding, FenceEpoch::new(1))
-            .is_err()
-    );
     assert!(fixture.backend.events().is_empty());
+}
+
+/// Deterministic gate prober: one explicit state for each input gate.
+struct FakeProber {
+    input_injection: PermissionState,
+    integrity: PermissionState,
+}
+
+impl PermissionProber for FakeProber {
+    fn permission_state(&self, permission: WindowsPermission) -> PermissionState {
+        match permission {
+            WindowsPermission::InputInjection => self.input_injection,
+            WindowsPermission::IntegrityLevel => self.integrity,
+            // Observation gates are not part of the input path.
+            WindowsPermission::ScreenCapture | WindowsPermission::UiAutomation => {
+                PermissionState::NotDetermined
+            }
+        }
+    }
+}
+
+/// Deterministic display provider: one explicit geometry, or no session.
+struct FakeDisplay(Option<DisplayGeometry>);
+
+impl crate::native::DisplayProvider for FakeDisplay {
+    fn desktop_geometry(&self) -> Result<DisplayGeometry, WindowsBackendError> {
+        self.0.ok_or(WindowsBackendError::NotConnected)
+    }
+}
+
+/// One event that reached the fake injection boundary. Text and key content is
+/// deliberately not retained: only the event kind is recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InjectedEvent {
+    Click(DisplayPoint),
+    Drag(DisplayPoint, DisplayPoint),
+    Text,
+    Key(&'static str),
+}
+
+/// Deterministic injector with optional ambiguous failures.
+#[derive(Default)]
+struct FakeInjector {
+    events: Mutex<Vec<InjectedEvent>>,
+    fail_with: Option<WindowsBackendError>,
+    release_error: Option<WindowsBackendError>,
+}
+
+impl FakeInjector {
+    fn failing(error: WindowsBackendError) -> Self {
+        Self {
+            fail_with: Some(error),
+            ..Self::default()
+        }
+    }
+
+    fn events(&self) -> Vec<InjectedEvent> {
+        self.events.lock().expect("fake injector poisoned").clone()
+    }
+
+    fn record(&self, event: InjectedEvent) -> Result<(), WindowsBackendError> {
+        self.events
+            .lock()
+            .expect("fake injector poisoned")
+            .push(event);
+        match self.fail_with {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+impl EventInjector for FakeInjector {
+    fn click(&self, point: DisplayPoint) -> Result<(), WindowsBackendError> {
+        self.record(InjectedEvent::Click(point))
+    }
+
+    fn drag(&self, from: DisplayPoint, to: DisplayPoint) -> Result<(), WindowsBackendError> {
+        self.record(InjectedEvent::Drag(from, to))
+    }
+
+    fn text(&self, _text: &str) -> Result<(), WindowsBackendError> {
+        self.record(InjectedEvent::Text)
+    }
+
+    fn key(&self, key: VirtualKey) -> Result<(), WindowsBackendError> {
+        self.record(InjectedEvent::Key(key.name))
+    }
+
+    fn release_held(&self) -> Result<(), WindowsBackendError> {
+        match self.release_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+fn fake_geometry() -> DisplayGeometry {
+    DisplayGeometry {
+        origin_x: 0,
+        origin_y: 0,
+        width: 1_000,
+        height: 800,
+    }
+}
+
+fn native_backend(
+    input_injection: PermissionState,
+    integrity: PermissionState,
+    geometry: Option<DisplayGeometry>,
+    injector: Arc<FakeInjector>,
+) -> NativeWindowsBackend {
+    NativeWindowsBackend::with_dependencies(
+        Arc::new(FakeProber {
+            input_injection,
+            integrity,
+        }),
+        Arc::new(FakeDisplay(geometry)),
+        injector,
+    )
+}
+
+fn granted_native(injector: Arc<FakeInjector>) -> NativeWindowsBackend {
+    native_backend(
+        PermissionState::Granted,
+        PermissionState::Granted,
+        Some(fake_geometry()),
+        injector,
+    )
+}
+
+#[test]
+fn native_not_connected_fails_closed_before_any_event() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = native_backend(
+        PermissionState::Granted,
+        PermissionState::Granted,
+        None,
+        injector.clone(),
+    );
+    assert_eq!(
+        backend.execute(&WindowsAction::Click { x: 1, y: 2 }),
+        Err(WindowsBackendError::NotConnected)
+    );
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_undetermined_permission_fails_closed_before_any_event() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = native_backend(
+        PermissionState::NotDetermined,
+        PermissionState::Granted,
+        Some(fake_geometry()),
+        injector.clone(),
+    );
+    assert_eq!(
+        backend.execute(&WindowsAction::Click { x: 1, y: 2 }),
+        Err(WindowsBackendError::PermissionRequired)
+    );
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_denied_permission_fails_closed_before_any_event() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = native_backend(
+        PermissionState::Denied,
+        PermissionState::Granted,
+        Some(fake_geometry()),
+        injector.clone(),
+    );
+    assert_eq!(
+        backend.execute(&WindowsAction::Text("hello".to_string())),
+        Err(WindowsBackendError::PermissionDenied)
+    );
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_restricted_integrity_maps_to_the_integrity_boundary() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = native_backend(
+        PermissionState::Granted,
+        PermissionState::Restricted,
+        Some(fake_geometry()),
+        injector.clone(),
+    );
+    assert_eq!(
+        backend.execute(&WindowsAction::Key("return".to_string())),
+        Err(WindowsBackendError::IntegrityLevelBlocked)
+    );
+    // The integrity boundary is a known pre-dispatch failure: no event exists.
+    assert!(WindowsBackendError::IntegrityLevelBlocked.is_known_no_effect());
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_out_of_bounds_coordinates_are_refused_not_clamped() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = granted_native(injector.clone());
+    // The desktop is 1000x800 pixels. Pixel 1000 is one past the last column
+    // and pixel 800 is one past the last row. Neither may be clamped.
+    assert_eq!(
+        backend.execute(&WindowsAction::Click { x: 1_000, y: 0 }),
+        Err(WindowsBackendError::InvalidInput)
+    );
+    assert_eq!(
+        backend.execute(&WindowsAction::Click { x: 0, y: 800 }),
+        Err(WindowsBackendError::InvalidInput)
+    );
+    assert_eq!(
+        backend.execute(&WindowsAction::Drag {
+            x1: 0,
+            y1: 0,
+            x2: 1_000,
+            y2: 0,
+        }),
+        Err(WindowsBackendError::InvalidInput)
+    );
+    // The gross payload bound is still refused before geometry.
+    assert_eq!(
+        backend.execute(&WindowsAction::Click { x: 100_001, y: 0 }),
+        Err(WindowsBackendError::InvalidInput)
+    );
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_oversized_text_is_refused_not_truncated() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = granted_native(injector.clone());
+    let oversized = "a".repeat(MAX_TEXT_BYTES + 1);
+    assert_eq!(
+        backend.execute(&WindowsAction::Text(oversized)),
+        Err(WindowsBackendError::InvalidInput)
+    );
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_unknown_key_is_refused() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = granted_native(injector.clone());
+    assert_eq!(
+        backend.execute(&WindowsAction::Key("definitely-not-a-key".to_string())),
+        Err(WindowsBackendError::InvalidInput)
+    );
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_key_table_is_closed_and_normalizes_names() {
+    assert_eq!(key_for("Return").map(|key| key.virtual_key), Some(0x0D));
+    assert_eq!(key_for("page_down").map(|key| key.virtual_key), Some(0x22));
+    assert_eq!(key_for("PAGE DOWN").map(|key| key.virtual_key), Some(0x22));
+    assert!(key_for("not-a-key").is_none());
+    // Extended keys carry the extended flag; ordinary keys do not.
+    assert!(key_for("left").is_some_and(|key| key.extended));
+    assert!(key_for("return").is_some_and(|key| !key.extended));
+}
+
+#[test]
+fn native_valid_actions_reach_the_injector_with_mapped_points() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = granted_native(injector.clone());
+    backend
+        .execute(&WindowsAction::Click { x: 10, y: 20 })
+        .expect("a validated click is dispatched");
+    backend
+        .execute(&WindowsAction::Drag {
+            x1: 0,
+            y1: 0,
+            x2: 100,
+            y2: 100,
+        })
+        .expect("a validated drag is dispatched");
+    backend
+        .execute(&WindowsAction::Text("hello".to_string()))
+        .expect("a validated text payload is dispatched");
+    backend
+        .execute(&WindowsAction::Key("Return".to_string()))
+        .expect("a validated key is dispatched");
+    // The fake desktop origin is (0, 0), so a device pixel maps to the same
+    // absolute desktop pixel.
+    assert_eq!(
+        injector.events(),
+        vec![
+            InjectedEvent::Click(DisplayPoint { x: 10, y: 20 }),
+            InjectedEvent::Drag(DisplayPoint { x: 0, y: 0 }, DisplayPoint { x: 100, y: 100 }),
+            InjectedEvent::Text,
+            InjectedEvent::Key("return"),
+        ]
+    );
+    backend
+        .cancel_and_confirm()
+        .expect("nothing held is an honest confirmation");
+}
+
+#[test]
+fn native_origin_offset_is_applied_to_the_mapped_point() {
+    let injector = Arc::new(FakeInjector::default());
+    let geometry = DisplayGeometry {
+        origin_x: -1_920,
+        origin_y: 0,
+        width: 3_840,
+        height: 1_080,
+    };
+    let backend = native_backend(
+        PermissionState::Granted,
+        PermissionState::Granted,
+        Some(geometry),
+        injector.clone(),
+    );
+    backend
+        .execute(&WindowsAction::Click { x: 5, y: 7 })
+        .expect("a validated click is dispatched");
+    assert_eq!(
+        injector.events(),
+        vec![InjectedEvent::Click(DisplayPoint { x: -1_915, y: 7 })]
+    );
+}
+
+#[test]
+fn native_ambiguous_injector_failure_is_not_a_no_effect_claim() {
+    let fixture = Fixture::new();
+    let injector = Arc::new(FakeInjector::failing(WindowsBackendError::TransportFailure));
+    let adapter = WindowsDesktopInputAdapter::new(Arc::new(granted_native(injector)));
+    let envelope = fixture.envelope("000000000006");
+    let error = adapter
+        .dispatch(&envelope, fixture.clock.wall_at(), fixture.clock.wall_at())
+        .expect_err("an ambiguous event must not be committed as a no-effect result");
+    assert_eq!(error, ErrorCode::OutcomeUnknown);
+}
+
+#[test]
+fn native_known_no_effect_rejection_is_committed() {
+    let fixture = Fixture::new();
+    let injector = Arc::new(FakeInjector::default());
+    let adapter = WindowsDesktopInputAdapter::new(Arc::new(native_backend(
+        PermissionState::Denied,
+        PermissionState::Granted,
+        Some(fake_geometry()),
+        injector.clone(),
+    )));
+    let envelope = fixture.envelope("000000000007");
+    let dispatch = adapter
+        .dispatch(&envelope, fixture.clock.wall_at(), fixture.clock.wall_at())
+        .expect("a known pre-dispatch rejection is a committed no-effect result");
+    assert_eq!(dispatch.result.was_dispatched, WasDispatched::False);
+    assert_eq!(dispatch.result.error, Some(ErrorCode::PermissionDenied));
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_cancel_reports_an_unconfirmed_release() {
+    let injector = Arc::new(FakeInjector {
+        release_error: Some(WindowsBackendError::TransportFailure),
+        ..FakeInjector::default()
+    });
+    let backend = granted_native(injector);
+    assert_eq!(
+        backend.cancel_and_confirm(),
+        Err(WindowsBackendError::TransportFailure)
+    );
+}
+
+/// Opt-in live probe. It is `#[ignore]` so the ordinary suite never touches a
+/// real desktop. Run it on Windows with
+/// `cargo test -p mgo-backend-windows -- --ignored`.
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "requires a real interactive Windows desktop; never part of the ordinary suite"]
+fn native_windows_live_probe() {
+    let backend = NativeWindowsBackend::new();
+    for permission in WindowsPermission::ALL {
+        std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "live-probe permission {} = {:?}\n",
+                permission.as_str(),
+                backend.permission_state(permission)
+            ),
+        )
+        .expect("write probe output");
+    }
+    match backend.desktop_geometry() {
+        Ok(geometry) => std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "live-probe desktop origin=({}, {}) size={}x{}\n",
+                geometry.origin_x, geometry.origin_y, geometry.width, geometry.height
+            ),
+        )
+        .expect("write probe output"),
+        Err(error) => std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("live-probe desktop unavailable: {error:?}\n"),
+        )
+        .expect("write probe output"),
+    }
+    // No input is injected by this probe. It is read-only.
 }

@@ -103,9 +103,10 @@ pub trait WindowsDesktopPort: Send + Sync {
 
     /// Stop any held input owned by this port and confirm the stop.
     ///
-    /// The mock and native scaffold only dispatch or hold no input, so this is
-    /// a bounded confirmation. It never claims that a completed event was
-    /// rolled back.
+    /// The native path releases a mouse button or key that a failed gesture
+    /// left held and reports only what it actually released: nothing held is
+    /// an honest confirmation, never a claim that a completed event was rolled
+    /// back. The mock holds no input and confirms the cancellation request.
     fn cancel_and_confirm(&self) -> Result<(), WindowsBackendError>;
 
     /// Report the current state of one Windows gate.

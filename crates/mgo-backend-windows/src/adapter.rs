@@ -187,9 +187,9 @@ impl DesktopInputAdapter for WindowsDesktopInputAdapter {
         _binding: &DesktopBackendBinding,
         _fence_epoch: FenceEpoch,
     ) -> Result<(), ErrorCode> {
-        // The Windows backend dispatches short atomic events and holds no key
-        // or button, so there is no native cleanup to confirm. This is not a
-        // claim that an interrupted event can be undone.
+        // The native backend releases a button or key that a failed gesture
+        // left held and confirms nothing held honestly. This is not a claim
+        // that an interrupted event can be undone.
         self.port
             .cancel_and_confirm()
             .map_err(|error| error.error_code())
