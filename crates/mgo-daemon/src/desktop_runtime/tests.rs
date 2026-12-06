@@ -1515,3 +1515,214 @@ fn durable_claim_and_audit_remain_target_attributed() {
     assert_eq!(snapshot.idempotency.len(), 0);
     assert_eq!(fixture.audit.records.lock().unwrap().len(), 2);
 }
+
+/// A runtime over a shared store refuses a lineage whose live claim it did
+/// not itself grant, and admits an unrelated lineage that carries no claim.
+///
+/// This is the per-lineage admission rule. The shared store holds one claim
+/// per target lineage, and a second runtime over the same store must be able
+/// to work on a lineage the first runtime does not own, while still being
+/// refused on the lineage the first runtime does own.
+#[test]
+fn a_runtime_refuses_a_foreign_live_claim_but_admits_an_unclaimed_lineage() {
+    let store = Arc::new(MockDesktopAuthorityStore::new(DesktopAuthorityConfig::DEFAULT).unwrap());
+    let clock = Arc::new(ManualDesktopClock::new(
+        TimestampMs(1_000),
+        MonotonicMillis(10_000),
+    ));
+    let audit = Arc::new(RecordingAudit::default());
+    let adapter = Arc::new(RecordingAdapter::default());
+    let owner = DesktopAuthorityRuntime::new(store.clone(), audit.clone(), clock.clone())
+        .unwrap()
+        .with_adapter(adapter.clone());
+    let other = DesktopAuthorityRuntime::new(store.clone(), audit.clone(), clock.clone())
+        .unwrap()
+        .with_adapter(adapter.clone());
+
+    let owned_scope = scope();
+    let owned_binding = DesktopBackendBinding {
+        authority_scope: owned_scope.clone(),
+        session_id: SessionId::new("owner-session").unwrap(),
+        daemon_boot_id: BootId::new("boot-1").unwrap(),
+        daemon_instance_id: DaemonInstanceId::new("daemon-1").unwrap(),
+        backend_instance_id: BackendInstanceId::new("backend-1").unwrap(),
+        transport_generation: TransportGeneration::new(1),
+        destination_epoch: 0,
+    };
+    owner
+        .connect(DesktopConnectRequest {
+            binding: owned_binding.clone(),
+            claim_id: ClaimId::new("owner-claim").unwrap(),
+            actor_id: ActorId::new("actor-1").unwrap(),
+            allowed_actions: BTreeSet::from([TargetAction::Observe, TargetAction::Act]),
+            capability_evidence_hash: Sha256::from_bytes([1; 32]),
+            backend_exclusivity: evidence(1),
+            requested_claim_ttl_ms: DesktopAuthorityConfig::DEFAULT.claim_ttl_ms,
+            wall_at: clock.wall_at(),
+            monotonic_at: clock.monotonic_at(),
+            context: context("owner-connect"),
+        })
+        .unwrap();
+
+    // The second runtime is refused on the lineage the first runtime owns.
+    assert_error(
+        other.connect(DesktopConnectRequest {
+            binding: DesktopBackendBinding {
+                session_id: SessionId::new("other-session").unwrap(),
+                backend_instance_id: BackendInstanceId::new("backend-2").unwrap(),
+                transport_generation: TransportGeneration::new(2),
+                ..owned_binding.clone()
+            },
+            claim_id: ClaimId::new("other-claim").unwrap(),
+            actor_id: ActorId::new("actor-2").unwrap(),
+            allowed_actions: BTreeSet::from([TargetAction::Observe, TargetAction::Act]),
+            capability_evidence_hash: Sha256::from_bytes([2; 32]),
+            backend_exclusivity: evidence(2),
+            requested_claim_ttl_ms: DesktopAuthorityConfig::DEFAULT.claim_ttl_ms,
+            wall_at: clock.wall_at(),
+            monotonic_at: clock.monotonic_at(),
+            context: context("other-connect"),
+        }),
+        ErrorCode::OwnershipUncertain,
+    );
+
+    // An unrelated lineage carries no claim, so the second runtime owns it.
+    let free_scope = AuthorityScope::local_desktop(
+        TargetLineageId::new("lineage-2").unwrap(),
+        TargetId::new("target-2").unwrap(),
+        AppId::new("app-2").unwrap(),
+    );
+    let free_binding = DesktopBackendBinding {
+        authority_scope: free_scope,
+        session_id: SessionId::new("free-session").unwrap(),
+        daemon_boot_id: BootId::new("boot-1").unwrap(),
+        daemon_instance_id: DaemonInstanceId::new("daemon-1").unwrap(),
+        backend_instance_id: BackendInstanceId::new("backend-2").unwrap(),
+        transport_generation: TransportGeneration::new(1),
+        destination_epoch: 0,
+    };
+    assert!(matches!(
+        other.connect(DesktopConnectRequest {
+            binding: free_binding,
+            claim_id: ClaimId::new("free-claim").unwrap(),
+            actor_id: ActorId::new("actor-2").unwrap(),
+            allowed_actions: BTreeSet::from([TargetAction::Observe, TargetAction::Act]),
+            capability_evidence_hash: Sha256::from_bytes([3; 32]),
+            backend_exclusivity: evidence(3),
+            requested_claim_ttl_ms: DesktopAuthorityConfig::DEFAULT.claim_ttl_ms,
+            wall_at: clock.wall_at(),
+            monotonic_at: clock.monotonic_at(),
+            context: context("free-connect"),
+        }),
+        Ok(DesktopAuthorityOutcome::Connected { .. })
+    ));
+
+    // The first runtime still owns its own lineage. The refusal above did not
+    // take the lineage away from it, so it can still activate the claim it
+    // reserved.
+    assert!(matches!(
+        owner.activate(DesktopActivateCommand {
+            binding: owned_binding,
+            claim_id: ClaimId::new("owner-claim").unwrap(),
+            claim_epoch: ClaimEpoch::new(1),
+            fence_epoch: FenceEpoch::new(1),
+            wall_at: clock.wall_at(),
+            monotonic_at: clock.monotonic_at(),
+            context: context("owner-activate"),
+        }),
+        Ok(DesktopAuthorityOutcome::Activated { .. })
+    ));
+}
+
+/// Two runtimes over one store sequence their transitions without a spurious
+/// `LedgerUnavailable`.
+///
+/// The compare-and-apply boundary stays in place: the runtime refreshes the
+/// store revision immediately before every attempt, so a writer that commits
+/// between the refresh and the apply is still detected and still reported.
+#[test]
+fn two_runtimes_over_one_store_sequence_without_a_spurious_ledger_failure() {
+    let store = Arc::new(MockDesktopAuthorityStore::new(DesktopAuthorityConfig::DEFAULT).unwrap());
+    let clock = Arc::new(ManualDesktopClock::new(
+        TimestampMs(1_000),
+        MonotonicMillis(10_000),
+    ));
+    let audit = Arc::new(RecordingAudit::default());
+    let adapter = Arc::new(RecordingAdapter::default());
+    let first = DesktopAuthorityRuntime::new(store.clone(), audit.clone(), clock.clone())
+        .unwrap()
+        .with_adapter(adapter.clone());
+    let second = DesktopAuthorityRuntime::new(store.clone(), audit.clone(), clock.clone())
+        .unwrap()
+        .with_adapter(adapter.clone());
+
+    let first_binding = DesktopBackendBinding {
+        authority_scope: scope(),
+        session_id: SessionId::new("first-session").unwrap(),
+        daemon_boot_id: BootId::new("boot-1").unwrap(),
+        daemon_instance_id: DaemonInstanceId::new("daemon-1").unwrap(),
+        backend_instance_id: BackendInstanceId::new("backend-1").unwrap(),
+        transport_generation: TransportGeneration::new(1),
+        destination_epoch: 0,
+    };
+    first
+        .connect(DesktopConnectRequest {
+            binding: first_binding.clone(),
+            claim_id: ClaimId::new("first-claim").unwrap(),
+            actor_id: ActorId::new("actor-1").unwrap(),
+            allowed_actions: BTreeSet::from([TargetAction::Observe, TargetAction::Act]),
+            capability_evidence_hash: Sha256::from_bytes([1; 32]),
+            backend_exclusivity: evidence(1),
+            requested_claim_ttl_ms: DesktopAuthorityConfig::DEFAULT.claim_ttl_ms,
+            wall_at: clock.wall_at(),
+            monotonic_at: clock.monotonic_at(),
+            context: context("first-connect"),
+        })
+        .unwrap();
+
+    // The second runtime was constructed before the first runtime committed, so
+    // its cached revision is stale by construction. It must still apply.
+    let second_scope = AuthorityScope::local_desktop(
+        TargetLineageId::new("lineage-2").unwrap(),
+        TargetId::new("target-2").unwrap(),
+        AppId::new("app-2").unwrap(),
+    );
+    let second_binding = DesktopBackendBinding {
+        authority_scope: second_scope,
+        session_id: SessionId::new("second-session").unwrap(),
+        daemon_boot_id: BootId::new("boot-1").unwrap(),
+        daemon_instance_id: DaemonInstanceId::new("daemon-1").unwrap(),
+        backend_instance_id: BackendInstanceId::new("backend-2").unwrap(),
+        transport_generation: TransportGeneration::new(1),
+        destination_epoch: 0,
+    };
+    assert!(matches!(
+        second.connect(DesktopConnectRequest {
+            binding: second_binding,
+            claim_id: ClaimId::new("second-claim").unwrap(),
+            actor_id: ActorId::new("actor-2").unwrap(),
+            allowed_actions: BTreeSet::from([TargetAction::Observe, TargetAction::Act]),
+            capability_evidence_hash: Sha256::from_bytes([2; 32]),
+            backend_exclusivity: evidence(2),
+            requested_claim_ttl_ms: DesktopAuthorityConfig::DEFAULT.claim_ttl_ms,
+            wall_at: clock.wall_at(),
+            monotonic_at: clock.monotonic_at(),
+            context: context("second-connect"),
+        }),
+        Ok(DesktopAuthorityOutcome::Connected { .. })
+    ));
+
+    // And the first runtime can still apply after the second one did.
+    assert!(matches!(
+        first.activate(DesktopActivateCommand {
+            binding: first_binding,
+            claim_id: ClaimId::new("first-claim").unwrap(),
+            claim_epoch: ClaimEpoch::new(1),
+            fence_epoch: FenceEpoch::new(1),
+            wall_at: clock.wall_at(),
+            monotonic_at: clock.monotonic_at(),
+            context: context("first-activate"),
+        }),
+        Ok(DesktopAuthorityOutcome::Activated { .. })
+    ));
+}
