@@ -55,23 +55,6 @@ impl<T: HarmonyTransport> HarmonyOsInputAdapter<T> {
         }
     }
 
-    /// Deterministic fixture constructor. The returned adapter is connected and
-    /// permission-granted, but still has no authority until WP3 supplies a fence.
-    pub fn connected_mock() -> Result<Self, ControlError> {
-        let mut control =
-            HarmonyControlSession::new(MockHarmonyTransport::new(TransportFailure::None));
-        let timeout = HARMONYOS_MOCK_IO_TIMEOUT;
-        let device = control
-            .discover(timeout)?
-            .into_iter()
-            .next()
-            .ok_or(ControlError::BackendUnavailable)?;
-        control.pair_after_local_confirmation(true)?;
-        control.connect(device, timeout)?;
-        control.grant_permission(timeout)?;
-        Ok(Self::new(control))
-    }
-
     /// Bind this connected device to the WP3 session and adopt its authoritative
     /// fence without advancing either one.
     pub fn initialize_fence(&self, session: &DeviceSession) -> Result<(), ErrorCode> {
@@ -180,6 +163,30 @@ impl<T: HarmonyTransport> HarmonyOsInputAdapter<T> {
             },
             result,
         })
+    }
+}
+
+impl HarmonyOsInputAdapter<MockHarmonyTransport> {
+    /// Deterministic fixture constructor for the mock transport. The returned
+    /// adapter is connected and permission-granted, but still has no authority
+    /// until WP3 supplies a fence.
+    ///
+    /// The constructor lives in this specialized impl because it builds a
+    /// `HarmonyControlSession<MockHarmonyTransport>`; the generic transport
+    /// path uses `Self::new`.
+    pub fn connected_mock() -> Result<Self, ControlError> {
+        let mut control =
+            HarmonyControlSession::new(MockHarmonyTransport::new(TransportFailure::None));
+        let timeout = HARMONYOS_MOCK_IO_TIMEOUT;
+        let device = control
+            .discover(timeout)?
+            .into_iter()
+            .next()
+            .ok_or(ControlError::BackendUnavailable)?;
+        control.pair_after_local_confirmation(true)?;
+        control.connect(device, timeout)?;
+        control.grant_permission(timeout)?;
+        Ok(Self::new(control))
     }
 }
 
