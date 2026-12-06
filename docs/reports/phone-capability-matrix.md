@@ -157,26 +157,28 @@ deterministic contract, not a real-device or real-transport path.
 
 ## HarmonyOS
 
-Source: `crates/mgo-backend-harmonyos/src/lib.rs:46-90`. The crate declares
-no submodule, so `lib.rs` is the whole compiled crate; `idempotency.rs`,
-`observation.rs` and `wp1.rs` are inactive reference material
-(`crates/mgo-backend-harmonyos/src/lib.rs:1-6`).
-Capability enum: `crates/mgo-backend-harmonyos/src/lib.rs:13-25`.
-Blocked reason for every blocked row
-(`crates/mgo-backend-harmonyos/src/lib.rs:42-43`): "No approved production
-HarmonyOS daemon interface is established; UiTest is test-HAP-only."
+Source: `crates/mgo-backend-harmonyos/src/lib.rs` (capability matrix) and
+`crates/mgo-backend-harmonyos/src/hdc.rs` (real transport). The live surface is
+the real `HdcTransport` over documented `hdc` commands plus
+`MockHarmonyTransport`; `idempotency.rs`, `observation.rs` and `wp1.rs` remain
+inactive reference material.
+
+No HarmonyOS host was connected while the transport was written. Every row is
+**not real-device verified**; the implemented rows are compile-proved and
+exercised by deterministic fake-connector tests only. The observation is
+recorded in `evidence/phase1-harmonyos-hdc-transport-2026-12-06.md`.
 
 | Capability | Status | Gating limitation / reason | Live source |
 |---|---|---|---|
-| `discovery` | **platform blocked** | No approved production HarmonyOS daemon interface; UiTest is test-HAP-only. | `harmonyos/lib.rs:53-56` |
-| `trusted_pairing` | **platform blocked** | No approved production HarmonyOS daemon interface; UiTest is test-HAP-only. | `harmonyos/lib.rs:57-60` |
-| `accessibility_tree` | **platform blocked** | No approved production HarmonyOS daemon interface; UiTest is test-HAP-only. | `harmonyos/lib.rs:65-68` |
-| `clipboard` | **platform blocked** | No approved production HarmonyOS daemon interface; UiTest is test-HAP-only. | `harmonyos/lib.rs:81-84` |
-| `screen_observation` | mock only, not real-device verified | Deterministic mock lifecycle; no production transport. | `harmonyos/lib.rs:61-64` |
-| `touch_input` | mock only, not real-device verified | Deterministic mock lifecycle; no production transport. | `harmonyos/lib.rs:69-72` |
-| `key_input` | mock only, not real-device verified | Deterministic mock lifecycle; no production transport. | `harmonyos/lib.rs:73-76` |
-| `text_input` | mock only, not real-device verified | Deterministic mock lifecycle; no production transport. | `harmonyos/lib.rs:77-80` |
-| `human_takeover` | mock only, not real-device verified | Deterministic mock grant; the source states it is not cryptographic identity or production trust (`harmonyos/lib.rs:420-422`). | `harmonyos/lib.rs:85-88` |
+| `discovery` | implemented transport, not real-device verified | Parses the documented `hdc list targets -v` device/state list. | `harmonyos/src/hdc.rs` |
+| `trusted_pairing` | **platform blocked** | hdc device authorization is a user-side USB-debugging handshake; the transport only reads the documented authorization state and never requests, grants, or modifies a device permission. | `harmonyos/src/hdc.rs` |
+| `accessibility_tree` | **platform blocked** | The UI-tree path is not implemented in this transport; uitest is a separate device-side test tool with its own HAP/permission boundary. | `harmonyos/src/hdc.rs` |
+| `clipboard` | **platform blocked** | Clipboard access is not part of `HarmonyTransport` and must not be emulated through the input path. | `harmonyos/src/hdc.rs` |
+| `screen_observation` | implemented transport, not real-device verified | Documented `snapshot_display -f` plus bounded `file recv`; the temporary capture is private and removed immediately. | `harmonyos/src/hdc.rs` |
+| `touch_input` | implemented transport, not real-device verified | Documented `uinput -T -d/-u` tap and `uinput -T -m` swipe. | `harmonyos/src/hdc.rs` |
+| `key_input` | implemented transport, not real-device verified | Documented numeric OpenHarmony key codes through `uinput -K -d/-u`. | `harmonyos/src/hdc.rs` |
+| `text_input` | implemented transport, not real-device verified | Documented `uinput -K -t`, shell-quoted and size-bounded. | `harmonyos/src/hdc.rs` |
+| `human_takeover` | **platform blocked** | No documented device-side primitive cancels input already accepted by `uinput`; `cancel_and_confirm` refuses with `BackendUnavailable` instead of claiming a cancellation. | `harmonyos/src/hdc.rs` |
 
 ## Which Phase 1 surface capability touches which platform capability
 
@@ -186,12 +188,12 @@ reachable; the surface itself adds no platform authority.
 
 | Phase 1 tool / CLI command | Platform capabilities it can reach | Real-device status today |
 |---|---|---|
-| `mgo_phase1_discover` / `mgo phase1 discover` | `discovery` | Android ADB: implemented, not verified. iOS: platform blocked (mock only). HarmonyOS: platform blocked. |
-| `mgo_phase1_observe_ui_tree` / `mgo phase1 observe-ui-tree` | `ui_tree` / `accessibility_tree` | Android ADB: implemented, not verified. iOS: platform blocked (mock only). HarmonyOS: platform blocked. |
+| `mgo_phase1_discover` / `mgo phase1 discover` | `discovery` | Android ADB: implemented, not verified. iOS: platform blocked (mock only). HarmonyOS: implemented transport, not verified. |
+| `mgo_phase1_observe_ui_tree` / `mgo phase1 observe-ui-tree` | `ui_tree` / `accessibility_tree` | Android ADB: implemented, not verified. iOS: platform blocked (mock only). HarmonyOS: accessibility tree platform blocked. |
 | `mgo_phase1_session` / `mgo phase1 session` | session/target state owned by the daemon | No platform capability of its own. |
-| `mgo_phase1_submit_ai` / `mgo phase1 submit-ai` | `touch`, `key_input`, `text_input`, `ui_tree` | Android ADB: implemented, not verified. iOS: platform blocked (mock only). HarmonyOS: mock only. |
+| `mgo_phase1_submit_ai` / `mgo phase1 submit-ai` | `touch`, `key_input`, `text_input`, `ui_tree` | Android ADB: implemented, not verified. iOS: platform blocked (mock only). HarmonyOS: implemented transport, not verified. |
 | `mgo_phase1_dispatch_next` / `mgo phase1 dispatch-next` | the admitted operation | No platform capability of its own. |
-| `mgo_phase1_human_takeover` / `mgo phase1 human-takeover` | `human_takeover` | Android: not implemented in the compiled platform crate; the human grant is daemon-owned. iOS: platform blocked (mock only). HarmonyOS: mock only. |
+| `mgo_phase1_human_takeover` / `mgo phase1 human-takeover` | `human_takeover` | Android: not implemented in the compiled platform crate; the human grant is daemon-owned. iOS: platform blocked (mock only). HarmonyOS: transport refuses cancellation; platform blocked. |
 | `mgo_phase1_submit_human` / `mgo phase1 submit-human` | `touch`, `key_input`, `text_input` | Same as the AI action row. |
 | `mgo_phase1_emergency_fence` / `mgo phase1 emergency-fence` | authority transition only | No platform capability of its own. |
 | `mgo_phase1_claim_open` / `mgo phase1 claim-open` | claim/session authority | No platform capability of its own. |

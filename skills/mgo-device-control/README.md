@@ -36,8 +36,10 @@ It never accesses backend adapters directly and never owns authority state.
 
 ## Important limitations
 
-This package does **not** ship a production transport, listener, caller
-authentication, persistent store, or real-device verification. Android ADB
-support is implemented but not real-device verified; iOS is platform-blocked;
-HarmonyOS is mock-only with several platform-blocked capabilities. See
-`docs/reports/phone-capability-matrix.md` for the per-capability status.
+This package does **not** ship a production listener, caller authentication,
+persistent store, or real-device verification. Android ADB support is
+implemented but not real-device verified; iOS is platform-blocked; HarmonyOS
+has an implemented, deterministically tested `hdc` transport that is not
+real-device verified, with pairing, accessibility tree, clipboard and takeover
+cancellation platform-blocked. See `docs/device-capabilities.md` for the
+per-capability status.

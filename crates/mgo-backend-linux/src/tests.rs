@@ -9,7 +9,7 @@
 //! executed.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use mgo_core::phase1::{
     action::ActionPayload,
@@ -40,10 +40,13 @@ use mgo_daemon::desktop_runtime::{
 
 use crate::{
     adapter::LinuxDesktopInputAdapter,
-    capability::{CapabilityStatus, LinuxDisplayServer, LinuxPermission},
-    mock::{LinuxRecordedAction, MockLinuxBackend},
-    native::NativeLinuxBackend,
-    port::LinuxBackendError,
+    capability::{CapabilityStatus, LinuxDisplayServer, LinuxPermission, PermissionState},
+    mock::{LinuxRecordedAction, MAX_TEXT_BYTES, MockLinuxBackend},
+    native::{
+        DisplayGeometry, DisplayPoint, EventInjector, NativeLinuxBackend, PermissionProber,
+        VirtualKey, key_for,
+    },
+    port::{LinuxAction, LinuxBackendError, LinuxDesktopPort},
 };
 
 fn scope() -> AuthorityScope {
@@ -352,6 +355,13 @@ fn capability_matrix_distinguishes_implemented_blocked_and_unverified() {
             .iter()
             .any(|row| row.native_status == CapabilityStatus::NotRealDeviceVerified)
     );
+    // The native input path exists in source and is deterministically tested,
+    // but no Linux host was available, so no row may claim host verification.
+    assert!(
+        matrix
+            .iter()
+            .any(|row| row.native_status == CapabilityStatus::NativeImplemented)
+    );
     assert!(
         matrix
             .iter()
@@ -388,25 +398,476 @@ fn capability_matrix_distinguishes_implemented_blocked_and_unverified() {
     assert!(wayland.fails_closed);
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
-fn native_scaffold_fails_closed_for_every_action() {
+fn native_fallback_fails_closed_off_linux() {
     let fixture = Fixture::new();
+    let backend = NativeLinuxBackend::new();
+    assert_eq!(
+        backend.permission_state(LinuxPermission::X11InputInjection),
+        PermissionState::NotDetermined
+    );
+    assert_eq!(
+        backend.execute(&LinuxAction::Tap { x: 1, y: 2 }),
+        Err(LinuxBackendError::Unsupported)
+    );
+    assert_eq!(
+        backend.execute(&LinuxAction::Text("hello".to_string())),
+        Err(LinuxBackendError::Unsupported)
+    );
+    assert_eq!(
+        backend.cancel_and_confirm(),
+        Err(LinuxBackendError::Unsupported)
+    );
+
     let adapter = LinuxDesktopInputAdapter::new(Arc::new(NativeLinuxBackend::new()));
     let envelope = fixture.envelope("000000000005");
     let dispatch = adapter
         .dispatch(&envelope, fixture.clock.wall_at(), fixture.clock.wall_at())
-        .expect("a platform-blocked rejection is a committed no-effect result");
+        .expect("an unsupported rejection is a committed no-effect result");
     assert_eq!(dispatch.result.was_dispatched, WasDispatched::False);
     assert_eq!(
         dispatch.result.error,
         Some(ErrorCode::UnsupportedCapability)
     );
-    // A native backend that cannot confirm cancellation leaves the shared
-    // runtime uncertain instead of claiming a clean stop.
-    assert!(
-        adapter
-            .cancel_and_confirm(&fixture.binding, FenceEpoch::new(1))
-            .is_err()
-    );
     assert!(fixture.backend.events().is_empty());
+}
+
+/// The real Linux backend binds X11 at runtime. On a host with no interactive
+/// session (the hosted CI runner) it must fail closed without producing an
+/// event. This test never runs on a developer host with a live session,
+/// because a committed test must never inject into a real desktop.
+#[cfg(target_os = "linux")]
+#[test]
+fn native_linux_backend_fails_closed_without_an_x11_session() {
+    if std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        // A live session exists. Do not touch it; the deterministic
+        // fake-based regressions below are the authoritative behaviour tests.
+        return;
+    }
+    let backend = NativeLinuxBackend::new();
+    let result = backend.execute(&LinuxAction::Tap { x: 1, y: 2 });
+    assert!(matches!(
+        result,
+        Err(LinuxBackendError::NotConnected
+            | LinuxBackendError::Unsupported
+            | LinuxBackendError::PlatformBlocked)
+    ));
+    // Nothing is held on a fresh backend, so cancellation is an honest
+    // confirmation even when no display can be opened.
+    assert!(backend.cancel_and_confirm().is_ok());
+    // Read-only probes only.
+    let _ = backend.permission_state(LinuxPermission::X11InputInjection);
+    let _ = backend.desktop_geometry();
+}
+
+/// Deterministic gate prober: one explicit state for each input gate.
+struct FakeProber {
+    authorization: PermissionState,
+    injection: PermissionState,
+}
+
+impl PermissionProber for FakeProber {
+    fn permission_state(&self, permission: LinuxPermission) -> PermissionState {
+        match permission {
+            LinuxPermission::X11Authorization => self.authorization,
+            LinuxPermission::X11InputInjection => self.injection,
+            // Observation gates are not part of the input path.
+            LinuxPermission::PortalSession
+            | LinuxPermission::ScreenCapture
+            | LinuxPermission::Accessibility => PermissionState::NotDetermined,
+        }
+    }
+}
+
+/// Deterministic display provider: one explicit geometry or one explicit
+/// pre-dispatch error.
+struct FakeDisplay {
+    geometry: Option<DisplayGeometry>,
+    error: LinuxBackendError,
+}
+
+impl FakeDisplay {
+    fn available(geometry: DisplayGeometry) -> Self {
+        Self {
+            geometry: Some(geometry),
+            error: LinuxBackendError::NotConnected,
+        }
+    }
+
+    fn failing(error: LinuxBackendError) -> Self {
+        Self {
+            geometry: None,
+            error,
+        }
+    }
+}
+
+impl crate::native::DisplayProvider for FakeDisplay {
+    fn desktop_geometry(&self) -> Result<DisplayGeometry, LinuxBackendError> {
+        self.geometry.ok_or(self.error)
+    }
+}
+
+/// One event that reached the fake injection boundary. Text and key content is
+/// deliberately not retained: only the event kind is recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InjectedEvent {
+    Tap(DisplayPoint),
+    Swipe(DisplayPoint, DisplayPoint),
+    Text,
+    Key(&'static str),
+}
+
+/// Deterministic injector with optional ambiguous failures.
+#[derive(Default)]
+struct FakeInjector {
+    events: Mutex<Vec<InjectedEvent>>,
+    fail_with: Option<LinuxBackendError>,
+    release_error: Option<LinuxBackendError>,
+}
+
+impl FakeInjector {
+    fn failing(error: LinuxBackendError) -> Self {
+        Self {
+            fail_with: Some(error),
+            ..Self::default()
+        }
+    }
+
+    fn events(&self) -> Vec<InjectedEvent> {
+        self.events.lock().expect("fake injector poisoned").clone()
+    }
+
+    fn record(&self, event: InjectedEvent) -> Result<(), LinuxBackendError> {
+        self.events
+            .lock()
+            .expect("fake injector poisoned")
+            .push(event);
+        match self.fail_with {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+impl EventInjector for FakeInjector {
+    fn tap(&self, point: DisplayPoint) -> Result<(), LinuxBackendError> {
+        self.record(InjectedEvent::Tap(point))
+    }
+
+    fn swipe(&self, from: DisplayPoint, to: DisplayPoint) -> Result<(), LinuxBackendError> {
+        self.record(InjectedEvent::Swipe(from, to))
+    }
+
+    fn text(&self, _text: &str) -> Result<(), LinuxBackendError> {
+        self.record(InjectedEvent::Text)
+    }
+
+    fn key(&self, key: VirtualKey) -> Result<(), LinuxBackendError> {
+        self.record(InjectedEvent::Key(key.name))
+    }
+
+    fn release_held(&self) -> Result<(), LinuxBackendError> {
+        match self.release_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+fn fake_geometry() -> DisplayGeometry {
+    DisplayGeometry {
+        screen: 0,
+        width: 1_000,
+        height: 800,
+    }
+}
+
+fn native_backend(
+    authorization: PermissionState,
+    injection: PermissionState,
+    display: FakeDisplay,
+    injector: Arc<FakeInjector>,
+) -> NativeLinuxBackend {
+    NativeLinuxBackend::with_dependencies(
+        Arc::new(FakeProber {
+            authorization,
+            injection,
+        }),
+        Arc::new(display),
+        injector,
+    )
+}
+
+fn granted_native(injector: Arc<FakeInjector>) -> NativeLinuxBackend {
+    native_backend(
+        PermissionState::Granted,
+        PermissionState::Granted,
+        FakeDisplay::available(fake_geometry()),
+        injector,
+    )
+}
+
+#[test]
+fn native_not_connected_fails_closed_before_any_event() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = native_backend(
+        PermissionState::Granted,
+        PermissionState::Granted,
+        FakeDisplay::failing(LinuxBackendError::NotConnected),
+        injector.clone(),
+    );
+    assert_eq!(
+        backend.execute(&LinuxAction::Tap { x: 1, y: 2 }),
+        Err(LinuxBackendError::NotConnected)
+    );
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_undetermined_permission_fails_closed_before_any_event() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = native_backend(
+        PermissionState::NotDetermined,
+        PermissionState::Granted,
+        FakeDisplay::available(fake_geometry()),
+        injector.clone(),
+    );
+    assert_eq!(
+        backend.execute(&LinuxAction::Tap { x: 1, y: 2 }),
+        Err(LinuxBackendError::PermissionRequired)
+    );
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_denied_permission_fails_closed_before_any_event() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = native_backend(
+        PermissionState::Denied,
+        PermissionState::Granted,
+        FakeDisplay::available(fake_geometry()),
+        injector.clone(),
+    );
+    assert_eq!(
+        backend.execute(&LinuxAction::Text("hello".to_string())),
+        Err(LinuxBackendError::PermissionDenied)
+    );
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_missing_xtest_maps_to_unsupported() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = native_backend(
+        PermissionState::Granted,
+        PermissionState::Restricted,
+        FakeDisplay::available(fake_geometry()),
+        injector.clone(),
+    );
+    // XTest is the input API family, not a grantable permission: an absent
+    // extension is `Unsupported`, not `PermissionDenied`.
+    assert_eq!(
+        backend.execute(&LinuxAction::Key("return".to_string())),
+        Err(LinuxBackendError::Unsupported)
+    );
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_wayland_display_is_platform_blocked() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = native_backend(
+        PermissionState::Granted,
+        PermissionState::Granted,
+        FakeDisplay::failing(LinuxBackendError::PlatformBlocked),
+        injector.clone(),
+    );
+    assert_eq!(
+        backend.execute(&LinuxAction::Tap { x: 1, y: 2 }),
+        Err(LinuxBackendError::PlatformBlocked)
+    );
+    // The Wayland boundary is a known pre-dispatch refusal.
+    assert!(LinuxBackendError::PlatformBlocked.is_known_no_effect());
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_out_of_bounds_coordinates_are_refused_not_clamped() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = granted_native(injector.clone());
+    // The screen is 1000x800 pixels. Pixel 1000 is one past the last column
+    // and pixel 800 is one past the last row. Neither may be clamped.
+    assert_eq!(
+        backend.execute(&LinuxAction::Tap { x: 1_000, y: 0 }),
+        Err(LinuxBackendError::InvalidInput)
+    );
+    assert_eq!(
+        backend.execute(&LinuxAction::Tap { x: 0, y: 800 }),
+        Err(LinuxBackendError::InvalidInput)
+    );
+    assert_eq!(
+        backend.execute(&LinuxAction::Swipe {
+            x1: 0,
+            y1: 0,
+            x2: 1_000,
+            y2: 0,
+        }),
+        Err(LinuxBackendError::InvalidInput)
+    );
+    // The gross payload bound is still refused before geometry.
+    assert_eq!(
+        backend.execute(&LinuxAction::Tap { x: 100_001, y: 0 }),
+        Err(LinuxBackendError::InvalidInput)
+    );
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_oversized_text_is_refused_not_truncated() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = granted_native(injector.clone());
+    let oversized = "a".repeat(MAX_TEXT_BYTES + 1);
+    assert_eq!(
+        backend.execute(&LinuxAction::Text(oversized)),
+        Err(LinuxBackendError::InvalidInput)
+    );
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_unknown_key_is_refused() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = granted_native(injector.clone());
+    assert_eq!(
+        backend.execute(&LinuxAction::Key("definitely-not-a-key".to_string())),
+        Err(LinuxBackendError::InvalidInput)
+    );
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_key_table_is_closed_and_normalizes_names() {
+    assert_eq!(key_for("Return").map(|key| key.keysym), Some(0xFF0D));
+    assert_eq!(key_for("page_down").map(|key| key.keysym), Some(0xFF56));
+    assert_eq!(key_for("PAGE DOWN").map(|key| key.keysym), Some(0xFF56));
+    assert!(key_for("not-a-key").is_none());
+}
+
+#[test]
+fn native_valid_actions_reach_the_injector_with_mapped_points() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = granted_native(injector.clone());
+    backend
+        .execute(&LinuxAction::Tap { x: 10, y: 20 })
+        .expect("a validated tap is dispatched");
+    backend
+        .execute(&LinuxAction::Swipe {
+            x1: 0,
+            y1: 0,
+            x2: 100,
+            y2: 100,
+        })
+        .expect("a validated swipe is dispatched");
+    backend
+        .execute(&LinuxAction::Text("hello".to_string()))
+        .expect("a validated text payload is dispatched");
+    backend
+        .execute(&LinuxAction::Key("Return".to_string()))
+        .expect("a validated key is dispatched");
+    // X11 screen coordinates are pixels, so a device pixel maps directly.
+    assert_eq!(
+        injector.events(),
+        vec![
+            InjectedEvent::Tap(DisplayPoint { x: 10, y: 20 }),
+            InjectedEvent::Swipe(DisplayPoint { x: 0, y: 0 }, DisplayPoint { x: 100, y: 100 }),
+            InjectedEvent::Text,
+            InjectedEvent::Key("return"),
+        ]
+    );
+    backend
+        .cancel_and_confirm()
+        .expect("nothing held is an honest confirmation");
+}
+
+#[test]
+fn native_ambiguous_injector_failure_is_not_a_no_effect_claim() {
+    let fixture = Fixture::new();
+    let injector = Arc::new(FakeInjector::failing(LinuxBackendError::TransportFailure));
+    let adapter = LinuxDesktopInputAdapter::new(Arc::new(granted_native(injector)));
+    let envelope = fixture.envelope("000000000006");
+    let error = adapter
+        .dispatch(&envelope, fixture.clock.wall_at(), fixture.clock.wall_at())
+        .expect_err("an ambiguous event must not be committed as a no-effect result");
+    assert_eq!(error, ErrorCode::OutcomeUnknown);
+}
+
+#[test]
+fn native_known_no_effect_rejection_is_committed() {
+    let fixture = Fixture::new();
+    let injector = Arc::new(FakeInjector::default());
+    let adapter = LinuxDesktopInputAdapter::new(Arc::new(native_backend(
+        PermissionState::Denied,
+        PermissionState::Granted,
+        FakeDisplay::available(fake_geometry()),
+        injector.clone(),
+    )));
+    let envelope = fixture.envelope("000000000007");
+    let dispatch = adapter
+        .dispatch(&envelope, fixture.clock.wall_at(), fixture.clock.wall_at())
+        .expect("a known pre-dispatch rejection is a committed no-effect result");
+    assert_eq!(dispatch.result.was_dispatched, WasDispatched::False);
+    assert_eq!(dispatch.result.error, Some(ErrorCode::PermissionDenied));
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_cancel_reports_an_unconfirmed_release() {
+    let injector = Arc::new(FakeInjector {
+        release_error: Some(LinuxBackendError::TransportFailure),
+        ..FakeInjector::default()
+    });
+    let backend = granted_native(injector);
+    assert_eq!(
+        backend.cancel_and_confirm(),
+        Err(LinuxBackendError::TransportFailure)
+    );
+}
+
+/// Opt-in live probe. It is `#[ignore]` so the ordinary suite never touches a
+/// real desktop. Run it on Linux with
+/// `cargo test -p mgo-backend-linux -- --ignored`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a real X11 session; never part of the ordinary suite"]
+fn native_linux_live_probe() {
+    let backend = NativeLinuxBackend::new();
+    for permission in LinuxPermission::ALL {
+        std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "live-probe permission {} = {:?}\n",
+                permission.as_str(),
+                backend.permission_state(permission)
+            ),
+        )
+        .expect("write probe output");
+    }
+    match backend.desktop_geometry() {
+        Ok(geometry) => std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "live-probe screen={} size={}x{}\n",
+                geometry.screen, geometry.width, geometry.height
+            ),
+        )
+        .expect("write probe output"),
+        Err(error) => std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("live-probe desktop unavailable: {error:?}\n"),
+        )
+        .expect("write probe output"),
+    }
+    // No input is injected by this probe. It is read-only.
 }

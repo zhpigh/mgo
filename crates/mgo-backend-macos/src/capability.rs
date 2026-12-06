@@ -89,13 +89,22 @@ pub enum CapabilityStatus {
     /// exercised by the deterministic regressions; it is not evidence that the
     /// native path works on real hardware.
     Implemented,
+    /// The native macOS implementation exists in source and compiles, and its
+    /// fail-closed logic is exercised deterministically with injected
+    /// dependencies. It has **not** been behaviour-verified against a running
+    /// macOS. It must not be reported as a working capability.
+    NativeImplemented,
+    /// The native macOS implementation was executed against a named host (the
+    /// owner's macOS 15.8.1 / Darwin 24.6.0 / aarch64 Mac) and the observed
+    /// result is recorded in `evidence/`. This is host evidence, not recurring
+    /// device CI or released support.
+    VerifiedOnNamedHost,
     /// The capability cannot be implemented honestly at this boundary. The
     /// backend fails closed and never emulates the missing platform behavior.
     Blocked,
-    /// The capability is specified and gated in source, but it has never
-    /// been executed against a real macOS device: this tree contains no
-    /// native macOS implementation and no device evidence. It must never be
-    /// reported as working.
+    /// The capability is specified and gated in source, but this tree contains
+    /// no native macOS implementation for it and no device evidence. It must
+    /// never be reported as working.
     NotRealDeviceVerified,
 }
 
@@ -119,9 +128,22 @@ pub struct CapabilityRow {
 /// The macOS capability matrix.
 ///
 /// `mock_status` describes the deterministic surface exercised by the
-/// regressions. `native_status` describes the real macOS surface, which is
-/// source-only in this tree: no native macOS call is implemented, so every
-/// native capability is `NotRealDeviceVerified` or `Blocked`.
+/// regressions. `native_status` describes the real macOS surface:
+///
+/// * `NotRealDeviceVerified` — no native implementation exists for that
+///   capability (app/window discovery, screen capture, AX inspection);
+/// * `NativeImplemented` — the native code exists and compiles and the
+///   fail-closed paths are deterministically tested, but no behaviour was
+///   observed on a running macOS;
+/// * `VerifiedOnNamedHost` — the native code was executed on this named host
+///   and the observed result is recorded in `evidence/`;
+/// * `Blocked` — the boundary forbids the capability and it is always refused.
+///
+/// An unverified capability is never written as a current claim. Live
+/// permission state is reported separately by
+/// [`PermissionState`] / `MacOsDesktopPort::permission_state`; this matrix is
+/// the static declaration of what the code does and what has actually been
+/// observed.
 pub const CAPABILITY_MATRIX: &[CapabilityRow] = &[
     CapabilityRow {
         capability: "app_discovery",
@@ -158,35 +180,35 @@ pub const CAPABILITY_MATRIX: &[CapabilityRow] = &[
     CapabilityRow {
         capability: "pointer_input",
         mock_status: CapabilityStatus::Implemented,
-        native_status: CapabilityStatus::NotRealDeviceVerified,
+        native_status: CapabilityStatus::VerifiedOnNamedHost,
         required_permissions: &[
             MacOsPermission::Accessibility,
             MacOsPermission::InputMonitoring,
         ],
         fails_closed: true,
-        note: "CGEvent pointer injection requires Accessibility; Input Monitoring is required to observe the host.",
+        note: "A real CGEvent tap was observed on a scratch surface this project owns; the drag path is compile-proved and deterministically tested but was not independently observed. This is one named host, not general app control.",
     },
     CapabilityRow {
         capability: "keyboard_input",
         mock_status: CapabilityStatus::Implemented,
-        native_status: CapabilityStatus::NotRealDeviceVerified,
+        native_status: CapabilityStatus::VerifiedOnNamedHost,
         required_permissions: &[
             MacOsPermission::Accessibility,
             MacOsPermission::InputMonitoring,
         ],
         fails_closed: true,
-        note: "CGEvent key events require Accessibility and Input Monitoring.",
+        note: "A real Return key press (keycode 36) was observed on the same scratch surface. Unknown names are refused before any event. One named host only.",
     },
     CapabilityRow {
         capability: "text_input",
         mock_status: CapabilityStatus::Implemented,
-        native_status: CapabilityStatus::NotRealDeviceVerified,
+        native_status: CapabilityStatus::VerifiedOnNamedHost,
         required_permissions: &[
             MacOsPermission::Accessibility,
             MacOsPermission::InputMonitoring,
         ],
         fails_closed: true,
-        note: "Unicode keyboard injection requires Accessibility and Input Monitoring.",
+        note: "Unicode text was observed in a scratch text field on the owner's macOS host. Empty and oversized payloads are refused before any event. One named host only.",
     },
     CapabilityRow {
         capability: "clipboard_read",
@@ -199,22 +221,30 @@ pub const CAPABILITY_MATRIX: &[CapabilityRow] = &[
     CapabilityRow {
         capability: "human_takeover",
         mock_status: CapabilityStatus::Implemented,
-        native_status: CapabilityStatus::NotRealDeviceVerified,
+        native_status: CapabilityStatus::NativeImplemented,
         required_permissions: &[],
         fails_closed: true,
-        note: "Takeover is an authority-side fence plus an adapter cancellation request; it needs no TCC grant.",
+        note: "Takeover is an authority-side fence plus adapter cancellation; the native path releases a held button/key it owns and confirms nothing held honestly. It never claims a completed event was undone.",
     },
     CapabilityRow {
         capability: "permission_probe",
         mock_status: CapabilityStatus::Implemented,
-        native_status: CapabilityStatus::NotRealDeviceVerified,
+        native_status: CapabilityStatus::VerifiedOnNamedHost,
         required_permissions: &[
             MacOsPermission::ScreenRecording,
             MacOsPermission::Accessibility,
             MacOsPermission::InputMonitoring,
         ],
         fails_closed: true,
-        note: "The TCC status query (AXIsProcessTrusted / CGPreflightScreenCaptureAccess) is not implemented natively; the mock reports an explicit state.",
+        note: "Read-only probing via AXIsProcessTrusted, IOHIDCheckAccess and CGPreflightScreenCaptureAccess was observed on the owner's macOS host. It never prompts and reports NotDetermined when the public API cannot distinguish refused from never-asked.",
+    },
+    CapabilityRow {
+        capability: "display_geometry",
+        mock_status: CapabilityStatus::Implemented,
+        native_status: CapabilityStatus::VerifiedOnNamedHost,
+        required_permissions: &[],
+        fails_closed: true,
+        note: "Main-display geometry was resolved live from CGMainDisplayID / CGDisplayBounds / CGDisplayPixelsWide/High on the owner's macOS host. Only the main display is targeted; a coordinate outside its pixel bounds is refused, never clamped.",
     },
 ];
 

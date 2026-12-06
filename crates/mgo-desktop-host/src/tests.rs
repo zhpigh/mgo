@@ -375,7 +375,10 @@ fn every_platform_reports_the_same_capability_vocabulary() {
         );
         assert!(rows.iter().all(|row| row.platform == platform));
 
-        // On the native surface nothing is claimed as verified on hardware.
+        // On the native surface no row carries the mock `Implemented` status,
+        // and no row is reported as simply verified hardware: the macOS
+        // vocabulary distinguishes `NativeImplemented` / `VerifiedOnNamedHost`
+        // from `NotRealDeviceVerified`, and Windows/Linux remain unverified.
         let native = harness.host(platform, DesktopBackendMode::Native);
         let native_rows = native.capability_rows();
         assert!(
@@ -389,13 +392,53 @@ fn every_platform_reports_the_same_capability_vocabulary() {
                 .any(|row| row.status == HostCapabilityStatus::NotRealDeviceVerified)
         );
         assert!(native.mock().is_none());
+
+        // The honesty rule: no Windows or Linux row may claim host
+        // verification this project never observed.
+        if matches!(platform, DesktopPlatform::Windows | DesktopPlatform::Linux) {
+            assert!(
+                native_rows
+                    .iter()
+                    .all(|row| row.status != HostCapabilityStatus::VerifiedOnNamedHost),
+                "{platform:?} has no named host, so it must not report VerifiedOnNamedHost"
+            );
+        }
+        // The macOS stage did observe a named host, and its rows say so.
+        if platform == DesktopPlatform::MacOs {
+            assert!(
+                native_rows
+                    .iter()
+                    .any(|row| row.status == HostCapabilityStatus::VerifiedOnNamedHost),
+                "the macOS stage recorded a named-host observation"
+            );
+        }
     }
 }
 
 #[test]
-fn native_host_fails_closed_for_every_input() {
+fn native_hosts_fail_closed_for_every_input() {
     let harness = Harness::new();
     for platform in DesktopPlatform::ALL {
+        // The macOS, Windows and Linux native backends are real
+        // implementations now, and the host in this test cannot be given the
+        // injected fakes. Dispatching through one on its own platform would
+        // inject a real event into the owner's desktop, so each platform's
+        // fail-closed paths are driven deterministically with injected fakes in
+        // its own crate. This regression still covers every platform whose
+        // native backend is a fail-closed scaffold on this host.
+        if cfg!(target_os = "macos") && platform == DesktopPlatform::MacOs {
+            continue;
+        }
+        if cfg!(target_os = "windows") && platform == DesktopPlatform::Windows {
+            continue;
+        }
+        if cfg!(target_os = "linux")
+            && platform == DesktopPlatform::Linux
+            && (std::env::var_os("DISPLAY").is_some()
+                || std::env::var_os("WAYLAND_DISPLAY").is_some())
+        {
+            continue;
+        }
         let scope = scope_for(platform.as_str());
         let host = harness.host(platform, DesktopBackendMode::Native);
         let platform_binding = binding(
@@ -452,10 +495,13 @@ fn native_host_fails_closed_for_every_input() {
             .target_terminal_result
             .as_ref()
             .expect("a committed terminal result");
-        assert_eq!(
-            terminal.error,
-            Some(ErrorCode::UnsupportedCapability),
-            "the native scaffold must fail closed"
+        assert!(
+            matches!(
+                terminal.error,
+                Some(ErrorCode::UnsupportedCapability | ErrorCode::BackendDisconnected)
+            ),
+            "the native backend must fail closed without a host session: {:?}",
+            terminal.error
         );
         assert_eq!(terminal.was_dispatched, WasDispatched::False);
     }
