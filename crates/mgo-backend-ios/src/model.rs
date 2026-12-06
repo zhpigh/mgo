@@ -134,6 +134,8 @@ impl CapabilityRecord {
 pub enum TransportKind {
     Mock,
     PublicPlatformBoundary,
+    /// usbmux plus the lockdown handshake and a WDA HTTP session.
+    Usbmux,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
