@@ -471,9 +471,9 @@ impl AuthorityScopeWire {
             device_id: self
                 .device_id
                 .map(|value| {
-                    let device_id = opaque(value)?;
+                    let device_id: DeviceId = opaque(value)?;
                     reject_legacy_local(&device_id)?;
-                    Ok(device_id)
+                    Ok::<_, PhoneApiError>(device_id)
                 })
                 .transpose()?,
             app_id: self.app_id.map(opaque).transpose()?,

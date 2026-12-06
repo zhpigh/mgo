@@ -534,7 +534,7 @@ fn harmonyos_dispatcher_composes_claim_open_with_fence_binding() {
     assert_eq!(adapter.fence(), 3);
 }
 
-fn assert_fresh_process_recovery<A: InputAdapter>(
+fn assert_fresh_process_recovery<A: InputAdapter + 'static>(
     old_fixture: PlatformFixture<A>,
     device_id: &str,
     new_adapter: Arc<A>,
