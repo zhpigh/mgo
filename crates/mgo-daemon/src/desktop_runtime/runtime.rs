@@ -527,13 +527,13 @@ impl DesktopAuthorityRuntime {
         receipt: super::model::DesktopActivationReceipt,
     ) -> Result<DesktopAuthorityOutcome, DesktopRuntimeError> {
         Ok(self
-            .apply(DesktopAuthorityCommand::RecordPeerActivation(
+            .apply(DesktopAuthorityCommand::RecordPeerActivation(Box::new(
                 super::model::DesktopRecordPeerActivationCommand {
                     receipt,
                     wall_at: self.clock.wall_at(),
                     monotonic_at: self.clock.monotonic_at(),
                 },
-            ))?
+            )))?
             .1)
     }
 

@@ -358,10 +358,15 @@ pub enum DesktopAuthorityCommand {
     Heartbeat(DesktopHeartbeatCommand),
     HumanTakeover(DesktopHumanTakeoverCommand),
     Release(DesktopReleaseCommand),
-    RecordPeerActivation(DesktopRecordPeerActivationCommand),
+    /// The peer-activation command embeds a full activation receipt, which is
+    /// far larger than every other variant. It is boxed so the enum does not
+    /// pay for the largest variant on every command.
+    RecordPeerActivation(Box<DesktopRecordPeerActivationCommand>),
 }
 impl DesktopAuthorityCommand {
-    pub const fn context(&self) -> &DesktopRequestContext {
+    // The accessors below are plain functions rather than `const fn`: the
+    // boxed peer-activation variant can only be dereferenced at runtime.
+    pub fn context(&self) -> &DesktopRequestContext {
         match self {
             Self::Connect(r) => &r.context,
             Self::Activate(r) => &r.context,
@@ -377,7 +382,7 @@ impl DesktopAuthorityCommand {
             Self::RecordPeerActivation(r) => &r.receipt.context,
         }
     }
-    pub const fn wall_at(&self) -> TimestampMs {
+    pub fn wall_at(&self) -> TimestampMs {
         match self {
             Self::Connect(r) => r.wall_at,
             Self::Activate(r) => r.wall_at,
@@ -393,7 +398,7 @@ impl DesktopAuthorityCommand {
             Self::RecordPeerActivation(r) => r.wall_at,
         }
     }
-    pub const fn monotonic_at(&self) -> MonotonicMillis {
+    pub fn monotonic_at(&self) -> MonotonicMillis {
         match self {
             Self::Connect(r) => r.monotonic_at,
             Self::Activate(r) => r.monotonic_at,
