@@ -6,11 +6,12 @@
 //! so that the Linux desktop is driven by exactly the same shared desktop
 //! authority as the macOS and Windows desktops.
 //!
-//! The deterministic mock (`MockLinuxBackend`) is the only surface that is
-//! exercised by the regressions in this crate. The native scaffold
-//! (`NativeLinuxBackend`) refuses every operation: no native Linux call is
-//! implemented here, no portal session is requested and no input is ever
-//! synthesized on Wayland.
+//! The deterministic mock (`MockLinuxBackend`) and the injected-fake native
+//! dependencies are the surfaces exercised by the regressions in this crate.
+//! The native backend (`NativeLinuxBackend`) drives the public X11 / XTest
+//! input path on Linux; it never requests a portal session, opens a PipeWire
+//! stream or connects to AT-SPI, and it never synthesizes input on Wayland.
+//! Off Linux it binds a fail-closed `Unsupported` dependency set.
 
 pub mod adapter;
 pub mod capability;

@@ -134,13 +134,18 @@ pub enum CapabilityStatus {
     /// The capability is implemented in source and exercised on the
     /// deterministic mock surface.
     Implemented,
+    /// The native Linux implementation exists in source, compiles, and its
+    /// fail-closed paths are exercised deterministically with injected
+    /// dependencies. It has **not** been behaviour-verified against a running
+    /// Linux host: this project has no Linux host. It must not be reported as
+    /// a working capability.
+    NativeImplemented,
     /// The capability cannot be implemented honestly at this boundary. The
     /// backend fails closed and never emulates the missing platform behavior.
     Blocked,
-    /// The capability is specified and gated in source, but it has never
-    /// been executed against a real Linux device: this tree contains no
-    /// native Linux implementation and no device evidence. It must never be
-    /// reported as working.
+    /// The capability is specified and gated in source, but this tree contains
+    /// no native Linux implementation for it and no device evidence. It must
+    /// never be reported as working.
     NotRealDeviceVerified,
 }
 
@@ -166,8 +171,17 @@ pub struct CapabilityRow {
 /// The Linux capability matrix.
 ///
 /// `mock_status` describes the deterministic surface exercised by the
-/// regressions. `native_status` describes the real Linux surface, which is
-/// source-only in this tree: no native Linux call is implemented here.
+/// regressions. `native_status` describes the real Linux surface:
+///
+/// * `NativeImplemented` — the native code exists, compiles and its
+///   fail-closed paths are deterministically tested, but no behaviour was
+///   observed on a running Linux host;
+/// * `NotRealDeviceVerified` — no native implementation exists for that
+///   capability (window discovery, capture, AT-SPI);
+/// * `Blocked` — the boundary forbids the capability and it is always refused.
+///
+/// No row is `VerifiedOnNamedHost`: this project has no Linux host, so no row
+/// may claim host observation.
 pub const CAPABILITY_MATRIX: &[CapabilityRow] = &[
     CapabilityRow {
         capability: "app_window_discovery",
@@ -202,26 +216,26 @@ pub const CAPABILITY_MATRIX: &[CapabilityRow] = &[
     CapabilityRow {
         capability: "pointer_input",
         mock_status: CapabilityStatus::Implemented,
-        native_status: CapabilityStatus::NotRealDeviceVerified,
+        native_status: CapabilityStatus::NativeImplemented,
         required_permissions: &[
             LinuxPermission::X11Authorization,
             LinuxPermission::X11InputInjection,
         ],
         display_servers: &[LinuxDisplayServer::X11],
         fails_closed: true,
-        note: "X11 pointer injection uses XTest and is bounded by the X11 authorization.",
+        note: "X11 pointer injection uses XTest and is bounded by the X11 authorization. Implemented and compile-proved; no Linux host was available, so not host-verified.",
     },
     CapabilityRow {
         capability: "keyboard_text_input",
         mock_status: CapabilityStatus::Implemented,
-        native_status: CapabilityStatus::NotRealDeviceVerified,
+        native_status: CapabilityStatus::NativeImplemented,
         required_permissions: &[
             LinuxPermission::X11Authorization,
             LinuxPermission::X11InputInjection,
         ],
         display_servers: &[LinuxDisplayServer::X11],
         fails_closed: true,
-        note: "X11 key and text injection shares the XTest and authorization boundaries.",
+        note: "X11 key and text injection shares the XTest and authorization boundaries. Text uses a transient spare-keycode remap. Implemented and compile-proved; not host-verified.",
     },
     CapabilityRow {
         capability: "wayland_input_injection",
@@ -244,16 +258,16 @@ pub const CAPABILITY_MATRIX: &[CapabilityRow] = &[
     CapabilityRow {
         capability: "human_takeover",
         mock_status: CapabilityStatus::Implemented,
-        native_status: CapabilityStatus::NotRealDeviceVerified,
+        native_status: CapabilityStatus::NativeImplemented,
         required_permissions: &[],
         display_servers: &[LinuxDisplayServer::Wayland, LinuxDisplayServer::X11],
         fails_closed: true,
-        note: "Takeover is an authority-side fence plus an adapter cancellation request; it needs no Linux grant.",
+        note: "Takeover is an authority-side fence plus adapter cancellation; the native path releases a held button or key it owns and confirms nothing held honestly. It never claims a completed event was undone.",
     },
     CapabilityRow {
         capability: "permission_probe",
         mock_status: CapabilityStatus::Implemented,
-        native_status: CapabilityStatus::NotRealDeviceVerified,
+        native_status: CapabilityStatus::NativeImplemented,
         required_permissions: &[
             LinuxPermission::PortalSession,
             LinuxPermission::ScreenCapture,
@@ -263,7 +277,7 @@ pub const CAPABILITY_MATRIX: &[CapabilityRow] = &[
         ],
         display_servers: &[LinuxDisplayServer::Wayland, LinuxDisplayServer::X11],
         fails_closed: true,
-        note: "The native probe of portal, PipeWire, AT-SPI and X11 state is not implemented; the mock reports explicit states.",
+        note: "The read-only native probe reports X11 authorization, XTest availability and Wayland detection. Portal, PipeWire and AT-SPI are reported NotDetermined because this port is input only and never starts them. Implemented and compile-proved; not host-verified.",
     },
 ];
 

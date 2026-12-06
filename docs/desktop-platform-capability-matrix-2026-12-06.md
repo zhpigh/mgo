@@ -22,18 +22,33 @@ grant.
 > points at the landed rustfmt-clean files. No capability, status or
 > permission claim was changed.
 
+> **Native input addendum (item 147, 2026-12-06).** The Windows and Linux
+> native seams are no longer scaffolds. `NativeWindowsBackend` drives the
+> public `SendInput` path and `NativeLinuxBackend` drives X11 `XTest`; both
+> fail closed before any event when a declared gate is not `Granted`. The
+> native code is compile-proved (including cross-target checks) and its
+> fail-closed paths are deterministically tested with injected fakes. **No
+> Windows host and no Linux host were available to this project**, so no
+> capability row claims `VerifiedOnNamedHost` and no observation on a running
+> Windows or Linux host exists. The macOS section below still describes the
+> base-branch scaffold, which this branch did not touch. The compile evidence
+> is in `evidence/windows-linux-native-input-2026-12-06.md`.
+
 ## Status vocabulary
 
 | Status | Exact meaning |
 |---|---|
 | `Implemented` | The deterministic mock I/O path and the corresponding adapter translation are implemented in source and a regression is authored. This is not evidence of native or device execution. |
+| `NativeImplemented` | The native implementation exists in source, compiles (including the cross-target check), and its fail-closed paths are exercised deterministically with injected dependencies. It has **not** been behaviour-verified on a running host of that platform. It must not be reported as working on hardware. |
 | `Blocked` | The capability cannot be implemented honestly at the declared platform boundary. Both mock and native surfaces refuse it; no permission bypass, mirror-window route or typed-text emulation exists. |
 | `NotRealDeviceVerified` | The capability is specified and permission-gated in source, but this tree contains no native implementation for it and no real-device evidence. It must not be reported as working on hardware. |
 
 `Implemented but unverified on real hardware` below means only the deterministic
 mock implementation exists. It is deliberately **not** called a native
-implementation. Native status for every non-blocked capability is
-`NotRealDeviceVerified`; native status for every blocked capability is `Blocked`.
+implementation. `NativeImplemented` is used only for the Windows and Linux
+capabilities whose native code exists; those rows are still not host-verified.
+No row uses a `VerifiedOnNamedHost` status, because this project has no Windows
+or Linux host. Native status for every blocked capability is `Blocked`.
 
 The shared `DesktopInputAdapter` seam is defined at
 `crates/mgo-daemon/src/desktop_runtime/model.rs:992-1013`. Each platform port owns
@@ -69,54 +84,74 @@ Authored regressions: `crates/mgo-backend-macos/src/tests.rs:215-383`.
 ## Windows
 
 Permission vocabulary and exact API families:
-`crates/mgo-backend-windows/src/capability.rs:12-54`.
+`crates/mgo-backend-windows/src/capability.rs`.
 
-| Capability | Mock status | Native status | Exact gating platform permission | Implemented but unverified on real hardware | What fails closed |
+The native input path is `crates/mgo-backend-windows/src/native.rs`
+(orchestration and validation) plus
+`crates/mgo-backend-windows/src/native/native_windows.rs` (real `user32` /
+`kernel32` calls, compiled only on Windows). Events are posted with
+`SendInput`. The path never elevates, never crosses an integrity boundary and
+never touches the secure desktop: the read-only probe reads the process window
+station, the input desktop name and the token integrity level, and refuses
+before any event when the input desktop is not the interactive `Default`
+desktop.
+
+| Capability | Mock status | Native status | Exact gating platform permission | What exists in native source | What fails closed |
 |---|---|---|---|---|---|
-| `window_discovery` | `Implemented` | `NotRealDeviceVerified` | None; limited to the current interactive desktop | Mock metadata only; no `EnumWindows` call | Native scaffold refuses every operation (`native.rs:25-41`). |
-| `screen_observation` | `Implemented` | `NotRealDeviceVerified` | Windows Graphics Capture — user-mediated capture agreement | No native capture path | Missing/unknown capture gate fails closed. |
-| `ui_automation` | `Implemented` | `NotRealDeviceVerified` | UI Automation (UIA) client access; integrity level also bounds cross-process access | No UIA call | Missing/unknown UIA or integrity access fails closed. |
-| `pointer_input` | `Implemented` | `NotRealDeviceVerified` | Input injection — `SendInput`; integrity level — UIPI/UAC | Mock `Click`/`Drag` only | Both gates must be `Granted`; a lower-integrity process never drives a higher-integrity target (`capability.rs:151-161`). |
-| `keyboard_text_input` | `Implemented` | `NotRealDeviceVerified` | Input injection — `SendInput`; integrity level — UIPI/UAC | Mock `Key`/`Text` only | Same gate as pointer input. |
-| `elevated_or_secure_desktop_input` | `Blocked` | `Blocked` | Integrity level — UIPI/UAC; secure desktop is unreachable for every process | None | `secure_desktop` returns `IntegrityLevelBlocked` → `PermissionDenied`; the backend never elevates (`mock.rs:212-216`; `port.rs:42-46,72-85`). |
-| `clipboard` | `Blocked` | `Blocked` | None implemented | None | Always refused; must not be emulated through typed input (`capability.rs:181-188`). |
-| `human_takeover` | `Implemented` | `NotRealDeviceVerified` | None; authority-side fence plus adapter cancellation | Mock fence/cancellation only | Native cancellation scaffold refuses. |
-| `permission_probe` | `Implemented` | `NotRealDeviceVerified` | Windows Graphics Capture, UIA, SendInput, integrity level | Mock explicit states only | Native probe is absent; native scaffold reports `NotDetermined` (`native.rs:38-40`). |
+| `window_discovery` | `Implemented` | `NotRealDeviceVerified` | None; limited to the current interactive desktop | No `EnumWindows` call | No native discovery path exists. |
+| `screen_observation` | `Implemented` | `NotRealDeviceVerified` | Windows Graphics Capture — user-mediated capture agreement | No native capture path | No native capture path exists. |
+| `ui_automation` | `Implemented` | `NotRealDeviceVerified` | UI Automation (UIA) client access; integrity level also bounds cross-process access | No UIA call | No native UIA path exists. |
+| `pointer_input` | `Implemented` | `NativeImplemented` | Input injection — `SendInput`; integrity level — UIPI/UAC | `SendInput` click and drag, mapped from the live virtual-desktop geometry | Both gates must be `Granted`; `NotDetermined` → `PermissionRequired`; a restricted integrity gate → `IntegrityLevelBlocked`; the backend never elevates. Compile-proved, not host-verified. |
+| `keyboard_text_input` | `Implemented` | `NativeImplemented` | Input injection — `SendInput`; integrity level — UIPI/UAC | `SendInput` Unicode text and a closed named-key table | Same gate as pointer input; unknown key names are refused before any event. Compile-proved, not host-verified. |
+| `elevated_or_secure_desktop_input` | `Blocked` | `Blocked` | Integrity level — UIPI/UAC; secure desktop is unreachable for every process | None | Always refused; the backend never elevates and never switches desktops. |
+| `clipboard` | `Blocked` | `Blocked` | None implemented | None | Always refused; must not be emulated through typed input. |
+| `human_takeover` | `Implemented` | `NativeImplemented` | None; authority-side fence plus adapter cancellation | Releases a held button or key it owns; nothing held is an honest confirmation | It never claims that a completed event was undone. Compile-proved, not host-verified. |
+| `permission_probe` | `Implemented` | `NativeImplemented` | Windows Graphics Capture, UIA, SendInput, integrity level | Read-only window station, input desktop and token integrity probe; capture and UIA report `NotDetermined` | It never prompts, elevates or switches desktops. Compile-proved, not host-verified. |
 
-Matrix rows: `crates/mgo-backend-windows/src/capability.rs:126-210`.  
+Matrix rows: `crates/mgo-backend-windows/src/capability.rs`.
 Mock execution and permission/integrity gate:
-`crates/mgo-backend-windows/src/mock.rs:204-254`.  
-Native fail-closed scaffold: `crates/mgo-backend-windows/src/native.rs:25-41`.  
-Authored regressions: `crates/mgo-backend-windows/src/tests.rs:217-405`.
+`crates/mgo-backend-windows/src/mock.rs`.
+Native orchestration: `crates/mgo-backend-windows/src/native.rs`.
+Real Windows calls: `crates/mgo-backend-windows/src/native/native_windows.rs`.
+Deterministic regressions: `crates/mgo-backend-windows/src/tests.rs`.
 
 ## Linux
 
 Linux has two incompatible display-server worlds. Wayland has no general input
 injection protocol and no global window list; X11 input injection is bounded by
 the X11 authorization cookie. The display-server distinction is encoded at
-`crates/mgo-backend-linux/src/capability.rs:21-41` and enforced in the mock at
-`crates/mgo-backend-linux/src/mock.rs:229-234`.
+`crates/mgo-backend-linux/src/capability.rs` and enforced in the mock at
+`crates/mgo-backend-linux/src/mock.rs`.
+
+The native input path is `crates/mgo-backend-linux/src/native.rs` (orchestration
+and validation) plus `crates/mgo-backend-linux/src/native/native_linux.rs`
+(real Xlib / XTest calls loaded at runtime with `dlopen` / `dlsym`, compiled
+only on Linux). This port is **input only**: it never requests a portal
+session, opens a PipeWire stream or connects to AT-SPI. A Wayland session is
+refused with `PlatformBlocked` before any X11 connection is opened; input is
+never routed through XWayland, a mirror window or a private protocol extension.
 
 Permission vocabulary and exact API families:
-`crates/mgo-backend-linux/src/capability.rs:51-97`.
+`crates/mgo-backend-linux/src/capability.rs`.
 
-| Capability | Display servers | Mock status | Native status | Exact gating platform permission | Implemented but unverified on real hardware | What fails closed |
+| Capability | Display servers | Mock status | Native status | Exact gating platform permission | What exists in native source | What fails closed |
 |---|---|---|---|---|---|---|
-| `app_window_discovery` | X11 only | `Implemented` | `NotRealDeviceVerified` | X11 authorization — `XAUTHORITY` / MIT-MAGIC-COOKIE-1 | Mock window metadata only; no X11 call | Wayland has no global window list; no route exists (`capability.rs:171-180`). |
-| `screen_observation` | Wayland, X11 | `Implemented` | `NotRealDeviceVerified` | XDG Desktop Portal session; PipeWire screen capture via the portal | No portal/PipeWire call | Missing/unknown portal or capture gate fails closed. |
-| `accessibility_tree` | Wayland, X11 | `Implemented` | `NotRealDeviceVerified` | AT-SPI2 accessibility bus | No AT-SPI call | Missing/unknown AT-SPI access fails closed. |
-| `pointer_input` | X11 only | `Implemented` | `NotRealDeviceVerified` | X11 authorization; X11 input injection — XTest | Mock `Tap`/`Swipe` only | Wayland always returns `PlatformBlocked` before any event (`mock.rs:229-234`); X11 requires both grants. |
-| `keyboard_text_input` | X11 only | `Implemented` | `NotRealDeviceVerified` | X11 authorization; X11 input injection — XTest | Mock `Key`/`Text` only | Same X11-only gate as pointer input. |
-| `wayland_input_injection` | Wayland | `Blocked` | `Blocked` | No sanctioned general input-injection protocol exists | None | Always `PlatformBlocked` → `UnsupportedCapability`; never routes through a mirror window or private extension (`capability.rs:226-234`; `mock.rs:229-234`). |
-| `clipboard` | Wayland, X11 | `Blocked` | `Blocked` | None implemented | None | Always refused; must not be emulated through typed input (`capability.rs:235-243`). |
-| `human_takeover` | Wayland, X11 | `Implemented` | `NotRealDeviceVerified` | None; authority-side fence plus adapter cancellation | Mock fence/cancellation only | Native cancellation scaffold refuses. |
-| `permission_probe` | Wayland, X11 | `Implemented` | `NotRealDeviceVerified` | Portal session, PipeWire capture, AT-SPI, X11 authorization, XTest | Mock explicit states only | Native probe is absent; native scaffold reports `NotDetermined` (`native.rs:38-40`). |
+| `app_window_discovery` | X11 only | `Implemented` | `NotRealDeviceVerified` | X11 authorization — `XAUTHORITY` / MIT-MAGIC-COOKIE-1 | No X11 window enumeration | No native discovery path exists; Wayland has no global window list. |
+| `screen_observation` | Wayland, X11 | `Implemented` | `NotRealDeviceVerified` | XDG Desktop Portal session; PipeWire screen capture via the portal | No portal/PipeWire call | No native capture path exists. |
+| `accessibility_tree` | Wayland, X11 | `Implemented` | `NotRealDeviceVerified` | AT-SPI2 accessibility bus | No AT-SPI call | No native AT-SPI path exists. |
+| `pointer_input` | X11 only | `Implemented` | `NativeImplemented` | X11 authorization; X11 input injection — XTest | `XTestFakeMotionEvent` / `XTestFakeButtonEvent` tap and swipe | Wayland → `PlatformBlocked` before any event; both X11 gates must be `Granted`; a missing XTest extension → `Unsupported`. Compile-proved, not host-verified. |
+| `keyboard_text_input` | X11 only | `Implemented` | `NativeImplemented` | X11 authorization; X11 input injection — XTest | `XTestFakeKeyEvent` for a closed named-key table; Unicode text through a transient spare-keycode remap | Same X11-only gate as pointer input; unknown key names are refused before any event. Compile-proved, not host-verified. |
+| `wayland_input_injection` | Wayland | `Blocked` | `Blocked` | No sanctioned general input-injection protocol exists | None | Always `PlatformBlocked` → `UnsupportedCapability`; never routes through a mirror window or private extension. |
+| `clipboard` | Wayland, X11 | `Blocked` | `Blocked` | None implemented | None | Always refused; must not be emulated through typed input. |
+| `human_takeover` | Wayland, X11 | `Implemented` | `NativeImplemented` | None; authority-side fence plus adapter cancellation | Releases a held button or key it owns; nothing held is an honest confirmation | It never claims that a completed event was undone. Compile-proved, not host-verified. |
+| `permission_probe` | Wayland, X11 | `Implemented` | `NativeImplemented` | Portal session, PipeWire capture, AT-SPI, X11 authorization, XTest | Read-only X11 authorization, XTest extension and Wayland detection; portal/PipeWire/AT-SPI report `NotDetermined` | It never starts a portal, capture stream or AT-SPI connection. Compile-proved, not host-verified. |
 
-Matrix rows: `crates/mgo-backend-linux/src/capability.rs:171-268`.  
+Matrix rows: `crates/mgo-backend-linux/src/capability.rs`.
 Mock execution and display-server/permission gate:
-`crates/mgo-backend-linux/src/mock.rs:221-272`.  
-Native fail-closed scaffold: `crates/mgo-backend-linux/src/native.rs:25-41`.  
-Authored regressions: `crates/mgo-backend-linux/src/tests.rs:218-417`.
+`crates/mgo-backend-linux/src/mock.rs`.
+Native orchestration: `crates/mgo-backend-linux/src/native.rs`.
+Real Xlib / XTest calls: `crates/mgo-backend-linux/src/native/native_linux.rs`.
+Deterministic regressions: `crates/mgo-backend-linux/src/tests.rs`.
 
 ## Cross-platform fail-closed rule
 

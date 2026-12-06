@@ -91,13 +91,18 @@ pub enum CapabilityStatus {
     /// The capability is implemented in source and exercised on the
     /// deterministic mock surface.
     Implemented,
+    /// The native Windows implementation exists in source, compiles, and its
+    /// fail-closed paths are exercised deterministically with injected
+    /// dependencies. It has **not** been behaviour-verified against a running
+    /// Windows host: this project has no Windows host. It must not be reported
+    /// as a working capability.
+    NativeImplemented,
     /// The capability cannot be implemented honestly at this boundary. The
     /// backend fails closed and never emulates the missing platform behavior.
     Blocked,
-    /// The capability is specified and gated in source, but it has never
-    /// been executed against a real Windows device: this tree contains no
-    /// native Windows implementation and no device evidence. It must never
-    /// be reported as working.
+    /// The capability is specified and gated in source, but this tree contains
+    /// no native Windows implementation for it and no device evidence. It must
+    /// never be reported as working.
     NotRealDeviceVerified,
 }
 
@@ -121,8 +126,17 @@ pub struct CapabilityRow {
 /// The Windows capability matrix.
 ///
 /// `mock_status` describes the deterministic surface exercised by the
-/// regressions. `native_status` describes the real Windows surface, which is
-/// source-only in this tree: no native Windows call is implemented here.
+/// regressions. `native_status` describes the real Windows surface:
+///
+/// * `NativeImplemented` — the native code exists, compiles and its
+///   fail-closed paths are deterministically tested, but no behaviour was
+///   observed on a running Windows host;
+/// * `NotRealDeviceVerified` — no native implementation exists for that
+///   capability (discovery, capture, UIA);
+/// * `Blocked` — the boundary forbids the capability and it is always refused.
+///
+/// No row is `VerifiedOnNamedHost`: this project has no Windows host, so no
+/// row may claim host observation.
 pub const CAPABILITY_MATRIX: &[CapabilityRow] = &[
     CapabilityRow {
         capability: "window_discovery",
@@ -151,24 +165,24 @@ pub const CAPABILITY_MATRIX: &[CapabilityRow] = &[
     CapabilityRow {
         capability: "pointer_input",
         mock_status: CapabilityStatus::Implemented,
-        native_status: CapabilityStatus::NotRealDeviceVerified,
+        native_status: CapabilityStatus::NativeImplemented,
         required_permissions: &[
             WindowsPermission::InputInjection,
             WindowsPermission::IntegrityLevel,
         ],
         fails_closed: true,
-        note: "SendInput injection is bounded by UIPI: a lower integrity process cannot drive a higher integrity window.",
+        note: "SendInput click and drag are implemented in source and compile for Windows. UIPI still bounds them: a lower integrity process cannot drive a higher integrity window. No Windows host was available, so this is not host-verified.",
     },
     CapabilityRow {
         capability: "keyboard_text_input",
         mock_status: CapabilityStatus::Implemented,
-        native_status: CapabilityStatus::NotRealDeviceVerified,
+        native_status: CapabilityStatus::NativeImplemented,
         required_permissions: &[
             WindowsPermission::InputInjection,
             WindowsPermission::IntegrityLevel,
         ],
         fails_closed: true,
-        note: "Keyboard and unicode injection share the SendInput and UIPI boundaries.",
+        note: "Unicode text and a closed named-key table use SendInput and share the UIPI boundary. Implemented and compile-proved; no Windows host was available, so not host-verified.",
     },
     CapabilityRow {
         capability: "elevated_or_secure_desktop_input",
@@ -189,15 +203,15 @@ pub const CAPABILITY_MATRIX: &[CapabilityRow] = &[
     CapabilityRow {
         capability: "human_takeover",
         mock_status: CapabilityStatus::Implemented,
-        native_status: CapabilityStatus::NotRealDeviceVerified,
+        native_status: CapabilityStatus::NativeImplemented,
         required_permissions: &[],
         fails_closed: true,
-        note: "Takeover is an authority-side fence plus an adapter cancellation request; it needs no Windows grant.",
+        note: "Takeover is an authority-side fence plus adapter cancellation; the native path releases a held button or key it owns and confirms nothing held honestly. It never claims a completed event was undone.",
     },
     CapabilityRow {
         capability: "permission_probe",
         mock_status: CapabilityStatus::Implemented,
-        native_status: CapabilityStatus::NotRealDeviceVerified,
+        native_status: CapabilityStatus::NativeImplemented,
         required_permissions: &[
             WindowsPermission::ScreenCapture,
             WindowsPermission::UiAutomation,
@@ -205,7 +219,7 @@ pub const CAPABILITY_MATRIX: &[CapabilityRow] = &[
             WindowsPermission::IntegrityLevel,
         ],
         fails_closed: true,
-        note: "The native probe of capture, automation, injection and integrity state is not implemented; the mock reports explicit states.",
+        note: "The read-only native probe reports the window station, the input desktop name and the token integrity level. Capture and UIA are reported NotDetermined because no read-only probe exists for them. Implemented and compile-proved; not host-verified.",
     },
 ];
 

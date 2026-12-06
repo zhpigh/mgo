@@ -396,6 +396,22 @@ fn every_platform_reports_the_same_capability_vocabulary() {
 fn native_host_fails_closed_for_every_input() {
     let harness = Harness::new();
     for platform in DesktopPlatform::ALL {
+        // This regression asserts fail-closed behaviour on a host with no
+        // interactive session. Never let it inject into a live desktop: skip
+        // the platform whose native backend is real on this host.
+        if cfg!(target_os = "macos") && platform == DesktopPlatform::MacOs {
+            continue;
+        }
+        if cfg!(target_os = "windows") && platform == DesktopPlatform::Windows {
+            continue;
+        }
+        if cfg!(target_os = "linux")
+            && platform == DesktopPlatform::Linux
+            && (std::env::var_os("DISPLAY").is_some()
+                || std::env::var_os("WAYLAND_DISPLAY").is_some())
+        {
+            continue;
+        }
         let scope = scope_for(platform.as_str());
         let host = harness.host(platform, DesktopBackendMode::Native);
         let platform_binding = binding(
@@ -452,10 +468,13 @@ fn native_host_fails_closed_for_every_input() {
             .target_terminal_result
             .as_ref()
             .expect("a committed terminal result");
-        assert_eq!(
-            terminal.error,
-            Some(ErrorCode::UnsupportedCapability),
-            "the native scaffold must fail closed"
+        assert!(
+            matches!(
+                terminal.error,
+                Some(ErrorCode::UnsupportedCapability | ErrorCode::BackendDisconnected)
+            ),
+            "the native backend must fail closed without a host session: {:?}",
+            terminal.error
         );
         assert_eq!(terminal.was_dispatched, WasDispatched::False);
     }

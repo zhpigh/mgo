@@ -58,8 +58,9 @@ impl DesktopPlatform {
 pub enum DesktopBackendMode {
     /// The deterministic mock backend of the platform crate.
     Mock,
-    /// The fail-closed native scaffold of the platform crate. Every input and
-    /// every cancellation request is refused.
+    /// The native backend of the platform crate. On its own platform it drives
+    /// the public platform input path; off its platform it binds a fail-closed
+    /// `Unsupported` dependency set.
     Native,
 }
 
@@ -100,6 +101,10 @@ pub enum HostCapabilityStatus {
     /// The capability is implemented in source and exercised on the
     /// deterministic mock surface.
     Implemented,
+    /// The native implementation exists in source, compiles, and its
+    /// fail-closed paths are deterministically tested, but it has not been
+    /// behaviour-verified on a running host of that platform.
+    NativeImplemented,
     /// The capability cannot be implemented honestly at this boundary. The
     /// backend fails closed and never emulates the missing platform behavior.
     Blocked,
@@ -332,6 +337,7 @@ impl HostStatus for mgo_backend_windows::CapabilityStatus {
     fn host_status(self) -> HostCapabilityStatus {
         match self {
             Self::Implemented => HostCapabilityStatus::Implemented,
+            Self::NativeImplemented => HostCapabilityStatus::NativeImplemented,
             Self::Blocked => HostCapabilityStatus::Blocked,
             Self::NotRealDeviceVerified => HostCapabilityStatus::NotRealDeviceVerified,
         }
@@ -342,6 +348,7 @@ impl HostStatus for mgo_backend_linux::CapabilityStatus {
     fn host_status(self) -> HostCapabilityStatus {
         match self {
             Self::Implemented => HostCapabilityStatus::Implemented,
+            Self::NativeImplemented => HostCapabilityStatus::NativeImplemented,
             Self::Blocked => HostCapabilityStatus::Blocked,
             Self::NotRealDeviceVerified => HostCapabilityStatus::NotRealDeviceVerified,
         }

@@ -6,11 +6,12 @@
 //! so that the Windows desktop is driven by exactly the same shared desktop
 //! authority as the macOS and Linux desktops.
 //!
-//! The deterministic mock (`MockWindowsBackend`) is the only surface that is
-//! exercised by the regressions in this crate. The native scaffold
-//! (`NativeWindowsBackend`) refuses every operation: no native Windows call is
-//! implemented here, nothing is ever elevated, and no integrity boundary is
-//! ever crossed.
+//! The deterministic mock (`MockWindowsBackend`) and the injected-fake native
+//! dependencies are the surfaces exercised by the regressions in this crate.
+//! The native backend (`NativeWindowsBackend`) drives the public `SendInput`
+//! path on Windows; nothing is ever elevated, no integrity boundary is ever
+//! crossed and the secure desktop is never touched. Off Windows it binds a
+//! fail-closed `Unsupported` dependency set.
 
 pub mod adapter;
 pub mod capability;
