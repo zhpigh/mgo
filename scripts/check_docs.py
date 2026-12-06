@@ -98,6 +98,7 @@ JUSTFILE_REQUIRED = (
     "cargo test --workspace -- --ignored --test-threads=2",
     "python3 scripts/check_cross_target.py",
     "python3 scripts/check_docs.py",
+    "python3 scripts/check_integration_scripts.py",
     "python3 scripts/check_skill_package.py",
     "python3 scripts/check_source_drop.py",
     "bash scripts/check_privacy.sh",

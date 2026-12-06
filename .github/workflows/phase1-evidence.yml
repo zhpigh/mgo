@@ -25,19 +25,32 @@ name: phase1-evidence
 #                  cli_contract -> mcp_contract ->
 #                  failure_injection -> disk_preflight_test ->
 #                  resource_preflight_test -> skill_package_contract ->
-#                  sdk_contract -> source_drop_contract (gate contract)
+#                  sdk_contract -> sdk_phone_socket_contract ->
+#                  source_drop_contract (gate contract)
 #
-# The integration array therefore has twelve entries: the eleven behavioural
-# scripts above, plus `harness.py`, which this lane runs only as an import
-# check. `source_drop_contract.py` is a separate gate contract, outside both.
+# The counts in this header are not typed by hand. They are stated once, in the
+# machine-readable block below, and checked against the actual arrays by
+# `scripts/check_integration_scripts.py`, which runs in the policy stage. If a
+# script is added or removed and this block is not updated, that gate fails and
+# names both values.
+#
+# integration-vocabulary:
+#   integration-array: 14
+#   behavioural-scripts: 13
+#   harness-importers: 9
+#   separate-gate: source_drop_contract.py
+#
+# The integration array therefore has the entries listed above. The behavioural
+# scripts are those entries minus `harness.py`, which this lane runs only as an
+# import check. `source_drop_contract.py` is a separate gate contract, outside
+# both.
 #
 # `just integration` stops at the first failing script. This lane keeps that
 # order and environment but runs every script, names each one's result, and
-# fails the step only after all eleven behavioural scripts (plus the
-# `harness.py` import check) have been attempted. The source-drop gate's own
-# contract runs afterwards as a separate gate contract; it is not a
-# behavioural binary contract, so the eleven behavioural scripts above stay
-# exactly as they are.
+# fails the step only after every behavioural script (plus the `harness.py`
+# import check) have been attempted. The source-drop gate's own contract runs
+# afterwards as a separate gate contract; it is not a behavioural binary
+# contract, so the behavioural scripts above stay exactly as they are.
 #
 # On every push so a pushed Phase 1 branch produces evidence for its exact
 # SHA; pull requests to master and manual dispatches are also covered.
@@ -133,7 +146,7 @@ jobs:
             aarch64-linux-android
           python3 scripts/check_cross_target.py
 
-      # Light policy gate. The `justfile` runs these four in sequence; this lane
+      # Light policy gate. The `justfile` runs these five in sequence; this lane
       # runs all of them and reports each one so one failure cannot hide another.
       - name: policy
         id: policy
@@ -146,6 +159,13 @@ jobs:
           else
             result=$?
             echo "policy-result: FAIL check_docs.py (exit ${result})"
+            status=1
+          fi
+          if python3 scripts/check_integration_scripts.py; then
+            echo "policy-result: PASS check_integration_scripts.py"
+          else
+            result=$?
+            echo "policy-result: FAIL check_integration_scripts.py (exit ${result})"
             status=1
           fi
           if python3 scripts/check_skill_package.py; then
@@ -174,9 +194,9 @@ jobs:
             echo "| check | result |"
             echo "| --- | --- |"
             if [ "$status" -eq 0 ]; then
-              echo "| \`check_docs.py\` + \`check_skill_package.py\` + \`check_source_drop.py\` + \`check_privacy.sh\` | pass |"
+              echo "| \`check_docs.py\` + \`check_integration_scripts.py\` + \`check_skill_package.py\` + \`check_source_drop.py\` + \`check_privacy.sh\` | pass |"
             else
-              echo "| \`check_docs.py\` + \`check_skill_package.py\` + \`check_source_drop.py\` + \`check_privacy.sh\` | **fail** (see policy-result lines) |"
+              echo "| \`check_docs.py\` + \`check_integration_scripts.py\` + \`check_skill_package.py\` + \`check_source_drop.py\` + \`check_privacy.sh\` | **fail** (see policy-result lines) |"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
@@ -204,7 +224,7 @@ jobs:
       # Runs the binary-contract scripts the `justfile` sequences in
       # `integration`, in that exact order. Every script runs even after an
       # earlier one fails; each result is named individually. `harness.py` is
-      # the shared helper the seven scripts import, so its result is an import
+      # the shared helper the harness importers use, so its result is an import
       # check rather than a standalone run.
       - name: integration
         id: integration
@@ -226,6 +246,7 @@ jobs:
             resource_preflight_test.py
             skill_package_contract.py
             sdk_contract.py
+            sdk_phone_socket_contract.py
           )
           failures=0
           {
@@ -253,7 +274,7 @@ jobs:
             fi
           done
 
-          # The source-drop gate's own contract. It is not one of the eleven
+          # The source-drop gate's own contract. It is not one of the
           # behavioural contract scripts above (it needs no built binary), so
           # it runs here as a separate gate contract and still reports its own
           # integration-result line. It proves the gate rejects a dropped file
