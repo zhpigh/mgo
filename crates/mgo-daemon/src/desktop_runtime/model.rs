@@ -414,6 +414,27 @@ impl DesktopAuthorityCommand {
             Self::RecordPeerActivation(r) => r.monotonic_at,
         }
     }
+    /// The target lineage this command addresses, when it addresses one.
+    ///
+    /// Recovery and the two idempotency-ledger commands are not bound to a
+    /// single lineage: recovery fences every lineage it finds, and the ledger
+    /// commands are keyed by their own scope.
+    pub fn target_lineage(&self) -> Option<&TargetLineageId> {
+        match self {
+            Self::Connect(r) => Some(&r.binding.authority_scope.target_lineage_id),
+            Self::Activate(r) => Some(&r.binding.authority_scope.target_lineage_id),
+            Self::Lease(r) => Some(&r.binding.authority_scope.target_lineage_id),
+            Self::Reserve(r) => Some(&r.envelope.authority_scope.target_lineage_id),
+            Self::Fence(r) => Some(&r.binding.authority_scope.target_lineage_id),
+            Self::Heartbeat(r) => Some(&r.binding.authority_scope.target_lineage_id),
+            Self::HumanTakeover(r) => Some(&r.binding.authority_scope.target_lineage_id),
+            Self::Release(r) => Some(&r.binding.authority_scope.target_lineage_id),
+            Self::RecordPeerActivation(r) => {
+                Some(&r.receipt.binding.authority_scope.target_lineage_id)
+            }
+            Self::RecordDispatchIntent(_) | Self::Commit(_) | Self::Recover(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

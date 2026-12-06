@@ -1,5 +1,6 @@
 //! Target-general desktop authority runtime with durable-intent-before-I/O.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use mgo_core::{
@@ -15,7 +16,7 @@ use mgo_core::{
         error::{ContractError, ErrorCode},
         human::{ActorClass, ActorIdentity},
         idempotency::{DispatchIntent, IdempotencyKeyScope, IdempotencyRecordState},
-        identity::{AuditEventId, EventSequence, MonotonicMillis, TimestampMs},
+        identity::{AuditEventId, EventSequence, MonotonicMillis, TargetLineageId, TimestampMs},
         session::LeaseState,
         target::{TargetActionEnvelope, TargetObservation, TargetSession},
         version::SchemaVersion,
@@ -117,9 +118,24 @@ impl DesktopClock for ManualDesktopClock {
 
 #[derive(Debug)]
 struct RuntimeState {
-    revision: u64,
     status: DesktopAuthorityStatus,
     backend_uncertain: bool,
+    /// The target lineages whose live claim this runtime granted itself.
+    ///
+    /// This record is deliberately runtime-local and non-durable. A restarted
+    /// runtime has no record, so it refuses every lineage that still carries a
+    /// live claim until recovery fences the prior owner. That is the fail-closed
+    /// restore property: after a restart the prior owner is unknown.
+    granted_lineages: BTreeSet<TargetLineageId>,
+    /// The target lineages this runtime has held at some point.
+    ///
+    /// The difference matters for the reported error. A runtime that never held
+    /// a lineage is a stranger to it and is refused with the coarse
+    /// `OwnershipUncertain`, because the live claim belongs to someone else. A
+    /// runtime that held the lineage and then lost it knows the lineage, so the
+    /// store's precise session, claim and fence codes are reported instead of
+    /// being pre-empted by a coarse ownership refusal.
+    held_lineages: BTreeSet<TargetLineageId>,
 }
 
 pub struct DesktopAuthorityRuntime {
@@ -149,7 +165,6 @@ impl DesktopAuthorityRuntime {
         clock: Arc<dyn DesktopClock>,
     ) -> Result<Self, DesktopRuntimeError> {
         let snapshot = load_validated_snapshot(store.as_ref())?;
-        let revision = snapshot.as_ref().map_or(0, |snapshot| snapshot.revision);
         let status = snapshot
             .as_ref()
             .map_or(DesktopAuthorityStatus::Available, initial_status);
@@ -160,9 +175,10 @@ impl DesktopAuthorityRuntime {
             clock,
             adapter: Mutex::new(None),
             state: Mutex::new(RuntimeState {
-                revision,
                 status,
                 backend_uncertain,
+                granted_lineages: BTreeSet::new(),
+                held_lineages: BTreeSet::new(),
             }),
         })
     }
@@ -215,13 +231,81 @@ impl DesktopAuthorityRuntime {
         self.set_backend_uncertain(true);
     }
 
-    fn ensure_admission(&self) -> Result<(), DesktopRuntimeError> {
+    /// The global half of the admission decision.
+    ///
+    /// `ControlDisabled`, `BackendUncertain` and `HandoffPending` refuse every
+    /// non-safety command for the whole runtime. Ownership uncertainty is the
+    /// one status that is *not* global: it is decided per target lineage in
+    /// [`Self::ensure_lineage_admission`], because a runtime over a shared
+    /// store must not refuse work that belongs to a lineage another runtime
+    /// owns.
+    fn ensure_global_admission(&self) -> Result<(), DesktopRuntimeError> {
         match self.status() {
             DesktopAuthorityStatus::Available => Ok(()),
             DesktopAuthorityStatus::ControlDisabled => Err(ErrorCode::AuditUnavailable.into()),
             DesktopAuthorityStatus::BackendUncertain => Err(ErrorCode::OutcomeUnknown.into()),
-            DesktopAuthorityStatus::OwnershipUncertain => Err(ErrorCode::OwnershipUncertain.into()),
             DesktopAuthorityStatus::HandoffPending => Err(ErrorCode::TransferIncomplete.into()),
+            // Ownership uncertainty is not global. It is decided per target
+            // lineage, because a runtime over a shared store must not refuse
+            // work that belongs to a lineage another runtime owns.
+            DesktopAuthorityStatus::OwnershipUncertain => Ok(()),
+        }
+    }
+
+    /// The per-lineage half of the admission decision.
+    ///
+    /// A command that addresses lineage `L` is admitted when the store holds
+    /// no claim for `L`, when the claim for `L` is `Revoked` or `Expired` (the
+    /// lineage is free for takeover), or when the live claim for `L` was
+    /// granted by this runtime. A live claim for `L` that this runtime did not
+    /// grant, and an `Uncertain` claim for `L`, are refused with
+    /// `OwnershipUncertain`.
+    ///
+    /// The refusal never pre-empts a more precise error the store would have
+    /// reported. The store validates the session identity, the claim and the
+    /// fence epoch against the exact command, and those codes are the ones the
+    /// caller needs. The lineage check only answers the one question the store
+    /// cannot: whether the live claim for this lineage belongs to this runtime.
+    /// A runtime that held the lineage and then lost it is not a stranger to it,
+    /// so the store's precise codes are reported for it.
+    ///
+    /// The grant record is runtime-local and non-durable, so a restarted
+    /// runtime refuses every lineage that still carries a live claim until
+    /// recovery fences the prior owner.
+    fn ensure_lineage_admission(
+        &self,
+        lineage: &TargetLineageId,
+    ) -> Result<(), DesktopRuntimeError> {
+        let (granted, held) = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                state.granted_lineages.contains(lineage),
+                state.held_lineages.contains(lineage),
+            )
+        };
+        let snapshot =
+            load_validated_snapshot(self.store.as_ref())?.ok_or(ErrorCode::LedgerCorrupt)?;
+        let Some(claim) = snapshot.claims.get(lineage) else {
+            return Ok(());
+        };
+        match claim.state {
+            ClaimState::Revoked | ClaimState::Expired => Ok(()),
+            ClaimState::Reserved | ClaimState::Granted => {
+                if granted {
+                    Ok(())
+                } else if held {
+                    // This runtime held the lineage and lost it. The store
+                    // reports the precise session, claim or fence error for
+                    // the exact command.
+                    Ok(())
+                } else {
+                    Err(ErrorCode::OwnershipUncertain.into())
+                }
+            }
+            ClaimState::Uncertain => Err(ErrorCode::OwnershipUncertain.into()),
         }
     }
 
@@ -244,26 +328,16 @@ impl DesktopAuthorityRuntime {
             _ => false,
         };
         if !safety_transition {
-            self.ensure_admission()?;
+            self.ensure_global_admission()?;
+            // Ownership uncertainty is decided per target lineage. A runtime
+            // over a shared store must not refuse work that belongs to a
+            // lineage another runtime owns.
+            if let Some(lineage) = command.target_lineage() {
+                self.ensure_lineage_admission(lineage)?;
+            }
         }
         let metadata = AuditMetadata::from_command(&command);
-        let (snapshot, outcome) = {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| ErrorCode::LedgerUnavailable)?;
-            let result = self.store.apply(state.revision, command)?;
-            // A store that returns a snapshot that violates the frozen
-            // target-general contract is treated as corrupt. The runtime
-            // must not advance its revision on unvalidated state.
-            result.0.validate().map_err(|error| {
-                DesktopStoreError::Corrupt(format!(
-                    "desktop authority snapshot rejected after apply: {error:?}"
-                ))
-            })?;
-            state.revision = result.0.revision;
-            result
-        };
+        let (snapshot, outcome) = self.apply_with_refresh(command)?;
         if !matches!(
             outcome,
             DesktopAuthorityOutcome::DuplicateInProgress { .. }
@@ -283,6 +357,57 @@ impl DesktopAuthorityRuntime {
             }
         }
         Ok((snapshot, outcome))
+    }
+
+    /// Apply one command against the store, refreshing the expected revision
+    /// immediately before every attempt.
+    ///
+    /// The compare-and-apply boundary is kept, not removed. The revision token
+    /// is refreshed from the store right before the attempt, so a writer that
+    /// commits between the refresh and the apply is still detected. Only a
+    /// genuinely concurrent writer therefore surfaces a conflict, and it is
+    /// retried a bounded number of times before it is reported.
+    ///
+    /// Without the refresh, two runtimes over one store would report a ledger
+    /// failure for an ordinary, correctly sequenced use of the shared store:
+    /// the second runtime's cached revision is stale by construction.
+    fn apply_with_refresh(
+        &self,
+        command: DesktopAuthorityCommand,
+    ) -> Result<(DesktopAuthoritySnapshot, DesktopAuthorityOutcome), DesktopRuntimeError> {
+        const MAX_APPLY_ATTEMPTS: usize = 3;
+        for attempt in 0..MAX_APPLY_ATTEMPTS {
+            // Read the store's current revision immediately before the
+            // attempt so the compare-and-apply boundary compares against the
+            // revision that is current now, not against one cached earlier.
+            let expected_revision = match load_validated_snapshot(self.store.as_ref())? {
+                Some(snapshot) => snapshot.revision,
+                None => 0,
+            };
+            let result = self.store.apply(expected_revision, command.clone());
+            match result {
+                Ok((snapshot, outcome)) => {
+                    // A store that returns a snapshot that violates the frozen
+                    // target-general contract is treated as corrupt. The
+                    // runtime must not advance its revision on unvalidated
+                    // state.
+                    snapshot.validate().map_err(|error| {
+                        DesktopStoreError::Corrupt(format!(
+                            "desktop authority snapshot rejected after apply: {error:?}"
+                        ))
+                    })?;
+                    return Ok((snapshot, outcome));
+                }
+                // A concurrent writer committed between the refresh and the
+                // attempt. Retry with a freshly read revision. The bounded
+                // attempts are exhausted on the last pass, where the conflict
+                // surfaces as the ledger failure it has always been.
+                Err(DesktopStoreError::RevisionConflict { .. })
+                    if attempt + 1 < MAX_APPLY_ATTEMPTS => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(ErrorCode::LedgerUnavailable.into())
     }
 
     fn append_audit(
@@ -353,7 +478,21 @@ impl DesktopAuthorityRuntime {
         &self,
         request: super::model::DesktopConnectRequest,
     ) -> Result<DesktopAuthorityOutcome, DesktopRuntimeError> {
-        Ok(self.apply(DesktopAuthorityCommand::Connect(request))?.1)
+        let lineage = request.binding.authority_scope.target_lineage_id.clone();
+        let outcome = self.apply(DesktopAuthorityCommand::Connect(request))?.1;
+        // This runtime now owns the lineage's live claim. The record is
+        // runtime-local and non-durable, so a restarted runtime does not
+        // inherit it and refuses the lineage until recovery fences the prior
+        // owner.
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.granted_lineages.insert(lineage.clone());
+            state.held_lineages.insert(lineage);
+        }
+        Ok(outcome)
     }
 
     pub fn activate(
@@ -378,6 +517,8 @@ impl DesktopAuthorityRuntime {
         let (_, outcome) = self.apply(DesktopAuthorityCommand::Fence(command))?;
         if let DesktopAuthorityOutcome::Fenced { fence_epoch, .. } = &outcome {
             self.cancel_and_confirm(&binding, *fence_epoch);
+            // The lineage's claim is revoked, so this runtime no longer owns it.
+            self.forget_granted_lineage(&binding.authority_scope.target_lineage_id);
         }
         Ok(outcome)
     }
@@ -397,6 +538,9 @@ impl DesktopAuthorityRuntime {
         let (_, outcome) = self.apply(DesktopAuthorityCommand::HumanTakeover(command))?;
         if let DesktopAuthorityOutcome::HumanTakeover { fence_epoch } = &outcome {
             self.cancel_and_confirm(&binding, *fence_epoch);
+            // The takeover fences the lineage's session and revokes its claim,
+            // so this runtime no longer owns it.
+            self.forget_granted_lineage(&binding.authority_scope.target_lineage_id);
         }
         Ok(outcome)
     }
@@ -409,8 +553,22 @@ impl DesktopAuthorityRuntime {
         let (_, outcome) = self.apply(DesktopAuthorityCommand::Release(command))?;
         if let DesktopAuthorityOutcome::Released { fence_epoch } = &outcome {
             self.cancel_and_confirm(&binding, *fence_epoch);
+            // The lineage's claim is revoked, so this runtime no longer owns it.
+            self.forget_granted_lineage(&binding.authority_scope.target_lineage_id);
         }
         Ok(outcome)
+    }
+
+    /// Drop the runtime-local grant record for one lineage.
+    ///
+    /// The record exists only while this runtime holds the lineage's live
+    /// claim. A fence, a release and a recovery all end that hold.
+    fn forget_granted_lineage(&self, lineage: &TargetLineageId) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .granted_lineages
+            .remove(lineage);
     }
 
     fn cancel_and_confirm(
@@ -501,6 +659,16 @@ impl DesktopAuthorityRuntime {
                 }
             } else if !report.unresolved_activation_receipts.is_empty() {
                 unresolved_activation = true;
+            }
+            // Recovery fences every lineage it finds, so this runtime no longer
+            // holds any of them. The grant records must not survive it.
+            {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.granted_lineages.clear();
+                state.held_lineages.clear();
             }
             let uncertain = !report.unknown_operations.is_empty()
                 || unresolved_activation
@@ -656,7 +824,8 @@ impl DesktopAuthorityRuntime {
         wall_at: TimestampMs,
         monotonic_at: MonotonicMillis,
     ) -> Result<(), DesktopRuntimeError> {
-        self.ensure_admission()?;
+        self.ensure_global_admission()?;
+        self.ensure_lineage_admission(&binding.authority_scope.target_lineage_id)?;
         let snapshot =
             load_validated_snapshot(self.store.as_ref())?.ok_or(ErrorCode::LedgerCorrupt)?;
         let session = usable_session(&snapshot, binding, wall_at, monotonic_at)?;
@@ -670,7 +839,7 @@ impl DesktopAuthorityRuntime {
         actor: &ActorIdentity,
         monotonic_at: MonotonicMillis,
     ) -> Result<AuthorizeRemoteReply, DesktopRuntimeError> {
-        self.ensure_admission()?;
+        self.ensure_global_admission()?;
         request.validate()?;
         actor.validate()?;
         if request.actor_id != actor.actor_id {
@@ -702,6 +871,9 @@ impl DesktopAuthorityRuntime {
             return Err(ErrorCode::StaleSession.into());
         }
         validate_desktop_scope(&session.authority_scope)?;
+        // The lineage of the session the peer addressed is known only now, so
+        // the per-lineage admission check runs here.
+        self.ensure_lineage_admission(&session.authority_scope.target_lineage_id)?;
         let lease = session
             .remote_lease
             .as_ref()
