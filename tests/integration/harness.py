@@ -166,31 +166,53 @@ def error_code(response: dict) -> str:
     return response["data"]["error"]["code"]
 
 
+def _candidate_roots() -> list[Path]:
+    """Every directory cargo may have written test binaries into.
+
+    Cargo layouts differ by version: older cargo writes unit-test binaries to
+    ``target/debug/deps`` while cargo 1.100.1 writes them to
+    ``target/debug/build/<crate>/<hash>/out``. Scan both so the harness works
+    on whichever cargo is in use; scanning directories is still cargo-free.
+    """
+    roots: list[Path] = []
+    if DEPS.is_dir():
+        roots.append(DEPS)
+    build = ROOT / "target/debug/build"
+    if build.is_dir():
+        roots.extend(path for path in build.glob("*/*/out") if path.is_dir())
+    return roots
+
+
 def crate_test_binaries(crate: str) -> list[Path]:
     """Already-built cargo test binaries for a workspace crate.
 
-    The heavy gate builds them under ``target/debug/deps``. This helper never
+    The heavy gate builds them under ``target/debug/deps`` on older cargo and
+    under ``target/debug/build/*/*/out`` on cargo 1.100.1. This helper never
     invokes cargo; it only reuses binaries that the heavy gate already built.
     """
-    if not DEPS.is_dir():
-        return []
     prefix = crate.replace("-", "_") + "-"
-    found: list[Path] = []
-    for candidate in DEPS.glob(f"{prefix}*"):
-        if candidate.suffix == ".d" or candidate.is_dir():
-            continue
-        if not os.access(candidate, os.X_OK):
-            continue
-        found.append(candidate)
-    return sorted(found, key=lambda path: path.stat().st_mtime, reverse=True)
+    found: dict[str, Path] = {}
+    for root in _candidate_roots():
+        for candidate in root.glob(f"{prefix}*"):
+            if candidate.suffix == ".d" or candidate.is_dir():
+                continue
+            if not os.access(candidate, os.X_OK):
+                continue
+            # The same artifact can exist in both layouts on an incremental
+            # tree; keep the newest copy of each name so a stale binary is not
+            # executed twice.
+            current = found.get(candidate.name)
+            if current is None or candidate.stat().st_mtime > current.stat().st_mtime:
+                found[candidate.name] = candidate
+    return sorted(found.values(), key=lambda path: path.stat().st_mtime, reverse=True)
 
 
 def list_tests(binary: Path) -> list[str] | None:
     """Names of the tests in an already-built test binary.
 
-    Returns ``None`` when the binary is not a test harness: ``target/debug/deps``
-    also holds artifacts that are not runnable test binaries. A test binary
-    whose listing fails is reported, not silently skipped.
+    Returns ``None`` when the binary is not a test harness: the cargo build
+    layouts also hold artifacts that are not runnable test binaries. A test
+    binary whose listing fails is reported, not silently skipped.
     """
     result = subprocess.run(
         [str(binary), "--list"],
