@@ -420,8 +420,14 @@ impl DesktopAuthorityRuntime {
         fence_epoch: mgo_core::phase1::identity::FenceEpoch,
     ) -> bool {
         let adapter = match self.adapter.lock() {
-            Ok(Some(adapter)) => Arc::clone(adapter),
-            Ok(None) | Err(_) => {
+            Ok(guard) => match guard.as_ref() {
+                Some(adapter) => Arc::clone(adapter),
+                None => {
+                    self.mark_backend_uncertain();
+                    return false;
+                }
+            },
+            Err(_) => {
                 self.mark_backend_uncertain();
                 return false;
             }
@@ -596,8 +602,14 @@ impl DesktopAuthorityRuntime {
             },
         ))?;
         let adapter = match self.adapter.lock() {
-            Ok(Some(adapter)) => Arc::clone(adapter),
-            Ok(None) | Err(_) => {
+            Ok(guard) => match guard.as_ref() {
+                Some(adapter) => Arc::clone(adapter),
+                None => {
+                    self.mark_backend_uncertain();
+                    return Err(ErrorCode::BackendError.into());
+                }
+            },
+            Err(_) => {
                 self.mark_backend_uncertain();
                 return Err(ErrorCode::BackendError.into());
             }
