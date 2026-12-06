@@ -189,7 +189,7 @@ fn transport_for(fake: &FakeHdc) -> HdcTransport<FixedHdcPath> {
 fn ready(fake: &FakeHdc) -> HdcTransport<FixedHdcPath> {
     fake.set_devices(CONNECTED_LIST);
     fake.set_api("17\n");
-    let mut transport = transport(fake);
+    let mut transport = transport_for(fake);
     let device = transport
         .discover(Duration::from_secs(2))
         .unwrap()

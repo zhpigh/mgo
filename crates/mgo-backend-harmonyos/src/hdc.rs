@@ -353,26 +353,26 @@ impl<R: HdcPathResolver> HdcTransport<R> {
             // A bounded reader that has already hit its limit must stop the
             // child immediately; waiting for a flooding child to exit would
             // turn a proven output-bound violation into a timeout.
-            if stdout_result.is_none() {
-                if let Ok(result) = stdout.try_recv() {
-                    if result.as_ref().is_ok_and(|bytes| bytes.len() > max_output) {
-                        terminate(&mut child);
-                        return Err(HdcError::OutputTooLarge);
-                    }
-                    stdout_result = Some(result);
+            if stdout_result.is_none()
+                && let Ok(result) = stdout.try_recv()
+            {
+                if result.as_ref().is_ok_and(|bytes| bytes.len() > max_output) {
+                    terminate(&mut child);
+                    return Err(HdcError::OutputTooLarge);
                 }
+                stdout_result = Some(result);
             }
-            if stderr_result.is_none() {
-                if let Ok(result) = stderr.try_recv() {
-                    if result
-                        .as_ref()
-                        .is_ok_and(|bytes| bytes.len() > MAX_STDERR_BYTES)
-                    {
-                        terminate(&mut child);
-                        return Err(HdcError::OutputTooLarge);
-                    }
-                    stderr_result = Some(result);
+            if stderr_result.is_none()
+                && let Ok(result) = stderr.try_recv()
+            {
+                if result
+                    .as_ref()
+                    .is_ok_and(|bytes| bytes.len() > MAX_STDERR_BYTES)
+                {
+                    terminate(&mut child);
+                    return Err(HdcError::OutputTooLarge);
                 }
+                stderr_result = Some(result);
             }
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -591,25 +591,25 @@ impl<R: HdcPathResolver> HarmonyTransport for HdcTransport<R> {
 
     fn close(&mut self, timeout: Duration) {
         let transport = self.state.connected_transport();
-        if transport.as_deref() == Some("tcp") {
-            if let Ok(connect_key) = self.state.connected_key() {
-                let bounded = if timeout.is_zero() || timeout > crate::MAX_TRANSPORT_TIMEOUT {
-                    Duration::from_secs(5)
-                } else {
-                    timeout
-                };
-                let _ = self
-                    .run_command(
-                        &[
-                            OsString::from("tconn"),
-                            OsString::from(connect_key),
-                            OsString::from("-remove"),
-                        ],
-                        bounded,
-                        MAX_COMMAND_OUTPUT_BYTES,
-                    )
-                    .and_then(|output| ensure_success(&output));
-            }
+        if transport.as_deref() == Some("tcp")
+            && let Ok(connect_key) = self.state.connected_key()
+        {
+            let bounded = if timeout.is_zero() || timeout > crate::MAX_TRANSPORT_TIMEOUT {
+                Duration::from_secs(5)
+            } else {
+                timeout
+            };
+            let _ = self
+                .run_command(
+                    &[
+                        OsString::from("tconn"),
+                        OsString::from(connect_key),
+                        OsString::from("-remove"),
+                    ],
+                    bounded,
+                    MAX_COMMAND_OUTPUT_BYTES,
+                )
+                .and_then(|output| ensure_success(&output));
         }
         self.state.connected_local_id = None;
     }
@@ -680,8 +680,7 @@ fn parse_api_level(bytes: &[u8]) -> Result<u32, HdcError> {
     let value = text
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('['))
-        .next_back()
+        .rfind(|line| !line.is_empty() && !line.starts_with('['))
         .ok_or(HdcError::UnparsableOutput)?;
     value.parse::<u32>().map_err(|_| HdcError::UnparsableOutput)
 }
@@ -834,7 +833,7 @@ fn terminate(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn spawn_bounded_reader<R>(mut reader: R, limit: usize) -> mpsc::Receiver<io::Result<Vec<u8>>>
+fn spawn_bounded_reader<R>(reader: R, limit: usize) -> mpsc::Receiver<io::Result<Vec<u8>>>
 where
     R: Read + Send + 'static,
 {
