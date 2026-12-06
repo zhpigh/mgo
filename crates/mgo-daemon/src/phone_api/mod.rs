@@ -20,7 +20,7 @@ use mgo_core::phase1::{
     human::{EmergencyFenceDecision, HumanActionGrant, HumanTakeoverDecision},
     identity::{GrantId, MonotonicMillis, OperationId, TimestampMs},
     result::OperationResult,
-    session::DeviceSession,
+    session::{DeviceSession, DeviceSessionState},
 };
 use serde::Serialize;
 
@@ -226,6 +226,25 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> PhoneApiDispatcher<S,
                 let envelope = (*request).into_envelope(context.now, context.at)?;
                 if &envelope.authority_scope != self.runtime.authority_scope() {
                     return Err(PhoneApiError::invalid());
+                }
+                // The wire cannot substitute the bound device identity. This is
+                // the same rule claim_open applies, so a foreign device is
+                // malformed input rather than a stale claim.
+                if self.runtime.authority_scope().device_id.as_ref() != Some(&envelope.device_id) {
+                    return Err(PhoneApiError::invalid());
+                }
+                // A fenced session cannot accept AI work. The frozen validator
+                // reports that state as StaleSession, but a request carrying a
+                // pre-fence fence epoch is stale-fenced work; classify that
+                // precise failure without preempting an active human grant.
+                let pre_fence_epoch = self.runtime.session().is_some_and(|session| {
+                    session.state == DeviceSessionState::Fenced
+                        && envelope.fence_epoch != session.fence_epoch
+                });
+                if pre_fence_epoch {
+                    return Err(PhoneApiError::from(ProtocolError::new(
+                        ErrorCode::StaleFence,
+                    )));
                 }
                 let admission = self.runtime.submit_ai(envelope, context.now, context.at)?;
                 let admission = match admission {
