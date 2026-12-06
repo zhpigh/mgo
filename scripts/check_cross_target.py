@@ -43,9 +43,18 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # (target triple, crate, label). Each crate holds target-gated code that the
 # ubuntu-latest lane never compiles.
+#
+# The two mobile triples are the aarch64 device ABIs the phone-resident
+# runtime is built for: `aarch64-linux-android` is Android arm64 and
+# `aarch64-apple-ios` is an iOS device (not the simulator). They matter for
+# `mgo-phone-runtime` because its `peer_cred` module selects `SO_PEERCRED` on
+# `target_os = "android"` and `getpeereid` on `target_os = "ios"`, and its
+# `cfg(unix)` modules are otherwise never compiled by the Linux lane.
 TARGETS: tuple[tuple[str, str, str], ...] = (
     ("x86_64-pc-windows-msvc", "mgo-backend-windows", "windows"),
     ("x86_64-apple-darwin", "mgo-backend-macos", "macos"),
+    ("aarch64-apple-ios", "mgo-phone-runtime", "ios"),
+    ("aarch64-linux-android", "mgo-phone-runtime", "android"),
 )
 
 # `cargo check` for a foreign target only needs the target's standard library,

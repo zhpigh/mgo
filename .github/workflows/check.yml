@@ -30,13 +30,19 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: taiki-e/install-action@just
-      # `just check` runs on ubuntu-latest, so a `cfg(target_os = "windows")`
-      # or `cfg(target_os = "macos")` module is never compiled by it. The
-      # gate's own cross-target stage compiles those crates for a target this
-      # runner does not build; these targets must exist for it to do so
-      # instead of reporting a skip.
+      # `just check` runs on ubuntu-latest, so a `cfg(target_os = "windows")`,
+      # `cfg(target_os = "macos")`, `cfg(target_os = "android")` or
+      # `cfg(target_os = "ios")` module is never compiled by it. The gate's
+      # own cross-target stage compiles those crates for targets this runner
+      # does not build; these targets must exist for it to do so instead of
+      # reporting a skip.
       - name: install cross-target toolchains
-        run: rustup target add x86_64-pc-windows-msvc x86_64-apple-darwin
+        run: >-
+          rustup target add
+          x86_64-pc-windows-msvc
+          x86_64-apple-darwin
+          aarch64-apple-ios
+          aarch64-linux-android
       - run: just check
       - name: Record exact checked head
         run: printf 'checked_sha=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
@@ -54,9 +60,15 @@ jobs:
           components: rustfmt, clippy
       - uses: taiki-e/install-action@just
       # Same reason as in `head-check`: the merge candidate must compile the
-      # target-gated crates for the targets this runner never builds.
+      # target-gated crates for the targets this runner never builds, including
+      # the two aarch64 mobile device targets.
       - name: install cross-target toolchains
-        run: rustup target add x86_64-pc-windows-msvc x86_64-apple-darwin
+        run: >-
+          rustup target add
+          x86_64-pc-windows-msvc
+          x86_64-apple-darwin
+          aarch64-apple-ios
+          aarch64-linux-android
       - run: just check
       - name: Record exact merge candidate
         run: printf 'merge_candidate_sha=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"

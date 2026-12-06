@@ -83,6 +83,39 @@ lane never builds, and reports one result per target. A target whose toolchain
 is not installed is reported as a **skip**, not as a pass, so the evidence
 names what was and was not covered.
 
+The gate covers four targets. Two are desktop: `x86_64-pc-windows-msvc`
+(`mgo-backend-windows`) and `x86_64-apple-darwin` (`mgo-backend-macos`). Two are
+mobile, and they exist because `mgo-phone-runtime` carries branches the Linux
+lane never compiles: `peer_cred.rs` selects `SO_PEERCRED` under
+`cfg(target_os = "android")` and `getpeereid` under `cfg(target_os = "ios")`,
+and the crate's `cfg(unix)` modules are compiled for neither mobile target on
+the hosted runner. The mobile targets are the aarch64 device ABIs the
+phone-resident runtime is built for:
+
+| Target triple | Crate | Label | What the target means here |
+|---|---|---|---|
+| `x86_64-pc-windows-msvc` | `mgo-backend-windows` | windows | Windows desktop backend |
+| `x86_64-apple-darwin` | `mgo-backend-macos` | macos | macOS desktop backend |
+| `aarch64-apple-ios` | `mgo-phone-runtime` | ios | iOS device (not the simulator) |
+| `aarch64-linux-android` | `mgo-phone-runtime` | android | Android arm64 device |
+
+For each target the gate runs exactly:
+
+```sh
+cargo check -p <crate> --target <triple>
+cargo clippy -p <crate> --all-targets --target <triple> -- -D warnings
+```
+
+Both `.github/workflows/check.yml` jobs (`head-check` and `merge-candidate`) and
+the `cross-target` stage of `.github/workflows/phase1-evidence.yml` run
+`rustup target add` for all four triples before invoking the script, so the
+targets are installed rather than skipped. The script prints one
+`cross-target-result:` line and one summary-table row per target, so the
+evidence lane names all four; a target that is absent is a `SKIP` line, never a
+`PASS`. The stage stays fail-closed: any target that fails to compile or lint
+fails the script, and the evidence lane's verdict includes
+`cross-target:$OUTCOME_CROSS_TARGET`.
+
 Both stages are needed, and the second one was added because running the first
 one by hand exposed a class it cannot see. `cargo check` tolerates dead code;
 clippy does not. A `cfg`-gated module whose code is unreachable on the foreign
@@ -93,11 +126,15 @@ real state of the workspace: 15 clippy errors on
 the Unix-only paths of the iOS and HarmonyOS crates.
 
 What this stage proves is **compilation and lint cleanliness for another
-target**. It is not a behaviour observation on that platform and cannot raise a
+target**, including the two mobile device targets. It is not a behaviour
+observation on that platform. It says nothing about whether the Android
+accessibility bridge, the iOS lockdown/usbmux/WDA paths or the kernel peer
+credential lookup actually work on a device, and it must never raise a
 capability status to `VerifiedOnNamedHost`; only a recorded observation on a
 named machine can do that, and that claim belongs in `evidence/`. No foreign
 binary is produced or run: `cargo check` and `cargo clippy` need only that
-target's standard library, never a linker or a host of that platform.
+target's standard library, never a linker, an SDK, a device, an emulator or a
+simulator.
 
 ## Free-space guard
 

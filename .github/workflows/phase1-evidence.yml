@@ -104,17 +104,26 @@ jobs:
         continue-on-error: true
         run: cargo test --workspace --no-fail-fast -- --ignored --test-threads=2
 
-      # The lane runs on ubuntu-latest, so every `cfg(target_os = "windows")`
-      # and `cfg(target_os = "macos")` module is left uncompiled by the stages
+      # The lane runs on ubuntu-latest, so every `cfg(target_os = "windows")`,
+      # `cfg(target_os = "macos")`, `cfg(target_os = "android")` and
+      # `cfg(target_os = "ios")` module is left uncompiled by the stages
       # above. A broken import or a renamed FFI symbol in a target-gated
       # module therefore passes this lane green. This step compiles those
-      # crates for a target the lane never builds. It proves compilation only,
-      # never behaviour on that platform.
+      # crates for targets the lane never builds, including the two aarch64
+      # mobile device targets. It proves compilation and lint cleanliness only,
+      # never behaviour on that platform. The script reports one
+      # `cross-target-result:` line and one summary-table row per target, so
+      # every target is named; a target whose toolchain is absent is a SKIP,
+      # never a pass.
       - name: cross-target
         id: cross-target
         continue-on-error: true
         run: |
-          rustup target add x86_64-pc-windows-msvc x86_64-apple-darwin
+          rustup target add \
+            x86_64-pc-windows-msvc \
+            x86_64-apple-darwin \
+            aarch64-apple-ios \
+            aarch64-linux-android
           python3 scripts/check_cross_target.py
 
       # Light policy gate. The `justfile` runs these four in sequence; this lane
