@@ -1,9 +1,22 @@
 #!/usr/bin/env python3
 """Browser/HTTP and Android mock-boundary contract tests."""
+import concurrent.futures
+import http.client
 import json
+import threading
 import urllib.error
 
 from harness import Daemon, acquire, error_code, execute, fake_real_transport_env
+
+
+def raw_http(port, method, path, *, body=None, headers=None):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+    try:
+        connection.request(method, path, body=body, headers=headers or {})
+        response = connection.getresponse()
+        return response.status, response.read()
+    finally:
+        connection.close()
 
 
 def main():
@@ -27,6 +40,19 @@ def main():
             assert "mock_observation" in backend["data"]["capabilities"]
             assert "screen_stream" not in backend["data"]["capabilities"]
 
+            max_lease = acquire(daemon, ttl_ms=300000, actor="ttl-max")
+            assert max_lease["ttl_ms"] == 300000
+            released_max = daemon.rpc(
+                {
+                    "op": "release_lease",
+                    "device_id": "local",
+                    "lease_id": max_lease["lease_id"],
+                    "fence": max_lease["fence"],
+                    "session_id": max_lease["session_id"],
+                }
+            )
+            assert released_max["ok"], released_max
+
             lease = acquire(daemon, actor="browser-contract")
             ai = daemon.http(
                 "/api/rpc",
@@ -42,6 +68,44 @@ def main():
             )
             assert ai["ok"], ai
             assert daemon.http("/api/status")["data"]["owner"] == "ai"
+
+            barrier = threading.Barrier(3)
+
+            def concurrent_execute(action):
+                barrier.wait()
+                return daemon.rpc(
+                    {
+                        "op": "execute",
+                        "device_id": "local",
+                        "lease_id": lease["lease_id"],
+                        "fence": lease["fence"],
+                        "session_id": lease["session_id"],
+                        "action": action,
+                        "timeout_ms": 1000,
+                    }
+                )
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                tap_future = pool.submit(
+                    concurrent_execute,
+                    {"action": "tap", "params": {"x": 101, "y": 202}},
+                )
+                swipe_future = pool.submit(
+                    concurrent_execute,
+                    {
+                        "action": "swipe",
+                        "params": {"x1": 11, "y1": 22, "x2": 33, "y2": 44},
+                    },
+                )
+                barrier.wait()
+                tap_response = tap_future.result(timeout=5)
+                swipe_response = swipe_future.result(timeout=5)
+            assert tap_response["data"]["executed"] == {
+                "tap": {"x": 101, "y": 202}
+            }, tap_response
+            assert swipe_response["data"]["executed"] == {
+                "swipe": {"x1": 11, "y1": 22, "x2": 33, "y2": 44}
+            }, swipe_response
 
             takeover = daemon.http(
                 "/api/rpc", body={"op": "take_over", "device_id": "local"}
@@ -110,6 +174,50 @@ def main():
                 assert error.code == 400
             else:
                 raise AssertionError("malformed HTTP JSON was accepted")
+
+            status, payload = raw_http(
+                daemon.http_port,
+                "POST",
+                "/api/rpc",
+                body=b'{"op":"pause","device_id":"local"}',
+                headers={"Content-Type": "text/plain", "Origin": "http://evil.example"},
+            )
+            assert status == 403, (status, payload)
+            assert json.loads(payload)["data"]["error"]["code"] == "cross_origin_request"
+            assert daemon.http("/api/status")["data"]["paused"] is False
+
+            status, payload = raw_http(
+                daemon.http_port,
+                "POST",
+                "/api/rpc",
+                body=b'{"op":"get_status","device_id":"local"}',
+                headers={"Host": "evil.example", "Content-Type": "application/json"},
+            )
+            assert status == 403, (status, payload)
+            assert json.loads(payload)["data"]["error"]["code"] == "invalid_host"
+
+            status, payload = raw_http(
+                daemon.http_port,
+                "POST",
+                "/api/rpc",
+                body=b'{"op":"get_status","device_id":"local"}',
+                headers={"Content-Type": "text/plain"},
+            )
+            assert status == 415, (status, payload)
+            assert json.loads(payload)["data"]["error"]["code"] == "unsupported_media_type"
+
+            status, payload = raw_http(
+                daemon.http_port,
+                "POST",
+                "/api/rpc",
+                body=b'{"op":"get_status","device_id":"local"}',
+                headers={
+                    "Content-Type": "application/json",
+                    "Origin": f"http://127.0.0.1:{daemon.http_port}",
+                },
+            )
+            assert status == 200, (status, payload)
+            assert json.loads(payload)["ok"] is True
 
             assert not marker.exists(), "mock mode invoked adb/scrcpy"
         finally:

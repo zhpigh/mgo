@@ -38,7 +38,7 @@ MGO_TASK_BUDGET_MIB=<measured-budget> python3 scripts/check_disk.py
 python3 scripts/check_resources.py
 ```
 
-`scripts/check_resources.py` records load, swap usage, Data free space, active heavy-process count, Orca renderer CPU, and configured job caps. Local mode fails closed on missing macOS metrics, another heavy process, a paired load breach, or any active pause threshold. Hosted CI sets `MGO_RESOURCE_MODE=ci`; that mode still rejects job caps above two but skips host-load thresholds so shared-runner load does not make CI flaky.
+`scripts/check_resources.py` records load, swap usage, Data free space, active heavy-process count, Orca renderer CPU, and configured job caps. Local mode fails closed on missing required macOS metrics, another heavy process, a paired load breach, or any active pause threshold. `orca_renderer_percent: null` means the renderer is not identifiable or no renderer process was observed; it is optional evidence, not zero and not a missing required metric. Hosted CI sets `MGO_RESOURCE_MODE=ci`; that mode still rejects job caps above two but skips host-load thresholds so shared-runner load does not make CI flaky.
 
 After a heavy task, cool down **2–5 minutes** before starting the next heavy task. A single `just check` invocation is one heavy task with sequential stages; it does not authorize another worktree to build concurrently.
 

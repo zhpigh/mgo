@@ -130,11 +130,17 @@ pub trait Backend: Send + Sync + 'static {
     }
 }
 
+struct QueuedAction {
+    id: u64,
+    lease: Lease,
+    action: Action,
+}
+
 struct State {
     owner: Owner,
     paused: bool,
     lease: Option<Lease>,
-    queue: VecDeque<(Lease, Action)>,
+    queue: VecDeque<QueuedAction>,
     backend: Option<Arc<dyn Backend>>,
     online: bool,
     active: Arc<Mutex<()>>,
@@ -145,6 +151,7 @@ pub struct Controller {
     state: Arc<Mutex<State>>,
     fence: Arc<AtomicU64>,
     lease_id: Arc<AtomicU64>,
+    queue_id: Arc<AtomicU64>,
     session_id: u64,
 }
 
@@ -167,6 +174,7 @@ impl Controller {
             })),
             fence: Arc::new(AtomicU64::new(0)),
             lease_id: Arc::new(AtomicU64::new(0)),
+            queue_id: Arc::new(AtomicU64::new(0)),
             session_id,
         }
     }
@@ -289,6 +297,12 @@ impl Controller {
     }
 
     pub fn submit(&self, lease: &Lease, action: Action) -> Result<(), ControlError> {
+        self.submit_correlated(lease, action).map(|_| ())
+    }
+
+    /// Enqueue an action with a stable request identifier so concurrent callers drain only
+    /// the action they submitted, even if another request reaches the executor first.
+    pub fn submit_correlated(&self, lease: &Lease, action: Action) -> Result<u64, ControlError> {
         let mut s = self.state.lock().unwrap();
         if s.paused {
             return Err(ControlError::Paused);
@@ -297,22 +311,48 @@ impl Controller {
             return Err(ControlError::Disconnected);
         }
         Self::validate(&s, lease)?;
-        s.queue.push_back((lease.clone(), action));
-        Ok(())
+        let id = self.queue_id.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        s.queue.push_back(QueuedAction {
+            id,
+            lease: lease.clone(),
+            action,
+        });
+        Ok(id)
     }
 
     pub fn drain_one(&self, timeout: Duration) -> Result<DrainOutcome, ControlError> {
+        self.drain_matching(None, timeout)
+    }
+
+    pub fn drain_correlated(
+        &self,
+        request_id: u64,
+        timeout: Duration,
+    ) -> Result<DrainOutcome, ControlError> {
+        self.drain_matching(Some(request_id), timeout)
+    }
+
+    fn drain_matching(
+        &self,
+        request_id: Option<u64>,
+        timeout: Duration,
+    ) -> Result<DrainOutcome, ControlError> {
         let active = self.state.lock().unwrap().active.clone();
         let _active = active.lock().unwrap();
         let (lease, action, backend) = {
             let mut s = self.state.lock().unwrap();
-            let Some((lease, action)) = s.queue.pop_front() else {
+            let index = match request_id {
+                Some(id) => s.queue.iter().position(|queued| queued.id == id),
+                None => (!s.queue.is_empty()).then_some(0),
+            };
+            let Some(index) = index else {
                 return Ok(DrainOutcome::NotQueued);
             };
-            Self::validate(&s, &lease)?;
+            let queued = s.queue.remove(index).unwrap();
+            Self::validate(&s, &queued.lease)?;
             (
-                lease,
-                action,
+                queued.lease,
+                queued.action,
                 s.backend.clone().ok_or(ControlError::BackendUnavailable)?,
             )
         };
@@ -474,6 +514,7 @@ mod tests {
     struct CountingBackend {
         calls: AtomicUsize,
         online: AtomicBool,
+        actions: Mutex<Vec<Action>>,
     }
 
     impl CountingBackend {
@@ -481,6 +522,7 @@ mod tests {
             Arc::new(Self {
                 calls: AtomicUsize::new(0),
                 online: AtomicBool::new(true),
+                actions: Mutex::new(Vec::new()),
             })
         }
     }
@@ -501,8 +543,9 @@ mod tests {
                 last_action: None,
             }
         }
-        fn execute(&self, _: &Action, _: Duration) -> Result<(), ControlError> {
+        fn execute(&self, action: &Action, _: Duration) -> Result<(), ControlError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            self.actions.lock().unwrap().push(action.clone());
             Ok(())
         }
         fn reconnect(&self) -> Result<(), ControlError> {
@@ -617,6 +660,45 @@ mod tests {
     }
 
     #[test]
+    fn correlated_requests_drain_only_their_own_actions() {
+        let (core, backend) = controller();
+        let lease = core
+            .acquire_ai(Duration::from_secs(5), "test-actor")
+            .unwrap();
+        let first_action = tap(1);
+        let second_action = Action::Swipe {
+            x1: 10,
+            y1: 20,
+            x2: 30,
+            y2: 40,
+        };
+        let first_id = core
+            .submit_correlated(&lease, first_action.clone())
+            .unwrap();
+        let second_id = core
+            .submit_correlated(&lease, second_action.clone())
+            .unwrap();
+        assert_ne!(first_id, second_id);
+
+        assert_eq!(
+            core.drain_correlated(second_id, Duration::from_secs(1)),
+            Ok(DrainOutcome::Executed { lease_valid: true })
+        );
+        assert_eq!(
+            core.drain_correlated(first_id, Duration::from_secs(1)),
+            Ok(DrainOutcome::Executed { lease_valid: true })
+        );
+        assert_eq!(
+            *backend.actions.lock().unwrap(),
+            vec![second_action, first_action]
+        );
+        assert_eq!(
+            core.drain_correlated(second_id, Duration::from_secs(1)),
+            Ok(DrainOutcome::NotQueued)
+        );
+    }
+
+    #[test]
     fn expired_lease_is_rejected() {
         let (core, _) = controller();
         let mut lease = core
@@ -642,6 +724,22 @@ mod tests {
         let status = core.status();
         assert_eq!(status.owner, Owner::Idle);
         assert!(status.lease.is_none());
+    }
+
+    #[test]
+    fn lease_ttl_accepts_exact_maximum() {
+        let (core, _) = controller();
+        let before = Instant::now();
+        let lease = core
+            .acquire_ai(Duration::from_millis(MAX_LEASE_TTL_MS), "test-actor")
+            .unwrap();
+        assert!(lease.expires >= before + Duration::from_millis(MAX_LEASE_TTL_MS));
+        assert!(lease.expires <= Instant::now() + Duration::from_millis(MAX_LEASE_TTL_MS));
+        let status = core.status();
+        assert_eq!(status.owner, Owner::Ai);
+        let ttl_ms = status.lease.unwrap().ttl_ms;
+        assert!(ttl_ms <= MAX_LEASE_TTL_MS);
+        assert!(ttl_ms > MAX_LEASE_TTL_MS - 1_000);
     }
 
     #[test]

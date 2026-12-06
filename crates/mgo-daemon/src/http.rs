@@ -2,7 +2,7 @@ use mgo_core::Controller;
 use mgo_protocol::{Request, Response, handle as handle_request, redact_action};
 use std::{
     io::{self, BufRead, BufReader, Write},
-    net::TcpListener,
+    net::{SocketAddr, TcpListener, TcpStream},
     thread,
     time::Duration,
 };
@@ -12,13 +12,24 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 65_536;
 
 pub fn serve(listener: TcpListener, core: Controller) {
-    for stream in listener.incoming() {
+    serve_incoming(listener.incoming(), core);
+    drop(listener);
+}
+
+fn serve_incoming<I>(incoming: I, core: Controller)
+where
+    I: IntoIterator<Item = io::Result<TcpStream>>,
+{
+    for stream in incoming {
         match stream {
             Ok(stream) => {
                 let core = core.clone();
                 thread::spawn(move || handle(stream, core));
             }
-            Err(error) => eprintln!("http accept error: {error}"),
+            Err(error) => {
+                eprintln!("http accept error: {error}");
+                break;
+            }
         }
     }
 }
@@ -26,6 +37,7 @@ pub fn serve(listener: TcpListener, core: Controller) {
 struct HttpRequest {
     method: String,
     path: String,
+    headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
 
@@ -65,6 +77,10 @@ fn read_request<R: BufRead>(reader: &mut R) -> io::Result<HttpRequest> {
     }
 
     let mut content_length = 0usize;
+    let mut content_length_seen = false;
+    let mut content_type = None;
+    let mut host = None;
+    let mut origin = None;
     let mut header_bytes = 0usize;
     let mut header_count = 0usize;
     loop {
@@ -80,14 +96,37 @@ fn read_request<R: BufRead>(reader: &mut R) -> io::Result<HttpRequest> {
         let line = String::from_utf8(line)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "header utf8"))?;
         let (name, value) = line.split_once(':').ok_or_else(|| invalid("header"))?;
+        let name = name.trim();
+        let value = value.trim();
         if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err(invalid("transfer encoding is not supported"));
         }
         if name.eq_ignore_ascii_case("content-length") {
+            if content_length_seen {
+                return Err(invalid("duplicate content length"));
+            }
+            content_length_seen = true;
             content_length = value
-                .trim()
                 .parse::<usize>()
                 .map_err(|_| invalid("content length"))?;
+        }
+        if name.eq_ignore_ascii_case("content-type") {
+            if content_type.is_some() {
+                return Err(invalid("duplicate content type"));
+            }
+            content_type = Some(value.to_string());
+        }
+        if name.eq_ignore_ascii_case("host") {
+            if host.is_some() {
+                return Err(invalid("duplicate host"));
+            }
+            host = Some(value.to_string());
+        }
+        if name.eq_ignore_ascii_case("origin") {
+            if origin.is_some() {
+                return Err(invalid("duplicate origin"));
+            }
+            origin = Some(value.to_string());
         }
     }
     if content_length > MAX_BODY_BYTES {
@@ -95,16 +134,112 @@ fn read_request<R: BufRead>(reader: &mut R) -> io::Result<HttpRequest> {
     }
     let mut body = vec![0u8; content_length];
     reader.read_exact(&mut body)?;
-    Ok(HttpRequest { method, path, body })
+    Ok(HttpRequest {
+        method,
+        path,
+        headers: vec![
+            ("host".into(), host.unwrap_or_default()),
+            ("origin".into(), origin.unwrap_or_default()),
+            ("content-type".into(), content_type.unwrap_or_default()),
+        ],
+        body,
+    })
 }
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+fn header<'a>(request: &'a HttpRequest, name: &str) -> &'a str {
+    request
+        .headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("")
+}
+
+fn split_authority(authority: &str) -> Option<(&str, u16)> {
+    let authority = authority.trim();
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('@')
+        || authority.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, port) = rest.split_once("]:")?;
+        if host.is_empty() {
+            return None;
+        }
+        Some((host, port.parse().ok()?))
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.is_empty() || port.is_empty() {
+            return None;
+        }
+        Some((host, port.parse().ok()?))
+    } else {
+        Some((authority, 80))
+    }
+}
+
+fn valid_loopback_host(authority: &str, local: SocketAddr) -> bool {
+    let Some((host, port)) = split_authority(authority) else {
+        return false;
+    };
+    let host_matches = host.eq_ignore_ascii_case("localhost") || host == local.ip().to_string();
+    host_matches && port == local.port()
+}
+
+fn valid_origin(origin: &str, host: &str) -> bool {
+    if origin.is_empty() {
+        return true;
+    }
+    let Some(authority) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    if authority.contains('/') || authority.contains('?') || authority.contains('#') {
+        return false;
+    }
+    match (split_authority(authority), split_authority(host)) {
+        (Some((origin_host, origin_port)), Some((host_name, host_port))) => {
+            origin_host.eq_ignore_ascii_case(host_name) && origin_port == host_port
+        }
+        _ => false,
+    }
+}
+
+fn validate_http_request(
+    request: &HttpRequest,
+    local: SocketAddr,
+) -> Result<(), (u16, &'static str)> {
+    let host = header(request, "host");
+    if !valid_loopback_host(host, local) {
+        return Err((403, "invalid_host"));
+    }
+    if !valid_origin(header(request, "origin"), host) {
+        return Err((403, "cross_origin_request"));
+    }
+    if request.method == "POST"
+        && request.path.split('?').next() == Some("/api/rpc")
+        && !header(request, "content-type")
+            .split(';')
+            .next()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+    {
+        return Err((415, "unsupported_media_type"));
+    }
+    Ok(())
+}
+
 fn handle(stream: std::net::TcpStream, core: Controller) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let local = match stream.local_addr() {
+        Ok(local) => local,
+        Err(_) => return,
+    };
     let mut writer = match stream.try_clone() {
         Ok(writer) => writer,
         Err(_) => return,
@@ -122,6 +257,15 @@ fn handle(stream: std::net::TcpStream, core: Controller) {
             return;
         }
     };
+    if let Err((status, code)) = validate_http_request(&request, local) {
+        let _ = write_response(
+            &mut writer,
+            status,
+            "application/json",
+            &serde_json::to_vec(&Response::error(code)).unwrap(),
+        );
+        return;
+    }
     let path = request.path.split('?').next().unwrap_or("/");
     let (status, content_type, body) = match (request.method.as_str(), path) {
         ("GET", "/") | ("GET", "/index.html") => (
@@ -187,8 +331,10 @@ fn write_response(
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        415 => "Unsupported Media Type",
         _ => "Error",
     };
     write!(
@@ -233,5 +379,72 @@ mod tests {
             ))
             .is_err()
         );
+        assert!(
+            read_request(&mut Cursor::new(
+                "GET / HTTP/1.1\r\nHost: localhost\r\nHost: evil.example\r\n\r\n"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn fatal_accept_error_stops_the_http_serving_loop() {
+        let mut incoming = vec![
+            Err(io::Error::other("injected accept failure")),
+            Err(io::Error::other("must not be consumed")),
+        ]
+        .into_iter();
+        serve_incoming(&mut incoming, Controller::new(None));
+        assert!(
+            incoming.next().is_some(),
+            "a fatal accept error must stop the loop instead of hot-looping"
+        );
+    }
+
+    #[test]
+    fn http_validation_enforces_loopback_host_origin_and_json_rpc() {
+        let local: SocketAddr = "127.0.0.1:8788".parse().unwrap();
+        let request = |host: &str, origin: &str, content_type: &str| HttpRequest {
+            method: "POST".into(),
+            path: "/api/rpc".into(),
+            headers: vec![
+                ("host".into(), host.into()),
+                ("origin".into(), origin.into()),
+                ("content-type".into(), content_type.into()),
+            ],
+            body: b"{}".to_vec(),
+        };
+        assert!(
+            validate_http_request(&request("127.0.0.1:8788", "", "application/json"), local)
+                .is_ok()
+        );
+        assert!(
+            validate_http_request(
+                &request(
+                    "127.0.0.1:8788",
+                    "http://127.0.0.1:8788",
+                    "application/json; charset=utf-8",
+                ),
+                local,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            validate_http_request(
+                &request("127.0.0.1:8788", "http://evil.example", "application/json"),
+                local,
+            ),
+            Err((403, "cross_origin_request"))
+        );
+        assert_eq!(
+            validate_http_request(&request("evil.example", "", "application/json"), local,),
+            Err((403, "invalid_host"))
+        );
+        assert_eq!(
+            validate_http_request(&request("127.0.0.1:8788", "", "text/plain"), local,),
+            Err((415, "unsupported_media_type"))
+        );
+        let ipv6: SocketAddr = "[::1]:8788".parse().unwrap();
+        assert!(valid_loopback_host("[::1]:8788", ipv6));
     }
 }

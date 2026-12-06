@@ -248,8 +248,8 @@ pub fn handle(req: Request, core: &Controller) -> Response {
             };
             let kind = redact_action(&action);
             let lease = lease(lease_id, fence, session_id);
-            match core.submit(&lease, action) {
-                Ok(()) => match core.drain_one(timeout) {
+            match core.submit_correlated(&lease, action) {
+                Ok(request_id) => match core.drain_correlated(request_id, timeout) {
                     Ok(DrainOutcome::Executed { lease_valid: true }) => {
                         Response::data(json!({"executed":kind,"lease_valid":true}))
                     }
@@ -341,7 +341,7 @@ mod tests {
     use super::*;
     use mgo_backend_android::{MockAndroidBackend, MockFailure};
     use mgo_core::{Backend, BackendStatus, Owner};
-    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::sync::{Arc, Barrier, Condvar, Mutex, mpsc};
 
     struct BlockingBackend {
         started: mpsc::Sender<()>,
@@ -454,6 +454,61 @@ mod tests {
                 "lease_valid":true
             }))
         );
+    }
+
+    #[test]
+    fn concurrent_execute_responses_match_their_requested_actions() {
+        let core = Controller::new(Some(Arc::new(MockAndroidBackend::new(
+            MockFailure::None,
+            Duration::from_millis(25),
+        ))));
+        let lease = core
+            .acquire_ai(Duration::from_secs(5), "protocol-test")
+            .unwrap();
+        let barrier = Arc::new(Barrier::new(3));
+        let spawn = |action| {
+            let core = core.clone();
+            let barrier = barrier.clone();
+            let lease = lease.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                handle(
+                    Request::Execute {
+                        device_id: "local".into(),
+                        lease_id: lease.id,
+                        fence: lease.fence,
+                        session_id: lease.session_id,
+                        action,
+                        timeout_ms: 1_000,
+                    },
+                    &core,
+                )
+            })
+        };
+        let tap = spawn(Action::Tap { x: 1, y: 2 });
+        let swipe = spawn(Action::Swipe {
+            x1: 10,
+            y1: 20,
+            x2: 30,
+            y2: 40,
+        });
+        barrier.wait();
+        assert_eq!(
+            tap.join().unwrap(),
+            Response::data(json!({
+                "executed":{"tap":{"x":1,"y":2}},
+                "lease_valid":true
+            }))
+        );
+        assert_eq!(
+            swipe.join().unwrap(),
+            Response::data(json!({
+                "executed":{"swipe":{"x1":10,"y1":20,"x2":30,"y2":40}},
+                "lease_valid":true
+            }))
+        );
+        assert_eq!(core.backend_status().unwrap().action_calls, 2);
+        assert_eq!(core.queued(), 0);
     }
 
     #[test]
@@ -594,6 +649,24 @@ mod tests {
             core.acquire_ai(Duration::from_millis(u64::MAX), "protocol-test"),
             Err(ControlError::InvalidAction)
         );
+    }
+
+    #[test]
+    fn exact_maximum_lease_ttl_is_accepted() {
+        let core = core();
+        let response = handle(
+            Request::AcquireLease {
+                device_id: "local".into(),
+                ttl_ms: MAX_LEASE_TTL_MS,
+                actor_id: "protocol-test".into(),
+            },
+            &core,
+        );
+        assert!(response.ok, "{response:?}");
+        assert_eq!(response.data["ttl_ms"], MAX_LEASE_TTL_MS);
+        assert_eq!(response.data["actor_id"], "protocol-test");
+        assert_eq!(core.status().owner, Owner::Ai);
+        assert!(core.status().lease.is_some());
     }
 
     #[test]

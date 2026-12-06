@@ -2,11 +2,12 @@
 """CLI contract tests: every command must use the running daemon."""
 import json
 import subprocess
+import time
 
 from harness import CLI, Daemon, acquire, fake_real_transport_env, free_port
 
 
-def run_cli(addr, *args, stdin=None, env=None):
+def run_cli(addr, *args, stdin=None, env=None, timeout=5):
     return subprocess.run(
         [str(CLI), "--addr", addr, *args],
         cwd=str(CLI.parents[2]),
@@ -14,7 +15,7 @@ def run_cli(addr, *args, stdin=None, env=None):
         text=True,
         capture_output=True,
         env=env,
-        timeout=5,
+        timeout=timeout,
     )
 
 
@@ -143,6 +144,28 @@ def main():
             after_release = daemon.rpc({"op": "get_backend", "device_id": "local"})
             assert after_release["data"]["backend"]["action_calls"] == calls_before_release
             assert not marker.exists(), "CLI/mock daemon invoked adb/scrcpy"
+
+        with Daemon(extra_args=["--mock-delay-ms", "3500"], env=env) as delayed:
+            delayed_addr = f"127.0.0.1:{delayed.port}"
+            delayed_lease = acquire(delayed, actor="cli-timeout")
+            started = time.monotonic()
+            delayed_tap = run_cli(
+                delayed_addr,
+                "tap",
+                str(delayed_lease["lease_id"]),
+                str(delayed_lease["fence"]),
+                str(delayed_lease["session_id"]),
+                "91",
+                "92",
+                "10000",
+                env=env,
+                timeout=15,
+            )
+            elapsed = time.monotonic() - started
+            assert delayed_tap.returncode == 0, delayed_tap.stderr
+            assert json.loads(delayed_tap.stdout)["ok"] is True
+            assert elapsed > 3, "regression did not exercise the old three-second transport timeout"
+            assert not marker.exists(), "delayed CLI/mock daemon invoked adb/scrcpy"
 
         missing = run_cli(f"127.0.0.1:{free_port()}", "list-devices", env=env)
         assert missing.returncode == 3

@@ -67,6 +67,10 @@ def main():
         with Daemon(env=env) as daemon:
             mcp = Mcp(f"127.0.0.1:{daemon.port}", env)
             try:
+                mcp.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+                notification_only = mcp.call(0, "tools/list")
+                assert notification_only["error"]["code"] == -32002
+
                 initialized = mcp.call(
                     1,
                     "initialize",
@@ -79,10 +83,17 @@ def main():
                 assert initialized["jsonrpc"] == "2.0"
                 assert initialized["result"]["protocolVersion"] == "2024-11-05"
                 assert initialized["result"]["serverInfo"]["name"] == "mgo-mock"
+                before_notification = mcp.call(10, "tools/list")
+                assert before_notification["error"]["code"] == -32002
                 mcp.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
                 listed = mcp.call(2, "tools/list")
                 names = {tool["name"] for tool in listed["result"]["tools"]}
+                acquire_schema = next(
+                    tool for tool in listed["result"]["tools"]
+                    if tool["name"] == "mgo_acquire_lease"
+                )
+                assert acquire_schema["inputSchema"]["properties"]["ttl_ms"]["maximum"] == 300000
                 assert {
                     "mgo_list_devices",
                     "mgo_acquire_lease",

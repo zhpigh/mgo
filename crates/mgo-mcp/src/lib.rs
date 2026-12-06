@@ -1,5 +1,5 @@
 use mgo_client::{ClientError, DaemonClient};
-use mgo_core::Action;
+use mgo_core::{Action, MAX_LEASE_TTL_MS};
 use mgo_protocol::{Request, Response};
 use serde_json::{Value, json};
 
@@ -17,16 +17,23 @@ impl RpcClient for DaemonClient {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lifecycle {
+    AwaitingInitialize,
+    AwaitingInitialized,
+    Ready,
+}
+
 pub struct McpServer<C: RpcClient> {
     client: C,
-    initialized: bool,
+    lifecycle: Lifecycle,
 }
 
 impl<C: RpcClient> McpServer<C> {
     pub fn new(client: C) -> Self {
         Self {
             client,
-            initialized: false,
+            lifecycle: Lifecycle::AwaitingInitialize,
         }
     }
 
@@ -49,8 +56,10 @@ impl<C: RpcClient> McpServer<C> {
         }
         let method = object["method"].as_str().unwrap();
         let Some(id) = object.get("id").cloned() else {
-            if method == "notifications/initialized" {
-                self.initialized = true;
+            if method == "notifications/initialized"
+                && self.lifecycle == Lifecycle::AwaitingInitialized
+            {
+                self.lifecycle = Lifecycle::Ready;
             }
             return None;
         };
@@ -59,7 +68,7 @@ impl<C: RpcClient> McpServer<C> {
         }
         let result = match method {
             "initialize" => {
-                self.initialized = true;
+                self.lifecycle = Lifecycle::AwaitingInitialized;
                 Ok(json!({
                     "protocolVersion":PROTOCOL_VERSION,
                     "capabilities":{"tools":{"listChanged":false}},
@@ -68,8 +77,10 @@ impl<C: RpcClient> McpServer<C> {
             }
             "ping" => Ok(json!({})),
             "shutdown" => Ok(json!({})),
-            "tools/list" if self.initialized => Ok(json!({"tools":tools()})),
-            "tools/call" if self.initialized => self.call_tool(object.get("params")),
+            "tools/list" if self.lifecycle == Lifecycle::Ready => Ok(json!({"tools":tools()})),
+            "tools/call" if self.lifecycle == Lifecycle::Ready => {
+                self.call_tool(object.get("params"))
+            }
             "tools/list" | "tools/call" => Err((-32002, "Server not initialized".into())),
             _ => Err((-32601, "Method not found".into())),
         };
@@ -230,7 +241,7 @@ fn tools() -> Vec<Value> {
         tool(
             "mgo_acquire_lease",
             "Acquire or reuse an AI lease for the mock session.",
-            json!({"device_id":device["device_id"].clone(),"ttl_ms":{"type":"integer","minimum":1,"maximum":300000,"default":5000},"actor_id":{"type":"string","default":"mcp"}}),
+            json!({"device_id":device["device_id"].clone(),"ttl_ms":{"type":"integer","minimum":1,"maximum":MAX_LEASE_TTL_MS,"default":5000},"actor_id":{"type":"string","default":"mcp"}}),
             json!([]),
         ),
         tool(
@@ -309,6 +320,11 @@ mod tests {
         );
         assert_eq!(initialized["result"]["protocolVersion"], PROTOCOL_VERSION);
         assert_eq!(initialized["result"]["serverInfo"]["name"], SERVER_NAME);
+        assert!(
+            server
+                .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                .is_none()
+        );
         let listed = line(
             &mut server,
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
@@ -317,6 +333,14 @@ mod tests {
         assert_eq!(tools.len(), 12);
         assert!(tools.iter().any(|tool| tool["name"] == "mgo_human_input"));
         assert!(tools.iter().any(|tool| tool["name"] == "mgo_execute"));
+        let acquire = tools
+            .iter()
+            .find(|tool| tool["name"] == "mgo_acquire_lease")
+            .unwrap();
+        assert_eq!(
+            acquire["inputSchema"]["properties"]["ttl_ms"]["maximum"],
+            MAX_LEASE_TTL_MS
+        );
     }
 
     #[test]
@@ -325,6 +349,11 @@ mod tests {
         line(
             &mut server,
             json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+        );
+        assert!(
+            server
+                .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                .is_none()
         );
         let called = line(
             &mut server,
@@ -358,8 +387,35 @@ mod tests {
     }
 
     #[test]
-    fn initialized_notification_has_no_response_and_gates_tools() {
+    fn tools_require_the_complete_initialization_handshake() {
         let mut server = McpServer::new(FakeClient);
+        assert!(
+            server
+                .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                .is_none()
+        );
+        let notification_only = line(
+            &mut server,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        );
+        assert_eq!(notification_only["error"]["code"], -32002);
+
+        let initialized = line(
+            &mut server,
+            json!({"jsonrpc":"2.0","id":2,"method":"initialize"}),
+        );
+        assert!(initialized.get("result").is_some());
+        let before_notification = line(
+            &mut server,
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
+        );
+        assert_eq!(before_notification["error"]["code"], -32002);
+        let before_notification_call = line(
+            &mut server,
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mgo_list_devices"}}),
+        );
+        assert_eq!(before_notification_call["error"]["code"], -32002);
+
         assert!(
             server
                 .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
@@ -367,7 +423,7 @@ mod tests {
         );
         let listed = line(
             &mut server,
-            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/list"}),
         );
         assert!(listed.get("result").is_some());
     }
