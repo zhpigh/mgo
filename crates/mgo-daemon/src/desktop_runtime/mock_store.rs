@@ -9,7 +9,7 @@ use mgo_core::phase1::{
     audit::FenceTrigger,
     claim::ClaimState,
     domain::ControlDirection,
-    error::{ContractError, ErrorCode},
+    error::ErrorCode,
     human::ActorClass,
     idempotency::{DispatchIntent, IdempotencyKeyScope, IdempotencyRecord, IdempotencyRecordState},
     identity::{ClaimEpoch, FenceEpoch, MonotonicMillis, SessionGeneration},
