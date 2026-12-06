@@ -94,7 +94,7 @@ JUSTFILE_REQUIRED = (
     "python3 scripts/check_resources.py",
     "cargo fmt --all -- --check",
     "cargo clippy --workspace --all-targets -- -D warnings",
-    "cargo test --workspace -- --test-threads=2",
+    "cargo test --workspace --no-fail-fast -- --test-threads=2",
     "cargo test --workspace -- --ignored --test-threads=2",
     "python3 scripts/check_docs.py",
     "bash scripts/check_privacy.sh",
