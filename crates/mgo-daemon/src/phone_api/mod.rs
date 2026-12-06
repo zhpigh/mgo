@@ -237,11 +237,14 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> PhoneApiDispatcher<S,
                 // reports that state as StaleSession, but a request carrying a
                 // pre-fence fence epoch is stale-fenced work; classify that
                 // precise failure without preempting an active human grant.
-                if let Some(session) = self.runtime.session()
-                    && session.state == DeviceSessionState::Fenced
-                    && envelope.fence_epoch != session.fence_epoch
-                {
-                    return Err(ProtocolError::new(ErrorCode::StaleFence));
+                let pre_fence_epoch = self.runtime.session().is_some_and(|session| {
+                    session.state == DeviceSessionState::Fenced
+                        && envelope.fence_epoch != session.fence_epoch
+                });
+                if pre_fence_epoch {
+                    return Err(PhoneApiError::from(ProtocolError::new(
+                        ErrorCode::StaleFence,
+                    )));
                 }
                 let admission = self.runtime.submit_ai(envelope, context.now, context.at)?;
                 let admission = match admission {
