@@ -42,7 +42,9 @@ authority state.
   observation sequence.
 - `examples/ai-action.md` — admitted AI action, dispatch, confirmation, and audit.
 - `examples/human-takeover-and-fence.md` — takeover, fence, release, and
-  held-input cleanup rules without embedding a credential.
+  held-input cleanup rules without embedding a credential. In this lane the
+  phone human routes are served but cannot succeed (there is no phone human
+  credential provider); the example marks their success shapes unreachable.
 - [`examples/desktop-direction.md`](examples/desktop-direction.md) — the
   separate desktop direction: capability limitations, connect/activate/lease,
   desktop-coordinate submit, emergency-only fence, and explicit takeover refusal.

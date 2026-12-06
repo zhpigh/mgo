@@ -5,6 +5,16 @@ Version-matched example for WP1 protocol **1.0** and phone API **version 1**.
 This sequence is the fail-closed path. It is used when a human must take over
 control of a target, or when AI action must stop immediately.
 
+> **Phase 1 reachability.** The three human routes are served in this lane but
+> cannot succeed. Phase 1 ships no phone human credential provider, so
+> `human-takeover` is always refused with `broker_unavailable` and no grant is
+> ever issued. With no grant in existence, `submit-human` and
+> `release-human-grant` are refused with `human_action_not_authorized`. Step 3
+> (`emergency-fence`) does work. The success shapes in steps 1, 2 and 4 are
+> therefore marked **unreachable in this lane**: each is the shape that would
+> occur once a phone human credential provider exists. The actual responses in
+> this lane are shown next to them.
+
 ## Rules that apply before any command
 
 1. **Stop AI action first.** When a takeover is requested, no further AI
@@ -13,7 +23,7 @@ control of a target, or when AI action must stop immediately.
 2. **Human identity comes only from a runtime-issued grant or credential.**
    Never fabricate one, never mint a counter, never reuse an old one, and never
    write one to disk. The credential is passed in memory and is not echoed by
-   the surface.
+   the surface. This lane issues none, so no human identity is available here.
 3. **The daemon is the only authority.** The surface creates no grant, no
    counter, and no second human-authority path. A credential is not a
    capability: the daemon still has to accept it.
@@ -23,8 +33,9 @@ control of a target, or when AI action must stop immediately.
 
 ## 1 — Request takeover
 
-The credential below is issued by the runtime at the moment of takeover. This
-document does not contain, and must never be filled with, a real credential.
+The credential below would be issued by the runtime at the moment of takeover.
+No such credential is issued in this lane. This document does not contain, and
+must never be filled with, a real credential.
 
 ```sh
 # The credential is provided by the runtime, in memory, at takeover time.
@@ -43,7 +54,35 @@ The credential DTO carries `credential_id`, `issuer`, `subject_actor_id`,
 validates against **its own** clock. The surface never substitutes the
 caller's wall clock for them.
 
-Expected shape:
+Actual response in this lane (the route is served; the daemon refuses the
+takeover):
+
+```json
+{
+  "surface": "cli",
+  "command": "human-takeover",
+  "api_version": "1",
+  "request_id": "req-...",
+  "correlation_id": "req-...",
+  "delivery": "response_received",
+  "outcome": {
+    "outcome": "human_takeover",
+    "decision": {
+      "decision": "rejected",
+      "error": "broker_unavailable",
+      "...": "remaining daemon decision fields"
+    }
+  },
+  "error": null
+}
+```
+
+This is not a transport failure: the request reached the daemon and the refusal
+is a daemon authority decision. No grant is created, so do not continue to
+step 2. The call exits `0` with `delivery: "response_received"`; the refusal is
+inside `outcome.decision`, not in a top-level `error`.
+
+**Unreachable in this lane — success shape once a credential provider exists:**
 
 ```json
 {
@@ -61,11 +100,15 @@ Expected shape:
 }
 ```
 
-An exit code of `4` means the daemon refused the takeover. Human action is not
-permitted in that case; escalate to the operator instead of trying another
-credential.
+An exit code of `4` is a human-authority refusal (`permission_denied` or
+`human_action_not_authorized`), not the `broker_unavailable` refusal above.
+Escalate to the operator instead of trying another credential.
 
 ## 2 — Submit one human action under the issued grant
+
+**Unreachable in this lane.** No takeover succeeds, so no grant exists to use
+here; this call is refused with `human_action_not_authorized` (exit `4`). The
+success shape below is what would occur once a credential provider exists.
 
 ```sh
 mgo phase1 submit-human \
@@ -101,10 +144,34 @@ local counter.
 }
 ```
 
+Actual response in this lane:
+
+```json
+{
+  "surface": "cli",
+  "command": "submit-human",
+  "api_version": "1",
+  "request_id": "req-...",
+  "correlation_id": "req-...",
+  "delivery": "response_received",
+  "outcome": null,
+  "error": {
+    "code": "human_action_not_authorized",
+    "retryable": false,
+    "message": "Human action authority was not granted."
+  }
+}
+```
+
+This is a daemon authority refusal (exit `4`), not a transport failure: the
+request reached the authority, which found no grant. Do not try another grant
+id; none exists in this lane.
+
 ## 3 — Emergency fence (stop AI action now)
 
 Use this when AI action must stop urgently and a takeover handshake is not
-enough. Fencing is a daemon authority transition, not a local boolean.
+enough. Fencing is a daemon authority transition, not a local boolean. This
+step does work in this lane.
 
 ```sh
 mgo phase1 emergency-fence \
@@ -137,6 +204,10 @@ epoch is daemon-owned; the surface does not track it locally.
 
 ## 4 — Release the human grant
 
+**Unreachable in this lane.** No grant is ever issued here, so there is nothing
+to release; the call is refused with `human_action_not_authorized` (exit `4`).
+The success shape below is what would occur once a credential provider exists.
+
 ```sh
 mgo phase1 release-human-grant --api-version 1 --grant-id grant-abc
 ```
@@ -157,8 +228,28 @@ mgo phase1 release-human-grant --api-version 1 --grant-id grant-abc
 }
 ```
 
-Release is a daemon call. Never "release" by forgetting local state, and never
-assume that a local cleanup ends the grant.
+Actual response in this lane:
+
+```json
+{
+  "surface": "cli",
+  "command": "release-human-grant",
+  "api_version": "1",
+  "request_id": "req-...",
+  "correlation_id": "req-...",
+  "delivery": "response_received",
+  "outcome": null,
+  "error": {
+    "code": "human_action_not_authorized",
+    "retryable": false,
+    "message": "Human action authority was not granted."
+  }
+}
+```
+
+Release is a daemon call. In this lane there is no grant to release, so the
+call is refused. Once a grant exists, never "release" by forgetting local state,
+and never assume that a local cleanup ends the grant.
 
 ## Error-handling rules for this sequence
 
@@ -168,7 +259,11 @@ assume that a local cleanup ends the grant.
   uncertain one. Read the audit summary and reconcile first.
 - `delivery: "not_sent"` (exit `6`): nothing was sent. It is safe to send the
   same call once authority is confirmed.
-- Exit `4`: human authority was denied. Stop; do not attempt a different
+- `outcome.decision.error: "broker_unavailable"` (takeover; exit `0`): the route
+  is served and the daemon refused the credential because this lane has no
+  phone human credential provider. Stop; no grant exists.
+- Exit `4`: human authority was denied (for example `submit-human` or
+  `release-human-grant` with no grant). Stop; do not attempt a different
   credential, actor, or claim.
 - Exit `5`: the phone API version is not `1`. Terminal.
 - Exit `2`: the request shape is invalid (for example a missing grant id).

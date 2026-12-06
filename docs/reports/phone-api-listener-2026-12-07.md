@@ -62,12 +62,15 @@ is the compiled `AndroidInputAdapter` over `MockAndroidTransport`.
 | Tool | Served? |
 |---|---|
 | `mgo_phase1_capabilities` | Yes, local inventory (no I/O) |
-| `mgo_phase1_claim_open`, `submit_ai`, `dispatch_next`, `human_takeover`, `submit_human`, `release_human_grant`, `emergency_fence`, `recover` | Yes, over `--backend phone` on a loopback address |
+| `mgo_phase1_claim_open`, `submit_ai`, `dispatch_next`, `emergency_fence`, `recover` | Yes, over `--backend phone` on a loopback address |
+| `mgo_phase1_human_takeover`, `submit_human`, `release_human_grant` | Served, but cannot succeed in this lane: there is no phone human credential provider, so takeover is refused with `broker_unavailable`, no grant is issued, and submit/release are refused with `human_action_not_authorized` |
 | `mgo_phase1_negotiate`, `discover`, `session`, `observe_ui_tree`, `audit_summary` | **No.** No WP1 endpoint exists; each fails with `unsupported_capability` and `no WP1 endpoint is served` |
 
 The skill package (`skills/mgo-device-control/SKILL.md`, `README.md`, examples)
 and `docs/` now state this split. No tool is advertised as usable when it cannot
-work.
+work: the five WP1 tools are marked **not served**, and the three human routes
+are marked served-but-unreachable until a phone human credential provider
+exists.
 
 ## Contract coverage
 
@@ -140,9 +143,27 @@ capability matrix row or `verified_on_named_host` row was added or changed.
 - `cargo test -p mgo-harness -p mgo-mcp -p mgo-cli` — all unit suites passed.
 - `python3 tests/integration/phone_api_contract.py` — passed against locally
   built binaries.
-- Hosted-lane evidence: the draft pull request records the head SHA, the hosted
+- Hosted-lane evidence: the pull request records the head SHA, the hosted
   workflow run IDs, and the summed per-target `test result:` totals, including a
   zero count of `test result: FAILED`.
+
+### Test-count accounting
+
+The default and `--ignored` runs are two separate invocations of the same
+workspace suite, not one suite total:
+
+- One `test` step run of the default suite: **666 passed / 0 failed / 2
+  ignored**.
+- The separate `--ignored` run: **2 passed / 0 failed / 0 ignored**.
+- Do not add these into a single "668 passed" suite total: 668 would count the
+  same two tests twice, once as ignored in the default run and once as passed in
+  the `--ignored` run.
+
+A phase1-evidence run triggered by `pull_request` checks out
+`refs/pull/N/merge` (the merge candidate), not the pull-request head. Any such
+run is labelled the **merge candidate**. The exact head is covered by the
+`push` run and by `check.yml`'s `head-check`, which checks out the pull
+request's head SHA.
 
 No real device was used and no named-device claim is made. iPhone and HarmonyOS
 remain unverified.

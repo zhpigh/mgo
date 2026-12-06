@@ -63,9 +63,10 @@ Options:
   --mgo-correlation-id <id> Surface correlation identity (default: request id).
   --mgo-timeout-ms <ms>     Transport timeout. Phone calls are capped at 10000.
 
-The transport address comes from MGO_PHONE_API_ADDR. The daemon ships no phone
-API listener, so a call without a listener fails closed with exit code 6. No
-prompt is ever shown and no credential is ever written to disk.";
+The daemon serves the phone API with --backend phone --phone-api <loopback-addr>
+(default 127.0.0.1:8791). The transport address comes from MGO_PHONE_API_ADDR.
+A call with no listener still fails closed with exit code 6. No prompt is ever
+shown and no credential is ever written to disk.";
 
 /// Fields whose CLI values are integers.
 const NUMERIC_FIELDS: &[&str] = &[
