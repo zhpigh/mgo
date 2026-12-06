@@ -1042,6 +1042,14 @@ fn heartbeat(
         .claims
         .get_mut(&lineage)
         .ok_or(rejected(ErrorCode::StaleClaim))?;
+    // A heartbeat slides the whole claim window: the renewal instant becomes
+    // the new `issued_at`, so the claim's lifetime (`expires_at - issued_at`)
+    // stays exactly `config.claim_ttl_ms`. Moving only `expires_at` grows the
+    // lifetime by the elapsed interval, and `DesktopAuthoritySnapshot::validate`
+    // rightly refuses a lifetime above the configured ceiling. That snapshot
+    // boundary is a security invariant and is deliberately left untouched;
+    // the arithmetic here is what has to be correct.
+    claim.issued_at = command.monotonic_at;
     claim.expires_at = expires_at;
     claim.last_wall_at = command.wall_at;
     Ok(DesktopAuthorityOutcome::Heartbeat { expires_at })
