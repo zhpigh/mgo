@@ -76,6 +76,19 @@ impl MockAndroidTransport {
         }
     }
 
+    /// Number of device-boundary inputs recorded by the mock, whether or not
+    /// the configured failure then rejected them.
+    pub fn calls(&self) -> u64 {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    /// Redacted action kind most recently handed to the mock device boundary.
+    /// Text and coordinate payloads are never retained, matching the production
+    /// transport status surface.
+    pub fn last_action(&self) -> Option<String> {
+        self.last_action.lock().unwrap().clone()
+    }
+
     fn record(&self, action: &str) {
         self.calls.fetch_add(1, Ordering::SeqCst);
         *self.last_action.lock().unwrap() = Some(action.to_string());
