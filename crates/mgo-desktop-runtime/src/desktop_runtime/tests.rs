@@ -1006,13 +1006,215 @@ fn stale_session_and_absent_fence_report_the_session_dimension_first() {
     );
 }
 
-/// Regression for the heartbeat renewal defect.
+/// Regression for the minimum claim TTL asymmetry.
 ///
-/// The store used to advance only `expires_at` on a heartbeat, leaving
-/// `issued_at` at connect time. After any nonzero elapsed interval the
-/// snapshot's claim lifetime was `claim_ttl_ms + elapsed`, so
-/// `DesktopAuthoritySnapshot::validate` refused the transition and the route
-/// could never succeed. Renewal must slide the whole window.
+/// The config validator requires `heartbeat_interval_ms + claim_safety_margin_ms
+/// < claim_ttl_ms`, but `connect` used to accept equality. With the defaults the
+/// equal request is 7_000 ms: its safe-until is `issued_at + 5_000`, exactly the
+/// first heartbeat instant, so `check_claim` refuses the first renewal with
+/// `OwnershipUncertain` even though the caller followed the documented cadence.
+#[test]
+fn connect_refuses_claim_ttl_equal_to_heartbeat_interval_plus_safety_margin() {
+    let store = Arc::new(MockDesktopAuthorityStore::new(DesktopAuthorityConfig::DEFAULT).unwrap());
+    let clock = Arc::new(ManualDesktopClock::new(
+        TimestampMs(1_000),
+        MonotonicMillis(10_000),
+    ));
+    let audit = Arc::new(RecordingAudit::default());
+    let adapter = Arc::new(RecordingAdapter::default());
+    let runtime = DesktopAuthorityRuntime::new(store.clone(), audit.clone(), clock.clone())
+        .unwrap()
+        .with_adapter(adapter.clone());
+    let binding = DesktopBackendBinding {
+        authority_scope: scope(),
+        session_id: SessionId::new("minimum-ttl-session").unwrap(),
+        daemon_boot_id: BootId::new("boot-1").unwrap(),
+        daemon_instance_id: DaemonInstanceId::new("daemon-1").unwrap(),
+        backend_instance_id: BackendInstanceId::new("backend-1").unwrap(),
+        transport_generation: TransportGeneration::new(1),
+        destination_epoch: 0,
+    };
+    let config = DesktopAuthorityConfig::DEFAULT;
+    let equal_ttl = config.heartbeat_interval_ms + config.claim_safety_margin_ms;
+    assert_eq!(equal_ttl, 7_000);
+    let request = DesktopConnectRequest {
+        binding: binding.clone(),
+        claim_id: ClaimId::new("minimum-ttl-claim").unwrap(),
+        actor_id: ActorId::new("actor-1").unwrap(),
+        allowed_actions: BTreeSet::from([TargetAction::Observe, TargetAction::Act]),
+        capability_evidence_hash: Sha256::from_bytes([1; 32]),
+        backend_exclusivity: evidence(1),
+        requested_claim_ttl_ms: equal_ttl,
+        wall_at: clock.wall_at(),
+        monotonic_at: clock.monotonic_at(),
+        context: context("minimum-ttl-connect"),
+    };
+    assert_error(runtime.connect(request), ErrorCode::InvalidRequest);
+    let snapshot = runtime.snapshot().unwrap().unwrap();
+    assert!(snapshot.claims.is_empty());
+    assert!(snapshot.sessions.is_empty());
+    assert_eq!(snapshot.revision, 0);
+}
+
+/// The paired positive case: one millisecond above the invalid boundary must
+/// remain connectable, and a heartbeat at the configured interval must succeed.
+/// Before the change the equal TTL was accepted but its heartbeat failed, so
+/// this case also fails under the old behaviour when run with the equal case.
+#[test]
+fn one_ms_above_minimum_claim_ttl_allows_a_heartbeat_at_the_configured_interval() {
+    let store = Arc::new(MockDesktopAuthorityStore::new(DesktopAuthorityConfig::DEFAULT).unwrap());
+    let clock = Arc::new(ManualDesktopClock::new(
+        TimestampMs(1_000),
+        MonotonicMillis(10_000),
+    ));
+    let audit = Arc::new(RecordingAudit::default());
+    let adapter = Arc::new(RecordingAdapter::default());
+    let runtime = DesktopAuthorityRuntime::new(store.clone(), audit.clone(), clock.clone())
+        .unwrap()
+        .with_adapter(adapter.clone());
+    let binding = DesktopBackendBinding {
+        authority_scope: scope(),
+        session_id: SessionId::new("above-minimum-ttl-session").unwrap(),
+        daemon_boot_id: BootId::new("boot-1").unwrap(),
+        daemon_instance_id: DaemonInstanceId::new("daemon-1").unwrap(),
+        backend_instance_id: BackendInstanceId::new("backend-1").unwrap(),
+        transport_generation: TransportGeneration::new(1),
+        destination_epoch: 0,
+    };
+    let config = DesktopAuthorityConfig::DEFAULT;
+    let ttl = config.heartbeat_interval_ms + config.claim_safety_margin_ms + 1;
+    assert_eq!(ttl, 7_001);
+    let request = DesktopConnectRequest {
+        binding: binding.clone(),
+        claim_id: ClaimId::new("above-minimum-ttl-claim").unwrap(),
+        actor_id: ActorId::new("actor-1").unwrap(),
+        allowed_actions: BTreeSet::from([TargetAction::Observe, TargetAction::Act]),
+        capability_evidence_hash: Sha256::from_bytes([1; 32]),
+        backend_exclusivity: evidence(1),
+        requested_claim_ttl_ms: ttl,
+        wall_at: clock.wall_at(),
+        monotonic_at: clock.monotonic_at(),
+        context: context("above-minimum-ttl-connect"),
+    };
+    assert!(matches!(
+        runtime.connect(request),
+        Ok(DesktopAuthorityOutcome::Connected { .. })
+    ));
+    let DesktopAuthorityOutcome::Activated {
+        claim_epoch,
+        session_generation: _,
+        fence_epoch: _,
+    } = runtime
+        .activate(DesktopActivateCommand {
+            binding: binding.clone(),
+            claim_id: ClaimId::new("above-minimum-ttl-claim").unwrap(),
+            claim_epoch: ClaimEpoch::new(1),
+            fence_epoch: FenceEpoch::new(1),
+            wall_at: clock.wall_at(),
+            monotonic_at: clock.monotonic_at(),
+            context: context("above-minimum-ttl-activate"),
+        })
+        .expect("a TTL one millisecond above the boundary must still activate")
+    else {
+        panic!("activate must return the activated outcome");
+    };
+    clock.advance(config.heartbeat_interval_ms).unwrap();
+    let monotonic_at = clock.monotonic_at();
+    assert_eq!(monotonic_at, MonotonicMillis(15_000));
+    let DesktopAuthorityOutcome::Heartbeat { expires_at } = runtime
+        .heartbeat(DesktopHeartbeatCommand {
+            binding: binding.clone(),
+            claim_id: ClaimId::new("above-minimum-ttl-claim").unwrap(),
+            claim_epoch,
+            wall_at: clock.wall_at(),
+            monotonic_at,
+            context: context("above-minimum-ttl-heartbeat"),
+        })
+        .expect("a heartbeat at the configured interval must succeed")
+    else {
+        panic!("heartbeat must return the heartbeat outcome");
+    };
+    assert_eq!(
+        expires_at,
+        MonotonicMillis(monotonic_at.0 + config.claim_ttl_ms)
+    );
+}
+
+/// Boundary guard, not a regression for the defect: this passes before and
+/// after the change, and fails only if the safety margin is relaxed. At
+/// `expires_at - safety_margin_ms` an otherwise live claim must be refused with
+/// `OwnershipUncertain`. The assertion is made at the store boundary, where
+/// this error code is defined, and checked through the runtime's error mapping.
+#[test]
+fn claim_at_safety_margin_boundary_is_still_ownership_uncertain() {
+    let store = Arc::new(MockDesktopAuthorityStore::new(DesktopAuthorityConfig::DEFAULT).unwrap());
+    let clock = Arc::new(ManualDesktopClock::new(
+        TimestampMs(1_000),
+        MonotonicMillis(10_000),
+    ));
+    let audit = Arc::new(RecordingAudit::default());
+    let adapter = Arc::new(RecordingAdapter::default());
+    let runtime = DesktopAuthorityRuntime::new(store.clone(), audit.clone(), clock.clone())
+        .unwrap()
+        .with_adapter(adapter.clone());
+    let binding = DesktopBackendBinding {
+        authority_scope: scope(),
+        session_id: SessionId::new("margin-session").unwrap(),
+        daemon_boot_id: BootId::new("boot-1").unwrap(),
+        daemon_instance_id: DaemonInstanceId::new("daemon-1").unwrap(),
+        backend_instance_id: BackendInstanceId::new("backend-1").unwrap(),
+        transport_generation: TransportGeneration::new(1),
+        destination_epoch: 0,
+    };
+    let config = DesktopAuthorityConfig::DEFAULT;
+    let claim_id = ClaimId::new("margin-claim").unwrap();
+    let margin_ttl = config.heartbeat_interval_ms + config.claim_safety_margin_ms + 1;
+    runtime
+        .connect(DesktopConnectRequest {
+            binding: binding.clone(),
+            claim_id: claim_id.clone(),
+            actor_id: ActorId::new("actor-1").unwrap(),
+            allowed_actions: BTreeSet::from([TargetAction::Observe, TargetAction::Act]),
+            capability_evidence_hash: Sha256::from_bytes([1; 32]),
+            backend_exclusivity: evidence(1),
+            requested_claim_ttl_ms: margin_ttl,
+            wall_at: clock.wall_at(),
+            monotonic_at: clock.monotonic_at(),
+            context: context("margin-connect"),
+        })
+        .unwrap();
+    let DesktopAuthorityOutcome::Activated { claim_epoch, .. } = runtime
+        .activate(DesktopActivateCommand {
+            binding: binding.clone(),
+            claim_id: claim_id.clone(),
+            claim_epoch: ClaimEpoch::new(1),
+            fence_epoch: FenceEpoch::new(1),
+            wall_at: clock.wall_at(),
+            monotonic_at: clock.monotonic_at(),
+            context: context("margin-activate"),
+        })
+        .unwrap()
+    else {
+        panic!("activate must succeed before the margin boundary check");
+    };
+
+    // `expires_at - safety_margin_ms` is the first instant at which ownership
+    // is uncertain. The claim is still unexpired at that instant.
+    let boundary =
+        MonotonicMillis(clock.monotonic_at().0 + margin_ttl - config.claim_safety_margin_ms);
+    assert_error(
+        runtime.heartbeat(DesktopHeartbeatCommand {
+            binding,
+            claim_id,
+            claim_epoch,
+            wall_at: clock.wall_at(),
+            monotonic_at: boundary,
+            context: context("margin-heartbeat"),
+        }),
+        ErrorCode::OwnershipUncertain,
+    );
+}
+
 #[test]
 fn heartbeat_after_nonzero_elapsed_interval_is_accepted_and_keeps_the_claim_valid() {
     let fixture = Fixture::new();
