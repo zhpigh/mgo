@@ -128,7 +128,7 @@ pub fn run(args: &[String]) -> i32 {
         return result.exit_code() as i32;
     };
 
-    let parsed = match parse_args(rest) {
+    let parsed = match parse_args(command, rest) {
         Ok(parsed) => parsed,
         Err(message) => {
             let result = failure_result(
@@ -194,8 +194,90 @@ struct ParsedArgs {
     metadata: SurfaceMetadata,
 }
 
+/// Named parameters accepted by one Phase 1 subcommand.
+///
+/// The lists mirror the closed MCP tool schemas in `mgo-mcp`
+/// (`phase1::phase1_tools`), which are the same frozen DTO fields the daemon
+/// accepts for each route. A flag outside the command's list is rejected while
+/// parsing, so an unknown flag never reaches a transport.
+fn accepted_fields(command: Phase1Command) -> &'static [&'static str] {
+    match command {
+        Phase1Command::Negotiate => &["version", "client_version", "client_window"],
+        Phase1Command::Discover => &["version", "actor", "include_unavailable", "limit"],
+        Phase1Command::Session => &["version", "device_id"],
+        Phase1Command::ObserveUiTree => &["version", "device_id", "session_id", "cache_policy"],
+        Phase1Command::AuditSummary => &["version", "actor", "operation_id", "limit"],
+        Phase1Command::Capabilities => &[],
+        Phase1Command::Phone(route) => match route {
+            phase1::PhoneApiRoute::ClaimOpen => &[
+                "api_version",
+                "device_id",
+                "session_id",
+                "claim_id",
+                "actor_id",
+                "daemon_instance_id",
+                "os_user_id",
+                "os_session_id",
+                "transport_generation",
+                "fence_epoch",
+                "session_generation",
+                "capability_revision",
+                "backend_exclusivity",
+            ],
+            phase1::PhoneApiRoute::SubmitAi => &[
+                "api_version",
+                "operation_id",
+                "device_id",
+                "authority_scope",
+                "target_id",
+                "surface_id",
+                "session_id",
+                "claim_id",
+                "claim_epoch",
+                "fence_epoch",
+                "actor",
+                "action",
+                "preconditions",
+                "wait_predicate",
+                "postconditions",
+                "held_inputs",
+                "deadline",
+                "timeout_ms",
+                "idempotency_key",
+                "request_id",
+                "correlation_id",
+                "cancellation_token",
+            ],
+            phase1::PhoneApiRoute::DispatchNext => &["api_version"],
+            phase1::PhoneApiRoute::HumanTakeover => &["api_version", "actor", "credential"],
+            phase1::PhoneApiRoute::SubmitHuman => &[
+                "api_version",
+                "operation_id",
+                "idempotency_key",
+                "grant_id",
+                "device_id",
+                "session_id",
+                "claim_id",
+                "claim_epoch",
+                "expected_fence_epoch",
+                "action",
+            ],
+            phase1::PhoneApiRoute::ReleaseHumanGrant => &["api_version", "grant_id"],
+            phase1::PhoneApiRoute::EmergencyFence => &[
+                "api_version",
+                "actor",
+                "device_id",
+                "session_id",
+                "claim_id",
+                "claim_epoch",
+            ],
+            phase1::PhoneApiRoute::Recover => &["api_version"],
+        },
+    }
+}
+
 /// Parse the command-line arguments into named parameters and surface metadata.
-fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
+fn parse_args(command: Phase1Command, args: &[String]) -> Result<ParsedArgs, String> {
     let mut named = Map::new();
     let mut metadata = SurfaceMetadata::default();
 
@@ -260,6 +342,9 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             }
             _ => {
                 let key = flag.trim_start_matches("--").replace('-', "_");
+                if !accepted_fields(command).contains(&key.as_str()) {
+                    return Err(format!("unknown flag: {flag}"));
+                }
                 let value = match inline {
                     Some(value) => value,
                     None => match args.get(index + 1) {
@@ -387,14 +472,17 @@ mod tests {
 
     #[test]
     fn named_flags_map_to_frozen_dto_field_names() {
-        let parsed = parse_args(&args(&[
-            "--device-id",
-            "dev-1",
-            "--fence-epoch",
-            "7",
-            "--api-version",
-            "1",
-        ]))
+        let parsed = parse_args(
+            Phase1Command::Phone(phase1::PhoneApiRoute::ClaimOpen),
+            &args(&[
+                "--device-id",
+                "dev-1",
+                "--fence-epoch",
+                "7",
+                "--api-version",
+                "1",
+            ]),
+        )
         .unwrap();
         assert_eq!(parsed.named["device_id"], json!("dev-1"));
         assert_eq!(parsed.named["fence_epoch"], json!(7));
@@ -403,14 +491,17 @@ mod tests {
 
     #[test]
     fn surface_metadata_never_collides_with_dto_fields() {
-        let parsed = parse_args(&args(&[
-            "--request-id",
-            "op-1",
-            "--mgo-request-id",
-            "surface-1",
-            "--mgo-timeout-ms",
-            "2500",
-        ]))
+        let parsed = parse_args(
+            Phase1Command::Phone(phase1::PhoneApiRoute::SubmitAi),
+            &args(&[
+                "--request-id",
+                "op-1",
+                "--mgo-request-id",
+                "surface-1",
+                "--mgo-timeout-ms",
+                "2500",
+            ]),
+        )
         .unwrap();
         assert_eq!(parsed.named["request_id"], json!("op-1"));
         assert_eq!(parsed.metadata.request_id.as_deref(), Some("surface-1"));
@@ -419,13 +510,13 @@ mod tests {
 
     #[test]
     fn version_flag_becomes_the_frozen_version_object() {
-        let parsed = parse_args(&args(&["--version", "1.0"])).unwrap();
+        let parsed = parse_args(Phase1Command::Negotiate, &args(&["--version", "1.0"])).unwrap();
         assert_eq!(parsed.named["version"], json!({"major": 1, "minor": 0}));
     }
 
     #[test]
     fn unknown_flags_are_rejected_before_any_transport() {
-        let parsed = parse_args(&args(&["--nope", "1"]));
+        let parsed = parse_args(Phase1Command::Negotiate, &args(&["--nope", "1"]));
         assert!(parsed.is_err());
     }
 }
