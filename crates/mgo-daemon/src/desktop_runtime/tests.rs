@@ -1224,7 +1224,7 @@ fn restored_runtime_is_fail_closed_until_recovery_fences_prior_owner() {
         destination_epoch: 0,
     };
     let actor = ActorIdentity::ai_or_untrusted_same_user(ActorId::new("actor-1").unwrap());
-    let context = context("restored-connect");
+    let request_context = context("restored-connect");
     runtime
         .connect(DesktopConnectRequest {
             binding: binding.clone(),
@@ -1236,7 +1236,7 @@ fn restored_runtime_is_fail_closed_until_recovery_fences_prior_owner() {
             requested_claim_ttl_ms: DesktopAuthorityConfig::DEFAULT.claim_ttl_ms,
             wall_at: clock.wall_at(),
             monotonic_at: clock.monotonic_at(),
-            context: context.clone(),
+            context: request_context.clone(),
         })
         .unwrap();
     let restored = DesktopAuthorityRuntime::new(store, audit, clock)
