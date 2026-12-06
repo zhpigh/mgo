@@ -601,7 +601,7 @@ impl DesktopAuthoritySnapshot {
                     .fence_high_water
                     .get(lineage)
                     .is_none_or(|epoch| *epoch < session.claim.fence_epoch)
-                || self.transport_high_water.get(lineage).is_none()
+                || !self.transport_high_water.contains_key(lineage)
             {
                 return Err(ContractError::InvalidScope);
             }
