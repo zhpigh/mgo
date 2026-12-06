@@ -26,7 +26,9 @@ documentation. No third-party source (`iproxy`, `idb`, `pymobiledevice3`,
 - Repository: <https://github.com/zhpigh/mgo>
 - Base branch: `zhpigh/phase1-integrated-all`
 - Base commit: `c7bfc4bd1f6d4009489b55e1c3f5541b719f2138`
+- Code commit: `18648fdb2c533c78088163e18b1cb0813886e714`
 - Work branch: `zhpigh/phase1-ios-transport`
+- Pull request: <https://github.com/zhpigh/mgo/pull/12> (draft)
 - Worktree: the assigned Orca worktree (the tracked tree carries no absolute
   home path)
 - Toolchain used for the local targeted checks: `rustc 1.98.0 (88d9e12ae
@@ -50,6 +52,30 @@ permitted a heavy build. The hosted lane is the authoritative workspace gate.
 | `bash scripts/check_privacy.sh` | pass (457 files clean) |
 | `python3 scripts/check_docs.py` | pass |
 | `python3 scripts/check_source_drop.py` | pass |
+
+## Hosted lane results for the code commit
+
+| Workflow | Event | Run | Conclusion |
+| --- | --- | --- | --- |
+| `phase1-evidence` | push | 47663278487 | success |
+| `exact-head-and-merge-candidate` | push | 47663278564 | success (`head-check`; `merge-candidate` is skipped on push) |
+| `exact-head-and-merge-candidate` | pull_request | 47663293699 | success (`head-check` + `merge-candidate`) |
+
+- Main test step: **527 passed, 0 failed, 53 targets**; the `test result:
+  FAILED` count is **0**.
+- Ignored step: **1 passed, 0 failed** — the opt-in live probe returned
+  without touching a device because `MGO_IOS_LIVE` was not set.
+- Every stage of `phase1-evidence` was `success`: `fmt`, `clippy`, `test`,
+  `ignored-tests`, `policy`, `build`, `integration`.
+- Integration contract scripts, all `PASS`: `harness.py`, `daemon_smoke.py`,
+  `stdio_contract.py`, `mock_contract.py`, `cli_contract.py`, `mcp_contract.py`,
+  `failure_injection.py`, `disk_preflight_test.py`,
+  `resource_preflight_test.py`, `skill_package_contract.py`,
+  `source_drop_contract.py`.
+- Policy gates, all `PASS`: `check_docs.py`, `check_skill_package.py`,
+  `check_source_drop.py`, `check_privacy.sh`.
+- The hosted lane recorded the tested commit as
+  `18648fdb2c533c78088163e18b1cb0813886e714`.
 
 Deterministic regressions, by protocol path:
 
