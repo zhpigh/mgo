@@ -61,6 +61,14 @@ jobs:
       - name: checkout
         uses: actions/checkout@v4
 
+      # This lane is triggered by both push and pull_request, and the two
+      # check out different commits: a push checks out the branch head, a
+      # pull_request checks out the PR merge candidate. Record the exact
+      # commit that was tested so the evidence names what it actually covers
+      # instead of leaving it to be inferred from the run's head SHA.
+      - name: Record exact tested commit
+        run: printf 'tested_sha=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+
       - name: toolchain
         run: |
           rustup toolchain install stable --profile minimal
