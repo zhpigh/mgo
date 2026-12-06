@@ -76,9 +76,43 @@ pub struct HumanActionSubmission {
     pub request: HumanActionRequest,
 }
 
+/// Cleanup-only identity issued exclusively from durable claim authority after
+/// restart. It deliberately cannot authorize AI or human input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryBinding {
+    pub device_id: DeviceId,
+    pub session_id: SessionId,
+    pub claim_id: ClaimId,
+    pub claim_epoch: ClaimEpoch,
+    pub fence_epoch: FenceEpoch,
+}
+
 /// Input adapter boundary. Implementations own only backend I/O, never claims,
 /// session/fence epochs, idempotency, human authority, or peer state machines.
 pub trait InputAdapter: Send + Sync {
+    /// Adopt a runtime-issued ready session without advancing its fence. The
+    /// default preserves compatibility with adapters that need no extra binding.
+    fn bind_session(&self, _session: &DeviceSession) -> Result<(), ErrorCode> {
+        Ok(())
+    }
+
+    /// Install cleanup-only identity during fresh-process recovery. Default
+    /// adapters continue to accept the existing cancellation tuple.
+    fn bind_recovery(&self, _binding: &RecoveryBinding) -> Result<(), ErrorCode> {
+        Ok(())
+    }
+
+    /// Clear platform-local transient human state after the runtime revokes a
+    /// grant. This never advances a fence or grants authority; the default is a
+    /// no-op for adapters without such state.
+    fn release_human_grant(
+        &self,
+        _session: &DeviceSession,
+        _grant_id: &GrantId,
+    ) -> Result<(), ErrorCode> {
+        Ok(())
+    }
+
     fn dispatch(
         &self,
         envelope: &ActionEnvelope,
@@ -274,6 +308,22 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> SessionRuntime<S, A, 
             last_seen_at: created_at,
             state: DeviceSessionState::Ready,
         };
+        if let Err(error) = self.adapter.bind_session(&session) {
+            inner.session = Some(DeviceSession {
+                state: DeviceSessionState::Fenced,
+                ..session.clone()
+            });
+            inner.cleanup_confirmed = false;
+            drop(inner);
+            let _ = self.adapter.cancel_and_confirm(
+                &session.device_id,
+                &session.session_id,
+                session.fence_epoch,
+            );
+            self.authority
+                .begin_outage(AuthorityHealth::OwnershipUncertain);
+            return Err(ProtocolError::new(error));
+        }
         inner.session = Some(session.clone());
         inner.lease = Some(lease.clone());
         inner.last_now = request.now;
@@ -330,6 +380,12 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> SessionRuntime<S, A, 
             return Err(ProtocolError::new(ErrorCode::AuditUnavailable));
         }
         Ok(session)
+    }
+
+    /// Immutable target authority scope used to validate additive daemon-local
+    /// request conversion without creating a second scope owner.
+    pub fn authority_scope(&self) -> &AuthorityScope {
+        &self.config.authority_scope
     }
 
     pub fn session(&self) -> Option<DeviceSession> {
@@ -1358,12 +1414,15 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> SessionRuntime<S, A, 
     }
 
     fn finish_recovery(&self, authority_observed_at: TimestampMs) -> Result<(), ProtocolError> {
-        let claims = self.authority.recovery_claims();
-        for (device_id, session_id, fence_epoch) in claims {
+        let claims = self.authority.recovery_bindings();
+        for binding in claims {
             self.adapter
-                .cancel_and_confirm(&device_id, &session_id, fence_epoch)
+                .bind_recovery(&binding)
                 .map_err(ProtocolError::new)?;
-            self.authority.confirm_cleanup(&device_id)?;
+            self.adapter
+                .cancel_and_confirm(&binding.device_id, &binding.session_id, binding.fence_epoch)
+                .map_err(ProtocolError::new)?;
+            self.authority.confirm_cleanup(&binding.device_id)?;
         }
         {
             let mut inner = self.inner.lock().unwrap();
@@ -1430,10 +1489,15 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> SessionRuntime<S, A, 
         let mut released = grant.clone();
         released.state = HumanGrantState::Released;
         released.revoked_at = Some(at);
-        // Revoke in memory before the audit write. If audit is unavailable the
-        // grant must not remain usable merely because its release could not be
-        // recorded; the sticky audit block prevents later mutation until recovery.
+        // Revoke in memory before adapter cleanup or the audit write. If either
+        // is unavailable the grant must not remain usable merely because its
+        // release could not be fully recorded; cleanup uncertainty blocks later
+        // mutation until recovery, and audit failure remains sticky.
         inner.grants.insert(grant_id.clone(), released.clone());
+        let adapter_error = self.adapter.release_human_grant(&session, grant_id).err();
+        if adapter_error.is_some() {
+            inner.cleanup_confirmed = false;
+        }
         if self
             .audit
             .record(
@@ -1458,6 +1522,9 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> SessionRuntime<S, A, 
         {
             inner.audit_blocked = true;
             return Err(ProtocolError::new(ErrorCode::AuditUnavailable));
+        }
+        if let Some(error) = adapter_error {
+            return Err(ProtocolError::new(error));
         }
         Ok(released)
     }

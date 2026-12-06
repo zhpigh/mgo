@@ -1,0 +1,9 @@
+[package]
+name = "mgo-backend-harmonyos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mgo-core.workspace = true
+serde.workspace = true

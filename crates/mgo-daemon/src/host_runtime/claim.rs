@@ -1771,16 +1771,25 @@ impl<S: ClaimLedgerStorage> HostClaimAuthority<S> {
     }
 
     pub fn recovery_claims(&self) -> Vec<(DeviceId, SessionId, FenceEpoch)> {
+        self.recovery_bindings()
+            .into_iter()
+            .map(|binding| (binding.device_id, binding.session_id, binding.fence_epoch))
+            .collect()
+    }
+
+    /// Durable recovery identity for backend cleanup only. Claim ID and epoch
+    /// come from the retained lease; no session or authority is reconstructed.
+    pub fn recovery_bindings(&self) -> Vec<super::runtime::RecoveryBinding> {
         let inner = self.inner.lock().unwrap();
         inner
             .claims
             .iter()
-            .map(|(device_id, claim)| {
-                (
-                    device_id.clone(),
-                    claim.session_id.clone(),
-                    claim.fence_epoch,
-                )
+            .map(|(device_id, claim)| super::runtime::RecoveryBinding {
+                device_id: device_id.clone(),
+                session_id: claim.session_id.clone(),
+                claim_id: claim.lease.scope.claim_id.clone(),
+                claim_epoch: claim.lease.scope.claim_epoch,
+                fence_epoch: claim.fence_epoch,
             })
             .collect()
     }

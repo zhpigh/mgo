@@ -5,6 +5,8 @@ members = [
     "crates/mgo-daemon",
     "crates/mgo-cli",
     "crates/mgo-backend-android",
+    "crates/mgo-backend-ios",
+    "crates/mgo-backend-harmonyos",
     "crates/mgo-protocol",
     "crates/mgo-client",
     "crates/mgo-mcp",
@@ -29,6 +31,8 @@ thiserror = "2"
 mgo-core = { path = "crates/mgo-core" }
 mgo-protocol = { path = "crates/mgo-protocol" }
 mgo-backend-android = { path = "crates/mgo-backend-android" }
+mgo-backend-ios = { path = "crates/mgo-backend-ios" }
+mgo-backend-harmonyos = { path = "crates/mgo-backend-harmonyos" }
 mgo-client = { path = "crates/mgo-client" }
 mgo-daemon = { path = "crates/mgo-daemon" }
 mgo-peer = { path = "crates/mgo-peer" }
