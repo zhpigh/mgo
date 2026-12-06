@@ -66,7 +66,7 @@ use mgo_daemon::desktop_runtime::{
         DesktopPeerBridgeBinding, DesktopRequestContext, DesktopReserveCommand,
         DesktopRuntimeError,
     },
-    runtime::{DesktopAuthorityRuntime, ManualDesktopClock},
+    runtime::{DesktopAuthorityRuntime, DesktopClock, ManualDesktopClock},
 };
 use mgo_peer::{
     mobile_client::MobileClient,
