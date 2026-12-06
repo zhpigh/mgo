@@ -29,6 +29,8 @@ It never accesses backend adapters directly and never owns authority state.
 - `examples/ai-action.md` — admitted AI action, dispatch, confirmation, and audit.
 - `examples/human-takeover-and-fence.md` — takeover, fence, release, and
   held-input cleanup rules without embedding a credential.
+- [`examples/recover.md`](examples/recover.md) — recover daemon authority after
+  a restart; reconcile an uncertain action separately.
 - `../../examples/scripts/` — small CLI patterns with stable JSON and
   unknown-outcome handling.
 
