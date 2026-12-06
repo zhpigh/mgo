@@ -14,7 +14,7 @@ use mgo_core::phase1::{
         WaitTimeoutBehavior,
     },
     capability::{EvidenceKind, EvidenceReference, Sha256},
-    domain::{ControlDirection, DeploymentMode, TargetKind},
+    domain::{AuthorityScope, ControlDirection, DeploymentMode, TargetKind},
     error::{ContractError, ErrorCode, ProtocolError},
     human::{
         ActorClass, ActorIdentity, CredentialProof, HumanActionKind, HumanActionRequest,
@@ -309,7 +309,7 @@ impl SubmitHumanRequestWire {
         let device_id = opaque(self.device_id)?;
         reject_legacy_local(&device_id)?;
         let session_id = opaque(self.session_id)?;
-        let claim_id = opaque(self.claim_id)?;
+        let claim_id: ClaimId = opaque(self.claim_id)?;
         let claim_epoch = ClaimEpoch::new(self.claim_epoch);
         let expected_fence_epoch = FenceEpoch::new(self.expected_fence_epoch);
         if device_id != grant.device_id || device_id != session.device_id {
@@ -471,9 +471,9 @@ impl AuthorityScopeWire {
             device_id: self
                 .device_id
                 .map(|value| {
-                    let device_id = opaque(value)?;
+                    let device_id: DeviceId = opaque(value)?;
                     reject_legacy_local(&device_id)?;
-                    Ok(device_id)
+                    Ok::<_, PhoneApiError>(device_id)
                 })
                 .transpose()?,
             app_id: self.app_id.map(opaque).transpose()?,
@@ -810,7 +810,7 @@ impl HumanTakeoverCredentialWire {
             credential_id: opaque(self.credential_id)?,
             issuer: self.issuer,
             subject_actor_id: opaque(self.subject_actor_id)?,
-            nonce: opaque(self.nonce)?,
+            nonce: Nonce::new(self.nonce).map_err(PhoneApiError::from)?,
             device_id,
             session_id: opaque(self.session_id)?,
             claim_id: opaque(self.claim_id)?,

@@ -5,7 +5,7 @@ use mgo_backend_android::{
     transport::ANDROID_PROTOCOL_VERSION,
 };
 use mgo_backend_harmonyos::MockHarmonyTransport;
-use mgo_backend_ios::{IosVersionWindow, MockIosAdapter, PairingRequest, SecretString};
+use mgo_backend_ios::{IosAdapter, IosVersionWindow, MockIosAdapter, PairingRequest, SecretString};
 use mgo_core::phase1::{
     action::ActionEnvelope,
     domain::{AuthorityScope, ControlDirection, DeploymentMode, TargetKind},
@@ -45,7 +45,7 @@ struct PlatformFixture<A: InputAdapter> {
     adapter: Arc<A>,
 }
 
-impl<A: InputAdapter> PlatformFixture<A> {
+impl<A: InputAdapter + 'static> PlatformFixture<A> {
     fn new(device_id: &str, adapter: Arc<A>) -> Self {
         Self::with_storage(device_id, adapter, Arc::new(MemoryStorage::new()))
     }
@@ -534,7 +534,7 @@ fn harmonyos_dispatcher_composes_claim_open_with_fence_binding() {
     assert_eq!(adapter.fence(), 3);
 }
 
-fn assert_fresh_process_recovery<A: InputAdapter>(
+fn assert_fresh_process_recovery<A: InputAdapter + 'static>(
     old_fixture: PlatformFixture<A>,
     device_id: &str,
     new_adapter: Arc<A>,
