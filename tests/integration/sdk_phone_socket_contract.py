@@ -8,20 +8,23 @@ out-of-tree consumer builds against ``sdk/mgo-sdk`` and drives
 SDK's re-exported ``TcpTransport`` to a real ``mgo-daemon --backend phone``
 listener.
 
-It proves, on the wire:
+It proves two different things, and keeps them distinct:
 
-* all eight ``PhoneApiRoute`` values return the daemon's own authority outcome
-  (``claim_opened``, ``ai_admission``, ``dispatched``, ``human_takeover``,
-  ``emergency_fence``) or a daemon authority refusal
+* **On the wire.** All eight ``PhoneApiRoute`` values return the daemon's own
+  authority outcome (``claim_opened``, ``ai_admission``, ``dispatched``,
+  ``human_takeover``, ``emergency_fence``) or a daemon authority refusal
   (``human_action_not_authorized``), never a transport failure. A
-  ``backend_disconnected`` or ``not_sent`` outcome is a failure here;
-* an unknown field and an oversized body are refused by the SDK with
-  ``invalid_request``, ``retryable == false`` and ``delivery == not_sent``;
-* a wrong ``api_version`` is refused with
-  ``protocol_version_incompatible``, ``retryable == false`` and
-  ``delivery == not_sent``;
-* the refused surfaces created no authority: the same session/claim pair then
-  opens successfully on the same daemon.
+  ``backend_disconnected`` or ``not_sent`` outcome is a failure here. The
+  daemon's closed wire contract is also proven on what the SDK actually sends:
+  a raw oversized line (bypassing the SDK) is refused by the daemon's byte
+  bound, and a body the SDK's DTO accepts but the daemon's authority rejects
+  comes back as ``invalid_request`` with ``delivery == response_received``.
+* **Before the wire.** The SDK refuses an unknown field (closed-DTO decode), an
+  oversized body (its own ``MAX_PHONE_API_REQUEST_BYTES`` check) and a wrong
+  ``api_version`` locally, with ``retryable == false`` and
+  ``delivery == not_sent``. These are pre-transport refusals, not daemon
+  refusals; the contract proves no authority was created by opening the same
+  session/claim pair afterwards on the same daemon.
 
 The daemon runs the mock Android backend. No real device, ADB, credential,
 account, message body, or external network service is used. The example is
@@ -184,12 +187,18 @@ def run_driver(daemon: PhoneDaemon, calls: list[dict]) -> list[dict]:
         return parsed
 
 
-def sdk_refusals() -> None:
-    """The SDK's own refusal semantics, exercised through the socket-backed path."""
+def sdk_local_refusals() -> None:
+    """Pre-transport refusals: the SDK refuses these before any bytes are sent.
+
+    Unknown fields fail the SDK's closed-DTO decode, an oversized body fails
+    the SDK's own byte bound, and a wrong ``api_version`` fails its version
+    check. All three therefore report ``delivery == not_sent``. The
+    ``after_refusals`` claim proves the daemon's authority was untouched.
+    """
     oversized = wire_body(claim_request("session-oversized", "claim-oversized"))
     oversized["actor_id"] = "x" * 70_000
     if len(json.dumps(oversized)) <= 65_536:
-        fail("the oversized fixture is not actually over the daemon byte limit")
+        fail("the oversized fixture is not actually over the SDK's byte limit")
 
     with PhoneDaemon() as daemon:
         results = run_driver(
@@ -214,6 +223,48 @@ def sdk_refusals() -> None:
         assert unknown["code"] == "invalid_request", unknown
         assert big["code"] == "invalid_request", big
         assert version["code"] == "protocol_version_incompatible", version
+        assert after["ok"] is True, after
+        assert after["outcome"]["outcome"] == "claim_opened", after
+
+
+def daemon_wire_refusal() -> None:
+    """On-the-wire refusals: the daemon refuses what actually reaches it.
+
+    The SDK's byte bound and the daemon's byte bound are the same constant, so
+    an oversized body cannot reach the daemon through the SDK. Prove the
+    daemon's bound separately with a raw socket write that bypasses the SDK.
+
+    Then prove the daemon enforces its closed contract on a body the SDK does
+    send: ``session_generation == 0`` is valid for the SDK's closed DTO, so the
+    SDK serializes and sends it, and the daemon's authority rejects it. The
+    SDK reports ``delivery == response_received``, which distinguishes this
+    from a pre-transport ``not_sent`` refusal.
+    """
+    with PhoneDaemon() as daemon:
+        # Raw socket, no SDK: the daemon's own line-length bound refuses it.
+        oversized_line = "x" * (65_536 + 1)
+        assert daemon.rpc(oversized_line)["error"]["code"] == "invalid_request"
+
+        invalid = wire_body(claim_request("session-wire", "claim-wire"))
+        invalid["session_generation"] = 0
+        [refused] = run_driver(daemon, [call("wire_invalid", "claim_open", invalid)])
+        assert refused["ok"] is False, refused
+        assert refused["code"] == "invalid_request", refused
+        assert refused["retryable"] is False, refused
+        # The daemon answered: this refusal happened on the wire.
+        assert refused["delivery"] == "response_received", refused
+
+        # The refused surfaces created no authority.
+        [after] = run_driver(
+            daemon,
+            [
+                call(
+                    "after_wire",
+                    "claim_open",
+                    wire_body(claim_request("session-after-wire", "claim-after-wire")),
+                )
+            ],
+        )
         assert after["ok"] is True, after
         assert after["outcome"]["outcome"] == "claim_opened", after
 
@@ -304,13 +355,16 @@ def sdk_route_walk() -> None:
 
 def main() -> None:
     check_example_shape()
-    sdk_refusals()
+    sdk_local_refusals()
+    daemon_wire_refusal()
     sdk_route_walk()
     print(
         "SDK phone socket contract: PASS: all eight phone routes reached the "
         "live daemon authority runtime through the SDK's re-exported socket "
-        "transport; unknown field, oversized body and wrong api_version were "
-        "refused with retryable=false and delivery=not_sent"
+        "transport; the daemon refused an oversized raw line and a DTO-valid "
+        "but authority-invalid request the SDK sent (delivery=response_received); "
+        "unknown field, oversized body and wrong api_version were refused "
+        "locally before the wire (retryable=false, delivery=not_sent)"
     )
 
 
