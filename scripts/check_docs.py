@@ -98,6 +98,7 @@ JUSTFILE_REQUIRED = (
     "cargo test --workspace -- --ignored --test-threads=2",
     "python3 scripts/check_docs.py",
     "python3 scripts/check_skill_package.py",
+    "python3 scripts/check_source_drop.py",
     "bash scripts/check_privacy.sh",
     "cargo build -p {{DAEMON_CRATE}} -p {{CLI_CRATE}} -p {{MCP_CRATE}}",
     "python3 tests/integration/daemon_smoke.py",
@@ -169,13 +170,25 @@ INTEGRATION_SCRIPTS = (
     "tests/integration/skill_package_contract.py",
 )
 
+# The source-drop gate is a separate light gate, not one of the ten behavioural
+# contract scripts above. Its declaration and its own contract must be present,
+# and the justfile must run the gate (checked through JUSTFILE_REQUIRED).
+SOURCE_DROP_FILES = (
+    "scripts/check_source_drop.py",
+    "scripts/source_drop_manifest.json",
+    "tests/integration/source_drop_contract.py",
+)
+
 
 def main() -> int:
     gate_doc = read_text(GATE_DOC)
     require_all(gate_doc, GATE_DOC_REQUIRED, GATE_DOC)
     forbid_all(gate_doc, GATE_DOC_FORBIDDEN, GATE_DOC)
 
-    for relative in PHASE1_DOCS + PHASE1_FIXTURES + INTEGRATION_SCRIPTS + SKILL_FILES:
+    for relative in (
+        PHASE1_DOCS + PHASE1_FIXTURES + INTEGRATION_SCRIPTS + SKILL_FILES
+        + SOURCE_DROP_FILES
+    ):
         require((ROOT / relative).exists(), f"missing required file: {relative}")
 
     justfile = read_text("justfile")

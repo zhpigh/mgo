@@ -23,11 +23,14 @@ name: phase1-evidence
 #   integration:   daemon_smoke -> stdio_contract -> mock_contract ->
 #                  cli_contract -> mcp_contract -> failure_injection ->
 #                  disk_preflight_test -> resource_preflight_test ->
-#                  skill_package_contract
+#                  skill_package_contract -> source_drop_contract (gate contract)
 #
 # `just integration` stops at the first failing script. This lane keeps that
 # order and environment but runs every script, names each one's result, and
-# fails the step only after all ten have been attempted.
+# fails the step only after all ten behavioural scripts have been attempted.
+# The source-drop gate's own contract runs afterwards as a separate gate
+# contract; it is not a behavioural binary contract, so the ten above stay
+# exactly as they are.
 #
 # On every push so a pushed Phase 1 branch produces evidence for its exact
 # SHA; pull requests to master and manual dispatches are also covered.
@@ -93,7 +96,7 @@ jobs:
         continue-on-error: true
         run: cargo test --workspace --no-fail-fast -- --ignored --test-threads=2
 
-      # Light policy gate. The `justfile` runs these three in sequence; this lane
+      # Light policy gate. The `justfile` runs these four in sequence; this lane
       # runs all of them and reports each one so one failure cannot hide another.
       - name: policy
         id: policy
@@ -115,6 +118,13 @@ jobs:
             echo "policy-result: FAIL check_skill_package.py (exit ${result})"
             status=1
           fi
+          if python3 scripts/check_source_drop.py; then
+            echo "policy-result: PASS check_source_drop.py"
+          else
+            result=$?
+            echo "policy-result: FAIL check_source_drop.py (exit ${result})"
+            status=1
+          fi
           if bash scripts/check_privacy.sh; then
             echo "policy-result: PASS check_privacy.sh"
           else
@@ -127,9 +137,9 @@ jobs:
             echo "| check | result |"
             echo "| --- | --- |"
             if [ "$status" -eq 0 ]; then
-              echo "| \`check_docs.py\` + \`check_skill_package.py\` + \`check_privacy.sh\` | pass |"
+              echo "| \`check_docs.py\` + \`check_skill_package.py\` + \`check_source_drop.py\` + \`check_privacy.sh\` | pass |"
             else
-              echo "| \`check_docs.py\` + \`check_skill_package.py\` + \`check_privacy.sh\` | **fail** (see policy-result lines) |"
+              echo "| \`check_docs.py\` + \`check_skill_package.py\` + \`check_source_drop.py\` + \`check_privacy.sh\` | **fail** (see policy-result lines) |"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
@@ -202,6 +212,24 @@ jobs:
               failures=$((failures + 1))
             fi
           done
+
+          # The source-drop gate's own contract. It is not one of the ten
+          # behavioural contract scripts above (it needs no built binary), so
+          # it runs here as a separate gate contract and still reports its own
+          # integration-result line. It proves the gate rejects a dropped file
+          # and fails closed on a missing or unparseable declaration.
+          echo "::group::integration: source_drop_contract.py"
+          if python3 tests/integration/source_drop_contract.py; then
+            echo "integration-result: PASS source_drop_contract.py"
+            echo "| \`source_drop_contract.py\` | pass |" >> "$GITHUB_STEP_SUMMARY"
+          else
+            status=$?
+            echo "integration-result: FAIL source_drop_contract.py (exit ${status})"
+            echo "| \`source_drop_contract.py\` | **fail** (exit ${status}) |" >> "$GITHUB_STEP_SUMMARY"
+            failures=$((failures + 1))
+          fi
+          echo "::endgroup::"
+
           if [ "${failures}" -ne 0 ]; then
             echo "integration: ${failures} contract script(s) failed; see the per-script results above" >&2
             exit 1

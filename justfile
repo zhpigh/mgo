@@ -27,10 +27,12 @@ preflight:
     python3 scripts/check_disk.py
     python3 scripts/check_resources.py
 
-# Light policy gate: gate documentation, skill-package drift, and privacy scan.
+# Light policy gate: gate documentation, skill-package drift, source-drop
+# declarations, and privacy scan.
 policy:
     python3 scripts/check_docs.py
     python3 scripts/check_skill_package.py
+    python3 scripts/check_source_drop.py
     bash scripts/check_privacy.sh
 
 # Light checks only: preflight + policy. Safe to run without the heavy slot.
