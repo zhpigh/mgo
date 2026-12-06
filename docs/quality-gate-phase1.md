@@ -1,0 +1,258 @@
+# Phase 1 quality gate
+
+The Phase 1 integration tree has the same quality gate as Phase 0, ported from
+commit `14e8aa515576ec56b869f790c0e5b23d538f0f1f` and adapted to the Phase 1
+workspace. The gate is deliberately fail-closed: a missing metric, a missing
+budget, a dirty privacy scan or a missing Phase 1 surface is a stop condition,
+not a warning that is ignored.
+
+This document is the Phase 1 source of truth for the gate. It replaces the
+Phase 0-only policy documents; the checker must not require those documents
+again.
+
+## Running the gate
+
+The machine-wide rule is a **heavy cap of 1**: at most one heavy build/test may
+run on the host. Inside that slot the gate uses exactly two workers:
+
+| Variable | Value |
+|---|---|
+| `CARGO_BUILD_JOBS` | `2` |
+| `RUST_TEST_THREADS` | `2` |
+| `CMAKE_BUILD_PARALLEL_LEVEL` | `2` |
+| `MAKEFLAGS` | `-j2` |
+
+In assignment form the gate exports exactly:
+
+```sh
+CARGO_BUILD_JOBS=2
+RUST_TEST_THREADS=2
+CMAKE_BUILD_PARALLEL_LEVEL=2
+MAKEFLAGS=-j2
+```
+
+The named recipes let one heavy stage run while the operator holds the
+machine-wide slot:
+
+```sh
+just preflight       # light: free space + machine resources
+just policy          # light: docs + privacy
+just check-fast      # light: preflight + policy, no Rust toolchain
+just lint            # heavy: cargo fmt + clippy
+just test            # heavy: cargo test + ignored tests
+just build-daemon    # heavy: build mgo-daemon, mgo-cli, mgo-mcp
+just integration     # heavy: mock-only contract scripts
+just check           # full gate, in the Phase 0 order
+```
+
+`just check` preserves the Phase 0 recipe order exactly:
+
+1. `scripts/check_disk.py`
+2. `scripts/check_resources.py`
+3. `cargo fmt --all -- --check`
+4. `cargo clippy --workspace --all-targets -- -D warnings`
+5. `cargo test --workspace -- --test-threads=2`
+6. `cargo test --workspace -- --ignored --test-threads=2`
+7. `scripts/check_docs.py`
+8. `scripts/check_privacy.sh`
+9. `cargo build -p mgo-daemon -p mgo-cli -p mgo-mcp`
+10. the mock-only integration contracts, in their Phase 0 order.
+
+The binary build stage selects only Phase 1 workspace crates that exist:
+`mgo-daemon`, `mgo-cli` and `mgo-mcp`. Workspace-wide lint and test stages use
+Cargo's workspace selection, so newly added workspace members are covered
+without editing the gate.
+
+## Free-space guard
+
+`scripts/check_disk.py` reads the **measured** budget from
+`MGO_TASK_BUDGET_MIB`. The value describes the expected peak of build
+artifacts plus temporary output for the task that is about to run. The script
+reserves **2x** that amount and fails closed below the watermark.
+
+The script never deletes, moves, truncates or otherwise mutates anything. A
+missing or invalid budget is an error (exit 2); insufficient free space is a
+stop (exit 1).
+
+The GitHub workflow uses a 4096 MiB Phase 1 build-artifact budget, so the disk
+preflight requires at least 8192 MiB free on the hosted runner.
+
+## Resource guard
+
+`scripts/check_resources.py` is a revised Phase 1 guard, not a byte-for-byte
+copy of the Phase 0 script. Hosted CI must set `MGO_RESOURCE_MODE=ci`; CI
+validates the two-worker caps and skips the macOS host-pressure thresholds.
+The free-space watermark is enforced for every mode by `scripts/check_disk.py`.
+
+In local mode the guard stops when any of the following holds:
+
+| Control | Phase 1 stop condition |
+|---|---|
+| Heavy processes | another heavy cargo/build/test is running; the machine-wide **heavy cap of 1** is enforced |
+| System-wide memory | free memory is below **25%** |
+| Swap growth | swap grew by more than **256 MiB** over at least **five minutes** |
+| Free swap | free swap is below **512 MiB** |
+| Data volume | free space is below **12 GiB**, or below **2x the remaining build-artifact budget** |
+| Orca renderer | the renderer is unresponsive (saturated above 80% of one core) while build fan-out remains |
+
+The retired Phase 0 absolute swap-percentage rule (75 percent of total swap)
+is **not** a stop condition. The swap percentage is still reported for
+information only, and the report marks it as informational. The retired
+memory and Data-volume thresholds are also gone.
+
+One-minute load average is reported as a warning when it is high on two
+consecutive checks. It is not a stop condition: on this host it was already
+above 22 before any build started, driven by macOS background daemons, and it
+did not indicate unsafe memory, disk or swap pressure.
+
+Required local metrics fail closed. A missing renderer metric is optional
+evidence, matching the Phase 0 control; it is not converted to zero. Swap
+history is kept in `target/mgo-resource-state.json` so the five-minute growth
+rule can be evaluated across consecutive preflight runs.
+
+## Privacy guard
+
+`scripts/check_privacy.sh` is strict and light. It scans every git-tracked file
+and every untracked, non-ignored file in the working tree. That scope includes
+the Phase 1 surfaces explicitly:
+
+- `crates/mgo-daemon/src/phone_api`;
+- `crates/mgo-daemon/src/desktop_runtime`;
+- the platform backend crates under `crates/mgo-backend-*`;
+- `docs/`.
+
+The script fails on private keys, credentials, tokens, API keys, JWTs, tracked
+`.env` files, local absolute home-directory paths and raw text reaching a log
+or print path in Rust sources.
+
+Unlike Phase 0, the privacy script does **not** invoke Cargo. The Phase 0
+script ran `cargo test -p mgo-protocol text_never_persisted`; that is a heavy
+Rust command. The Phase 1 script statically checks that the redaction
+regression still exists in `crates/mgo-protocol/src/lib.rs`, and the heavy
+`just test` stage executes it with the rest of the workspace tests.
+
+## GitHub-hosted evidence
+
+`.github/workflows/check.yml` preserves the two Phase 0 jobs:
+
+- `head-check` checks out `${{ github.event.pull_request.head.sha || github.sha }}`
+  and records `checked_sha` in the GitHub step summary;
+- `merge-candidate` runs only for pull requests, requires `head-check`, checks
+  out `${{ github.sha }}` and records `merge_candidate_sha`.
+
+Both jobs run on `ubuntu-latest` with stable Rust, rustfmt and clippy, set
+`MGO_RESOURCE_MODE=ci`, and run the full `just check` gate. This is the source
+of the GitHub-hosted compile and test evidence for Phase 1.
+
+## Mock-only integration contracts
+
+All `tests/integration/*.py` scripts use mocks and deterministic fixtures only.
+No real device, network service, credential or account is used. The harness
+puts marker-writing `adb` and `scrcpy` shims first in `PATH`; a real transport
+invocation would write a marker and fail the contract.
+
+| Script | Contract |
+|---|---|
+| `harness.py` | loopback-only helpers, mock daemon process management and already-built test-binary discovery |
+| `daemon_smoke.py` | list devices, mock backend flags, lease acquisition, tap, takeover and late-action rejection |
+| `stdio_contract.py` | no TCP bind under `--stdio`, protocol-only stdout, bounded reads and EOF classification |
+| `mock_contract.py` | Phase 1 fixtures, no-HTTP transport surface, the daemon phone API bridge and the shared desktop authority runtime |
+| `cli_contract.py` | daemon-backed commands, session fencing, stdin privacy, concurrent deadlines and transport errors |
+| `mcp_contract.py` | MCP JSON-RPC initialize, tools/list, tools/call, fencing and error codes |
+| `failure_injection.py` | malformed/oversized/timeout/EOF input, lease expiry, mock failure modes, reconnect and restart fencing |
+| `disk_preflight_test.py` | missing/invalid budget and the fail-closed 2x watermark boundary |
+| `resource_preflight_test.py` | deterministic coverage of every revised resource stop condition |
+
+The daemon phone API bridge and the shared desktop authority runtime are
+library-only Phase 1 surfaces: they deliberately install no transport, so
+there is no new endpoint to call. `mock_contract.py` pins their frozen source
+contracts and then runs the unit-test binaries that the heavy gate already
+built for the `mgo-daemon` crate. It never invokes Cargo. A filter that
+matches no test is a failure, so an absent Phase 1 surface cannot silently
+pass.
+
+## Light-only validation performed for this port
+
+The port was authored without compiling or running any Rust. The permitted
+light checks are:
+
+```sh
+MGO_TASK_BUDGET_MIB=6144 python3 scripts/check_disk.py
+MGO_TASK_BUDGET_MIB=6144 python3 scripts/check_resources.py
+python3 scripts/check_docs.py
+bash scripts/check_privacy.sh
+python3 -m py_compile scripts/check_disk.py scripts/check_resources.py \
+  scripts/check_docs.py tests/integration/*.py
+```
+
+The integration scripts that need built binaries were authored but not run in
+this light-only job. In particular, nothing compiled and no Rust tests ran.
+
+### Captured results on the landing branch
+
+These are light-check results on the landing branch `zhpigh/phase1-quality-gate`
+(base commit `ef04b3c`), **not** compile or test evidence for the combined
+desktop and phone tree.
+
+With `MGO_TASK_BUDGET_MIB=6144`:
+
+| Check | Result |
+|---|---|
+| `python3 -m py_compile scripts/check_disk.py scripts/check_docs.py scripts/check_resources.py tests/integration/*.py` | pass (exit 0) |
+| `python3 scripts/check_disk.py` | pass: 180160 MiB free, 12288 MiB required |
+| `python3 scripts/check_resources.py` (local) | pass: 0 heavy processes, 41% memory free, 869.44 MiB free swap, 89.39% swap used (informational only), no pause reasons |
+| `python3 scripts/check_resources.py` (`MGO_RESOURCE_MODE=ci`) | pass: caps validated, host thresholds skipped |
+| `python3 scripts/check_docs.py` | pass |
+| `python3 tests/integration/disk_preflight_test.py` | pass |
+| `python3 tests/integration/resource_preflight_test.py` | pass |
+| `bash scripts/check_privacy.sh` | **blocked**: 58 tracked files with absolute-home-path findings |
+
+The privacy scan covers tracked and untracked, non-ignored files. On the landing
+branch every file in the repository is tracked and no tracked file matches
+`*.log`, so the finding set is exactly the tracked set. The findings are split
+across the top-level directories `crates/` (7 files), `docs/` (49 files) and
+`evidence/` (2 files); no file under `scripts/`, `tests/`, `reports/` or
+`.github/` has a finding.
+
+The scoped Phase 1 surfaces that exist on this branch were scanned:
+`crates/mgo-daemon/src/desktop_runtime` (5 files),
+`crates/mgo-backend-android` (2 files) and `docs/` (69 files). The surfaces
+that are not on this branch yet are reported as absent by the script:
+`crates/mgo-daemon/src/phone_api`, `crates/mgo-backend-macos`,
+`crates/mgo-backend-windows`, `crates/mgo-backend-linux` and
+`crates/mgo-desktop-host`.
+
+## Known integration blockers
+
+On the landing branch:
+
+- `crates/mgo-daemon/src/phone_api` is not present in the tree, so the phone
+  API bridge portion of `mock_contract.py` correctly fails closed until that
+  work is integrated;
+- the strict privacy scan finds pre-existing local absolute home-directory
+  paths in 58 tracked Phase 1 evidence and source files (49 under `docs/`,
+  7 under `crates/`, 2 under `evidence/`). The gate is intentionally not
+  weakened to hide them; the owning workers must redact or replace those
+  paths before the gate can pass. The exact file list is recorded in the
+  item 117 landing report.
+
+Both findings are outside the gate port's write scope: the landing job did not
+modify `crates/` or unrelated Phase 1 evidence.
+
+## Absent evidence
+
+No Rust binary was built. No Rust test, lint, format or clippy command ran.
+`cargo`, `rustc`, `rustfmt`, `clippy`, `npm`, `pnpm`, `yarn`, `make`, and any
+build, test, benchmark, GUI, download or device command were not run. The
+binary-driven integration scripts remain authored but unrun until the heavy
+gate:
+
+- `daemon_smoke.py`;
+- `stdio_contract.py`;
+- `mock_contract.py`;
+- `cli_contract.py`;
+- `mcp_contract.py`;
+- `failure_injection.py`.
+
+There is no compile, test, runtime, integration or real-device evidence for
+the landing commit. GitHub-hosted runners are the compile and test channel.

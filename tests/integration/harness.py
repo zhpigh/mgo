@@ -1,5 +1,23 @@
 #!/usr/bin/env python3
-"""Loopback-only helpers for deterministic mock contract tests."""
+"""Loopback-only helpers for deterministic mock contract tests.
+
+Ported from the Phase 0 gate (commit 14e8aa515576ec56b869f790c0e5b23d538f0f1f)
+and adapted to the Phase 1 integration tree.
+
+Phase 1 differences from the Phase 0 harness:
+
+* The HTTP surface was removed. The Phase 1 daemon rejects ``--http``; the
+  Phase 1 contract is the loopback TCP transport and the stdio transport only.
+  ``mock_contract.py`` asserts that ``--http`` is refused.
+* Helpers were added for the Phase 1 library-only surfaces (the daemon phone
+  API bridge and the shared desktop authority runtime). Those surfaces have no
+  installed transport, so their behaviour is exercised through the unit-test
+  binaries that the heavy gate already built, never through a new endpoint.
+
+Every helper here is mock-only: loopback sockets, the mock Android backend and
+deterministic fixtures. No real device, network service, credential or
+account is ever used.
+"""
 from __future__ import annotations
 
 import contextlib
@@ -9,14 +27,23 @@ import socket
 import subprocess
 import tempfile
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DAEMON = ROOT / "target/debug/mgo-daemon"
 CLI = ROOT / "target/debug/mgo-cli"
 MCP = ROOT / "target/debug/mgo-mcp"
+DEPS = ROOT / "target/debug/deps"
+
+
+def require_binary(path: Path) -> Path:
+    """Fail with an actionable message when a heavy-gate binary is missing."""
+    if not path.exists():
+        raise SystemExit(
+            f"missing build output {path}; run the heavy gate stage "
+            "`just build-daemon` (cargo build -p mgo-daemon -p mgo-cli -p mgo-mcp) first"
+        )
+    return path
 
 
 def free_port() -> int:
@@ -51,12 +78,12 @@ def rpc(port: int, request: dict, timeout: float = 4.0) -> dict:
 
 
 class Daemon:
-    def __init__(self, *, http: bool = False, extra_args=(), env=None):
+    """A mock-only daemon bound to a free loopback port."""
+
+    def __init__(self, *, extra_args=(), env=None):
+        require_binary(DAEMON)
         self.port = free_port()
-        self.http_port = free_port() if http else None
         args = [str(DAEMON), f"127.0.0.1:{self.port}", *extra_args]
-        if self.http_port is not None:
-            args.extend(["--http", f"127.0.0.1:{self.http_port}"])
         self.proc = subprocess.Popen(
             args,
             cwd=ROOT,
@@ -68,23 +95,6 @@ class Daemon:
 
     def rpc(self, request: dict, timeout: float = 4.0) -> dict:
         return rpc(self.port, request, timeout)
-
-    def http(self, path: str, *, body=None, method=None, timeout: float = 4.0):
-        url = f"http://127.0.0.1:{self.http_port}{path}"
-        data = None if body is None else body if isinstance(body, bytes) else json.dumps(body).encode()
-        request = urllib.request.Request(
-            url,
-            data=data,
-            method=method,
-            headers={"Content-Type": "application/json"} if data is not None else {},
-        )
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(request, timeout=timeout) as response:
-            payload = response.read()
-            content_type = response.headers.get("Content-Type", "")
-        if "application/json" in content_type:
-            return json.loads(payload)
-        return payload.decode()
 
     def stop(self) -> str:
         if self.proc.poll() is None:
@@ -154,3 +164,84 @@ def execute(daemon: Daemon, lease: dict, action: dict, timeout_ms: int = 1000) -
 def error_code(response: dict) -> str:
     assert not response["ok"], response
     return response["data"]["error"]["code"]
+
+
+def crate_test_binaries(crate: str) -> list[Path]:
+    """Already-built cargo test binaries for a workspace crate.
+
+    The heavy gate builds them under ``target/debug/deps``. This helper never
+    invokes cargo; it only reuses binaries that the heavy gate already built.
+    """
+    if not DEPS.is_dir():
+        return []
+    prefix = crate.replace("-", "_") + "-"
+    found: list[Path] = []
+    for candidate in DEPS.glob(f"{prefix}*"):
+        if candidate.suffix == ".d" or candidate.is_dir():
+            continue
+        if not os.access(candidate, os.X_OK):
+            continue
+        found.append(candidate)
+    return sorted(found, key=lambda path: path.stat().st_mtime, reverse=True)
+
+
+def list_tests(binary: Path) -> list[str] | None:
+    """Names of the tests in an already-built test binary.
+
+    Returns ``None`` when the binary is not a test harness: ``target/debug/deps``
+    also holds artifacts that are not runnable test binaries. A test binary
+    whose listing fails is reported, not silently skipped.
+    """
+    result = subprocess.run(
+        [str(binary), "--list"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if result.returncode != 0:
+        if "Unrecognized option" in result.stderr or "unexpected argument" in result.stderr:
+            return None
+        raise RuntimeError(f"{binary} --list failed: {result.stderr}")
+    names = []
+    for line in result.stdout.splitlines():
+        if ": test" in line:
+            names.append(line.split(": test", 1)[0].strip())
+    return names
+
+
+def run_crate_tests(crate: str, name_filter: str) -> list[str]:
+    """Run the already-built unit tests of one crate that match a name filter.
+
+    Returns the names of the tests that were selected. Raises when no test
+    matches: a filter that selects nothing would silently pass, and a missing
+    Phase 1 surface must be reported, not ignored.
+    """
+    selected: list[str] = []
+    for binary in crate_test_binaries(crate):
+        names = list_tests(binary)
+        if names is None:
+            continue
+        matched = [name for name in names if name_filter in name]
+        if not matched:
+            continue
+        result = subprocess.run(
+            [str(binary), name_filter, "--test-threads=2"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=1800,
+        )
+        if result.returncode != 0:
+            raise AssertionError(
+                f"{crate} tests matching {name_filter!r} failed in {binary}:\n"
+                f"{result.stdout[-4000:]}\n{result.stderr[-4000:]}"
+            )
+        selected.extend(matched)
+    if not selected:
+        raise AssertionError(
+            f"no already-built {crate} test matched {name_filter!r}; "
+            "run the heavy gate stage `just test` (cargo test --workspace) first, "
+            "and confirm the Phase 1 surface is present in this tree"
+        )
+    return sorted(set(selected))
