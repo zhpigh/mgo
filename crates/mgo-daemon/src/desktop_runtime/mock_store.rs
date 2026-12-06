@@ -947,13 +947,18 @@ fn fence(
     context: super::model::DesktopRequestContext,
 ) -> Result<DesktopAuthorityOutcome, DesktopStoreError> {
     check_binding(state, &binding)?;
-    let current = *state
-        .fence_high_water
-        .get(&binding.authority_scope.target_lineage_id)
-        .ok_or(rejected(ErrorCode::StaleFence))?;
-    if expected != current || next != FenceEpoch::new(advance(current.get())?) {
-        return Err(rejected(ErrorCode::StaleFence));
-    }
+    // The session identity is validated before the fence epoch, in the order
+    // the frozen WP1 contract uses: `mgo_core::phase1::session::validate_lease`
+    // reports `LeaseValidationError::StaleSession` before `StaleFence`, and
+    // `mgo_core::phase1::human::validate_human_action` reports
+    // `HumanActionValidationError::StaleSession` before `StaleFence`.
+    // `fence_session` below uses the same order.
+    //
+    // Observable behaviour change: a caller that is stale in both the session
+    // identity and the fence epoch now sees `StaleSession` instead of
+    // `StaleFence`. The fail-closed property is unchanged - every stale input
+    // is still rejected and nothing that was previously rejected is admitted;
+    // only the reported code differs.
     let session = state
         .sessions
         .get(&binding.session_id)
@@ -964,6 +969,13 @@ fn fence(
         || session.backend_instance_id != binding.backend_instance_id
     {
         return Err(rejected(ErrorCode::StaleSession));
+    }
+    let current = *state
+        .fence_high_water
+        .get(&binding.authority_scope.target_lineage_id)
+        .ok_or(rejected(ErrorCode::StaleFence))?;
+    if expected != current || next != FenceEpoch::new(advance(current.get())?) {
+        return Err(rejected(ErrorCode::StaleFence));
     }
     let fence_epoch = fence_session(
         state,
@@ -985,6 +997,24 @@ fn heartbeat(
     command: DesktopHeartbeatCommand,
 ) -> Result<DesktopAuthorityOutcome, DesktopStoreError> {
     validate_clock_state(state, command.wall_at, command.monotonic_at)?;
+    // Resolve the fence epoch only after the binding is validated. The frozen
+    // WP1 contract reports a stale session before a stale fence:
+    // `mgo_core::phase1::session::validate_lease` reports
+    // `LeaseValidationError::StaleSession` before `StaleFence`, and
+    // `mgo_core::phase1::human::validate_human_action` reports
+    // `HumanActionValidationError::StaleSession` before `StaleFence`.
+    // `check_claim` re-checks the binding through `check_claim_identity`; the
+    // repeated check is idempotent and harmless.
+    //
+    // Observable behaviour changes: a caller with a stale transport generation
+    // and a lineage that has no fence entry now sees `StaleSession` instead of
+    // `StaleFence`. A malformed binding that also has no fence entry now
+    // reports `InvalidRequest` instead of `StaleFence`, because request
+    // validation runs before session validation and session before fence. That
+    // is the correct order and it admits nothing that was previously rejected.
+    // The fail-closed property is unchanged - every stale input is still
+    // rejected and only the reported code changes.
+    check_binding(state, &command.binding)?;
     let durable = check_claim(
         state,
         &command.binding,

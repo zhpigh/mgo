@@ -35,7 +35,7 @@ use super::{
         CanonicalDesktopPeerBridgeBinding, DesktopActivateCommand, DesktopActivationReceipt,
         DesktopActivationRecovery, DesktopAdapterDispatch, DesktopAuditSink,
         DesktopAuthorityConfig, DesktopAuthorityOutcome, DesktopAuthoritySnapshot,
-        DesktopBackendBinding, DesktopConnectRequest, DesktopFenceCommand,
+        DesktopBackendBinding, DesktopConnectRequest, DesktopFenceCommand, DesktopHeartbeatCommand,
         DesktopHumanTakeoverCommand, DesktopInputAdapter, DesktopLeaseCommandRequest,
         DesktopLeaseOperation, DesktopPeerActivationContext, DesktopPeerBridgeBinding,
         DesktopReleaseCommand, DesktopRequestContext, DesktopReserveCommand, DesktopRuntimeError,
@@ -942,6 +942,68 @@ fn stale_fence_is_rejected_without_advancing_authority() {
     let after = fixture.runtime.snapshot().unwrap().unwrap();
     assert_eq!(before.revision, after.revision);
     assert_eq!(before.fence_high_water, after.fence_high_water);
+}
+
+/// The desktop `Fence` command validates the session identity before the fence
+/// epoch, in the order the frozen WP1 contract uses
+/// (`mgo_core::phase1::session::validate_lease` reports `StaleSession` before
+/// `StaleFence`). This caller is stale in both dimensions at once: the
+/// session dimension is stale because the binding names a daemon instance the
+/// session was never opened for, and the fence dimension is stale because the
+/// expected fence epoch is behind the recorded one. The contract order makes
+/// the session dimension win.
+#[test]
+fn stale_session_and_stale_fence_report_the_session_dimension_first() {
+    let fixture = Fixture::new();
+    let binding = DesktopBackendBinding {
+        daemon_instance_id: DaemonInstanceId::new("daemon-2").unwrap(),
+        ..fixture.binding.clone()
+    };
+    assert_error(
+        fixture.runtime.fence(DesktopFenceCommand {
+            binding,
+            expected_fence_epoch: FenceEpoch::new(0),
+            next_fence_epoch: FenceEpoch::new(2),
+            trigger: FenceTrigger::EmergencyFence,
+            wall_at: fixture.clock.wall_at(),
+            monotonic_at: fixture.clock.monotonic_at(),
+            context: context("stale-session-and-stale-fence"),
+        }),
+        ErrorCode::StaleSession,
+    );
+}
+
+/// The desktop heartbeat validates the transport/session binding before it
+/// resolves the fence epoch, in the order the frozen WP1 contract uses
+/// (`mgo_core::phase1::session::validate_lease` reports `StaleSession` before
+/// `StaleFence`). This caller is stale in both dimensions at once: the session
+/// dimension is stale because the binding names a transport generation the
+/// authority store never issued for that lineage, and the fence dimension is
+/// stale because the lineage has no recorded fence epoch at all. The contract
+/// order makes the session dimension win.
+#[test]
+fn stale_session_and_absent_fence_report_the_session_dimension_first() {
+    let fixture = Fixture::new();
+    let binding = DesktopBackendBinding {
+        authority_scope: AuthorityScope::local_desktop(
+            TargetLineageId::new("lineage-never-connected").unwrap(),
+            TargetId::new("target-1").unwrap(),
+            AppId::new("app-1").unwrap(),
+        ),
+        transport_generation: TransportGeneration::new(2),
+        ..fixture.binding.clone()
+    };
+    assert_error(
+        fixture.runtime.heartbeat(DesktopHeartbeatCommand {
+            binding,
+            claim_id: ClaimId::new("claim-1").unwrap(),
+            claim_epoch: fixture.claim_epoch,
+            wall_at: fixture.clock.wall_at(),
+            monotonic_at: fixture.clock.monotonic_at(),
+            context: context("stale-session-and-absent-fence"),
+        }),
+        ErrorCode::StaleSession,
+    );
 }
 
 #[test]
