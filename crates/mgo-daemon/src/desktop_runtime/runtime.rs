@@ -271,16 +271,15 @@ impl DesktopAuthorityRuntime {
                 | DesktopAuthorityOutcome::DispatchIntentAlreadyRecorded { .. }
                 | DesktopAuthorityOutcome::PeerActivationPrepared { .. }
                 | DesktopAuthorityOutcome::PeerActivationAlreadyRecorded { .. }
-        ) {
-            if let Err(error) = self.append_audit(&snapshot, &outcome, &metadata) {
-                let mut state = self
-                    .state
-                    .lock()
-                    .map_err(|_| ErrorCode::LedgerUnavailable)?;
-                state.status = DesktopAuthorityStatus::ControlDisabled;
-                if !safety_transition {
-                    return Err(error.into());
-                }
+        ) && let Err(error) = self.append_audit(&snapshot, &outcome, &metadata)
+        {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| ErrorCode::LedgerUnavailable)?;
+            state.status = DesktopAuthorityStatus::ControlDisabled;
+            if !safety_transition {
+                return Err(error.into());
             }
         }
         Ok((snapshot, outcome))
