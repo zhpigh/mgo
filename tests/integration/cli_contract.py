@@ -3,6 +3,7 @@
 import json
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from harness import CLI, Daemon, acquire, fake_real_transport_env, free_port
 
@@ -17,6 +18,35 @@ def run_cli(addr, *args, stdin=None, env=None, timeout=5):
         env=env,
         timeout=timeout,
     )
+
+
+def tap_args(addr, lease, x, y, timeout_ms):
+    return (
+        addr,
+        "tap",
+        str(lease["lease_id"]),
+        str(lease["fence"]),
+        str(lease["session_id"]),
+        str(x),
+        str(y),
+        str(timeout_ms),
+    )
+
+
+def action_calls(daemon):
+    response = daemon.rpc({"op": "get_backend", "device_id": "local"})
+    assert response["ok"], response
+    return response["data"]["backend"]["action_calls"]
+
+
+def wait_for_action_calls(daemon, expected, timeout=2):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        calls = action_calls(daemon)
+        if calls >= expected:
+            return calls
+        time.sleep(0.01)
+    raise AssertionError(f"backend action calls did not reach {expected}: {calls}")
 
 
 def main():
@@ -167,10 +197,68 @@ def main():
             assert elapsed > 3, "regression did not exercise the old three-second transport timeout"
             assert not marker.exists(), "delayed CLI/mock daemon invoked adb/scrcpy"
 
+        with Daemon(extra_args=["--mock-delay-ms", "9000"], env=env) as queued:
+            queued_addr = f"127.0.0.1:{queued.port}"
+            queued_lease = acquire(queued, actor="cli-queue-deadline")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                first_future = pool.submit(
+                    run_cli,
+                    *tap_args(queued_addr, queued_lease, 101, 102, 10000),
+                    env=env,
+                    timeout=14,
+                )
+                wait_for_action_calls(queued, 1)
+                started = time.monotonic()
+                second = run_cli(
+                    *tap_args(queued_addr, queued_lease, 201, 202, 1000),
+                    env=env,
+                    timeout=7,
+                )
+                elapsed = time.monotonic() - started
+                first = first_future.result(timeout=10)
+            assert first.returncode == 0, first.stderr
+            assert second.returncode == 1, second.stderr
+            second_response = json.loads(second.stdout)["data"]
+            assert second_response["error"]["code"] == "action_deadline_exceeded"
+            assert second_response["executed"] is False
+            assert 0.8 <= elapsed < 7, "queued request outlived its defined pre-client deadline"
+            assert action_calls(queued) == 1, "expired queued action executed after the response"
+            assert queued.rpc({"op": "get_status", "device_id": "local"})["data"]["queued"] == 0
+            assert not marker.exists(), "queued CLI/mock daemon invoked adb/scrcpy"
+
+        with Daemon(extra_args=["--mock-delay-ms", "9000"], env=env) as concurrent:
+            concurrent_addr = f"127.0.0.1:{concurrent.port}"
+            concurrent_lease = acquire(concurrent, actor="cli-concurrent-deadline")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                first_future = pool.submit(
+                    run_cli,
+                    *tap_args(concurrent_addr, concurrent_lease, 301, 302, 10000),
+                    env=env,
+                    timeout=14,
+                )
+                wait_for_action_calls(concurrent, 1)
+                started = time.monotonic()
+                second = run_cli(
+                    *tap_args(concurrent_addr, concurrent_lease, 401, 402, 10000),
+                    env=env,
+                    timeout=14,
+                )
+                elapsed = time.monotonic() - started
+                first = first_future.result(timeout=6)
+            assert first.returncode == 0, first.stderr
+            assert second.returncode == 1, second.stderr
+            assert json.loads(second.stdout)["data"]["error"]["code"] == "backend_timeout"
+            assert 8 <= elapsed < 14, "executor wait was not included in the action deadline"
+            assert action_calls(concurrent) == 2
+            time.sleep(1.2)
+            assert action_calls(concurrent) == 2, "action executed after the timeout response"
+            assert concurrent.rpc({"op": "get_status", "device_id": "local"})["data"]["queued"] == 0
+            assert not marker.exists(), "concurrent CLI/mock daemon invoked adb/scrcpy"
+
         missing = run_cli(f"127.0.0.1:{free_port()}", "list-devices", env=env)
         assert missing.returncode == 3
         assert json.loads(missing.stdout)["data"]["error"]["code"] == "daemon_transport"
-    print("cli contract: daemon-backed commands, session fencing, stdin privacy and transport errors passed")
+    print("cli contract: daemon-backed commands, session fencing, stdin privacy, concurrent deadlines and transport errors passed")
 
 
 if __name__ == "__main__":

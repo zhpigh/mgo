@@ -7,6 +7,9 @@ use std::{
 };
 
 const BASE_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(3);
+// The daemon starts the end-to-end action deadline before executor acquisition and
+// returns a defined queue-expiry response within it. This overhead covers request
+// dispatch, response serialization and socket scheduling beyond that deadline.
 const TRANSPORT_OVERHEAD: Duration = Duration::from_secs(5);
 use thiserror::Error;
 
@@ -127,7 +130,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transport_timeout_outlives_the_daemon_action_deadline() {
+    fn transport_timeout_outlives_the_end_to_end_action_deadline() {
         let execute: Request = serde_json::from_value(serde_json::json!({
             "op": "execute",
             "device_id": "local",

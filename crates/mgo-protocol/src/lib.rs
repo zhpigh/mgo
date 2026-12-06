@@ -87,18 +87,23 @@ impl Response {
 }
 
 fn error_for(error: ControlError) -> Response {
-    let code = match error {
+    let code = match &error {
         ControlError::InvalidLease => "invalid_lease",
         ControlError::HumanOwnsControl => "human_owns_control",
         ControlError::BackendUnavailable => "backend_unavailable",
         ControlError::Timeout => "backend_timeout",
+        ControlError::DeadlineExceeded => "action_deadline_exceeded",
         ControlError::BackendFailed => "backend_error",
         ControlError::Disconnected => "backend_disconnected",
         ControlError::Paused => "paused",
         ControlError::InvalidAction => "invalid_action",
         ControlError::ActorMismatch => "actor_mismatch",
     };
-    Response::error(code)
+    let mut response = Response::error(code);
+    if matches!(&error, ControlError::DeadlineExceeded) {
+        response.data["executed"] = json!(false);
+    }
+    response
 }
 
 fn timeout(value: u64) -> Result<Duration, Response> {
@@ -382,6 +387,20 @@ mod tests {
             MockFailure::None,
             Duration::ZERO,
         ))))
+    }
+
+    #[test]
+    fn queue_deadline_error_explicitly_reports_not_executed() {
+        assert_eq!(
+            error_for(ControlError::DeadlineExceeded),
+            Response {
+                ok: false,
+                data: json!({
+                    "error": {"code": "action_deadline_exceeded"},
+                    "executed": false
+                }),
+            }
+        );
     }
 
     #[test]
