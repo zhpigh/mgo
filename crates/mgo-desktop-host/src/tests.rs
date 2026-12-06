@@ -375,7 +375,10 @@ fn every_platform_reports_the_same_capability_vocabulary() {
         );
         assert!(rows.iter().all(|row| row.platform == platform));
 
-        // On the native surface nothing is claimed as verified on hardware.
+        // On the native surface no row carries the mock `Implemented` status,
+        // and no row is reported as simply verified hardware: the macOS
+        // vocabulary distinguishes `NativeImplemented` / `VerifiedOnNamedHost`
+        // from `NotRealDeviceVerified`, and Windows/Linux remain unverified.
         let native = harness.host(platform, DesktopBackendMode::Native);
         let native_rows = native.capability_rows();
         assert!(
@@ -393,9 +396,19 @@ fn every_platform_reports_the_same_capability_vocabulary() {
 }
 
 #[test]
-fn native_host_fails_closed_for_every_input() {
+fn native_scaffold_hosts_fail_closed_for_every_input() {
     let harness = Harness::new();
     for platform in DesktopPlatform::ALL {
+        // The macOS native backend is a real implementation now, and the host
+        // in this test cannot be given the injected fakes. Dispatching through
+        // it would inject a real event into the owner's desktop, so the macOS
+        // fail-closed paths are driven deterministically with injected fakes in
+        // `mgo-backend-macos` instead. Windows and Linux native backends remain
+        // fail-closed scaffolds and are exercised here on every host.
+        #[cfg(target_os = "macos")]
+        if platform == DesktopPlatform::MacOs {
+            continue;
+        }
         let scope = scope_for(platform.as_str());
         let host = harness.host(platform, DesktopBackendMode::Native);
         let platform_binding = binding(

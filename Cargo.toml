@@ -39,7 +39,6 @@ mgo-backend-android = { path = "crates/mgo-backend-android" }
 mgo-backend-macos = { path = "crates/mgo-backend-macos" }
 mgo-backend-windows = { path = "crates/mgo-backend-windows" }
 mgo-backend-linux = { path = "crates/mgo-backend-linux" }
-mgo-desktop-host = { path = "crates/mgo-desktop-host" }
 mgo-backend-ios = { path = "crates/mgo-backend-ios" }
 mgo-backend-harmonyos = { path = "crates/mgo-backend-harmonyos" }
 mgo-client = { path = "crates/mgo-client" }
