@@ -895,7 +895,7 @@ pub enum DesktopAuthorityOutcome {
         lease: RemoteLease,
     },
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum DesktopStoreError {
     Unavailable,
     RevisionConflict { expected: u64, actual: u64 },
@@ -903,17 +903,41 @@ pub enum DesktopStoreError {
     Rejected(ErrorCode),
     Contract(ContractError),
 }
+impl Clone for DesktopStoreError {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Unavailable => Self::Unavailable,
+            Self::RevisionConflict { expected, actual } => Self::RevisionConflict {
+                expected: *expected,
+                actual: *actual,
+            },
+            Self::Corrupt(message) => Self::Corrupt(message.clone()),
+            Self::Rejected(code) => Self::Rejected(*code),
+            Self::Contract(error) => Self::Contract(clone_contract_error(error)),
+        }
+    }
+}
 impl From<ContractError> for DesktopStoreError {
     fn from(value: ContractError) -> Self {
         Self::Contract(value)
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum DesktopRuntimeError {
     Contract(ContractError),
     Authority(ErrorCode),
     Store(DesktopStoreError),
     Peer(PeerBridgeError),
+}
+impl Clone for DesktopRuntimeError {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Contract(error) => Self::Contract(clone_contract_error(error)),
+            Self::Authority(code) => Self::Authority(*code),
+            Self::Store(error) => Self::Store(error.clone()),
+            Self::Peer(error) => Self::Peer(*error),
+        }
+    }
 }
 impl From<ContractError> for DesktopRuntimeError {
     fn from(v: ContractError) -> Self {
@@ -938,17 +962,50 @@ impl From<PeerBridgeError> for DesktopRuntimeError {
 impl DesktopRuntimeError {
     pub fn error_code(&self) -> ErrorCode {
         match self {
-            Self::Contract(e) => ErrorCode::from(*e),
+            Self::Contract(e) => contract_error_code(e),
             Self::Authority(e) => *e,
             Self::Store(
                 DesktopStoreError::Unavailable | DesktopStoreError::RevisionConflict { .. },
             ) => ErrorCode::LedgerUnavailable,
             Self::Store(DesktopStoreError::Corrupt(_)) => ErrorCode::LedgerCorrupt,
             Self::Store(DesktopStoreError::Rejected(e)) => *e,
-            Self::Store(DesktopStoreError::Contract(e)) => ErrorCode::from(*e),
+            Self::Store(DesktopStoreError::Contract(e)) => contract_error_code(e),
             Self::Peer(e) => ErrorCode::from(*e),
         }
     }
+}
+
+/// The frozen `mgo_core::phase1::ContractError` is a fieldless enum that is
+/// deliberately neither `Copy` nor `Clone`, so a borrowed contract error cannot
+/// be moved out of a shared reference and the daemon error enums cannot derive
+/// `Clone`. Rebuild the variant by value instead. The match is exhaustive on
+/// purpose: a new frozen variant becomes a compile error here rather than a
+/// silently wrong clone.
+fn clone_contract_error(error: &ContractError) -> ContractError {
+    match error {
+        ContractError::InvalidRequest => ContractError::InvalidRequest,
+        ContractError::InvalidId => ContractError::InvalidId,
+        ContractError::MonotonicOverflow => ContractError::MonotonicOverflow,
+        ContractError::InvalidResultTransition => ContractError::InvalidResultTransition,
+        ContractError::InvalidDeadline => ContractError::InvalidDeadline,
+        ContractError::InvalidScope => ContractError::InvalidScope,
+        ContractError::StaleClaim => ContractError::StaleClaim,
+        ContractError::StaleSession => ContractError::StaleSession,
+        ContractError::StaleFence => ContractError::StaleFence,
+        ContractError::ExpiredLease => ContractError::ExpiredLease,
+        ContractError::ActorMismatch => ContractError::ActorMismatch,
+        ContractError::InvalidFrameCredit => ContractError::InvalidFrameCredit,
+        ContractError::StaleReference => ContractError::StaleReference,
+        ContractError::IncompatibleVersion => ContractError::IncompatibleVersion,
+        ContractError::VersionMismatch => ContractError::VersionMismatch,
+    }
+}
+
+/// Same reasoning as [`clone_contract_error`]: the frozen contract error
+/// cannot be moved out of a shared reference, so rebuild it and let the frozen
+/// `From<ContractError> for ErrorCode` mapping decide the wire code.
+fn contract_error_code(error: &ContractError) -> ErrorCode {
+    ErrorCode::from(clone_contract_error(error))
 }
 
 /// One atomic compare-and-apply boundary. A production implementation must
