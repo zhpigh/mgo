@@ -36,7 +36,7 @@ use mgo_daemon::desktop_runtime::{
         DesktopAuthorityStore, DesktopBackendBinding, DesktopConnectRequest, DesktopFenceCommand,
         DesktopInputOutcome, DesktopRequestContext, DesktopReserveCommand,
     },
-    runtime::ManualDesktopClock,
+    runtime::{DesktopClock, ManualDesktopClock},
 };
 
 use crate::{DesktopBackendMode, DesktopHost, DesktopPlatform, HostCapabilityStatus};

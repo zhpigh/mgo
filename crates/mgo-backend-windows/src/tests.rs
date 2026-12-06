@@ -35,7 +35,7 @@ use mgo_daemon::desktop_runtime::{
         DesktopBackendBinding, DesktopInputAdapter, DesktopInputOutcome, DesktopRequestContext,
         DesktopReserveCommand,
     },
-    runtime::{DesktopAuthorityRuntime, ManualDesktopClock},
+    runtime::{DesktopAuthorityRuntime, DesktopClock, ManualDesktopClock},
 };
 
 use crate::{
