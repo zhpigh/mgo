@@ -12,7 +12,7 @@ run. See §8 for the explicit list of evidence that does *not* exist.
 
 | Fact | Value |
 | --- | --- |
-| Workspace | `/Users/zhanping/orca/workspaces/mgo/phase1-phone-api-bridge` (the existing item 110 bridge workspace, per the coordinator placement correction) |
+| Workspace | `~/orca/workspaces/mgo/phase1-phone-api-bridge` (the existing item 110 bridge workspace, per the coordinator placement correction) |
 | Branch | `zhpigh/phase1-phone-api-bridge` |
 | Immutable baseline ref | `refs/mgo/baselines/phase1-2026-12-06` — `git cat-file -t` reports **`tree`**, not a commit |
 | Baseline ref mutation | none (read-only) |

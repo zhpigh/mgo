@@ -1,6 +1,6 @@
 # Additive Phase 1 phone control API bridge
 
-Date: 2026-12-06Task: `task_d102eb366934` / item 110Branch: `zhpigh/phase1-phone-api-bridge`Worktree: `/Users/zhanping/orca/workspaces/mgo/phase1-phone-api-bridge`Required baseline tree: `e526ac3a227ac710c47093f28547139b37b05a07`
+Date: 2026-12-06Task: `task_d102eb366934` / item 110Branch: `zhpigh/phase1-phone-api-bridge`Worktree: `~/orca/workspaces/mgo/phase1-phone-api-bridge`Required baseline tree: `e526ac3a227ac710c47093f28547139b37b05a07`
 
 ## Result
 

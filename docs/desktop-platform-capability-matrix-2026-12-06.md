@@ -1,7 +1,7 @@
 # Desktop platform capability matrix
 
 Date: 2026-12-06  
-Workspace: `/Users/zhanping/orca/workspaces/mgo/phase1-integration-frozen-wp1`  
+Workspace: `~/orca/workspaces/mgo/phase1-integration-frozen-wp1`  
 Scope: item 116 — macOS, Windows and Linux backends bound to the shared item
 109 target-general desktop authority runtime.
 

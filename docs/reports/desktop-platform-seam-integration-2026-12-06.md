@@ -1,7 +1,7 @@
 # Item 116 — desktop platform seam integration report
 
 Date: 2026-12-06
-Workspace: `/Users/zhanping/orca/workspaces/mgo/phase1-integration-frozen-wp1`
+Workspace: `~/orca/workspaces/mgo/phase1-integration-frozen-wp1`
 Branch: `zhpigh/phase1-integration-frozen-wp1`
 Task: `task_53cafe549860`
 Dispatch: `ctx_4b7ef2c01e77`
@@ -240,7 +240,7 @@ store, no clock, no audit sink and no runtime of their own.
 Command run (read-only `git`):
 
 ```
-git -C /Users/zhanping/orca/workspaces/mgo/phase1-integration-frozen-wp1 diff --name-only e526ac3a227ac710c47093f28547139b37b05a07 -- crates/mgo-core crates/mgo-protocol
+git -C ~/orca/workspaces/mgo/phase1-integration-frozen-wp1 diff --name-only e526ac3a227ac710c47093f28547139b37b05a07 -- crates/mgo-core crates/mgo-protocol
 ```
 
 Output: **empty** (no output lines).
@@ -389,7 +389,7 @@ exist and nothing in this report may be read as implying it:
 1. **The three platform workspaces named in the task do not exist.** The task
    named `mgo-macos-full-implementation`, `mgo-windows-full-implementation` and
    `mgo-linux-full-implementation` as read-only sources. None of the three
-   directories exists under `/Users/zhanping/orca/workspaces/mgo/`. The
+   directories exists under `~/orca/workspaces/mgo/`. The
    actual equivalents present in that tree are `mgo-macos-desktop-control`,
    `mgo-windows-desktop-control` and `mgo-linux-desktop-control`; these were
    read **read-only** to confirm the platform permission boundaries and their
