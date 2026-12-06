@@ -1,0 +1,77 @@
+{
+  "schema": "mgo.phase1.test-vector.v1",
+  "vectors": [
+    {
+      "file": "authority-transfer-matrix.json",
+      "sha256": "1b55e7b51cf3f0e6099a09d2a64f49f7ed53494435b968f9c2d7bfcd3b2aa83c"
+    },
+    {
+      "file": "boundary-validation-matrix.json",
+      "sha256": "66b079221fb25195fe4c239e93660af6e7a039549f1b99e5f8e240ebff2d9deb"
+    },
+    {
+      "file": "canonical-action.json",
+      "sha256": "a1ee6c42f33d3e14dd80c2ec66cb2c064d21e1b4b5f7bfb99e760f723c64633e"
+    },
+    {
+      "file": "delivery-retry-matrix.json",
+      "sha256": "e97d2c62f6c7d811ef100410650282293a2d30d87d507477137c35dd77e06bd8"
+    },
+    {
+      "file": "discovery-audit-matrix.json",
+      "sha256": "4d89f4ee24fe93c3ad75ead1f3c1855641ceef0ba2f2f789d7aa61b6e0fbaa6b"
+    },
+    {
+      "file": "domain-scope-matrix.json",
+      "sha256": "70116a2ce859464e11f4e1e66c63980a4bcd6cc53bcf952585c87f094545e50e"
+    },
+    {
+      "file": "emergency-fence-only.json",
+      "sha256": "3f642db0204858c922279bfc6b16e35610879438113c5c1306c45ef7c84a0e3e"
+    },
+    {
+      "file": "frame-credit-drop.json",
+      "sha256": "049a37901bc78d1b49bc57108fa39d95ecd3e92d1635b62285cebc6b20ee2343"
+    },
+    {
+      "file": "human-credential-replay-scope.json",
+      "sha256": "720b76cbe05fbf45b09b040e74328694bf01faa1413e3eb53beff65c0b9db564"
+    },
+    {
+      "file": "idempotency-generation-conflict.json",
+      "sha256": "4d29f6f3ea1ad2b6651ee9a5236d3e1ce4bbf267b10056a3c2a8db78ab6c9de6"
+    },
+    {
+      "file": "interface-peer-matrix.json",
+      "sha256": "487435791778ee49194ed87fd3481bd2c90282e1eb2a3e38a9fdb3df87e4794e"
+    },
+    {
+      "file": "operation-result-matrix.json",
+      "sha256": "578477cc33707be1d865c39b4f32b8e08d76b9de8623307cfbdc0c8aca0f846d"
+    },
+    {
+      "file": "privacy-redaction.json",
+      "sha256": "ee5e4a74617a599b6a21802923d6e711fdf91c06905dfde575561894ba5a825f"
+    },
+    {
+      "file": "result-taxonomy.json",
+      "sha256": "c9626fdb1941de1c9524b0676560572c0f3d2f172953532d462372bdbdfb0c55"
+    },
+    {
+      "file": "stale-claim-session-fence.json",
+      "sha256": "be640cda66dd17e9babd5f4d35b5ab979de7b2b7c4fb50ea2b2bf0344a8f24d0"
+    },
+    {
+      "file": "target-result-semantics.json",
+      "sha256": "a0a430655b94277be2a34e096a6e25990513812e875eaba1c2ceec5d46130b74"
+    },
+    {
+      "file": "ui-tree-invalidation.json",
+      "sha256": "7e01aad1fd257acf84c7e08a4f473ff06f4f7111d9bde061ff007cbcaefc7327"
+    },
+    {
+      "file": "version-negotiation.json",
+      "sha256": "7ab94d898797afa6eb10afe363390b55d7eb441ca3f2964d31849205b1baa166"
+    }
+  ]
+}

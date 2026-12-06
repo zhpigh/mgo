@@ -1,0 +1,184 @@
+{
+  "architecture_snapshot": "reports/architecture-used-snapshot.sha256",
+  "cases": [
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "blind_replay_allowed": true,
+        "delivery_disposition": "not_delivered",
+        "same_key_behavior": "retry_after_fresh_authority"
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "delivery.not_delivered",
+      "mode": "desktop_installation"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "blind_replay_allowed": false,
+        "delivery_disposition": "delivery_uncertain",
+        "same_key_behavior": "retained_result_no_redispatch"
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "delivery.delivery_uncertain",
+      "mode": "desktop_installation"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "blind_replay_allowed": false,
+        "delivery_disposition": "delivered_unverified",
+        "same_key_behavior": "retained_result_no_redispatch"
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "delivery.delivered_unverified",
+      "mode": "desktop_installation"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "blind_replay_allowed": false,
+        "delivery_disposition": "delivered_verified",
+        "same_key_behavior": "retained_result_no_redispatch"
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "delivery.delivered_verified",
+      "mode": "desktop_installation"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "blind_replay_allowed": false,
+        "delivery_disposition": "unknown",
+        "same_key_behavior": "retained_result_no_redispatch"
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "delivery.unknown",
+      "mode": "desktop_installation"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "capability_degraded": false,
+        "held_input_cleanup": "confirmed",
+        "new_mutation_allowed": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "held_input.confirmed",
+      "mode": "desktop_installation"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "capability_degraded": true,
+        "held_input_cleanup": "not_confirmed",
+        "new_mutation_allowed": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "held_input.not_confirmed",
+      "mode": "desktop_installation"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "capability_degraded": true,
+        "held_input_cleanup": "unsupported",
+        "new_mutation_allowed": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "held_input.unsupported",
+      "mode": "desktop_installation"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "capability_degraded": true,
+        "held_input_cleanup": "unknown",
+        "new_mutation_allowed": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "held_input.unknown",
+      "mode": "desktop_installation"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "delivery_disposition": "not_delivered",
+        "state": "cancelled_before_dispatch",
+        "was_dispatched": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "cancel_before_dispatch",
+      "mode": "desktop_installation"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "delivery_disposition": "delivered_unverified",
+        "state": "cancel_requested",
+        "was_dispatched": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "cancel_after_dispatch",
+      "mode": "desktop_installation"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "delivery_disposition": "not_delivered",
+        "state": "timed_out_before_dispatch",
+        "was_dispatched": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "timeout_before_dispatch",
+      "mode": "desktop_installation"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "delivery_disposition": "unknown",
+        "state": "outcome_unknown",
+        "was_dispatched": null
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "timeout_after_dispatch",
+      "mode": "desktop_installation"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "redispatch": false,
+        "state": "outcome_unknown"
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "unknown_outcome_retained",
+      "mode": "desktop_installation"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "accepted": false,
+        "required_action": "observe_or_reconcile"
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "blind_replay_rejected",
+      "mode": "desktop_installation"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "error": "cancellation_unsupported",
+        "held_input_cleanup": "unsupported"
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "cancellation_unsupported",
+      "mode": "desktop_installation"
+    }
+  ],
+  "contract_manifest_files": 174,
+  "contract_manifest_sha256": "3a0a0871fdeaccb96c780c75a5f943b0575af9e543016abe61580977bd848482",
+  "contract_snapshot": "reports/wp1-used-contract-snapshot.sha256",
+  "mock": true,
+  "schema": "mgo.conformance.vector.v1",
+  "suite": "05-delivery-results"
+}

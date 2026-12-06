@@ -1,0 +1,632 @@
+{
+  "architecture_snapshot": "reports/architecture-used-snapshot.sha256",
+  "cases": [
+    {
+      "boundary": "before_request",
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "current_owner": "phone_resident_authority",
+        "dispatch_allowed": true,
+        "phase": null,
+        "recovery": "source_remains_owner",
+        "redispatch": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.crash.before_request",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "boundary": "after_request",
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "current_owner": "phone_resident_authority",
+        "dispatch_allowed": true,
+        "phase": "requested",
+        "recovery": "source_remains_owner",
+        "redispatch": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.crash.after_request",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "boundary": "after_source_sealed",
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "current_owner": "phone_resident_authority",
+        "dispatch_allowed": false,
+        "phase": "source_sealed",
+        "recovery": "source_sealed_reconcile_then_resume_or_abort_with_proof",
+        "redispatch": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.crash.after_source_sealed",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "boundary": "after_reconciled",
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "current_owner": "phone_resident_authority",
+        "dispatch_allowed": false,
+        "phase": "reconciled",
+        "recovery": "source_sealed_reconcile_then_resume_or_abort_with_proof",
+        "redispatch": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.crash.after_reconciled",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "boundary": "after_exported",
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "current_owner": "phone_resident_authority",
+        "dispatch_allowed": false,
+        "phase": "exported",
+        "recovery": "source_sealed_reconcile_then_resume_or_abort_with_proof",
+        "redispatch": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.crash.after_exported",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "boundary": "after_staged",
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "current_owner": "phone_resident_authority",
+        "dispatch_allowed": false,
+        "phase": "staged",
+        "recovery": "source_sealed_reconcile_then_resume_or_abort_with_proof",
+        "redispatch": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.crash.after_staged",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "boundary": "after_commit_authorized",
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "current_owner": "phone_resident_authority",
+        "dispatch_allowed": false,
+        "phase": "commit_authorized",
+        "recovery": "source_sealed_reconcile_then_resume_or_abort_with_proof",
+        "redispatch": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.crash.after_commit_authorized",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "boundary": "before_activation",
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "current_owner": "phone_resident_authority",
+        "dispatch_allowed": false,
+        "phase": "exported",
+        "recovery": "source_sealed_reconcile_then_resume_or_abort_with_proof",
+        "redispatch": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.crash.before_activation",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "boundary": "after_activation_before_ack",
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "current_owner": "host_claim_authority",
+        "dispatch_allowed": false,
+        "phase": "active",
+        "recovery": "destination_retained_key_status_only_until_fresh_authority",
+        "redispatch": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.crash.after_activation_before_ack",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "boundary": "after_ack_before_ready",
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "current_owner": "host_claim_authority",
+        "dispatch_allowed": false,
+        "phase": "active",
+        "recovery": "destination_retained_key_status_only_until_fresh_authority",
+        "redispatch": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.crash.after_ack_before_ready",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "boundary": "after_ready_before_completed",
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "current_owner": "host_claim_authority",
+        "dispatch_allowed": false,
+        "phase": "ready",
+        "recovery": "destination_retained_key_status_only_until_fresh_authority",
+        "redispatch": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.crash.after_ready_before_completed",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "dispatch_allowed": false,
+        "fail_closed": true,
+        "result": "transfer_incomplete"
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.import.truncated",
+      "import_fault": "truncated",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "dispatch_allowed": false,
+        "fail_closed": true,
+        "result": "transfer_incomplete"
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.import.corrupt",
+      "import_fault": "corrupt",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "dispatch_allowed": false,
+        "fail_closed": true,
+        "result": "transfer_rejected"
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.import.unauthenticated",
+      "import_fault": "unauthenticated",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "dispatch_allowed": false,
+        "fail_closed": true,
+        "result": "transfer_incomplete"
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.import.missing_record",
+      "import_fault": "missing_record",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "dispatch_allowed": false,
+        "fail_closed": true,
+        "result": "transfer_incomplete"
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.import.duplicate_record",
+      "import_fault": "duplicate_record",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "redispatch": false,
+        "return": "retained_terminal"
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.same_key_terminal",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "redispatch": false,
+        "return": "retained_in_progress"
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.same_key_in_progress",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "redispatch": false,
+        "return": "retained_unknown"
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.same_key_unknown",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "error": "idempotency_conflict",
+        "redispatch": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.same_key_different_payload",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "durable_alias_required": true,
+        "effect_before_alias_allowed": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.dispatch_alias_before_effect",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "result_hashed": true,
+        "tampering_rejected": true
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.retained_result_integrity",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "error": "integrity_failure",
+        "fail_closed": true
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.retained_lookup_tampering",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "proof_required": true,
+        "reconciled_required": true,
+        "redispatch": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.abort_recovery_requires_proof",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "owner_preserved": true,
+        "redispatch": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.source_restart",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "redispatch": false,
+        "single_owner_preserved": true
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.destination_restart",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "different_target_ids": true,
+        "same_lineage": true,
+        "single_owner": true
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.stable_lineage_different_targets",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "new_mutation_allowed": false,
+        "redispatch_allowed": false,
+        "retained_key_status_allowed": true
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.destination_active_retained_only",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "destination_new_dispatch": false,
+        "durable_receipt": true,
+        "owner": "host_claim_authority",
+        "phase": "active",
+        "second_activation_commit": false,
+        "source_dispatch": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.lost_activation_ack",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "activation_acknowledged": true,
+        "destination_new_dispatch": false,
+        "durable_receipt": true,
+        "phase": "active",
+        "second_activation_commit": false,
+        "source_dispatch": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.resolve_lost_activation_ack",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "dispatch_allowed": false,
+        "result": "transfer_incomplete"
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.incomplete_reconciliation",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "dispatch_allowed": false,
+        "error": "transfer_incomplete",
+        "result": "transfer_incomplete",
+        "treated_as_new_operation": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.missing_alias",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "outcome": "unknown",
+        "redispatch": false,
+        "state": "outcome_unknown"
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.unknown_preservation",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "operation_id_preserved": true,
+        "return": "retained_terminal"
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.retained_result_return",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "return": "authority_transferred",
+        "source_dispatch": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.source_after_transfer",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "original_payload_hash_matched": true,
+        "redispatch": false,
+        "return": "retained_terminal"
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.destination_alias_retained",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "error": null,
+        "original_payload_hash_matched": true,
+        "redispatch": false,
+        "return": "observe_and_reconcile"
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.destination_alias_unknown",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "error": "idempotency_conflict",
+        "import_complete": true,
+        "redispatch": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.destination_alias_conflict",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "authorization_required": true,
+        "one_time_commit": true,
+        "repeat_identical_commit_idempotent": true
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.activation_authorize_commit",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "exact_required_input_cleanup_coverage": true,
+        "frozen_reconciled_manifest_required": true
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.activation_ready",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "fresh_source_epoch_session_claim_fence_required": true,
+        "redispatch": false,
+        "source_seal_proof_required": true
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.activation_abort",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    },
+    {
+      "destination_target_id": "target:phone_to_host:destination",
+      "direction": "connected_computer",
+      "expected": {
+        "dispatch_allowed": false,
+        "fail_closed": true,
+        "pairing_grant_orientation_integrity_count_duplicates_aliases_completeness_checked": true
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "transfer.phone_to_host.authenticated_import",
+      "mode": "mobile_embedded",
+      "source_target_id": "target:phone_to_host:source",
+      "target_lineage_id": "target-lineage:phone_to_host"
+    }
+  ],
+  "contract_manifest_files": 174,
+  "contract_manifest_sha256": "3a0a0871fdeaccb96c780c75a5f943b0575af9e543016abe61580977bd848482",
+  "contract_snapshot": "reports/wp1-used-contract-snapshot.sha256",
+  "mock": true,
+  "schema": "mgo.conformance.vector.v1",
+  "suite": "08-transfer-phone-to-host"
+}

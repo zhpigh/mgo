@@ -1,0 +1,892 @@
+{
+  "architecture_snapshot": "reports/architecture-used-snapshot.sha256",
+  "cases": [
+    {
+      "boundary": "request_bytes",
+      "direction": "local_desktop",
+      "expected": {
+        "boundary": "request_bytes",
+        "size": 0,
+        "valid": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "bounds.request_bytes.0",
+      "mode": "desktop_installation",
+      "size": 0
+    },
+    {
+      "boundary": "request_bytes",
+      "direction": "local_desktop",
+      "expected": {
+        "boundary": "request_bytes",
+        "size": 1048576,
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "bounds.request_bytes.1048576",
+      "mode": "desktop_installation",
+      "size": 1048576
+    },
+    {
+      "boundary": "request_bytes",
+      "direction": "local_desktop",
+      "expected": {
+        "boundary": "request_bytes",
+        "size": 1048577,
+        "valid": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "bounds.request_bytes.1048577",
+      "mode": "desktop_installation",
+      "size": 1048577
+    },
+    {
+      "boundary": "text",
+      "direction": "local_desktop",
+      "expected": {
+        "boundary": "text",
+        "size": 16384,
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "bounds.text.16384",
+      "mode": "desktop_installation",
+      "size": 16384
+    },
+    {
+      "boundary": "text",
+      "direction": "local_desktop",
+      "expected": {
+        "boundary": "text",
+        "size": 16385,
+        "valid": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "bounds.text.16385",
+      "mode": "desktop_installation",
+      "size": 16385
+    },
+    {
+      "boundary": "evidence_interpretation",
+      "direction": "local_desktop",
+      "expected": {
+        "boundary": "evidence_interpretation",
+        "size": 16384,
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "bounds.evidence_interpretation.16384",
+      "mode": "desktop_installation",
+      "size": 16384
+    },
+    {
+      "boundary": "evidence_interpretation",
+      "direction": "local_desktop",
+      "expected": {
+        "boundary": "evidence_interpretation",
+        "size": 16385,
+        "valid": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "bounds.evidence_interpretation.16385",
+      "mode": "desktop_installation",
+      "size": 16385
+    },
+    {
+      "boundary": "proof",
+      "direction": "local_desktop",
+      "expected": {
+        "boundary": "proof",
+        "size": 1,
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "bounds.proof.1",
+      "mode": "desktop_installation",
+      "size": 1
+    },
+    {
+      "boundary": "proof",
+      "direction": "local_desktop",
+      "expected": {
+        "boundary": "proof",
+        "size": 65536,
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "bounds.proof.65536",
+      "mode": "desktop_installation",
+      "size": 65536
+    },
+    {
+      "boundary": "proof",
+      "direction": "local_desktop",
+      "expected": {
+        "boundary": "proof",
+        "size": 0,
+        "valid": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "bounds.proof.0",
+      "mode": "desktop_installation",
+      "size": 0
+    },
+    {
+      "boundary": "proof",
+      "direction": "local_desktop",
+      "expected": {
+        "boundary": "proof",
+        "size": 65537,
+        "valid": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "bounds.proof.65537",
+      "mode": "desktop_installation",
+      "size": 65537
+    },
+    {
+      "boundary": "collection",
+      "count": 1024,
+      "direction": "local_desktop",
+      "expected": {
+        "boundary": "collection",
+        "count": 1024,
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "bounds.collection.1024",
+      "mode": "desktop_installation"
+    },
+    {
+      "boundary": "collection",
+      "count": 1025,
+      "direction": "local_desktop",
+      "expected": {
+        "boundary": "collection",
+        "count": 1025,
+        "valid": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "bounds.collection.1025",
+      "mode": "desktop_installation"
+    },
+    {
+      "boundary": "transfer_records",
+      "count": 4096,
+      "direction": "local_desktop",
+      "expected": {
+        "boundary": "transfer_records",
+        "count": 4096,
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "bounds.transfer_records.4096",
+      "mode": "desktop_installation"
+    },
+    {
+      "boundary": "transfer_records",
+      "count": 4097,
+      "direction": "local_desktop",
+      "expected": {
+        "boundary": "transfer_records",
+        "count": 4097,
+        "valid": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "bounds.transfer_records.4097",
+      "mode": "desktop_installation"
+    },
+    {
+      "boundary": "observation_nodes",
+      "count": 4096,
+      "direction": "local_desktop",
+      "expected": {
+        "boundary": "observation_nodes",
+        "count": 4096,
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "bounds.observation_nodes.4096",
+      "mode": "desktop_installation"
+    },
+    {
+      "boundary": "observation_nodes",
+      "count": 4097,
+      "direction": "local_desktop",
+      "expected": {
+        "boundary": "observation_nodes",
+        "count": 4097,
+        "valid": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "bounds.observation_nodes.4097",
+      "mode": "desktop_installation"
+    },
+    {
+      "boundary": "envelope",
+      "direction": "local_desktop",
+      "duplicate_value_identical": true,
+      "expected": {
+        "baseline_valid": true,
+        "reason": "duplicate_known_field",
+        "valid": false
+      },
+      "field": "request_id",
+      "fixture_id": "desktop-local-alpha",
+      "id": "parser.duplicate_known_field.envelope",
+      "mode": "desktop_installation"
+    },
+    {
+      "boundary": "payload",
+      "direction": "local_desktop",
+      "duplicate_value_identical": true,
+      "expected": {
+        "baseline_valid": true,
+        "reason": "duplicate_known_field",
+        "valid": false
+      },
+      "field": "op",
+      "fixture_id": "desktop-local-alpha",
+      "id": "parser.duplicate_known_field.payload",
+      "mode": "desktop_installation"
+    },
+    {
+      "boundary": "request",
+      "direction": "local_desktop",
+      "duplicate_value_identical": true,
+      "expected": {
+        "baseline_valid": true,
+        "reason": "duplicate_known_field",
+        "valid": false
+      },
+      "field": "limit",
+      "fixture_id": "desktop-local-alpha",
+      "id": "parser.duplicate_known_field.request",
+      "mode": "desktop_installation"
+    },
+    {
+      "boundary": "actor",
+      "direction": "local_desktop",
+      "duplicate_value_identical": true,
+      "expected": {
+        "baseline_valid": true,
+        "reason": "duplicate_known_field",
+        "valid": false
+      },
+      "field": "actor_id",
+      "fixture_id": "desktop-local-alpha",
+      "id": "parser.duplicate_known_field.actor",
+      "mode": "desktop_installation"
+    },
+    {
+      "boundary": "action",
+      "direction": "local_desktop",
+      "duplicate_value_identical": true,
+      "expected": {
+        "baseline_valid": true,
+        "reason": "duplicate_known_field",
+        "valid": false
+      },
+      "field": "operation_id",
+      "fixture_id": "desktop-local-alpha",
+      "id": "parser.duplicate_known_field.action",
+      "mode": "desktop_installation"
+    },
+    {
+      "boundary": "transfer_record",
+      "direction": "local_desktop",
+      "duplicate_value_identical": true,
+      "expected": {
+        "baseline_valid": true,
+        "reason": "duplicate_known_field",
+        "valid": false
+      },
+      "field": "operation_lineage_id",
+      "fixture_id": "desktop-local-alpha",
+      "id": "parser.duplicate_known_field.transfer_record",
+      "mode": "desktop_installation"
+    },
+    {
+      "direction": "connected_computer",
+      "expected": {
+        "human_confirmation_required": true,
+        "valid": true
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "harness.pair_targetless_human",
+      "mode": "mobile_embedded"
+    },
+    {
+      "direction": "connected_computer",
+      "expected": {
+        "error": "invalid_scope",
+        "valid": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "harness.fence_ai_denied",
+      "mode": "mobile_embedded"
+    },
+    {
+      "direction": "connected_computer",
+      "expected": {
+        "human_confirmation_required": true,
+        "valid": true
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "harness.fence_human_allowed",
+      "mode": "mobile_embedded"
+    },
+    {
+      "direction": "connected_computer",
+      "expected": {
+        "error": "invalid_scope",
+        "valid": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "harness.outer_inner_target_mismatch",
+      "mode": "mobile_embedded"
+    },
+    {
+      "direction": "connected_computer",
+      "expected": {
+        "error": "invalid_scope",
+        "valid": false
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "harness.outer_inner_authority_mismatch",
+      "mode": "mobile_embedded"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "response_operation": "targets",
+        "valid": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.discover_targets.request_limit.0",
+      "kind": "request_limit",
+      "limit": 0,
+      "mode": "desktop_installation",
+      "operation": "discover_targets"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "response_operation": "targets",
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.discover_targets.request_limit.1",
+      "kind": "request_limit",
+      "limit": 1,
+      "mode": "desktop_installation",
+      "operation": "discover_targets"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "response_operation": "targets",
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.discover_targets.request_limit.100",
+      "kind": "request_limit",
+      "limit": 100,
+      "mode": "desktop_installation",
+      "operation": "discover_targets"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "response_operation": "targets",
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.discover_targets.request_limit.1024",
+      "kind": "request_limit",
+      "limit": 1024,
+      "mode": "desktop_installation",
+      "operation": "discover_targets"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "response_operation": "targets",
+        "valid": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.discover_targets.request_limit.1025",
+      "kind": "request_limit",
+      "limit": 1025,
+      "mode": "desktop_installation",
+      "operation": "discover_targets"
+    },
+    {
+      "count": 0,
+      "direction": "local_desktop",
+      "expected": {
+        "response_operation": "targets",
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.discover_targets.response_count.0",
+      "kind": "response_count",
+      "mode": "desktop_installation",
+      "operation": "discover_targets"
+    },
+    {
+      "count": 1,
+      "direction": "local_desktop",
+      "expected": {
+        "response_operation": "targets",
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.discover_targets.response_count.1",
+      "kind": "response_count",
+      "mode": "desktop_installation",
+      "operation": "discover_targets"
+    },
+    {
+      "count": 100,
+      "direction": "local_desktop",
+      "expected": {
+        "response_operation": "targets",
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.discover_targets.response_count.100",
+      "kind": "response_count",
+      "mode": "desktop_installation",
+      "operation": "discover_targets"
+    },
+    {
+      "count": 1024,
+      "direction": "local_desktop",
+      "expected": {
+        "response_operation": "targets",
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.discover_targets.response_count.1024",
+      "kind": "response_count",
+      "mode": "desktop_installation",
+      "operation": "discover_targets"
+    },
+    {
+      "count": 1025,
+      "direction": "local_desktop",
+      "expected": {
+        "response_operation": "targets",
+        "valid": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.discover_targets.response_count.1025",
+      "kind": "response_count",
+      "mode": "desktop_installation",
+      "operation": "discover_targets"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "response_operation": "audit_summary",
+        "valid": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.get_audit_summary.request_limit.0",
+      "kind": "request_limit",
+      "limit": 0,
+      "mode": "desktop_installation",
+      "operation": "get_audit_summary"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "response_operation": "audit_summary",
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.get_audit_summary.request_limit.1",
+      "kind": "request_limit",
+      "limit": 1,
+      "mode": "desktop_installation",
+      "operation": "get_audit_summary"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "response_operation": "audit_summary",
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.get_audit_summary.request_limit.100",
+      "kind": "request_limit",
+      "limit": 100,
+      "mode": "desktop_installation",
+      "operation": "get_audit_summary"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "response_operation": "audit_summary",
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.get_audit_summary.request_limit.1024",
+      "kind": "request_limit",
+      "limit": 1024,
+      "mode": "desktop_installation",
+      "operation": "get_audit_summary"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "response_operation": "audit_summary",
+        "valid": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.get_audit_summary.request_limit.1025",
+      "kind": "request_limit",
+      "limit": 1025,
+      "mode": "desktop_installation",
+      "operation": "get_audit_summary"
+    },
+    {
+      "count": 0,
+      "direction": "local_desktop",
+      "expected": {
+        "response_operation": "audit_summary",
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.get_audit_summary.response_count.0",
+      "kind": "response_count",
+      "mode": "desktop_installation",
+      "operation": "get_audit_summary"
+    },
+    {
+      "count": 1,
+      "direction": "local_desktop",
+      "expected": {
+        "response_operation": "audit_summary",
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.get_audit_summary.response_count.1",
+      "kind": "response_count",
+      "mode": "desktop_installation",
+      "operation": "get_audit_summary"
+    },
+    {
+      "count": 100,
+      "direction": "local_desktop",
+      "expected": {
+        "response_operation": "audit_summary",
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.get_audit_summary.response_count.100",
+      "kind": "response_count",
+      "mode": "desktop_installation",
+      "operation": "get_audit_summary"
+    },
+    {
+      "count": 1024,
+      "direction": "local_desktop",
+      "expected": {
+        "response_operation": "audit_summary",
+        "valid": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.get_audit_summary.response_count.1024",
+      "kind": "response_count",
+      "mode": "desktop_installation",
+      "operation": "get_audit_summary"
+    },
+    {
+      "count": 1025,
+      "direction": "local_desktop",
+      "expected": {
+        "response_operation": "audit_summary",
+        "valid": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.get_audit_summary.response_count.1025",
+      "kind": "response_count",
+      "mode": "desktop_installation",
+      "operation": "get_audit_summary"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "valid": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.discover_targets.duplicate_target_id",
+      "kind": "duplicate_target_id",
+      "mode": "desktop_installation",
+      "operation": "discover_targets"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "valid": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.discover_targets.invalid_authority_scope",
+      "kind": "invalid_authority_scope",
+      "mode": "desktop_installation",
+      "operation": "discover_targets"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "valid": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.get_audit_summary.invalid_audit_record",
+      "kind": "invalid_audit_record",
+      "mode": "desktop_installation",
+      "operation": "get_audit_summary"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "valid": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.discover_targets.unknown_field",
+      "kind": "unknown_field",
+      "mode": "desktop_installation",
+      "operation": "discover_targets"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "valid": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "typed.get_audit_summary.unknown_field",
+      "kind": "unknown_field",
+      "mode": "desktop_installation",
+      "operation": "get_audit_summary"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "authenticated_exposure_matches": true,
+        "debug_redacted": true,
+        "secret_in_vector": false
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "secret_proof.redacted_debug",
+      "mode": "desktop_installation"
+    },
+    {
+      "direction": "connected_computer",
+      "expected": {
+        "actor_from_runtime_evidence": true,
+        "caller_assertion_authoritative": false,
+        "evidence_required": true
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "remote_principal.runtime_attestation_wins",
+      "mode": "mobile_embedded"
+    },
+    {
+      "direction": "local_phone",
+      "expected": {
+        "different_target_ids": true,
+        "same_lineage": true,
+        "single_owner": true
+      },
+      "fixture_id": "phone-local-alpha",
+      "id": "transfer_lineage.different_target_ids",
+      "mode": "mobile_embedded"
+    },
+    {
+      "direction": "local_phone",
+      "expected": {
+        "new_mutation_allowed": false,
+        "redispatch_allowed": false,
+        "retained_status_allowed": true
+      },
+      "fixture_id": "phone-local-alpha",
+      "id": "destination_active.retained_key_status_only",
+      "mode": "mobile_embedded"
+    },
+    {
+      "direction": "local_phone",
+      "expected": {
+        "dispatch_allowed": false,
+        "error": "transfer_incomplete",
+        "treated_as_new_operation": false
+      },
+      "fixture_id": "phone-local-alpha",
+      "id": "missing_alias.transfer_incomplete",
+      "mode": "mobile_embedded"
+    },
+    {
+      "direction": "local_phone",
+      "expected": {
+        "destination_new_dispatch": false,
+        "durable_receipt": true,
+        "phase": "active",
+        "second_activation_commit": false,
+        "source_dispatch": false
+      },
+      "fixture_id": "phone-local-alpha",
+      "id": "lost_activation_ack.durable_receipt",
+      "mode": "mobile_embedded"
+    },
+    {
+      "direction": "connected_computer",
+      "expected": {
+        "device_id_required": false,
+        "direction": "connected_computer",
+        "lease_subordinate": true,
+        "mode": "mobile_embedded",
+        "remote_lease_id_required": true,
+        "target_kind": "desktop_app"
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "typed_direction_d.remote_lease",
+      "mode": "mobile_embedded"
+    },
+    {
+      "direction": "local_phone",
+      "expected": {
+        "changed_nonce_or_hash_rejected": true,
+        "unchanged_authorization_idempotent": true
+      },
+      "fixture_id": "phone-local-alpha",
+      "id": "activation.authorization_idempotent",
+      "mode": "mobile_embedded"
+    },
+    {
+      "direction": "local_phone",
+      "expected": {
+        "operation": "ResolveActivationCommit",
+        "second_activation_commit": false,
+        "status": "active"
+      },
+      "fixture_id": "phone-local-alpha",
+      "id": "activation.status_resolves_lost_ack",
+      "mode": "mobile_embedded"
+    },
+    {
+      "direction": "local_phone",
+      "expected": {
+        "exact_cleanup_union_required": true,
+        "frozen_reconciled_manifest_required": true,
+        "missing_held_input_cleanup_rejected": true
+      },
+      "fixture_id": "phone-local-alpha",
+      "id": "activation.readiness_cleanup_coverage",
+      "mode": "mobile_embedded"
+    },
+    {
+      "direction": "local_phone",
+      "expected": {
+        "fresh_source_epoch_session_claim_fence_required": true,
+        "redispatch": false,
+        "repeat_identical_abort_idempotent": true,
+        "source_seal_proof_required": true
+      },
+      "fixture_id": "phone-local-alpha",
+      "id": "activation.abort_requires_proof_and_fresh_epoch",
+      "mode": "mobile_embedded"
+    },
+    {
+      "direction": "local_phone",
+      "expected": {
+        "canonical_record_manifest_hashes_checked": true,
+        "exact_count_duplicates_conflicts_aliases_completeness_checked": true,
+        "fail_closed": true,
+        "pairing_grant_orientation_checked": true
+      },
+      "fixture_id": "phone-local-alpha",
+      "id": "authenticated_transfer.validation",
+      "mode": "mobile_embedded"
+    },
+    {
+      "direction": "connected_computer",
+      "expected": {
+        "phone_owned_session_accepted": false,
+        "stale_generation_rejected": true,
+        "target_and_authority_bound": true,
+        "wrong_target_claim_fence_rejected": true
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "target_scoped.peer_session",
+      "mode": "mobile_embedded"
+    },
+    {
+      "direction": "connected_computer",
+      "expected": {
+        "authenticated_remote_principal_distinct": true,
+        "human_actor_and_confirmation_distinct": true,
+        "paired_computer_distinct": true,
+        "phone_app_distinct": true
+      },
+      "fixture_id": "computer-daemon-paired-alpha",
+      "id": "audit.four_way_remote_attribution",
+      "mode": "mobile_embedded"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "outcome": "completed",
+        "state": "completed",
+        "was_dispatched": true
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "effect.anchor",
+      "mode": "desktop_installation"
+    },
+    {
+      "direction": "local_desktop",
+      "expected": {
+        "destination_state": "import_incomplete",
+        "disposition": "transfer_incomplete",
+        "payload_compared": false,
+        "redispatch_allowed": false,
+        "stage": "after_transfer"
+      },
+      "fixture_id": "desktop-local-alpha",
+      "id": "retry.incomplete_import_precedence",
+      "mode": "desktop_installation"
+    },
+    {
+      "direction": "local_phone",
+      "expected": {
+        "destination_authorization_required": true,
+        "durable_tuple_immutable": true,
+        "original_canonical_hash_immutable": true,
+        "original_payload_hash_immutable": true
+      },
+      "fixture_id": "phone-local-alpha",
+      "id": "alias.original_hashes_and_destination_authorization",
+      "mode": "mobile_embedded"
+    },
+    {
+      "direction": "local_phone",
+      "expected": {
+        "destination_new_dispatch": false,
+        "durable_receipt_hash_verified": true,
+        "second_activation_commit": false,
+        "source_dispatch": false,
+        "stale_destination_generation_rejected": true
+      },
+      "fixture_id": "phone-local-alpha",
+      "id": "activation.receipt_verification_no_revival",
+      "mode": "mobile_embedded"
+    }
+  ],
+  "contract_manifest_files": 174,
+  "contract_manifest_sha256": "3a0a0871fdeaccb96c780c75a5f943b0575af9e543016abe61580977bd848482",
+  "contract_snapshot": "reports/wp1-used-contract-snapshot.sha256",
+  "mock": true,
+  "schema": "mgo.conformance.vector.v1",
+  "suite": "14-final-contract-semantics"
+}

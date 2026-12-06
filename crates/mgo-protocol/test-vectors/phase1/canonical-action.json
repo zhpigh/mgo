@@ -1,0 +1,87 @@
+{
+  "schema": "mgo.phase1.test-vector.v1",
+  "scenario": "canonical_action_hash_and_generation_independence",
+  "envelope": {
+    "operation_id": "123e4567-e89b-42d3-a456-426614174000",
+    "device_id": "device-a",
+    "authority_scope": {
+      "target_lineage_id": "lineage-a",
+      "target_id": "target-a",
+      "target_kind": "connected_phone",
+      "deployment_mode": "desktop_installation",
+      "control_direction": "connected_phone",
+      "device_id": "device-a",
+      "app_id": null,
+      "surface_id": null,
+      "origin_peer_id": null,
+      "pairing_id": null,
+      "remote_principal_id": null,
+      "remote_session_generation": null
+    },
+    "target_id": "target-a",
+    "surface_id": null,
+    "session_id": "session-a",
+    "claim_id": "claim-a",
+    "claim_epoch": 1,
+    "fence_epoch": 7,
+    "actor": {
+      "actor_id": "actor-a",
+      "actor_class": "ai_or_untrusted_same_user",
+      "os_user_id": null,
+      "os_session_id": null,
+      "harness": null
+    },
+    "action": {
+      "action": "tap",
+      "params": {
+        "x": 10,
+        "y": 20
+      }
+    },
+    "preconditions": [],
+    "wait_predicate": null,
+    "postconditions": [],
+    "held_inputs": [],
+    "deadline": {
+      "clock_id": "boot-a",
+      "millis": 50000
+    },
+    "timeout_ms": 1000,
+    "idempotency_key": "retry-a",
+    "request_id": "request-a",
+    "correlation_id": "correlation-a",
+    "cancellation_token": null
+  },
+  "canonical_json": "{\"action\":{\"action\":\"tap\",\"params\":{\"x\":10,\"y\":20}},\"actor_id\":\"actor-a\",\"app_id\":null,\"canonicalization\":\"mgo-action-canonical-json-v1\",\"control_direction\":\"connected_phone\",\"deployment_mode\":\"desktop_installation\",\"device_id\":\"device-a\",\"held_inputs\":[],\"idempotency_key\":\"retry-a\",\"postconditions\":[],\"preconditions\":[],\"schema\":\"mgo.action.v1\",\"surface_id\":null,\"target_id\":\"target-a\",\"target_kind\":\"connected_phone\",\"target_lineage_id\":\"lineage-a\",\"timeout_ms\":1000,\"wait_predicate\":null}",
+  "sha256": "59abe71e74517b3400436cb51c793ae5583f7a4ab2d0c322055c0e9eab7c1d70",
+  "audit_record": {
+    "schema_version": {
+      "major": 1,
+      "minor": 0
+    },
+    "event_id": "event-a",
+    "sequence": 1,
+    "occurred_at": 2,
+    "actor": {
+      "actor_id": "actor-a",
+      "actor_class": "ai_or_untrusted_same_user"
+    },
+    "device_id": "device-a",
+    "session_id": "session-a",
+    "claim_id": "claim-a",
+    "claim_epoch": 1,
+    "fence_epoch": 7,
+    "operation_id": "123e4567-e89b-42d3-a456-426614174000",
+    "event": {
+      "type": "action_admitted",
+      "operation_id": "123e4567-e89b-42d3-a456-426614174000",
+      "action": {
+        "kind": "tap",
+        "parameters": {
+          "x": "omitted",
+          "y": "omitted"
+        }
+      }
+    }
+  }
+}

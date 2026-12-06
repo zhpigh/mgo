@@ -1,0 +1,57 @@
+{
+  "schema": "mgo.phase1.test-vector.v1",
+  "scenario": "audit_redaction_never_exposes_text_keys_or_default_coordinates",
+  "policy": {
+    "include_coordinates": "omit"
+  },
+  "actions": {
+    "input_text": {
+      "action": "input_text",
+      "params": {
+        "text": "PRIVATE_INPUT_TEXT_DO_NOT_AUDIT"
+      }
+    },
+    "press_key": {
+      "action": "press_key",
+      "params": {
+        "key": "PRIVATE_KEY_DO_NOT_AUDIT"
+      }
+    },
+    "tap": {
+      "action": "tap",
+      "params": {
+        "x": 111,
+        "y": 222
+      }
+    }
+  },
+  "expected_summaries": {
+    "input_text": {
+      "kind": "input_text",
+      "parameters": {
+        "text": "redacted"
+      }
+    },
+    "press_key": {
+      "kind": "press_key",
+      "parameters": {
+        "key": "redacted"
+      }
+    },
+    "tap": {
+      "kind": "tap",
+      "parameters": {
+        "x": "omitted",
+        "y": "omitted"
+      }
+    }
+  },
+  "forbidden_in_audit": [
+    "PRIVATE_INPUT_TEXT_DO_NOT_AUDIT",
+    "PRIVATE_KEY_DO_NOT_AUDIT",
+    "111",
+    "222"
+  ],
+  "durable_logging_rule": "redact_before_append",
+  "credential_rule": "credential_id_may_be_audited_but_proof_material_must_not"
+}

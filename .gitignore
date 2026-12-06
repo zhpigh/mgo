@@ -1,4 +1,25 @@
+# Rust build artifacts.
 /target
+
+# macOS metadata.
 .DS_Store
+
+# Local logs.
 *.log
+
+# Local credentials / environment overrides.
 .env
+.env.local
+.env.*.local
+
+# Python bytecode from the light gate scripts.
+__pycache__/
+*.pyc
+
+# Desktop stack spike workspace (excluded from the product workspace).
+experiments/desktop-stack/target/
+experiments/desktop-stack/apps/tauri/gen/
+experiments/desktop-stack/**/*.app/
+
+# The spike's preserved logs are committed text evidence, not local logs.
+!experiments/desktop-stack/reports/**/*.log

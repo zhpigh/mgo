@@ -1,0 +1,18 @@
+{
+  "schema": "mgo.wp4b.mock-security-race.v1",
+  "evidence_level": "deterministic_mock_only",
+  "cases": {
+    "replay_rejected": {"attempts": 2, "accepted": 1},
+    "spoof_rejected": {"attempts": 1, "accepted": 0},
+    "directional_least_privilege": {"input": true, "terminal": false, "clipboard": false},
+    "revocation_before_dispatch": {"queued": 0, "dispatch": "stale_fence"},
+    "reconnect_no_lease_restore": {"old_lease": "fenced", "queued_after_reconnect": 0},
+    "no_queued_action_replay": {"old_operation": "discarded", "dispatch_count": 0},
+    "no_cross_peer_ledger": {"ledger_reads": 0, "decision": "denied"},
+    "unsupported_transport_fail_closed": {"accepted": 0},
+    "default_deny_capabilities": {"observation": false, "input": false, "clipboard": false, "lifecycle": false, "file": false, "terminal": false, "sensitive": false},
+    "human_handback_cleanup": {"post_fence_dispatch": 0, "handback": "awaiting_reobservation"},
+    "policy_parity": {"local_sensitive": "denied", "remote_sensitive": "denied"},
+    "four_way_audit": {"phone_actor": true, "phone_app": true, "computer": true, "human": null}
+  }
+}

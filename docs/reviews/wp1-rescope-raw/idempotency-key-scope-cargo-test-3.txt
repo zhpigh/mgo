@@ -1,0 +1,29 @@
+   Compiling mgo-core v0.1.0 (~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.33s
+     Running tests/phase1_contract.rs (target/debug/deps/phase1_contract-1478e1aa346e25db)
+
+running 21 tests
+test emergency_fence_is_fence_only_and_audit_policy_is_fail_closed ... ok
+test cancellation_claims_require_evidence_and_never_claim_rollback ... ok
+test frame_credit_and_ui_tree_invalidation_contracts_are_bounded ... ok
+test authority_trait_fails_closed_for_missing_or_corrupt_original_scope ... ok
+test failed_unknown_dispatch_tristate_matches_the_architecture_table ... ok
+test durable_key_survives_remote_reconnect_but_separates_target_and_pairing ... ok
+test duplicate_idempotency_survives_generation_change_and_hash_conflict_is_rejected ... ok
+test authority_trait_enforces_receipt_result_consistency_atomically_in_both_orders ... ok
+test human_credential_replay_and_wrong_scope_fail_closed ... ok
+test privacy_redaction_never_exposes_text_keys_or_default_coordinates ... ok
+test intent_only_crash_recovery_keeps_dispatch_unknown_without_timestamp ... ok
+test protocol_negotiation_requires_same_major_and_overlapping_window ... ok
+test outcome_unknown_dispatch_tristate_matches_the_architecture_table ... ok
+test receipt_and_terminal_result_are_consistent_in_either_mutation_order ... ok
+test receipt_backed_recovery_uses_receipt_dispatch_time_and_evidence ... ok
+test idempotency_authority_rejects_every_noncurrent_claim_scope_before_ledger_access ... ok
+test successor_authorization_rejects_namespace_changes_and_nonadvancing_generations ... ok
+test stale_claim_session_and_fence_are_rejected_independently ... ok
+test reconciliation_preserves_original_authenticated_operation_scope ... ok
+test takeover_decision_is_scope_bound_and_human_action_uses_active_grant ... ok
+test unknown_outcome_is_explicit_and_dispatched_work_cannot_become_not_dispatched ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

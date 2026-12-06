@@ -1,3 +1,5 @@
+mod phase1;
+
 use mgo_client::DaemonClient;
 use mgo_core::Action;
 use mgo_protocol::Request;
@@ -14,6 +16,7 @@ const MAX_TEXT_BYTES: usize = 65_536;
 const USAGE: &str = "mgo — mock-only shared phone-control client
 
 Usage:
+  mgo phase1 <command> [options]   Additive Phase 1 phone-control surface
   mgo [--addr 127.0.0.1:8787] list-devices|status|backend
   mgo [--addr ADDR] acquire [ttl_ms] [actor_id]
   mgo [--addr ADDR] release <lease_id> <fence> <session_id>
@@ -220,6 +223,11 @@ fn address(args: &[String]) -> Result<SocketAddr, String> {
 
 fn main() {
     let mut args: Vec<String> = env::args().skip(1).collect();
+    // The Phase 1 surface is additive and opt-in. Dispatch it before the
+    // legacy address/command parser so legacy behaviour stays unchanged.
+    if args.first().map(String::as_str) == Some("phase1") {
+        process::exit(phase1::run(&args[1..]));
+    }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!("{USAGE}");
         return;

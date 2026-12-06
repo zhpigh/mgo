@@ -5,15 +5,16 @@ use std::{
     net::{SocketAddr, TcpStream},
     time::Duration,
 };
-
-const BASE_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(3);
-// The daemon starts the end-to-end action deadline before executor acquisition and
-// returns a defined queue-expiry response within it. This overhead covers request
-// dispatch, response serialization and socket scheduling beyond that deadline.
-const TRANSPORT_OVERHEAD: Duration = Duration::from_secs(5);
 use thiserror::Error;
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Documented in `docs/architecture.md`: the CLI transport deadline is
+/// `max(3s, action_timeout) + 5s`, beyond the daemon's end-to-end action
+/// deadline. The +5s margin keeps the client from timing out before the
+/// daemon can answer with its own structured error.
+const BASE_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(3);
+const TRANSPORT_OVERHEAD: Duration = Duration::from_secs(5);
 
 fn read_response_limited<R: BufRead>(reader: &mut R, max: usize) -> io::Result<Option<String>> {
     let mut line = Vec::with_capacity(max.min(8 * 1024));
@@ -115,6 +116,11 @@ impl DaemonClient {
     }
 }
 
+/// `max(base, action_timeout) + 5s`, the transport deadline documented in
+/// `docs/architecture.md`. The action timeout is the one carried by the
+/// request, so a 10,000 ms action gets a 15-second deadline instead of the
+/// old fixed three seconds. The extra margin lets the daemon answer with its
+/// own structured error before the client gives up.
 fn request_timeout(request: &Request, base: Duration) -> Duration {
     let action_timeout = match request {
         Request::Execute { timeout_ms, .. } | Request::HumanInput { timeout_ms, .. } => {
@@ -130,7 +136,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transport_timeout_outlives_the_end_to_end_action_deadline() {
+    fn transport_timeout_outlives_the_daemon_action_deadline() {
         let execute: Request = serde_json::from_value(serde_json::json!({
             "op": "execute",
             "device_id": "local",

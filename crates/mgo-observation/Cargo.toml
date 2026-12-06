@@ -1,0 +1,12 @@
+[package]
+name = "mgo-observation"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Mock-first shared observation, media and UI-tree components for mgo"
+
+[dependencies]
+mgo-core = { path = "../mgo-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

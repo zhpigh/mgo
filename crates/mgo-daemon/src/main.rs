@@ -1,6 +1,7 @@
-mod http;
-
-use mgo_backend_android::{MockAndroidBackend, MockFailure};
+use mgo_backend_android::{
+    AdbAndroidBackend, AndroidAdapter, AndroidError, MockAndroidBackend, MockFailure, TrustState,
+    resolve_adb_path,
+};
 use mgo_core::{Backend, Controller};
 use mgo_protocol::{Request, Response, handle, redact_action};
 use std::{
@@ -13,10 +14,40 @@ use std::{
 
 const MAX_REQUEST_BYTES: usize = 65_536;
 
+/// The backend a daemon invocation routes every action to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendKind {
+    /// Deterministic mock contract backend. The default, unchanged behaviour.
+    Mock,
+    /// Compiled ADB adapter over `AdbTransport`, unverified against real hardware.
+    Android,
+}
+
+impl BackendKind {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "mock" => Ok(Self::Mock),
+            "android" => Ok(Self::Android),
+            _ => Err(format!(
+                "unsupported backend {value:?}; supported backends are: mock, android"
+            )),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Mock => "mock",
+            Self::Android => "android-adb",
+        }
+    }
+}
+
 struct Config {
     tcp: Option<String>,
     http: Option<String>,
     stdio: bool,
+    backend: BackendKind,
+    adb_path: Option<String>,
     failure: MockFailure,
     delay: Duration,
     read_timeout: Duration,
@@ -28,6 +59,8 @@ impl Default for Config {
             tcp: Some("127.0.0.1:8787".into()),
             http: None,
             stdio: false,
+            backend: BackendKind::Mock,
+            adb_path: None,
             failure: MockFailure::None,
             delay: Duration::ZERO,
             read_timeout: Duration::from_secs(30),
@@ -53,7 +86,16 @@ fn parse_args() -> Result<Option<Config>, String> {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "mgo-daemon [127.0.0.1:8787] [--stdio] [--http 127.0.0.1:8788] [--mock-failure none|timeout|disconnect|error] [--mock-delay-ms N] [--read-timeout-ms N]\n\nMock backend only. No ADB, scrcpy, real-device input, frame stream, or host pointer/keyboard path."
+                    "mgo-daemon [127.0.0.1:8787] [--stdio] [--http 127.0.0.1:8788] [--backend mock|android] [--adb-path PATH] [--mock-failure none|timeout|disconnect|error] [--mock-delay-ms N] [--read-timeout-ms N]\n\n\
+                     Backend selection:\n\
+                     \x20 --backend mock (default): deterministic mock contract. No ADB, scrcpy,\n\
+                     \x20   real-device input, frame stream, or host pointer/keyboard path.\n\
+                     \x20 --backend android: the compiled ADB backend over the real AdbTransport.\n\
+                     \x20   Implemented against public ADB behavior but unverified against any real\n\
+                     \x20   device. It fails closed when adb is unavailable or no authorized device\n\
+                     \x20   is attached, and it never falls back to the mock backend.\n\n\
+                     The mock options (--mock-failure, --mock-delay-ms) apply only to\n\
+                     --backend mock. --adb-path overrides adb discovery for --backend android."
                 );
                 return Ok(None);
             }
@@ -63,6 +105,19 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
             "--http" => {
                 config.http = Some(args.next().ok_or("--http needs an address")?);
+            }
+            "--backend" => {
+                let value = args
+                    .next()
+                    .ok_or("--backend needs a value (supported: mock, android)")?;
+                config.backend = BackendKind::parse(&value)?;
+            }
+            "--adb-path" => {
+                let value = args.next().ok_or("--adb-path needs a value")?;
+                if value.trim().is_empty() {
+                    return Err("--adb-path must not be empty".into());
+                }
+                config.adb_path = Some(value);
             }
             "--mock-failure" => {
                 let value = args.next().ok_or("--mock-failure needs a value")?;
@@ -96,6 +151,14 @@ fn parse_args() -> Result<Option<Config>, String> {
     }
     if config.stdio && config.http.is_some() {
         return Err("--stdio cannot be combined with --http".into());
+    }
+    if config.backend == BackendKind::Mock && config.adb_path.is_some() {
+        return Err("--adb-path requires --backend android".into());
+    }
+    if config.backend != BackendKind::Mock
+        && (config.failure != MockFailure::None || config.delay != Duration::ZERO)
+    {
+        return Err("--mock-failure and --mock-delay-ms require --backend mock".into());
     }
     if let Some(bind) = &config.tcp {
         loopback_addr(bind)?;
@@ -229,6 +292,70 @@ fn serve_tcp(listener: TcpListener, core: Controller, read_timeout: Duration) {
     drop(listener);
 }
 
+/// Resolve the adb executable to use for `--backend android`.
+///
+/// Returns `(path, probed)`. An explicit `--adb-path` (or `MGO_ADB_PATH`, via
+/// `resolve_adb_path`) is always probed so a missing override reports its own
+/// path. When no adb can be found at all, no probe is attempted and the caller
+/// reports "not found" with the searched locations.
+fn resolve_android_adb(override_path: Option<&str>) -> (String, bool) {
+    if let Some(path) = override_path {
+        return (path.to_string(), true);
+    }
+    match resolve_adb_path() {
+        Some(path) => (path.display().to_string(), true),
+        None => ("adb".into(), false),
+    }
+}
+
+/// One read-only startup probe for `--backend android`.
+///
+/// This is enumeration only (`adb devices -l`): it never connects, approves
+/// pairing, runs a shell command, or injects input. It exists so the human can
+/// see which state the attached device is in, including the unauthorized
+/// "pairing required" state that must fail closed.
+fn android_startup_report(backend: &AdbAndroidBackend, adb_path: &str, discovered: bool) -> String {
+    if !discovered {
+        return "adb=not-found (checked MGO_ADB_PATH, PATH, ANDROID_HOME, ANDROID_SDK_ROOT, \
+                and the standard macOS/Linux SDK locations); status=adb-unavailable; \
+                real-device backend selected, not falling back to mock"
+            .into();
+    }
+    match backend.discover_devices() {
+        Err(AndroidError::AdbUnavailable) => format!(
+            "adb={adb_path} status=adb-unavailable (not found or not executable); \
+             real-device backend selected, not falling back to mock"
+        ),
+        Err(error) => format!(
+            "adb={adb_path} status=probe-failed ({error}); \
+             real-device backend selected, not falling back to mock"
+        ),
+        Ok(devices) if devices.is_empty() => format!(
+            "adb={adb_path} status=adb-available devices=0 (no device attached); \
+             real-device backend selected, not falling back to mock"
+        ),
+        Ok(devices) => {
+            let online = devices.iter().filter(|device| device.online).count();
+            let pairing = devices
+                .iter()
+                .filter(|device| device.trust == TrustState::PairingRequired)
+                .count();
+            let hint = if pairing > 0 {
+                "; approve the USB debugging prompt on the phone"
+            } else {
+                ""
+            };
+            format!(
+                "adb={adb_path} status=adb-available devices={} online={online} \
+                 not-ready={} pairing-required={pairing}{hint}; \
+                 real-device backend unverified, not falling back to mock",
+                devices.len(),
+                devices.len() - online
+            )
+        }
+    }
+}
+
 fn main() {
     let config = match parse_args() {
         Ok(Some(config)) => config,
@@ -238,6 +365,24 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // Construct and probe the backend before binding listeners so a slow or
+    // missing adb cannot delay the first accepted request past a client read
+    // deadline.
+    let backend: Arc<dyn Backend>;
+    let backend_label: String;
+    match config.backend {
+        BackendKind::Mock => {
+            backend = Arc::new(MockAndroidBackend::new(config.failure, config.delay));
+            backend_label = "mock-only".into();
+        }
+        BackendKind::Android => {
+            let (adb_path, discovered) = resolve_android_adb(config.adb_path.as_deref());
+            let concrete = Arc::new(AdbAndroidBackend::new(adb_path.clone(), None));
+            let report = android_startup_report(&concrete, &adb_path, discovered);
+            backend = concrete;
+            backend_label = format!("backend={} {report}", config.backend.label());
+        }
+    }
     let tcp_listener = config
         .tcp
         .as_deref()
@@ -246,15 +391,15 @@ fn main() {
         .http
         .as_deref()
         .map(|bind| TcpListener::bind(bind).expect("bind http"));
-    let backend: Arc<dyn Backend> = Arc::new(MockAndroidBackend::new(config.failure, config.delay));
     let core = Controller::new(Some(backend));
     if let Some(listener) = http_listener {
         let core = core.clone();
-        thread::spawn(move || http::serve(listener, core));
+        thread::spawn(move || mgo_daemon::http::serve(listener, core));
     }
     eprintln!(
-        "mgo-daemon session={} mock-only{}",
+        "mgo-daemon session={} {}{}",
         core.session_id(),
+        backend_label,
         config
             .tcp
             .as_deref()
@@ -341,5 +486,24 @@ mod tests {
                 .unwrap()
                 .contains("secret123")
         );
+    }
+
+    #[test]
+    fn default_backend_is_the_mock() {
+        let config = Config::default();
+        assert_eq!(config.backend, BackendKind::Mock);
+        assert!(config.adb_path.is_none());
+        assert_eq!(config.failure, MockFailure::None);
+        assert_eq!(config.delay, Duration::ZERO);
+    }
+
+    #[test]
+    fn backend_selection_refuses_unknown_names_and_names_the_choices() {
+        assert_eq!(BackendKind::parse("mock"), Ok(BackendKind::Mock));
+        assert_eq!(BackendKind::parse("android"), Ok(BackendKind::Android));
+        let error = BackendKind::parse("adb").unwrap_err();
+        assert!(error.contains("unsupported backend"), "{error}");
+        assert!(error.contains("mock"), "{error}");
+        assert!(error.contains("android"), "{error}");
     }
 }

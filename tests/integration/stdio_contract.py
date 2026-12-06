@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
-"""Exact daemon stdio contract: no TCP bind and protocol-only stdout."""
+"""Exact daemon stdio contract: no TCP bind and protocol-only stdout.
+
+Ported from the Phase 0 gate (commit 14e8aa515576ec56b869f790c0e5b23d538f0f1f).
+The Phase 1 daemon keeps the same stdio transport contract: no listener is
+bound, stdout carries protocol frames only, request size is bounded and EOF is
+classified instead of hanging.
+
+Requires the heavy-gate build output; run ``just build-daemon`` first.
+"""
 import json
 import select
 import socket
 import subprocess
 
-from harness import DAEMON, ROOT, fake_real_transport_env, free_port
+from harness import DAEMON, ROOT, fake_real_transport_env, free_port, require_binary
 
 
 def wait_readable(stream, timeout=3.0):
@@ -15,6 +23,7 @@ def wait_readable(stream, timeout=3.0):
 
 
 def main():
+    require_binary(DAEMON)
     with fake_real_transport_env() as (env, marker):
         port = free_port()
         proc = subprocess.Popen(

@@ -1,0 +1,218 @@
+   Compiling mgo-core v0.1.0 (~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
+warning: unused import: `ClaimScope`
+ --> crates/mgo-core/src/phase1/session.rs:5:41
+  |
+5 |     claim::{validate_claim, ClaimLease, ClaimScope},
+  |                                         ^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+error[E0599]: no variant, associated function, or constant named `Invalid` found for enum `ErrorCode` in the current scope
+   --> crates/mgo-core/src/phase1/human.rs:177:19
+    |
+177 |             Self::Invalid | Self::Expired | Self::Revoked => Self::HumanCredentialInvalid,
+    |                   ^^^^^^^ variant, associated function, or constant not found in `ErrorCode`
+    |
+   ::: crates/mgo-core/src/phase1/error.rs:10:1
+    |
+ 10 | pub enum ErrorCode {
+    | ------------------ variant, associated function, or constant `Invalid` not found for this enum
+
+error[E0599]: no variant, associated function, or constant named `Expired` found for enum `ErrorCode` in the current scope
+   --> crates/mgo-core/src/phase1/human.rs:177:35
+    |
+177 |             Self::Invalid | Self::Expired | Self::Revoked => Self::HumanCredentialInvalid,
+    |                                   ^^^^^^^ variant, associated function, or constant not found in `ErrorCode`
+    |
+   ::: crates/mgo-core/src/phase1/error.rs:10:1
+    |
+ 10 | pub enum ErrorCode {
+    | ------------------ variant, associated function, or constant `Expired` not found for this enum
+
+error[E0599]: no variant, associated function, or constant named `Revoked` found for enum `ErrorCode` in the current scope
+   --> crates/mgo-core/src/phase1/human.rs:177:51
+    |
+177 |             Self::Invalid | Self::Expired | Self::Revoked => Self::HumanCredentialInvalid,
+    |                                                   ^^^^^^^ variant, associated function, or constant not found in `ErrorCode`
+    |
+   ::: crates/mgo-core/src/phase1/error.rs:10:1
+    |
+ 10 | pub enum ErrorCode {
+    | ------------------ variant, associated function, or constant `Revoked` not found for this enum
+
+error[E0599]: no variant, associated function, or constant named `Replayed` found for enum `ErrorCode` in the current scope
+   --> crates/mgo-core/src/phase1/human.rs:178:19
+    |
+178 |             Self::Replayed => Self::HumanCredentialReplayed,
+    |                   ^^^^^^^^ variant, associated function, or constant not found in `ErrorCode`
+    |
+   ::: crates/mgo-core/src/phase1/error.rs:10:1
+    |
+ 10 | pub enum ErrorCode {
+    | ------------------ variant, associated function, or constant `Replayed` not found for this enum
+
+error[E0599]: no variant, associated function, or constant named `WrongScope` found for enum `ErrorCode` in the current scope
+   --> crates/mgo-core/src/phase1/human.rs:179:19
+    |
+179 |             Self::WrongScope => Self::HumanCredentialWrongScope,
+    |                   ^^^^^^^^^^ variant, associated function, or constant not found in `ErrorCode`
+    |
+   ::: crates/mgo-core/src/phase1/error.rs:10:1
+    |
+ 10 | pub enum ErrorCode {
+    | ------------------ variant, associated function, or constant `WrongScope` not found for this enum
+
+error[E0308]: mismatched types
+   --> crates/mgo-core/src/phase1/human.rs:180:13
+    |
+176 |         match error {
+    |               ----- this expression has type `HumanCredentialError`
+...
+180 |             Self::BrokerUnavailable => Self::BrokerUnavailable,
+    |             ^^^^^^^^^^^^^^^^^^^^^^^
+    |             |
+    |             expected `HumanCredentialError`, found `ErrorCode`
+    |             `BrokerUnavailable` is interpreted as a unit variant, not a new binding
+    |
+   ::: crates/mgo-core/src/phase1/error.rs:25:5
+    |
+ 25 |     BrokerUnavailable,
+    |     ----------------- unit variant defined here
+    |
+help: introduce a new binding instead
+    |
+180 -             Self::BrokerUnavailable => Self::BrokerUnavailable,
+180 +             Self::other_brokerunavailable => Self::BrokerUnavailable,
+    |
+
+error[E0599]: no variant, associated function, or constant named `NotHuman` found for enum `ErrorCode` in the current scope
+   --> crates/mgo-core/src/phase1/human.rs:300:19
+    |
+300 |             Self::NotHuman => Self::HumanActionNotAuthorized,
+    |                   ^^^^^^^^ variant, associated function, or constant not found in `ErrorCode`
+    |
+   ::: crates/mgo-core/src/phase1/error.rs:10:1
+    |
+ 10 | pub enum ErrorCode {
+    | ------------------ variant, associated function, or constant `NotHuman` not found for this enum
+
+error[E0599]: no variant, associated function, or constant named `GrantInactive` found for enum `ErrorCode` in the current scope
+   --> crates/mgo-core/src/phase1/human.rs:301:19
+    |
+301 |             Self::GrantInactive | Self::Expired => Self::HumanActionNotAuthorized,
+    |                   ^^^^^^^^^^^^^ variant, associated function, or constant not found in `ErrorCode`
+    |
+   ::: crates/mgo-core/src/phase1/error.rs:10:1
+    |
+ 10 | pub enum ErrorCode {
+    | ------------------ variant, associated function, or constant `GrantInactive` not found for this enum
+
+error[E0599]: no variant, associated function, or constant named `Expired` found for enum `ErrorCode` in the current scope
+   --> crates/mgo-core/src/phase1/human.rs:301:41
+    |
+301 |             Self::GrantInactive | Self::Expired => Self::HumanActionNotAuthorized,
+    |                                         ^^^^^^^ variant, associated function, or constant not found in `ErrorCode`
+    |
+   ::: crates/mgo-core/src/phase1/error.rs:10:1
+    |
+ 10 | pub enum ErrorCode {
+    | ------------------ variant, associated function, or constant `Expired` not found for this enum
+
+error[E0599]: no variant, associated function, or constant named `WrongScope` found for enum `ErrorCode` in the current scope
+   --> crates/mgo-core/src/phase1/human.rs:302:19
+    |
+302 |             Self::WrongScope => Self::HumanCredentialWrongScope,
+    |                   ^^^^^^^^^^ variant, associated function, or constant not found in `ErrorCode`
+    |
+   ::: crates/mgo-core/src/phase1/error.rs:10:1
+    |
+ 10 | pub enum ErrorCode {
+    | ------------------ variant, associated function, or constant `WrongScope` not found for this enum
+
+error[E0308]: mismatched types
+   --> crates/mgo-core/src/phase1/human.rs:303:13
+    |
+299 |         match error {
+    |               ----- this expression has type `HumanActionValidationError`
+...
+303 |             Self::StaleClaim => Self::StaleClaim,
+    |             ^^^^^^^^^^^^^^^^
+    |             |
+    |             expected `HumanActionValidationError`, found `ErrorCode`
+    |             `StaleClaim` is interpreted as a unit variant, not a new binding
+    |
+   ::: crates/mgo-core/src/phase1/error.rs:15:5
+    |
+ 15 |     StaleClaim,
+    |     ---------- unit variant defined here
+    |
+help: introduce a new binding instead
+    |
+303 -             Self::StaleClaim => Self::StaleClaim,
+303 +             Self::other_staleclaim => Self::StaleClaim,
+    |
+
+error[E0308]: mismatched types
+   --> crates/mgo-core/src/phase1/human.rs:304:13
+    |
+299 |         match error {
+    |               ----- this expression has type `HumanActionValidationError`
+...
+304 |             Self::StaleSession => Self::StaleSession,
+    |             ^^^^^^^^^^^^^^^^^^
+    |             |
+    |             expected `HumanActionValidationError`, found `ErrorCode`
+    |             `StaleSession` is interpreted as a unit variant, not a new binding
+    |
+   ::: crates/mgo-core/src/phase1/error.rs:16:5
+    |
+ 16 |     StaleSession,
+    |     ------------ unit variant defined here
+    |
+help: introduce a new binding instead
+    |
+304 -             Self::StaleSession => Self::StaleSession,
+304 +             Self::other_stalesession => Self::StaleSession,
+    |
+
+error[E0308]: mismatched types
+   --> crates/mgo-core/src/phase1/human.rs:305:13
+    |
+299 |         match error {
+    |               ----- this expression has type `HumanActionValidationError`
+...
+305 |             Self::StaleFence => Self::StaleFence,
+    |             ^^^^^^^^^^^^^^^^
+    |             |
+    |             expected `HumanActionValidationError`, found `ErrorCode`
+    |             `StaleFence` is interpreted as a unit variant, not a new binding
+    |
+   ::: crates/mgo-core/src/phase1/error.rs:17:5
+    |
+ 17 |     StaleFence,
+    |     ---------- unit variant defined here
+    |
+help: introduce a new binding instead
+    |
+305 -             Self::StaleFence => Self::StaleFence,
+305 +             Self::other_stalefence => Self::StaleFence,
+    |
+
+error[E0599]: no variant, associated function, or constant named `ActionNotAllowed` found for enum `ErrorCode` in the current scope
+   --> crates/mgo-core/src/phase1/human.rs:306:19
+    |
+306 |             Self::ActionNotAllowed => Self::HumanActionNotAuthorized,
+    |                   ^^^^^^^^^^^^^^^^ variant, associated function, or constant not found in `ErrorCode`
+    |
+   ::: crates/mgo-core/src/phase1/error.rs:10:1
+    |
+ 10 | pub enum ErrorCode {
+    | ------------------ variant, associated function, or constant `ActionNotAllowed` not found for this enum
+
+Some errors have detailed explanations: E0308, E0599.
+For more information about an error, try `rustc --explain E0308`.
+warning: `mgo-core` (lib) generated 1 warning
+error: could not compile `mgo-core` (lib) due to 14 previous errors; 1 warning emitted
+warning: build failed, waiting for other jobs to finish...
+warning: `mgo-core` (lib test) generated 1 warning (1 duplicate)
+error: could not compile `mgo-core` (lib test) due to 14 previous errors; 1 warning emitted

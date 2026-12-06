@@ -1,0 +1,50 @@
+# Changed/added/removed files relative to the blocked second-remediation candidate
+# Superseded manifest SHA-256: 57b95db576e247821f6398d331a69b41f0ec0603efdd56594dffca359d7bae3f
+# Superseded changed-list SHA-256: 86d185df50a9175baf5c955b836b72e89576e71ff3d4cc2b5f31b2a269ed9551
+# Preserved baseline snapshot SHA-256: 57b95db576e247821f6398d331a69b41f0ec0603efdd56594dffca359d7bae3f
+# The replacement manifest hash is omitted to avoid a circular hash dependency.
+# The final manifest covers this list; this list excludes only itself.
+
+# Added
+a0a430655b94277be2a34e096a6e25990513812e875eaba1c2ceec5d46130b74  crates/mgo-protocol/test-vectors/phase1/target-result-semantics.json
+57b95db576e247821f6398d331a69b41f0ec0603efdd56594dffca359d7bae3f  reports/raw/wp1-blocked-second-remediation-candidate-snapshot.sha256
+86d185df50a9175baf5c955b836b72e89576e71ff3d4cc2b5f31b2a269ed9551  reports/raw/wp1-blocked-second-remediation-changed-files-snapshot.sha256
+bab5ce80778f6799570b983bfd4466271ab6dddcdd83c497253f36ab3935c4d9  reports/raw/wp1-second-remediation-fixes-cargo-clippy-workspace-20261206.log
+18f801e99fc62ce1f4b6ebb92af36379373d9bd63215c2852b67f62af3573f8f  reports/raw/wp1-second-remediation-fixes-cargo-clippy-workspace-20261206.metadata.json
+5fcb04dce61431e03194e48dc201c4f32c352e4a96d055e73ed0191c5364579a  reports/raw/wp1-second-remediation-fixes-cargo-fmt-check-20261206.log
+70d9cb58c607bcf8970dba5c62a40eac9a0497533bd21723c756ca05024a29c3  reports/raw/wp1-second-remediation-fixes-cargo-fmt-check-20261206.metadata.json
+140bcf40da397d68803ecbe9f14a5ff68c5dd087c3950e0cf5df3da346a53094  reports/raw/wp1-second-remediation-fixes-cargo-test-workspace-20261206.log
+9d9cb4314e877cbb4cca1707897b32165c617a16e43de222a52fbe99f131d7ee  reports/raw/wp1-second-remediation-fixes-cargo-test-workspace-20261206.metadata.json
+87a2d796aa689372310a9ea8085fbfe4c740abdcb24a17a2ff386c324b86b35f  reports/raw/wp1-second-remediation-fixes-provenance-20261206.json
+6478c7a0bb58d68ae4a834ea617962b622e21fc79248f3f7c448a5935d85cc36  reports/raw/wp1-second-remediation-fixes-validation-20261206.json
+352ead59a16a7a2006adbb94f5fd3350e304e30473e71575e74f6e126848ccf4  reports/raw/wp1-second-remediation-fixes-vector-check-20261206.log
+40a9eb4f40f3a1d74100cfaa6aaa1e0bdd0b8983e16143f7a54476fa2c7b0852  reports/raw/wp1-second-remediation-fixes-vector-check-20261206.metadata.json
+b864cdbd94fe2296849caee2f401350d99096720d148f3936be84858a9c48efe  reports/raw/wp1-second-remediation-fixes-vector-determinism-20261206.log
+cf4e6c9a82e3b97be5b85dee7fad17d219a8d739279934aeaba7292317bab3e6  reports/raw/wp1-second-remediation-fixes-vector-determinism-20261206.metadata.json
+29d2289a8fde62b799ab975859551526360e905522e7bd6dcf2cb67fe7d73f66  reports/raw/wp1-second-remediation-fixes-worker-done-20261206.txt
+6d1a3105b62c243b88f37bd1f0f3f24452f7be98994305c4b162fa20acd3ae74  reports/raw/wp1-second-remediation-fixes-wp2-checker-20261206.log
+bd091a992789493b38f6300f6e3581e7fcc3f67249d66d1554fb5fe90bcbd29a  reports/raw/wp1-second-remediation-fixes-wp2-checker-20261206.metadata.json
+
+# Changed
+dcc9535cd53af293372af17d25a66e3f4c06f9e37d2e1aedf2ef09e6c27666b4  crates/mgo-core/src/peer_ports.rs
+6d269b9d0815681655bb47e510ea9d619f978915a0221f6e20de08f98a8fff8e  crates/mgo-core/src/phase1/mod.rs
+613e21e85a2d09405e92ae96229fb150672f5643909857ed83563b649a6147b6  crates/mgo-core/src/phase1/result.rs
+7ca70d4177675d653b501786dc3fc08ef183fcf9e4631d220bf55dde13ac7000  crates/mgo-core/src/phase1/target.rs
+81d4b90c13f4da48a86a64a710cef9b754c1e7a74ee92432c14b618564b35e62  crates/mgo-core/src/phase1/transfer.rs
+968076907c242ef93df13e500d72ae286fca63ed6879f80f24069dac9c2b5338  crates/mgo-core/tests/phase1_rescope.rs
+a6fc60e811309b43262d9dece87e051833607ff9c60843ca3f5e75d98efc341a  crates/mgo-core/tests/phase1_target_idempotency.rs
+55249d50461eb4ad4a3edd76122fe4b26551f7336a31e6bd785a277e5c08a366  crates/mgo-protocol/test-vectors/phase1/README.md
+efaa5006b72ebea671ed0fa6b3e3b03c504c4fd857b2173d843a3bc3bcb30669  crates/mgo-protocol/test-vectors/phase1/check_vectors.py
+009f203666a4d06be208c0511dd4573457a22704b09b167b383816e736ee2228  crates/mgo-protocol/test-vectors/phase1/generate_phase1_matrices.py
+231889e8b6c4d02b7bbd8d00bd416d087f300ddb2da523efd297d3b2eaa06c2c  crates/mgo-protocol/test-vectors/phase1/manifest.json
+578477cc33707be1d865c39b4f32b8e08d76b9de8623307cfbdc0c8aca0f846d  crates/mgo-protocol/test-vectors/phase1/operation-result-matrix.json
+ceeb19fdb9e0b5d26b4ee580ed669e3d34a98de0ed6134de0406517af5cc29c2  crates/mgo-protocol/tests/phase1_wire.rs
+f3d5373ee624545cd3885ccbcdf143cae256bb26b806cabea3decb8dd8ef1809  docs/adr/0002-phase1-domain-wire-contract.md
+5f0bff8bb2789a3ddd4228fa9b78302797ddaac7ffdefdf56d67b48dfb5dd5a3  docs/reviews/regenerate_remediation_provenance.py
+09c6114fc3353fe20f1303b0383fd80202d0f642395559943b261d21cf6c4e6c  docs/reviews/run_remediation_validation.py
+d6bc27ead0dd142e931ca271ec5b9ed74a94ec851c110510cfe57bc18ba8c066  docs/reviews/wp1-final-candidate-superseded.md
+3cc765070ca3a283b72f8f8f447ddfbbbe2517cb142b778fe2ff2cfb72e04995  docs/reviews/wp1-final-downstream-delta.md
+00a385ce7d0a4b33102493db62ec2a1d49bf9d5f027db7eeb0caaddcae949029  docs/reviews/wp1-final-implementation-report.md
+d6c9d1deaa89f2759c99e5cd63edd288b18ce9e10f1ebc99f011985db6998eec  docs/reviews/wp1-final-provenance.md
+
+# Removed

@@ -6,3 +6,9 @@ edition.workspace = true
 [dependencies]
 mgo-core.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+# The end-to-end regressions exercise this platform's mock transport through the
+# real shared authority. The reverse edge is a normal dependency (mgo-daemon ->
+# mgo-backend-android), so this is a dev-dependency cycle, which Cargo allows.
+mgo-daemon.workspace = true

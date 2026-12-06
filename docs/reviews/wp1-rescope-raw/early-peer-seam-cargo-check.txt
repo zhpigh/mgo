@@ -1,0 +1,5 @@
+    Checking serde_core v1.0.229
+    Checking thiserror v2.0.21
+    Checking serde v1.0.229
+    Checking mgo-core v0.1.0 (~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.85s

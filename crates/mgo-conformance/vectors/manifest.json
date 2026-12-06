@@ -1,0 +1,44 @@
+{
+  "contract_manifest_files": 174,
+  "contract_manifest_sha256": "3a0a0871fdeaccb96c780c75a5f943b0575af9e543016abe61580977bd848482",
+  "counts": {
+    "activation_status_table_rows": 72,
+    "cases": 976,
+    "effect_delivery_evidence_rows": 70,
+    "fixture_files": 4,
+    "historical_taxonomy_rows": 198,
+    "normative_ready_retry_rows": 15,
+    "recovery_retry_rows": 120,
+    "retry_rows": 135,
+    "second_remediation_rows": 21,
+    "target_result_semantic_rows": 18,
+    "typed_operation_rows": 25,
+    "vector_files": 15
+  },
+  "files": {
+    "vectors/01-fixtures.json": "27765298583f4b3032f92d789f13c842f7cde1b872a9d101cd90a4a5cbacdf7c",
+    "vectors/02-authority-lifecycle.json": "f1368453834c6dc831c5ff3be87dd294b6ce8bbd0c00d83bc64e7bdfe8eec04e",
+    "vectors/03-idempotency-retry.json": "2b846d244e8c6ec00dad68962cb9b3f09cfb020ca06c94fdb0be5aa51f12aba5",
+    "vectors/04-observation.json": "5d6bb24ce2dcd4ace3dd0d9b3e8f79e037b3f898a1cc54f967d87e05aacd9521",
+    "vectors/05-delivery-results.json": "04fe5e37d2889fc0719be547c922ef143135dbcd6057d88336b53733cfc9ad52",
+    "vectors/06-human-policy.json": "d0bc99fb0545d7d3197e62f5409f7eefe1ab3196979e4b92980093fcbe708ca7",
+    "vectors/07-transfer-host-to-phone.json": "dedeb5c9972ae097961bfda061f7d310d744882d07b34eb8b31ea79ce646c96a",
+    "vectors/08-transfer-phone-to-host.json": "ede414416bd97a3566a7152fa7589b80fb8502cf0c7c46cfe0a663324db89b88",
+    "vectors/09-harness-parity.json": "4b96d014e6f8d7dc817078d7287ea21306a92418a288d4f1f068d78ab83271d1",
+    "vectors/10-isolation-sentinels.json": "6b3f0f894aa1473a62f39556c6364d5c3209be2874ff805e6e813c6cd27c4bfb",
+    "vectors/11-version-capability.json": "9ce8eb6b8c612e10304600e34eaba5ddc427220badcdf739dc7aa122a6789158",
+    "vectors/12-remote-lease-fence.json": "0490f68cc481f2cbe41fac03ae521c1d020e031b1fd1186a68671763d451de12",
+    "vectors/13-audit-privacy.json": "95f7cc02ecd0ac8f3b1ac52f57afe5724925215f37f33222c6223317db42ecd8",
+    "vectors/14-final-contract-semantics.json": "58b0c16b0d4eb75aca4ae0fb1d18b101fde8ca3341432586bd6403fc2d2dbb63",
+    "vectors/15-target-result-and-remediation.json": "ee1b3c9e6ce436b287335e4fa4d88c58bf7e434ddce8309e5690e42896625793"
+  },
+  "fixtures": {
+    "fixtures/connected-phone.json": "f328ff466b9798f060efe7c4189bf09a6c3d3e5da49126e3e235a66112382d96",
+    "fixtures/desktop-local.json": "f966ca4f689de4f9c3ee276f875ec41899572a661b028bff155f00cd1bab8277",
+    "fixtures/paired-computer-daemon.json": "75804e0a8828a6f4e777dd2ff282c6652428f8eab2efdd14184b15682884e11a",
+    "fixtures/phone-local.json": "bb5f24f6f6f8e5c5def20ba5fb035fb86e7fcc70ee333f1bf25591fc7b80ff26"
+  },
+  "generator": "tools/generate_vectors.py",
+  "mock": true,
+  "schema": "mgo.conformance.vector-manifest.v1"
+}

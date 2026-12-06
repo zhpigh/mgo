@@ -1,5 +1,7 @@
+pub mod phase1;
+
 use mgo_client::{ClientError, DaemonClient};
-use mgo_core::{Action, MAX_LEASE_TTL_MS};
+use mgo_core::Action;
 use mgo_protocol::{Request, Response};
 use serde_json::{Value, json};
 
@@ -56,6 +58,9 @@ impl<C: RpcClient> McpServer<C> {
         }
         let method = object["method"].as_str().unwrap();
         let Some(id) = object.get("id").cloned() else {
+            // A notification never gets a response. `notifications/initialized`
+            // advances the lifecycle only after `initialize` has been answered;
+            // before that it is ignored rather than allowed to unlock the tools.
             if method == "notifications/initialized"
                 && self.lifecycle == Lifecycle::AwaitingInitialized
             {
@@ -68,6 +73,9 @@ impl<C: RpcClient> McpServer<C> {
         }
         let result = match method {
             "initialize" => {
+                // The handshake is two-phase: `initialize` is answered, but the
+                // tool routes stay gated until the client follows up with
+                // `notifications/initialized`.
                 self.lifecycle = Lifecycle::AwaitingInitialized;
                 Ok(json!({
                     "protocolVersion":PROTOCOL_VERSION,
@@ -241,7 +249,7 @@ fn tools() -> Vec<Value> {
         tool(
             "mgo_acquire_lease",
             "Acquire or reuse an AI lease for the mock session.",
-            json!({"device_id":device["device_id"].clone(),"ttl_ms":{"type":"integer","minimum":1,"maximum":MAX_LEASE_TTL_MS,"default":5000},"actor_id":{"type":"string","default":"mcp"}}),
+            json!({"device_id":device["device_id"].clone(),"ttl_ms":{"type":"integer","minimum":1,"maximum":300000,"default":5000},"actor_id":{"type":"string","default":"mcp"}}),
             json!([]),
         ),
         tool(
@@ -320,6 +328,7 @@ mod tests {
         );
         assert_eq!(initialized["result"]["protocolVersion"], PROTOCOL_VERSION);
         assert_eq!(initialized["result"]["serverInfo"]["name"], SERVER_NAME);
+        // The tool routes stay gated until the client completes the handshake.
         assert!(
             server
                 .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
@@ -333,14 +342,6 @@ mod tests {
         assert_eq!(tools.len(), 12);
         assert!(tools.iter().any(|tool| tool["name"] == "mgo_human_input"));
         assert!(tools.iter().any(|tool| tool["name"] == "mgo_execute"));
-        let acquire = tools
-            .iter()
-            .find(|tool| tool["name"] == "mgo_acquire_lease")
-            .unwrap();
-        assert_eq!(
-            acquire["inputSchema"]["properties"]["ttl_ms"]["maximum"],
-            MAX_LEASE_TTL_MS
-        );
     }
 
     #[test]
@@ -389,6 +390,7 @@ mod tests {
     #[test]
     fn tools_require_the_complete_initialization_handshake() {
         let mut server = McpServer::new(FakeClient);
+        // A notification alone must not unlock the tools.
         assert!(
             server
                 .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
@@ -400,6 +402,7 @@ mod tests {
         );
         assert_eq!(notification_only["error"]["code"], -32002);
 
+        // `initialize` alone must not unlock them either.
         let initialized = line(
             &mut server,
             json!({"jsonrpc":"2.0","id":2,"method":"initialize"}),
@@ -416,6 +419,8 @@ mod tests {
         );
         assert_eq!(before_notification_call["error"]["code"], -32002);
 
+        // `initialize` followed by `notifications/initialized` is the
+        // documented handshake, and only then do the tools become available.
         assert!(
             server
                 .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)

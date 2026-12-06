@@ -1,0 +1,320 @@
+name: phase1-evidence
+
+# Collect-all evidence lane for the Phase 1 branch.
+#
+# Purpose: produce compile, lint, test, policy and binary-contract evidence for
+# the Phase 1 source (frozen WP1 contracts plus the Phase 1 daemon, harness,
+# CLI, MCP and platform work packages) on GitHub-hosted runners, which do not
+# consume the machine-wide heavy build slot that every local compile/test job
+# must queue behind.
+#
+# Every step runs even if an earlier one fails, so one run yields the full
+# picture instead of only the first error. The job verdict is red when any
+# step failed; that is intentional and truthful.
+#
+# This lane is the collect-all complement to `.github/workflows/check.yml`.
+# `check.yml` is the strict, sequential merge-candidate gate: its `just check`
+# stops at the first red stage, which is correct there. This lane exists so the
+# stages after a red `just test` still execute and report their own outcome.
+#
+# The build and integration stages below mirror the `justfile`:
+#
+#   build-daemon:  cargo build -p mgo-daemon -p mgo-cli -p mgo-mcp
+#   integration:   daemon_smoke -> stdio_contract -> mock_contract ->
+#                  cli_contract -> mcp_contract -> failure_injection ->
+#                  disk_preflight_test -> resource_preflight_test ->
+#                  skill_package_contract -> source_drop_contract (gate contract)
+#
+# `just integration` stops at the first failing script. This lane keeps that
+# order and environment but runs every script, names each one's result, and
+# fails the step only after all eleven behavioural scripts have been attempted.
+# The source-drop gate's own contract runs afterwards as a separate gate
+# contract; it is not a behavioural binary contract, so the eleven above stay
+# exactly as they are.
+#
+# On every push so a pushed Phase 1 branch produces evidence for its exact
+# SHA; pull requests to master and manual dispatches are also covered.
+
+on:
+  push:
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  phase1-evidence:
+    name: phase1 compile and test evidence
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "2"
+      RUST_TEST_THREADS: "2"
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
+      MAKEFLAGS: "-j2"
+      MGO_RESOURCE_MODE: ci
+      MGO_TASK_BUDGET_MIB: "2048"
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      # This lane is triggered by both push and pull_request, and the two
+      # check out different commits: a push checks out the branch head, a
+      # pull_request checks out the PR merge candidate. Record the exact
+      # commit that was tested so the evidence names what it actually covers
+      # instead of leaving it to be inferred from the run's head SHA.
+      - name: Record exact tested commit
+        run: printf 'tested_sha=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: fmt
+        id: fmt
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: clippy
+        id: clippy
+        continue-on-error: true
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # `--no-fail-fast` makes cargo run every test target before exiting, so a
+      # red target cannot hide the unit tests of the crates after it. Without
+      # it, `cargo test --workspace` stops at the first failing target and the
+      # remaining crates' tests never execute. The captured log is used by the
+      # verdict step to name every failing target.
+      - name: test
+        id: test
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo test --workspace --no-fail-fast -- --test-threads=2 2>&1 \
+            | tee "${RUNNER_TEMP:-/tmp}/cargo-test.log"
+
+      - name: ignored-tests
+        id: ignored
+        continue-on-error: true
+        run: cargo test --workspace --no-fail-fast -- --ignored --test-threads=2
+
+      # The lane runs on ubuntu-latest, so every `cfg(target_os = "windows")`
+      # and `cfg(target_os = "macos")` module is left uncompiled by the stages
+      # above. A broken import or a renamed FFI symbol in a target-gated
+      # module therefore passes this lane green. This step compiles those
+      # crates for a target the lane never builds. It proves compilation only,
+      # never behaviour on that platform.
+      - name: cross-target
+        id: cross-target
+        continue-on-error: true
+        run: |
+          rustup target add x86_64-pc-windows-msvc x86_64-apple-darwin
+          python3 scripts/check_cross_target.py
+
+      # Light policy gate. The `justfile` runs these four in sequence; this lane
+      # runs all of them and reports each one so one failure cannot hide another.
+      - name: policy
+        id: policy
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          status=0
+          if python3 scripts/check_docs.py; then
+            echo "policy-result: PASS check_docs.py"
+          else
+            result=$?
+            echo "policy-result: FAIL check_docs.py (exit ${result})"
+            status=1
+          fi
+          if python3 scripts/check_skill_package.py; then
+            echo "policy-result: PASS check_skill_package.py"
+          else
+            result=$?
+            echo "policy-result: FAIL check_skill_package.py (exit ${result})"
+            status=1
+          fi
+          if python3 scripts/check_source_drop.py; then
+            echo "policy-result: PASS check_source_drop.py"
+          else
+            result=$?
+            echo "policy-result: FAIL check_source_drop.py (exit ${result})"
+            status=1
+          fi
+          if bash scripts/check_privacy.sh; then
+            echo "policy-result: PASS check_privacy.sh"
+          else
+            result=$?
+            echo "policy-result: FAIL check_privacy.sh (exit ${result})"
+            status=1
+          fi
+          {
+            echo "### policy steps"
+            echo "| check | result |"
+            echo "| --- | --- |"
+            if [ "$status" -eq 0 ]; then
+              echo "| \`check_docs.py\` + \`check_skill_package.py\` + \`check_source_drop.py\` + \`check_privacy.sh\` | pass |"
+            else
+              echo "| \`check_docs.py\` + \`check_skill_package.py\` + \`check_source_drop.py\` + \`check_privacy.sh\` | **fail** (see policy-result lines) |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      # This is exactly `just build-daemon`. The contract scripts locate the
+      # binaries through tests/integration/harness.py at
+      # `target/debug/mgo-daemon`, `target/debug/mgo-cli` and
+      # `target/debug/mgo-mcp`, so the paths are asserted and recorded here.
+      - name: build
+        id: build
+        continue-on-error: true
+        run: |
+          cargo build -p mgo-daemon -p mgo-cli -p mgo-mcp
+          {
+            echo "### build artifacts"
+            echo "| binary | path |"
+            echo "| --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for binary in mgo-daemon mgo-cli mgo-mcp; do
+            test -x "target/debug/${binary}"
+            echo "build-artifact: target/debug/${binary}"
+            echo "| \`${binary}\` | \`target/debug/${binary}\` |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      # Runs the binary-contract scripts the `justfile` sequences in
+      # `integration`, in that exact order. Every script runs even after an
+      # earlier one fails; each result is named individually. `harness.py` is
+      # the shared helper the nine scripts import, so its result is an import
+      # check rather than a standalone run.
+      - name: integration
+        id: integration
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          set +e
+          scripts=(
+            harness.py
+            daemon_smoke.py
+            stdio_contract.py
+            mock_contract.py
+            cli_contract.py
+            mcp_contract.py
+            failure_injection.py
+            disk_preflight_test.py
+            resource_preflight_test.py
+            skill_package_contract.py
+            sdk_contract.py
+          )
+          failures=0
+          {
+            echo "### integration contract scripts"
+            echo ""
+            echo "| script | result |"
+            echo "| --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for script in "${scripts[@]}"; do
+            echo "::group::integration: ${script}"
+            if [ "${script}" = "harness.py" ]; then
+              ( cd tests/integration && python3 -c "import harness" )
+            else
+              python3 "tests/integration/${script}"
+            fi
+            status=$?
+            echo "::endgroup::"
+            if [ "${status}" -eq 0 ]; then
+              echo "integration-result: PASS ${script}"
+              echo "| \`${script}\` | pass |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "integration-result: FAIL ${script} (exit ${status})"
+              echo "| \`${script}\` | **fail** (exit ${status}) |" >> "$GITHUB_STEP_SUMMARY"
+              failures=$((failures + 1))
+            fi
+          done
+
+          # The source-drop gate's own contract. It is not one of the ten
+          # behavioural contract scripts above (it needs no built binary), so
+          # it runs here as a separate gate contract and still reports its own
+          # integration-result line. It proves the gate rejects a dropped file
+          # and fails closed on a missing or unparseable declaration.
+          echo "::group::integration: source_drop_contract.py"
+          if python3 tests/integration/source_drop_contract.py; then
+            echo "integration-result: PASS source_drop_contract.py"
+            echo "| \`source_drop_contract.py\` | pass |" >> "$GITHUB_STEP_SUMMARY"
+          else
+            status=$?
+            echo "integration-result: FAIL source_drop_contract.py (exit ${status})"
+            echo "| \`source_drop_contract.py\` | **fail** (exit ${status}) |" >> "$GITHUB_STEP_SUMMARY"
+            failures=$((failures + 1))
+          fi
+          echo "::endgroup::"
+
+          if [ "${failures}" -ne 0 ]; then
+            echo "integration: ${failures} contract script(s) failed; see the per-script results above" >&2
+            exit 1
+          fi
+          echo "integration: all contract scripts passed"
+
+      - name: verdict
+        env:
+          OUTCOME_FMT: ${{ steps.fmt.outcome }}
+          OUTCOME_CLIPPY: ${{ steps.clippy.outcome }}
+          OUTCOME_TEST: ${{ steps.test.outcome }}
+          OUTCOME_IGNORED: ${{ steps.ignored.outcome }}
+          OUTCOME_CROSS_TARGET: ${{ steps.cross-target.outcome }}
+          OUTCOME_POLICY: ${{ steps.policy.outcome }}
+          OUTCOME_BUILD: ${{ steps.build.outcome }}
+          OUTCOME_INTEGRATION: ${{ steps.integration.outcome }}
+        run: |
+          set -euo pipefail
+          status=0
+          {
+            echo "### phase1-evidence stages"
+            echo "| stage | outcome |"
+            echo "| --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for pair in \
+            "fmt:$OUTCOME_FMT" \
+            "clippy:$OUTCOME_CLIPPY" \
+            "test:$OUTCOME_TEST" \
+            "ignored-tests:$OUTCOME_IGNORED" \
+            "cross-target:$OUTCOME_CROSS_TARGET" \
+            "policy:$OUTCOME_POLICY" \
+            "build:$OUTCOME_BUILD" \
+            "integration:$OUTCOME_INTEGRATION"; do
+            stage="${pair%%:*}"
+            outcome="${pair#*:}"
+            echo "step outcome: ${stage}=${outcome}"
+            echo "| ${stage} | ${outcome} |" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$outcome" != "success" ]; then
+              status=1
+            fi
+          done
+
+          # Name every failing test target. The `test` step captures cargo's
+          # `--no-fail-fast` output; this derives the summary from that log
+          # rather than inventing one.
+          test_log="${RUNNER_TEMP:-/tmp}/cargo-test.log"
+          echo "### failing test targets" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "$test_log" ]; then
+            failures="$(grep -E '^(error: test failed, to rerun pass|error: could not compile)' "$test_log" || true)"
+            if [ -n "$failures" ]; then
+              echo "failing test targets derived from the test log:" >&2
+              printf '%s\n' "$failures" | sed 's/^/- /' | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              echo "no failing test target was recorded in the test log"
+              echo "none recorded" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "test log missing at ${test_log}; cannot name failing targets" >&2
+            echo "test log not available" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [ "$status" -ne 0 ]; then
+            echo "phase1-evidence: at least one stage failed; see the per-stage logs" >&2
+            exit 1
+          fi
+          echo "phase1-evidence: all stages succeeded"

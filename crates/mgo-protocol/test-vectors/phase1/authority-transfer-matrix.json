@@ -1,0 +1,874 @@
+{
+  "schema": "mgo.phase1.test-vector.v1",
+  "scenario": "both_authority_transfer_orientations_single_owner_epoch_and_alias_continuity",
+  "orientations": [
+    {
+      "name": "host_to_phone",
+      "target_lineage_id": "lineage-transfer",
+      "transfer_id": "transfer-host_to_phone",
+      "source": {
+        "authority_scope": {
+          "target_lineage_id": "lineage-transfer",
+          "target_id": "target-host_to_phone-source",
+          "target_kind": "connected_phone",
+          "deployment_mode": "desktop_installation",
+          "control_direction": "connected_phone",
+          "device_id": "device-a",
+          "app_id": null,
+          "surface_id": null,
+          "origin_peer_id": "peer-host_to_phone-computer",
+          "pairing_id": "pairing-host_to_phone",
+          "remote_principal_id": "principal-host_to_phone",
+          "remote_session_generation": 2
+        },
+        "target_id": "target-host_to_phone-source",
+        "epoch": 7,
+        "peer_id": "peer-host_to_phone-source"
+      },
+      "destination": {
+        "authority_scope": {
+          "target_lineage_id": "lineage-transfer",
+          "target_id": "target-host_to_phone-destination",
+          "target_kind": "phone_app_surface",
+          "deployment_mode": "mobile_embedded",
+          "control_direction": "local_phone",
+          "device_id": null,
+          "app_id": "app-a",
+          "surface_id": "surface-a",
+          "origin_peer_id": null,
+          "pairing_id": null,
+          "remote_principal_id": null,
+          "remote_session_generation": null
+        },
+        "target_id": "target-host_to_phone-destination",
+        "epoch": 8,
+        "peer_id": "peer-host_to_phone-destination"
+      },
+      "pairing_id": "pairing-host_to_phone",
+      "transfer_grant": {
+        "grant_id": "grant-host_to_phone",
+        "pairing_id": "pairing-host_to_phone",
+        "source_peer_id": "peer-host_to_phone-source",
+        "destination_peer_id": "peer-host_to_phone-destination",
+        "target_lineage_id": "lineage-transfer",
+        "source_target_id": "target-host_to_phone-source",
+        "destination_target_id": "target-host_to_phone-destination",
+        "orientation": "host_to_phone",
+        "remote_principal_id": "principal-host_to_phone",
+        "issued_at": 5,
+        "expires_at": 100
+      }
+    },
+    {
+      "name": "phone_to_host",
+      "target_lineage_id": "lineage-transfer",
+      "transfer_id": "transfer-phone_to_host",
+      "source": {
+        "authority_scope": {
+          "target_lineage_id": "lineage-transfer",
+          "target_id": "target-phone_to_host-source",
+          "target_kind": "phone_app_surface",
+          "deployment_mode": "mobile_embedded",
+          "control_direction": "local_phone",
+          "device_id": null,
+          "app_id": "app-a",
+          "surface_id": "surface-a",
+          "origin_peer_id": null,
+          "pairing_id": null,
+          "remote_principal_id": null,
+          "remote_session_generation": null
+        },
+        "target_id": "target-phone_to_host-source",
+        "epoch": 7,
+        "peer_id": "peer-phone_to_host-source"
+      },
+      "destination": {
+        "authority_scope": {
+          "target_lineage_id": "lineage-transfer",
+          "target_id": "target-phone_to_host-destination",
+          "target_kind": "connected_phone",
+          "deployment_mode": "desktop_installation",
+          "control_direction": "connected_phone",
+          "device_id": "device-a",
+          "app_id": null,
+          "surface_id": null,
+          "origin_peer_id": "peer-phone_to_host-computer",
+          "pairing_id": "pairing-phone_to_host",
+          "remote_principal_id": "principal-phone_to_host",
+          "remote_session_generation": 2
+        },
+        "target_id": "target-phone_to_host-destination",
+        "epoch": 8,
+        "peer_id": "peer-phone_to_host-destination"
+      },
+      "pairing_id": "pairing-phone_to_host",
+      "transfer_grant": {
+        "grant_id": "grant-phone_to_host",
+        "pairing_id": "pairing-phone_to_host",
+        "source_peer_id": "peer-phone_to_host-source",
+        "destination_peer_id": "peer-phone_to_host-destination",
+        "target_lineage_id": "lineage-transfer",
+        "source_target_id": "target-phone_to_host-source",
+        "destination_target_id": "target-phone_to_host-destination",
+        "orientation": "phone_to_host",
+        "remote_principal_id": "principal-phone_to_host",
+        "issued_at": 5,
+        "expires_at": 100
+      }
+    }
+  ],
+  "invariants": {
+    "source_and_destination_target_ids_may_differ": true,
+    "target_lineage_id_is_stable": true,
+    "original_durable_tuple_is_immutable": true,
+    "operation_lineage_and_alias_continuity_required": true,
+    "source_epoch_never_reopens": true,
+    "exactly_one_ledger_owner": true,
+    "same_key_never_redispatches": true,
+    "unknown_outcome_is_preserved": true,
+    "no_mutation_until_ready": true,
+    "readiness_requires_confirmed_held_input_cleanup": true
+  },
+  "phase_rows": [
+    {
+      "orientation": "host_to_phone",
+      "phase": "requested",
+      "ledger_owner": "source",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": true,
+      "recovery_action": "resume_source_seal"
+    },
+    {
+      "orientation": "host_to_phone",
+      "phase": "source_sealed",
+      "ledger_owner": "source",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "recovery_action": "reconcile_and_export"
+    },
+    {
+      "orientation": "host_to_phone",
+      "phase": "reconciled",
+      "ledger_owner": "source",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "recovery_action": "reconcile_and_export"
+    },
+    {
+      "orientation": "host_to_phone",
+      "phase": "exported",
+      "ledger_owner": "source",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "recovery_action": "resume_complete_export"
+    },
+    {
+      "orientation": "host_to_phone",
+      "phase": "staged",
+      "ledger_owner": "source",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "recovery_action": "resume_staging_same_manifest"
+    },
+    {
+      "orientation": "host_to_phone",
+      "phase": "commit_authorized",
+      "ledger_owner": "source",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "recovery_action": "resolve_activation_commit"
+    },
+    {
+      "orientation": "host_to_phone",
+      "phase": "active",
+      "ledger_owner": "destination",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "recovery_action": "revalidate_destination_before_ready"
+    },
+    {
+      "orientation": "host_to_phone",
+      "phase": "ready",
+      "ledger_owner": "destination",
+      "new_mutation_allowed": true,
+      "admitted_work_may_finish": true,
+      "recovery_action": "destination_authority"
+    },
+    {
+      "orientation": "host_to_phone",
+      "phase": "completed",
+      "ledger_owner": "destination",
+      "new_mutation_allowed": true,
+      "admitted_work_may_finish": true,
+      "recovery_action": "destination_authority"
+    },
+    {
+      "orientation": "host_to_phone",
+      "phase": "aborted",
+      "ledger_owner": "source",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "recovery_action": "resume_source_only_with_proof_no_activation"
+    },
+    {
+      "orientation": "phone_to_host",
+      "phase": "requested",
+      "ledger_owner": "source",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": true,
+      "recovery_action": "resume_source_seal"
+    },
+    {
+      "orientation": "phone_to_host",
+      "phase": "source_sealed",
+      "ledger_owner": "source",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "recovery_action": "reconcile_and_export"
+    },
+    {
+      "orientation": "phone_to_host",
+      "phase": "reconciled",
+      "ledger_owner": "source",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "recovery_action": "reconcile_and_export"
+    },
+    {
+      "orientation": "phone_to_host",
+      "phase": "exported",
+      "ledger_owner": "source",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "recovery_action": "resume_complete_export"
+    },
+    {
+      "orientation": "phone_to_host",
+      "phase": "staged",
+      "ledger_owner": "source",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "recovery_action": "resume_staging_same_manifest"
+    },
+    {
+      "orientation": "phone_to_host",
+      "phase": "commit_authorized",
+      "ledger_owner": "source",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "recovery_action": "resolve_activation_commit"
+    },
+    {
+      "orientation": "phone_to_host",
+      "phase": "active",
+      "ledger_owner": "destination",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "recovery_action": "revalidate_destination_before_ready"
+    },
+    {
+      "orientation": "phone_to_host",
+      "phase": "ready",
+      "ledger_owner": "destination",
+      "new_mutation_allowed": true,
+      "admitted_work_may_finish": true,
+      "recovery_action": "destination_authority"
+    },
+    {
+      "orientation": "phone_to_host",
+      "phase": "completed",
+      "ledger_owner": "destination",
+      "new_mutation_allowed": true,
+      "admitted_work_may_finish": true,
+      "recovery_action": "destination_authority"
+    },
+    {
+      "orientation": "phone_to_host",
+      "phase": "aborted",
+      "ledger_owner": "source",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "recovery_action": "resume_source_only_with_proof_no_activation"
+    }
+  ],
+  "crash_rows": [
+    {
+      "orientation": "host_to_phone",
+      "boundary": "before_request",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": true,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "requested"
+    },
+    {
+      "orientation": "host_to_phone",
+      "boundary": "after_request",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": true,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "requested"
+    },
+    {
+      "orientation": "host_to_phone",
+      "boundary": "after_source_sealed",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "source_sealed"
+    },
+    {
+      "orientation": "host_to_phone",
+      "boundary": "after_reconciled",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "reconciled"
+    },
+    {
+      "orientation": "host_to_phone",
+      "boundary": "after_exported",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "exported"
+    },
+    {
+      "orientation": "host_to_phone",
+      "boundary": "after_staged",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "staged"
+    },
+    {
+      "orientation": "host_to_phone",
+      "boundary": "after_commit_authorized",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "commit_authorized"
+    },
+    {
+      "orientation": "host_to_phone",
+      "boundary": "before_activation",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "commit_authorized"
+    },
+    {
+      "orientation": "host_to_phone",
+      "boundary": "after_activation_before_ack",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "active"
+    },
+    {
+      "orientation": "host_to_phone",
+      "boundary": "after_ack_before_ready",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "active"
+    },
+    {
+      "orientation": "host_to_phone",
+      "boundary": "after_ready_before_completed",
+      "new_mutation_allowed": true,
+      "admitted_work_may_finish": true,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "ready"
+    },
+    {
+      "orientation": "phone_to_host",
+      "boundary": "before_request",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": true,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "requested"
+    },
+    {
+      "orientation": "phone_to_host",
+      "boundary": "after_request",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": true,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "requested"
+    },
+    {
+      "orientation": "phone_to_host",
+      "boundary": "after_source_sealed",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "source_sealed"
+    },
+    {
+      "orientation": "phone_to_host",
+      "boundary": "after_reconciled",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "reconciled"
+    },
+    {
+      "orientation": "phone_to_host",
+      "boundary": "after_exported",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "exported"
+    },
+    {
+      "orientation": "phone_to_host",
+      "boundary": "after_staged",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "staged"
+    },
+    {
+      "orientation": "phone_to_host",
+      "boundary": "after_commit_authorized",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "commit_authorized"
+    },
+    {
+      "orientation": "phone_to_host",
+      "boundary": "before_activation",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "commit_authorized"
+    },
+    {
+      "orientation": "phone_to_host",
+      "boundary": "after_activation_before_ack",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "active"
+    },
+    {
+      "orientation": "phone_to_host",
+      "boundary": "after_ack_before_ready",
+      "new_mutation_allowed": false,
+      "admitted_work_may_finish": false,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "active"
+    },
+    {
+      "orientation": "phone_to_host",
+      "boundary": "after_ready_before_completed",
+      "new_mutation_allowed": true,
+      "admitted_work_may_finish": true,
+      "redispatch_allowed": false,
+      "same_transfer_id_required": true,
+      "resolved_phase": "ready"
+    }
+  ],
+  "import_fault_rows": [
+    {
+      "orientation": "host_to_phone",
+      "import_fault": "truncated",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "host_to_phone",
+      "import_fault": "corrupt",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "host_to_phone",
+      "import_fault": "unauthenticated",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_rejected"
+    },
+    {
+      "orientation": "host_to_phone",
+      "import_fault": "missing_record",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "host_to_phone",
+      "import_fault": "incorrect_record_count",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "host_to_phone",
+      "import_fault": "duplicate_record",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "host_to_phone",
+      "import_fault": "duplicate_durable_tuple",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "host_to_phone",
+      "import_fault": "conflicting_durable_tuple",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "host_to_phone",
+      "import_fault": "duplicate_alias",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "host_to_phone",
+      "import_fault": "conflicting_alias",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "host_to_phone",
+      "import_fault": "tampered_record_hash",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "host_to_phone",
+      "import_fault": "tampered_manifest_hash",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "host_to_phone",
+      "import_fault": "wrong_orientation",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "host_to_phone",
+      "import_fault": "wrong_pairing",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "host_to_phone",
+      "import_fault": "wrong_grant",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "phone_to_host",
+      "import_fault": "truncated",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "phone_to_host",
+      "import_fault": "corrupt",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "phone_to_host",
+      "import_fault": "unauthenticated",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_rejected"
+    },
+    {
+      "orientation": "phone_to_host",
+      "import_fault": "missing_record",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "phone_to_host",
+      "import_fault": "incorrect_record_count",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "phone_to_host",
+      "import_fault": "duplicate_record",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "phone_to_host",
+      "import_fault": "duplicate_durable_tuple",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "phone_to_host",
+      "import_fault": "conflicting_durable_tuple",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "phone_to_host",
+      "import_fault": "duplicate_alias",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "phone_to_host",
+      "import_fault": "conflicting_alias",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "phone_to_host",
+      "import_fault": "tampered_record_hash",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "phone_to_host",
+      "import_fault": "tampered_manifest_hash",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "phone_to_host",
+      "import_fault": "wrong_orientation",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "phone_to_host",
+      "import_fault": "wrong_pairing",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    },
+    {
+      "orientation": "phone_to_host",
+      "import_fault": "wrong_grant",
+      "fail_closed": true,
+      "new_mutation_allowed": false,
+      "retained_key_admission_allowed": false,
+      "error": "transfer_incomplete"
+    }
+  ],
+  "scenario_rows": [
+    {
+      "orientation": "host_to_phone",
+      "name": "same_key_unknown",
+      "phase": "ready",
+      "delivery_disposition": "unknown",
+      "key_mode": "same_key_same_payload",
+      "expected": "observe_and_reconcile",
+      "redispatch_allowed": false
+    },
+    {
+      "orientation": "host_to_phone",
+      "name": "same_key_not_delivered",
+      "phase": "ready",
+      "delivery_disposition": "not_delivered",
+      "key_mode": "same_key_same_payload",
+      "expected": "return_retained",
+      "redispatch_allowed": false
+    },
+    {
+      "orientation": "host_to_phone",
+      "name": "same_key_different_payload",
+      "phase": "ready",
+      "delivery_disposition": "not_delivered",
+      "key_mode": "same_key_different_payload",
+      "expected": "idempotency_conflict",
+      "redispatch_allowed": false
+    },
+    {
+      "orientation": "host_to_phone",
+      "name": "missing_alias",
+      "phase": "active",
+      "expected": "transfer_incomplete",
+      "redispatch_allowed": false,
+      "new_mutation_allowed": false
+    },
+    {
+      "orientation": "host_to_phone",
+      "name": "corrupt_alias",
+      "phase": "active",
+      "expected": "transfer_incomplete",
+      "redispatch_allowed": false,
+      "new_mutation_allowed": false
+    },
+    {
+      "orientation": "host_to_phone",
+      "name": "lost_activation_ack",
+      "phase": "active",
+      "expected": "resolve_durable_activation_receipt",
+      "redispatch_allowed": false,
+      "source_dispatch_allowed": false,
+      "second_activation_commit_allowed": false
+    },
+    {
+      "orientation": "host_to_phone",
+      "name": "source_restart_after_activation",
+      "phase": "active",
+      "expected": "source_remains_sealed",
+      "redispatch_allowed": false,
+      "source_dispatch_allowed": false
+    },
+    {
+      "orientation": "host_to_phone",
+      "name": "destination_restart_before_ready",
+      "phase": "active",
+      "expected": "revalidate_destination_before_ready",
+      "redispatch_allowed": false,
+      "new_mutation_allowed": false
+    },
+    {
+      "orientation": "phone_to_host",
+      "name": "same_key_unknown",
+      "phase": "ready",
+      "delivery_disposition": "unknown",
+      "key_mode": "same_key_same_payload",
+      "expected": "observe_and_reconcile",
+      "redispatch_allowed": false
+    },
+    {
+      "orientation": "phone_to_host",
+      "name": "same_key_not_delivered",
+      "phase": "ready",
+      "delivery_disposition": "not_delivered",
+      "key_mode": "same_key_same_payload",
+      "expected": "return_retained",
+      "redispatch_allowed": false
+    },
+    {
+      "orientation": "phone_to_host",
+      "name": "same_key_different_payload",
+      "phase": "ready",
+      "delivery_disposition": "not_delivered",
+      "key_mode": "same_key_different_payload",
+      "expected": "idempotency_conflict",
+      "redispatch_allowed": false
+    },
+    {
+      "orientation": "phone_to_host",
+      "name": "missing_alias",
+      "phase": "active",
+      "expected": "transfer_incomplete",
+      "redispatch_allowed": false,
+      "new_mutation_allowed": false
+    },
+    {
+      "orientation": "phone_to_host",
+      "name": "corrupt_alias",
+      "phase": "active",
+      "expected": "transfer_incomplete",
+      "redispatch_allowed": false,
+      "new_mutation_allowed": false
+    },
+    {
+      "orientation": "phone_to_host",
+      "name": "lost_activation_ack",
+      "phase": "active",
+      "expected": "resolve_durable_activation_receipt",
+      "redispatch_allowed": false,
+      "source_dispatch_allowed": false,
+      "second_activation_commit_allowed": false
+    },
+    {
+      "orientation": "phone_to_host",
+      "name": "source_restart_after_activation",
+      "phase": "active",
+      "expected": "source_remains_sealed",
+      "redispatch_allowed": false,
+      "source_dispatch_allowed": false
+    },
+    {
+      "orientation": "phone_to_host",
+      "name": "destination_restart_before_ready",
+      "phase": "active",
+      "expected": "revalidate_destination_before_ready",
+      "redispatch_allowed": false,
+      "new_mutation_allowed": false
+    }
+  ]
+}

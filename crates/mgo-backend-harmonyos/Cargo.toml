@@ -1,0 +1,15 @@
+[package]
+name = "mgo-backend-harmonyos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mgo-core.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+# Test-only: the end-to-end regressions drive the real daemon `SessionRuntime`.
+# `mgo-daemon` already depends on this crate, so a dev-dependency (not a normal
+# dependency) is the only cycle-free way to reach the shared authority.
+mgo-daemon.workspace = true
