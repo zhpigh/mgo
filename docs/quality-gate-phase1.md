@@ -190,7 +190,7 @@ and every untracked, non-ignored file in the working tree. That scope includes
 the Phase 1 surfaces explicitly:
 
 - `crates/mgo-daemon/src/phone_api`;
-- `crates/mgo-daemon/src/desktop_runtime`;
+- `crates/mgo-desktop-runtime`;
 - the platform backend crates under `crates/mgo-backend-*`;
 - `docs/`.
 
