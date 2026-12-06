@@ -175,7 +175,7 @@ INTEGRATION_SCRIPTS = (
     "tests/integration/sdk_contract.py",
 )
 
-# The source-drop gate is a separate light gate, not one of the twelve
+# The source-drop gate is a separate light gate, not one of the eleven
 # behavioural contract scripts above. Its declaration and its own contract must
 # be present, and the justfile must run the gate (checked through
 # JUSTFILE_REQUIRED).
