@@ -6,7 +6,7 @@ Browser console / daemon-backed CLI / MCP stdio server
                   Phone Control Daemon
              device + actor identity, lease/fencing, queue
                          │ serialized backend trait
-                Android mock contract / read-only probe
+     Android mock contract (default) / ADB backend (selectable, unverified)
 ```
 
 The daemon owns one synthetic device, `local`. The JSON-lines TCP transport, the browser-console HTTP surface and every other listener bind only to numeric loopback addresses. `--stdio` serves newline-delimited JSON on stdin/stdout without binding TCP; stdout contains protocol responses only and diagnostics go to stderr. The browser console is the human's local HTTP observation/input/RPC surface, **not MCP**, and the phone API bridge is a daemon-local library surface that installs no transport of its own.
@@ -30,7 +30,9 @@ Human input crosses the same backend trait as AI input. It fences AI work and cl
 - MCP: `mgo-mcp` implements MCP JSON-RPC 2.0 over stdio, protocol version `2024-11-05`, with `initialize`, `tools/list`, and `tools/call`. It is a client of the daemon, not an alternate control path.
 - HTTP: serves the browser console — the human's observation/input surface — and the loopback status/RPC endpoints. It binds only to a numeric loopback address, is mock-only, has bounded headers/body, enforces loopback `Host`/`Origin` checks, and serves no frame stream. The phone API bridge installs no transport of its own.
 
-The Android mock contract reports deterministic action counters and failure injection. It has no ADB, scrcpy, frame, UI-tree, host-pointer, or host-keyboard path. The separate Android probe is read-only and advertises no input capability. Real transport remains unimplemented and unverified.
+The Android mock contract reports deterministic action counters and failure injection. It has no ADB, scrcpy, frame, UI-tree, host-pointer, or host-keyboard path. The separate Android probe is read-only and advertises no input capability. The daemon's default backend remains this mock.
+
+`mgo-daemon --backend android` selects a **different, compiled** backend: `AdbAndroidBackend` over `AdbTransport`. It is implemented against public ADB behavior but is **unverified against any real device**. It enumerates devices read-only at startup, derives `real_device` from the transport's actual connection state (never a hardcoded claim), and fails closed with an explicit reason when adb is unavailable, no device is attached, or the attached device is unauthorized/pairing-required. It never falls back to the mock. The wire contract (frozen) exposes the backend name, transport, `mock`, `real_device` and `online` in status; the device-presence/pairing detail is reported on the daemon's startup diagnostics because the status struct carries no device-list field.
 
 ## Desktop direction (Direction A)
 

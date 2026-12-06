@@ -35,6 +35,49 @@ struct ConnectionState {
     connected_transport: Option<TransportKind>,
 }
 
+/// One parsed `adb devices -l` row. Device ids are assigned by the stateful
+/// discovery wrapper, so this stays a pure parser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdbDeviceLine {
+    pub serial: String,
+    pub online: bool,
+    pub trust: TrustState,
+    pub transport: TransportKind,
+}
+
+/// Parse the output of `adb devices -l` (the first line is the header).
+///
+/// Pure and deterministic: `unauthorized` maps to `PairingRequired` and is
+/// never online, so the fail-closed trust decision can be tested with a
+/// fixture instead of a real device or a real adb process.
+pub(crate) fn parse_devices_output(text: &str) -> Vec<AdbDeviceLine> {
+    let mut devices = Vec::new();
+    for line in text.lines().skip(1) {
+        let mut fields = line.split_whitespace();
+        let Some(serial) = fields.next() else {
+            continue;
+        };
+        let adb_state = fields.next().unwrap_or("offline");
+        let (online, trust) = match adb_state {
+            "device" => (true, TrustState::Trusted),
+            "unauthorized" => (false, TrustState::PairingRequired),
+            "offline" => (false, TrustState::Unknown),
+            _ => (false, TrustState::Unknown),
+        };
+        devices.push(AdbDeviceLine {
+            serial: serial.to_string(),
+            online,
+            trust,
+            transport: if serial.contains(':') {
+                TransportKind::LanAdb
+            } else {
+                TransportKind::UsbAdb
+            },
+        });
+    }
+    devices
+}
+
 pub struct AdbTransport {
     adb_path: String,
     state: Mutex<ConnectionState>,
@@ -134,42 +177,28 @@ impl AndroidTransport for AdbTransport {
         command.arg("devices").arg("-l");
         let output = run_command(command, timeout, MAX_ADB_OUTPUT_BYTES)?;
         let text = String::from_utf8(output).map_err(|_| AndroidError::InvalidData)?;
+        let parsed = parse_devices_output(&text);
         let mut state = self.state.lock().unwrap();
-        let mut devices = Vec::new();
-        for line in text.lines().skip(1) {
-            let mut fields = line.split_whitespace();
-            let Some(serial) = fields.next() else {
-                continue;
-            };
-            let adb_state = fields.next().unwrap_or("offline");
+        let mut devices = Vec::with_capacity(parsed.len());
+        for line in parsed {
             let device_id = if let Some(existing) = state
                 .serials
                 .iter()
-                .find(|(_, value)| value.as_str() == serial)
-                .map(|(key, _)| key.clone())
+                .find(|(_, serial)| serial.as_str() == line.serial)
+                .map(|(id, _)| id.clone())
             {
                 existing
             } else {
                 state.next_id = state.next_id.saturating_add(1);
                 let id = format!("android-{}", state.next_id);
-                state.serials.insert(id.clone(), serial.to_string());
+                state.serials.insert(id.clone(), line.serial);
                 id
-            };
-            let (online, trust) = match adb_state {
-                "device" => (true, TrustState::Trusted),
-                "unauthorized" => (false, TrustState::PairingRequired),
-                "offline" => (false, TrustState::Unknown),
-                _ => (false, TrustState::Unknown),
             };
             devices.push(AndroidDeviceDescriptor {
                 device_id,
-                transport: if serial.contains(':') {
-                    TransportKind::LanAdb
-                } else {
-                    TransportKind::UsbAdb
-                },
-                online,
-                trust,
+                transport: line.transport,
+                online: line.online,
+                trust: line.trust,
                 protocol_version: ANDROID_PROTOCOL_VERSION.into(),
             });
         }
@@ -358,7 +387,10 @@ fn run_command(
         return Err(AndroidError::InvalidRequest);
     }
     let deadline = std::time::Instant::now() + timeout;
-    let mut child = command.spawn().map_err(|_| AndroidError::BackendFailed)?;
+    // A spawn failure means adb itself could not be started: a missing binary,
+    // a non-executable path, or an unusable interpreter. That is an explicit
+    // "adb unavailable" condition, never a device result.
+    let mut child = command.spawn().map_err(|_| AndroidError::AdbUnavailable)?;
     let stdout = child.stdout.take().ok_or(AndroidError::BackendFailed)?;
     let (sender, receiver) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
@@ -548,5 +580,30 @@ mod tests {
         assert!(!valid_lan_endpoint("127.0.0.1"));
         assert!(!valid_lan_endpoint("host:0"));
         assert!(!valid_lan_endpoint("host:5555;rm"));
+    }
+
+    #[test]
+    fn device_list_parsing_maps_unauthorized_to_pairing_required() {
+        // Synthetic serials: no real device identifier is persisted here. This
+        // is the exact shape `adb devices -l` produces for the USB prompt.
+        let fixture = "List of devices attached\n\
+            SYNTHETICDEVICE01     unauthorized usb:1-1 transport_id:1\n\
+            SYNTHETICDEVICE02     device usb:1-2 transport_id:2\n";
+        let parsed = parse_devices_output(fixture);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].serial, "SYNTHETICDEVICE01");
+        assert!(!parsed[0].online);
+        assert_eq!(parsed[0].trust, TrustState::PairingRequired);
+        assert_eq!(parsed[0].transport, TransportKind::UsbAdb);
+        assert!(parsed[1].online);
+        assert_eq!(parsed[1].trust, TrustState::Trusted);
+    }
+
+    #[test]
+    fn device_list_parsing_is_empty_for_header_only_and_classifies_lan_serials() {
+        assert!(parse_devices_output("List of devices attached\n").is_empty());
+        let parsed = parse_devices_output("List of devices attached\n192.0.2.10:5555 device\n");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].transport, TransportKind::LanAdb);
     }
 }
