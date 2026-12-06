@@ -62,17 +62,24 @@ impl Phase1ClientFactory for TcpTransportFactory {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lifecycle {
+    AwaitingInitialize,
+    AwaitingInitialized,
+    Ready,
+}
+
 /// JSON-RPC 2.0 stdio server for the additive Phase 1 tool set.
 pub struct Phase1McpServer<F: Phase1ClientFactory> {
     factory: F,
-    initialized: bool,
+    lifecycle: Lifecycle,
 }
 
 impl<F: Phase1ClientFactory> Phase1McpServer<F> {
     pub fn new(factory: F) -> Self {
         Self {
             factory,
-            initialized: false,
+            lifecycle: Lifecycle::AwaitingInitialize,
         }
     }
 
@@ -95,8 +102,13 @@ impl<F: Phase1ClientFactory> Phase1McpServer<F> {
         }
         let method = object["method"].as_str().unwrap();
         let Some(id) = object.get("id").cloned() else {
-            if method == "notifications/initialized" {
-                self.initialized = true;
+            // A notification never gets a response. `notifications/initialized`
+            // advances the lifecycle only after `initialize` has been answered;
+            // before that it is ignored rather than allowed to unlock the tools.
+            if method == "notifications/initialized"
+                && self.lifecycle == Lifecycle::AwaitingInitialized
+            {
+                self.lifecycle = Lifecycle::Ready;
             }
             return None;
         };
@@ -105,7 +117,10 @@ impl<F: Phase1ClientFactory> Phase1McpServer<F> {
         }
         let result = match method {
             "initialize" => {
-                self.initialized = true;
+                // The handshake is two-phase: `initialize` is answered, but the
+                // tool routes stay gated until the client follows up with
+                // `notifications/initialized`.
+                self.lifecycle = Lifecycle::AwaitingInitialized;
                 Ok(json!({
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {"tools": {"listChanged": false}},
@@ -114,8 +129,12 @@ impl<F: Phase1ClientFactory> Phase1McpServer<F> {
             }
             "ping" => Ok(json!({})),
             "shutdown" => Ok(json!({})),
-            "tools/list" if self.initialized => Ok(json!({"tools": phase1_tools()})),
-            "tools/call" if self.initialized => self.call_tool(object.get("params")),
+            "tools/list" if self.lifecycle == Lifecycle::Ready => {
+                Ok(json!({"tools": phase1_tools()}))
+            }
+            "tools/call" if self.lifecycle == Lifecycle::Ready => {
+                self.call_tool(object.get("params"))
+            }
             "tools/list" | "tools/call" => Err((-32002, "Server not initialized".into())),
             _ => Err((-32601, "Method not found".into())),
         };
@@ -808,6 +827,11 @@ mod tests {
             &mut server,
             json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
         );
+        assert!(
+            server
+                .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                .is_none()
+        );
         let called = line(
             &mut server,
             json!({
@@ -829,6 +853,11 @@ mod tests {
             &mut server,
             json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
         );
+        assert!(
+            server
+                .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                .is_none()
+        );
         let called = line(
             &mut server,
             json!({
@@ -841,5 +870,51 @@ mod tests {
         let result: Value = serde_json::from_str(text).unwrap();
         assert_eq!(result["delivery"], "not_sent");
         assert_eq!(result["error"]["code"], "backend_disconnected");
+    }
+
+    #[test]
+    fn tools_require_the_complete_initialization_handshake() {
+        let mut server = Phase1McpServer::new(NoTransport);
+        // A notification alone must not unlock the tools.
+        assert!(
+            server
+                .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                .is_none()
+        );
+        let notification_only = line(
+            &mut server,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        );
+        assert_eq!(notification_only["error"]["code"], -32002);
+
+        // `initialize` alone must not unlock them either.
+        let initialized = line(
+            &mut server,
+            json!({"jsonrpc":"2.0","id":2,"method":"initialize"}),
+        );
+        assert!(initialized.get("result").is_some());
+        let before_notification = line(
+            &mut server,
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
+        );
+        assert_eq!(before_notification["error"]["code"], -32002);
+        let before_notification_call = line(
+            &mut server,
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mgo_phase1_capabilities","arguments":{}}}),
+        );
+        assert_eq!(before_notification_call["error"]["code"], -32002);
+
+        // `initialize` followed by `notifications/initialized` is the
+        // documented handshake, and only then do the tools become available.
+        assert!(
+            server
+                .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                .is_none()
+        );
+        let listed = line(
+            &mut server,
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/list"}),
+        );
+        assert!(listed.get("result").is_some());
     }
 }
