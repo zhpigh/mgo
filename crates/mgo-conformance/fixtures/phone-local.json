@@ -1,0 +1,51 @@
+{
+  "fixture_set": "phone-local",
+  "fixtures": [
+    {
+      "actor_id": "actor:phone-local-alpha",
+      "app_id": "app:phone-local-alpha",
+      "authority_kind": "phone_resident",
+      "authority_scope": "phone:resident-alpha",
+      "desktop_authority": "phone-resident:alpha",
+      "device_id": null,
+      "direction": "local_phone",
+      "fixture_id": "phone-local-alpha",
+      "ledger_namespace": "ledger:phone-local-alpha",
+      "mock": true,
+      "mode": "mobile_embedded",
+      "pairing_id": null,
+      "peer_endpoint_owner": null,
+      "queue_namespace": "queue:phone-local-alpha",
+      "session_id": "session:phone-local-alpha:1",
+      "surface_id": "surface:phone-local-alpha:1",
+      "target_id": "target:phone-local-alpha",
+      "target_kind": "phone_app_surface",
+      "target_lineage_id": "target-lineage:phone-local-alpha",
+      "target_surface_id": "surface:phone-local-alpha:1"
+    },
+    {
+      "actor_id": "actor:phone-local-beta",
+      "app_id": "app:phone-local-beta",
+      "authority_kind": "phone_resident",
+      "authority_scope": "phone:resident-beta",
+      "desktop_authority": "phone-resident:beta",
+      "device_id": null,
+      "direction": "local_phone",
+      "fixture_id": "phone-local-beta",
+      "ledger_namespace": "ledger:phone-local-beta",
+      "mock": true,
+      "mode": "mobile_embedded",
+      "pairing_id": null,
+      "peer_endpoint_owner": null,
+      "queue_namespace": "queue:phone-local-beta",
+      "session_id": "session:phone-local-beta:1",
+      "surface_id": "surface:phone-local-beta:1",
+      "target_id": "target:phone-local-beta",
+      "target_kind": "phone_app_surface",
+      "target_lineage_id": "target-lineage:phone-local-beta",
+      "target_surface_id": "surface:phone-local-beta:1"
+    }
+  ],
+  "mock": true,
+  "schema": "mgo.conformance.fixture-set.v1"
+}

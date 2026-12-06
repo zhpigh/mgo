@@ -1,0 +1,10 @@
+[package]
+name = "mgo-peer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Mock-only WP4b peer bridge implementation of the frozen WP1 port"
+
+[dependencies]
+mgo-core.workspace = true

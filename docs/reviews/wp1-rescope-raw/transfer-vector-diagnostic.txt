@@ -1,0 +1,19 @@
+   Compiling mgo-core v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.38s
+     Running tests/phase1_rescope.rs (target/debug/deps/phase1_rescope-780bf1a992e93919)
+
+running 1 test
+
+thread 'transfer_vectors_cover_both_orientations_single_owner_and_fail_closed_recovery' (1421448) panicked at crates/mgo-core/tests/phase1_rescope.rs:502:29:
+called `Result::unwrap()` on an `Err` value: InvalidResultTransition
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test transfer_vectors_cover_both_orientations_single_owner_and_fail_closed_recovery ... FAILED
+
+failures:
+
+failures:
+    transfer_vectors_cover_both_orientations_single_owner_and_fail_closed_recovery
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p mgo-core --test phase1_rescope`

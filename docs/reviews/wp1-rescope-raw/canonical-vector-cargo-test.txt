@@ -1,0 +1,10 @@
+   Compiling mgo-protocol v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol)
+   Compiling mgo-backend-android v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-backend-android)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.15s
+     Running tests/phase1_wire.rs (target/debug/deps/phase1_wire-d1f9adf037028e03)
+
+running 1 test
+test canonical_request_vector_is_stable_across_generations ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.00s
+

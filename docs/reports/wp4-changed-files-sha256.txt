@@ -1,0 +1,8 @@
+# Exact WP4 task-changed files after all source and report edits.
+# This manifest omits itself because its own SHA-256 would be self-referential.
+07cff2aa96a7d06b723ea56350dec8cf2445dfa940d0096267984d7eb1aad42b  crates/mgo-phone-runtime/src/contract_checks.rs
+86a895c7359eaf3230111e3fdbfd8d34ad53f48668ac1ba042e9906ff6a73975  crates/mgo-phone-runtime/src/lib.rs
+4cd83adcf7032d9887212cece3d461c77469aaa4db3d3f6791ebb25b7f208754  crates/mgo-phone-runtime/src/model.rs
+9ccc161941cc7b5b82a489161225f4d6e0dd2c41c8f5ce8d763dc4e4b2fdf1c3  crates/mgo-phone-runtime/src/peer_integration.rs
+d90305ca8e8439a4366959d3964623aa83036f735b4615c1094e04c203881143  crates/mgo-phone-runtime/src/snapshot.rs
+730f0968e86aab5a8064734fcf6538d94e76090651f4f095fcc89b832dd4a339  docs/reports/wp4-frozen-seam-alignment-2026-12-06.md

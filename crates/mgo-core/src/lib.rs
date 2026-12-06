@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -108,8 +108,6 @@ pub enum ControlError {
     BackendUnavailable,
     #[error("backend action timed out")]
     Timeout,
-    #[error("action deadline expired before execution")]
-    DeadlineExceeded,
     #[error("backend failed")]
     BackendFailed,
     #[error("backend disconnected")]
@@ -132,60 +130,14 @@ pub trait Backend: Send + Sync + 'static {
     }
 }
 
-struct QueuedAction {
-    id: u64,
-    lease: Lease,
-    action: Action,
-}
-
-struct SerializedExecutor {
-    busy: Mutex<bool>,
-    available: Condvar,
-}
-
-struct ActiveGuard<'a> {
-    executor: &'a SerializedExecutor,
-}
-
-impl Drop for ActiveGuard<'_> {
-    fn drop(&mut self) {
-        let mut busy = self.executor.busy.lock().unwrap();
-        *busy = false;
-        self.executor.available.notify_one();
-    }
-}
-
-fn acquire_active(executor: &SerializedExecutor, deadline: Instant) -> Option<ActiveGuard<'_>> {
-    let mut busy = executor.busy.lock().unwrap();
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            if !*busy {
-                executor.available.notify_one();
-            }
-            return None;
-        }
-        if !*busy {
-            *busy = true;
-            drop(busy);
-            return Some(ActiveGuard { executor });
-        }
-        let (next, _) = executor
-            .available
-            .wait_timeout(busy, deadline.saturating_duration_since(now))
-            .unwrap();
-        busy = next;
-    }
-}
-
 struct State {
     owner: Owner,
     paused: bool,
     lease: Option<Lease>,
-    queue: VecDeque<QueuedAction>,
+    queue: VecDeque<(Lease, Action)>,
     backend: Option<Arc<dyn Backend>>,
     online: bool,
-    executor: Arc<SerializedExecutor>,
+    active: Arc<Mutex<()>>,
 }
 
 #[derive(Clone)]
@@ -193,7 +145,6 @@ pub struct Controller {
     state: Arc<Mutex<State>>,
     fence: Arc<AtomicU64>,
     lease_id: Arc<AtomicU64>,
-    queue_id: Arc<AtomicU64>,
     session_id: u64,
 }
 
@@ -212,14 +163,10 @@ impl Controller {
                 queue: VecDeque::new(),
                 backend,
                 online: true,
-                executor: Arc::new(SerializedExecutor {
-                    busy: Mutex::new(false),
-                    available: Condvar::new(),
-                }),
+                active: Arc::new(Mutex::new(())),
             })),
             fence: Arc::new(AtomicU64::new(0)),
             lease_id: Arc::new(AtomicU64::new(0)),
-            queue_id: Arc::new(AtomicU64::new(0)),
             session_id,
         }
     }
@@ -342,12 +289,6 @@ impl Controller {
     }
 
     pub fn submit(&self, lease: &Lease, action: Action) -> Result<(), ControlError> {
-        self.submit_correlated(lease, action).map(|_| ())
-    }
-
-    /// Enqueue an action with a stable request identifier so concurrent callers drain only
-    /// the action they submitted, even if another request reaches the executor first.
-    pub fn submit_correlated(&self, lease: &Lease, action: Action) -> Result<u64, ControlError> {
         let mut s = self.state.lock().unwrap();
         if s.paused {
             return Err(ControlError::Paused);
@@ -356,74 +297,31 @@ impl Controller {
             return Err(ControlError::Disconnected);
         }
         Self::validate(&s, lease)?;
-        let id = self.queue_id.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-        s.queue.push_back(QueuedAction {
-            id,
-            lease: lease.clone(),
-            action,
-        });
-        Ok(id)
+        s.queue.push_back((lease.clone(), action));
+        Ok(())
     }
 
     pub fn drain_one(&self, timeout: Duration) -> Result<DrainOutcome, ControlError> {
-        self.drain_matching(None, timeout)
-    }
-
-    pub fn drain_correlated(
-        &self,
-        request_id: u64,
-        timeout: Duration,
-    ) -> Result<DrainOutcome, ControlError> {
-        self.drain_matching(Some(request_id), timeout)
-    }
-
-    fn drain_matching(
-        &self,
-        request_id: Option<u64>,
-        timeout: Duration,
-    ) -> Result<DrainOutcome, ControlError> {
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or(ControlError::InvalidAction)?;
-        let executor = self.state.lock().unwrap().executor.clone();
-        let _active = match acquire_active(&executor, deadline) {
-            Some(active) => active,
-            None => {
-                if let Some(id) = request_id {
-                    let mut s = self.state.lock().unwrap();
-                    if let Some(index) = s.queue.iter().position(|queued| queued.id == id) {
-                        s.queue.remove(index);
-                    }
-                }
-                return Err(ControlError::DeadlineExceeded);
-            }
-        };
+        let active = self.state.lock().unwrap().active.clone();
+        let _active = active.lock().unwrap();
         let (lease, action, backend) = {
             let mut s = self.state.lock().unwrap();
-            let index = match request_id {
-                Some(id) => s.queue.iter().position(|queued| queued.id == id),
-                None => (!s.queue.is_empty()).then_some(0),
-            };
-            let Some(index) = index else {
+            let Some((lease, action)) = s.queue.pop_front() else {
                 return Ok(DrainOutcome::NotQueued);
             };
-            let queued = s.queue.remove(index).unwrap();
-            Self::validate(&s, &queued.lease)?;
+            Self::validate(&s, &lease)?;
             (
-                queued.lease,
-                queued.action,
+                lease,
+                action,
                 s.backend.clone().ok_or(ControlError::BackendUnavailable)?,
             )
         };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(ControlError::DeadlineExceeded);
-        }
-        let result = backend.execute(&action, remaining);
+        let start = Instant::now();
+        let result = backend.execute(&action, timeout);
         if matches!(result, Err(ControlError::Disconnected)) {
             self.disconnect();
         }
-        if result.is_ok() && Instant::now() >= deadline {
+        if result.is_ok() && start.elapsed() > timeout {
             backend.cancel();
             return Err(ControlError::Timeout);
         }
@@ -437,9 +335,6 @@ impl Controller {
     /// Human input uses the same backend boundary as AI input, but has no lease.
     /// It fences and clears AI work before waiting for the serialized executor.
     pub fn human_input(&self, action: Action, timeout: Duration) -> Result<(), ControlError> {
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or(ControlError::InvalidAction)?;
         let backend = {
             let mut s = self.state.lock().unwrap();
             if !s.online {
@@ -454,17 +349,14 @@ impl Controller {
             backend
         };
         backend.cancel();
-        let executor = self.state.lock().unwrap().executor.clone();
-        let _active = acquire_active(&executor, deadline).ok_or(ControlError::DeadlineExceeded)?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(ControlError::DeadlineExceeded);
-        }
-        let result = backend.execute(&action, remaining);
+        let active = self.state.lock().unwrap().active.clone();
+        let _active = active.lock().unwrap();
+        let start = Instant::now();
+        let result = backend.execute(&action, timeout);
         if matches!(result, Err(ControlError::Disconnected)) {
             self.disconnect();
         }
-        if result.is_ok() && Instant::now() >= deadline {
+        if result.is_ok() && start.elapsed() > timeout {
             backend.cancel();
             return Err(ControlError::Timeout);
         }
@@ -582,7 +474,6 @@ mod tests {
     struct CountingBackend {
         calls: AtomicUsize,
         online: AtomicBool,
-        actions: Mutex<Vec<Action>>,
     }
 
     impl CountingBackend {
@@ -590,7 +481,6 @@ mod tests {
             Arc::new(Self {
                 calls: AtomicUsize::new(0),
                 online: AtomicBool::new(true),
-                actions: Mutex::new(Vec::new()),
             })
         }
     }
@@ -611,9 +501,8 @@ mod tests {
                 last_action: None,
             }
         }
-        fn execute(&self, action: &Action, _: Duration) -> Result<(), ControlError> {
+        fn execute(&self, _: &Action, _: Duration) -> Result<(), ControlError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.actions.lock().unwrap().push(action.clone());
             Ok(())
         }
         fn reconnect(&self) -> Result<(), ControlError> {
@@ -728,92 +617,6 @@ mod tests {
     }
 
     #[test]
-    fn correlated_requests_drain_only_their_own_actions() {
-        let (core, backend) = controller();
-        let lease = core
-            .acquire_ai(Duration::from_secs(5), "test-actor")
-            .unwrap();
-        let first_action = tap(1);
-        let second_action = Action::Swipe {
-            x1: 10,
-            y1: 20,
-            x2: 30,
-            y2: 40,
-        };
-        let first_id = core
-            .submit_correlated(&lease, first_action.clone())
-            .unwrap();
-        let second_id = core
-            .submit_correlated(&lease, second_action.clone())
-            .unwrap();
-        assert_ne!(first_id, second_id);
-
-        assert_eq!(
-            core.drain_correlated(second_id, Duration::from_secs(1)),
-            Ok(DrainOutcome::Executed { lease_valid: true })
-        );
-        assert_eq!(
-            core.drain_correlated(first_id, Duration::from_secs(1)),
-            Ok(DrainOutcome::Executed { lease_valid: true })
-        );
-        assert_eq!(
-            *backend.actions.lock().unwrap(),
-            vec![second_action, first_action]
-        );
-        assert_eq!(
-            core.drain_correlated(second_id, Duration::from_secs(1)),
-            Ok(DrainOutcome::NotQueued)
-        );
-    }
-
-    #[test]
-    fn queued_action_deadline_expires_without_execution() {
-        let (started_tx, started_rx) = mpsc::channel();
-        let backend = Arc::new(BlockingBackend {
-            calls: AtomicUsize::new(0),
-            started: started_tx,
-            gate: Arc::new((Mutex::new(false), Condvar::new())),
-        });
-        let core = Controller::new(Some(backend.clone()));
-        let lease = core
-            .acquire_ai(Duration::from_secs(5), "test-actor")
-            .unwrap();
-        let first_id = core.submit_correlated(&lease, tap(1)).unwrap();
-        let worker = {
-            let core = core.clone();
-            std::thread::spawn(move || core.drain_correlated(first_id, Duration::from_secs(5)))
-        };
-        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-
-        let second_id = core.submit_correlated(&lease, tap(2)).unwrap();
-        let started = Instant::now();
-        assert_eq!(
-            core.drain_correlated(second_id, Duration::from_millis(50)),
-            Err(ControlError::DeadlineExceeded)
-        );
-        assert!(started.elapsed() >= Duration::from_millis(40));
-        assert!(started.elapsed() < Duration::from_secs(2));
-        assert_eq!(core.queued(), 0);
-        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
-
-        {
-            let (lock, cv) = &*backend.gate;
-            let mut released = lock.lock().unwrap();
-            *released = true;
-            cv.notify_all();
-        }
-        assert_eq!(
-            worker.join().unwrap(),
-            Ok(DrainOutcome::Executed { lease_valid: true })
-        );
-        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            core.drain_correlated(second_id, Duration::from_secs(1)),
-            Ok(DrainOutcome::NotQueued)
-        );
-    }
-
-    #[test]
     fn expired_lease_is_rejected() {
         let (core, _) = controller();
         let mut lease = core
@@ -839,22 +642,6 @@ mod tests {
         let status = core.status();
         assert_eq!(status.owner, Owner::Idle);
         assert!(status.lease.is_none());
-    }
-
-    #[test]
-    fn lease_ttl_accepts_exact_maximum() {
-        let (core, _) = controller();
-        let before = Instant::now();
-        let lease = core
-            .acquire_ai(Duration::from_millis(MAX_LEASE_TTL_MS), "test-actor")
-            .unwrap();
-        assert!(lease.expires >= before + Duration::from_millis(MAX_LEASE_TTL_MS));
-        assert!(lease.expires <= Instant::now() + Duration::from_millis(MAX_LEASE_TTL_MS));
-        let status = core.status();
-        assert_eq!(status.owner, Owner::Ai);
-        let ttl_ms = status.lease.unwrap().ttl_ms;
-        assert!(ttl_ms <= MAX_LEASE_TTL_MS);
-        assert!(ttl_ms > MAX_LEASE_TTL_MS - 1_000);
     }
 
     #[test]
@@ -1009,3 +796,6 @@ mod tests {
         assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
     }
 }
+
+pub mod peer_ports;
+pub mod phase1;

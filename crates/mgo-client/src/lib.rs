@@ -5,12 +5,6 @@ use std::{
     net::{SocketAddr, TcpStream},
     time::Duration,
 };
-
-const BASE_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(3);
-// The daemon starts the end-to-end action deadline before executor acquisition and
-// returns a defined queue-expiry response within it. This overhead covers request
-// dispatch, response serialization and socket scheduling beyond that deadline.
-const TRANSPORT_OVERHEAD: Duration = Duration::from_secs(5);
 use thiserror::Error;
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -73,7 +67,7 @@ impl DaemonClient {
     pub fn new(addr: SocketAddr) -> Self {
         Self {
             addr,
-            timeout: BASE_TRANSPORT_TIMEOUT,
+            timeout: Duration::from_secs(3),
         }
     }
 
@@ -93,10 +87,9 @@ impl DaemonClient {
     }
 
     pub fn request(&self, request: &Request) -> Result<Response, ClientError> {
-        let timeout = request_timeout(request, self.timeout);
-        let mut stream = TcpStream::connect_timeout(&self.addr, timeout)?;
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
+        let mut stream = TcpStream::connect_timeout(&self.addr, self.timeout)?;
+        stream.set_read_timeout(Some(self.timeout))?;
+        stream.set_write_timeout(Some(self.timeout))?;
         let mut wire = serde_json::to_vec(request).map_err(|_| ClientError::InvalidResponse)?;
         wire.push(b'\n');
         std::io::Write::write_all(&mut stream, &wire)?;
@@ -112,53 +105,5 @@ impl DaemonClient {
             Err(error) => return Err(ClientError::Io(error)),
         };
         serde_json::from_str(&line).map_err(|_| ClientError::InvalidResponse)
-    }
-}
-
-fn request_timeout(request: &Request, base: Duration) -> Duration {
-    let action_timeout = match request {
-        Request::Execute { timeout_ms, .. } | Request::HumanInput { timeout_ms, .. } => {
-            Duration::from_millis(*timeout_ms)
-        }
-        _ => Duration::ZERO,
-    };
-    base.max(action_timeout) + TRANSPORT_OVERHEAD
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn transport_timeout_outlives_the_end_to_end_action_deadline() {
-        let execute: Request = serde_json::from_value(serde_json::json!({
-            "op": "execute",
-            "device_id": "local",
-            "lease_id": 1,
-            "fence": 1,
-            "session_id": 1,
-            "action": {"action": "tap", "params": {"x": 1, "y": 2}},
-            "timeout_ms": 10_000
-        }))
-        .unwrap();
-        let timeout = request_timeout(&execute, BASE_TRANSPORT_TIMEOUT);
-        assert_eq!(timeout, Duration::from_secs(15));
-        assert!(timeout > Duration::from_millis(10_000));
-
-        let human: Request = serde_json::from_value(serde_json::json!({
-            "op": "human_input",
-            "device_id": "local",
-            "action": {"action": "tap", "params": {"x": 1, "y": 2}},
-            "timeout_ms": 10_000
-        }))
-        .unwrap();
-        assert_eq!(
-            request_timeout(&human, BASE_TRANSPORT_TIMEOUT),
-            Duration::from_secs(15)
-        );
-        assert_eq!(
-            request_timeout(&Request::ListDevices, BASE_TRANSPORT_TIMEOUT),
-            Duration::from_secs(8)
-        );
     }
 }

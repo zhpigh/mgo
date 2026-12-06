@@ -1,0 +1,136 @@
+{
+  "schema": "mgo.phase1.test-vector.v1",
+  "scenario": "same_major_inclusive_window_negotiation_and_exact_envelope_version",
+  "negotiate_request": {
+    "op": "negotiate",
+    "params": {
+      "request": {
+        "client_version": {
+          "major": 1,
+          "minor": 0
+        },
+        "client_window": {
+          "min": {
+            "major": 1,
+            "minor": 0
+          },
+          "max": {
+            "major": 1,
+            "minor": 2
+          }
+        }
+      }
+    }
+  },
+  "negotiation_cases": [
+    {
+      "name": "overlap_selects_highest_common_minor",
+      "client_version": {
+        "major": 1,
+        "minor": 0
+      },
+      "client_window": {
+        "min": {
+          "major": 1,
+          "minor": 0
+        },
+        "max": {
+          "major": 1,
+          "minor": 2
+        }
+      },
+      "server_version": {
+        "major": 1,
+        "minor": 1
+      },
+      "server_window": {
+        "min": {
+          "major": 1,
+          "minor": 1
+        },
+        "max": {
+          "major": 1,
+          "minor": 3
+        }
+      },
+      "expected": {
+        "major": 1,
+        "minor": 2
+      }
+    },
+    {
+      "name": "disjoint_minor_windows_fail_closed",
+      "client_version": {
+        "major": 1,
+        "minor": 0
+      },
+      "client_window": {
+        "min": {
+          "major": 1,
+          "minor": 0
+        },
+        "max": {
+          "major": 1,
+          "minor": 0
+        }
+      },
+      "server_version": {
+        "major": 1,
+        "minor": 2
+      },
+      "server_window": {
+        "min": {
+          "major": 1,
+          "minor": 2
+        },
+        "max": {
+          "major": 1,
+          "minor": 3
+        }
+      },
+      "expected_error": "incompatible_version"
+    },
+    {
+      "name": "major_mismatch_fails_closed",
+      "client_version": {
+        "major": 1,
+        "minor": 0
+      },
+      "client_window": {
+        "min": {
+          "major": 1,
+          "minor": 0
+        },
+        "max": {
+          "major": 1,
+          "minor": 2
+        }
+      },
+      "server_version": {
+        "major": 2,
+        "minor": 0
+      },
+      "server_window": {
+        "min": {
+          "major": 2,
+          "minor": 0
+        },
+        "max": {
+          "major": 2,
+          "minor": 2
+        }
+      },
+      "expected_error": "incompatible_version"
+    }
+  ],
+  "envelope_version_mismatch": {
+    "negotiated_version": {
+      "major": 1,
+      "minor": 0
+    },
+    "request_version": {
+      "major": 1,
+      "minor": 1
+    }
+  }
+}

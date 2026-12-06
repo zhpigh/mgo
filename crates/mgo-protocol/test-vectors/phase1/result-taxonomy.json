@@ -1,0 +1,54 @@
+{
+  "schema": "mgo.phase1.test-vector.v1",
+  "scenario": "unknown_outcome_and_invalid_dispatched_fenced_combination",
+  "unknown_outcome": {
+    "schema_version": {
+      "major": 1,
+      "minor": 0
+    },
+    "operation_id": "123e4567-e89b-42d3-a456-426614174001",
+    "device_id": "device-a",
+    "session_id": "session-a",
+    "claim_id": "claim-a",
+    "claim_epoch": 1,
+    "fence_epoch": 7,
+    "actor_id": "actor-a",
+    "state": "outcome_unknown",
+    "outcome": "unknown",
+    "was_dispatched": null,
+    "effect_confirmation": "unknown",
+    "delivery_disposition": "unknown",
+    "lease_invalidated": true,
+    "error": "outcome_unknown",
+    "evidence": null,
+    "accepted_at": 1,
+    "dispatched_at": null,
+    "finished_at": 3,
+    "reconciled_at": 3
+  },
+  "invalid_dispatched_fenced": {
+    "schema_version": {
+      "major": 1,
+      "minor": 0
+    },
+    "operation_id": "123e4567-e89b-42d3-a456-426614174002",
+    "device_id": "device-a",
+    "session_id": "session-a",
+    "claim_id": "claim-a",
+    "claim_epoch": 1,
+    "fence_epoch": 8,
+    "actor_id": "actor-a",
+    "state": "fenced",
+    "outcome": "not_dispatched",
+    "was_dispatched": true,
+    "effect_confirmation": "not_requested",
+    "delivery_disposition": "not_delivered",
+    "lease_invalidated": true,
+    "error": null,
+    "evidence": null,
+    "accepted_at": 1,
+    "dispatched_at": 2,
+    "finished_at": 3,
+    "reconciled_at": null
+  }
+}

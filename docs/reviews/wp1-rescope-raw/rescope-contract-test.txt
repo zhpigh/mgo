@@ -1,0 +1,42 @@
+   Compiling mgo-core v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.22s
+     Running tests/phase1_rescope.rs (target/debug/deps/phase1_rescope-780bf1a992e93919)
+
+running 5 tests
+test retry_decision_table_is_exhaustive_and_never_redispatches_same_key ... ok
+test interface_and_peer_vectors_are_closed_and_secret_debug_is_redacted ... ok
+test domain_scope_vectors_cover_both_modes_all_directions_and_remote_context ... FAILED
+test transfer_vectors_cover_both_orientations_single_owner_and_fail_closed_recovery ... FAILED
+test historical_result_table_and_delivery_effect_deltas_are_exhaustive ... FAILED
+
+failures:
+
+---- domain_scope_vectors_cover_both_modes_all_directions_and_remote_context stdout ----
+
+thread 'domain_scope_vectors_cover_both_modes_all_directions_and_remote_context' (1414031) panicked at crates/mgo-core/tests/phase1_rescope.rs:155:26:
+called `Result::unwrap()` on an `Err` value: InvalidScope
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- transfer_vectors_cover_both_orientations_single_owner_and_fail_closed_recovery stdout ----
+
+thread 'transfer_vectors_cover_both_orientations_single_owner_and_fail_closed_recovery' (1414035) panicked at crates/mgo-core/tests/phase1_rescope.rs:495:29:
+called `Result::unwrap()` on an `Err` value: InvalidRequest
+
+---- historical_result_table_and_delivery_effect_deltas_are_exhaustive stdout ----
+
+thread 'historical_result_table_and_delivery_effect_deltas_are_exhaustive' (1414032) panicked at crates/mgo-core/tests/phase1_rescope.rs:199:17:
+assertion `left == right` failed: unexpected historical row CancelledByBackend/Unknown/Unknown
+  left: false
+ right: true
+
+
+failures:
+    domain_scope_vectors_cover_both_modes_all_directions_and_remote_context
+    historical_result_table_and_delivery_effect_deltas_are_exhaustive
+    transfer_vectors_cover_both_orientations_single_owner_and_fail_closed_recovery
+
+test result: FAILED. 2 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p mgo-core --test phase1_rescope`
+
+exit_code=101

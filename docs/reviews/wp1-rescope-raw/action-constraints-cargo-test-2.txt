@@ -1,0 +1,98 @@
+   Compiling mgo-core v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
+   Compiling mgo-protocol v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.17s
+     Running unittests src/lib.rs (target/debug/deps/mgo_core-2811f5cc77e07961)
+
+running 11 tests
+test tests::lease_ttl_bounds_are_enforced_without_state_change ... ok
+test tests::disconnect_and_reconnect_invalidate_leases ... ok
+test tests::expired_lease_is_rejected ... ok
+test tests::actor_identity_is_carried_and_reuse_is_actor_scoped ... ok
+test tests::pause_invalidates_queued_actions_and_blocks_ai ... ok
+test tests::restart_invalidates_old_session_and_accepts_new_backend ... ok
+test tests::human_input_uses_backend_and_invalidates_ai ... ok
+test tests::serialize_release_and_late_fencing ... ok
+test tests::takeover_fences_and_clears_queued_actions ... ok
+test tests::takeover_race_invalidates_active_result ... ok
+test tests::expiry_during_execution_reports_side_effect_and_invalid_lease_separately ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests/phase1_contract.rs (target/debug/deps/phase1_contract-1478e1aa346e25db)
+
+running 18 tests
+test cancellation_claims_require_evidence_and_never_claim_rollback ... ok
+test emergency_fence_is_fence_only_and_audit_policy_is_fail_closed ... ok
+test frame_credit_and_ui_tree_invalidation_contracts_are_bounded ... ok
+test failed_unknown_dispatch_tristate_matches_the_architecture_table ... ok
+test duplicate_idempotency_survives_generation_change_and_hash_conflict_is_rejected ... ok
+test human_credential_replay_and_wrong_scope_fail_closed ... ok
+test intent_only_crash_recovery_keeps_dispatch_unknown_without_timestamp ... ok
+test privacy_redaction_never_exposes_text_keys_or_default_coordinates ... ok
+test protocol_negotiation_requires_same_major_and_overlapping_window ... ok
+test outcome_unknown_dispatch_tristate_matches_the_architecture_table ... ok
+test receipt_and_terminal_result_are_consistent_in_either_mutation_order ... ok
+test receipt_backed_recovery_uses_receipt_dispatch_time_and_evidence ... ok
+test idempotency_authority_rejects_every_noncurrent_claim_scope_before_ledger_access ... ok
+test stale_claim_session_and_fence_are_rejected_independently ... ok
+test takeover_decision_is_scope_bound_and_human_action_uses_active_grant ... ok
+test reconciliation_preserves_original_authenticated_operation_scope ... ok
+test unknown_outcome_is_explicit_and_dispatched_work_cannot_become_not_dispatched ... ok
+test successor_authorization_rejects_namespace_changes_and_nonadvancing_generations ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/mgo_protocol-571d15cf22c34b52)
+
+running 10 tests
+test tests::numeric_fields_are_not_redacted_before_dispatch ... ok
+test tests::takeover_then_late_action_has_stable_error_code ... ok
+test phase1::canonical::tests::recursively_sorts_objects_and_preserves_array_order ... ok
+test tests::invalid_lease_ttl_is_rejected_without_state_change ... ok
+test tests::actor_identity_is_returned_and_mismatch_is_rejected ... ok
+test tests::text_never_persisted_or_echoed ... ok
+test tests::action_wire_shape_and_session_contract_round_trip ... ok
+test tests::unknown_device_and_invalid_timeout_are_rejected ... ok
+test tests::post_dispatch_takeover_reports_execution_without_claiming_valid_lease ... ok
+test tests::wrong_session_is_rejected_even_when_ids_match ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/phase1_wire.rs (target/debug/deps/phase1_wire-d1f9adf037028e03)
+
+running 18 tests
+test cancellation_response_requires_evidence_for_backend_confirmed_outcomes ... ok
+test actor_class_wire_name_is_closed ... ok
+test human_actions_require_broker_class_and_explicit_grant_binding ... ok
+test privacy_vector_never_serializes_sensitive_action_material ... ok
+test failed_unknown_operation_response_requires_evidence_backed_dispatch_state ... ok
+test canonical_request_vector_is_stable_across_generations ... ok
+test event_envelope_uses_exact_negotiated_version ... ok
+test audit_event_envelope_requires_exact_id_sequence_and_timestamp_correlation ... ok
+test frame_drop_ranges_must_be_ordered_and_non_overlapping ... ok
+test frame_credit_drop_vector_enforces_bounded_delivery ... ok
+test result_vector_accepts_unknown_and_rejects_dispatched_fenced_not_dispatched ... ok
+test ui_tree_parents_and_invalidation_revisions_are_validated ... ok
+test version_vector_rejects_major_mismatch_and_envelope_mismatch ... ok
+test ui_tree_reference_vector_rejects_expired_or_wrong_revision_refs ... ok
+test wire_action_shape_rejects_zero_timeout_and_accepts_typed_action ... ok
+test raw_request_json_rejects_unknown_fields_at_every_wire_object_level ... ok
+test raw_event_json_rejects_unknown_fields_at_every_wire_object_level ... ok
+test raw_response_json_rejects_unknown_fields_at_every_wire_object_level ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests mgo_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests mgo_protocol
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+exit_code=0

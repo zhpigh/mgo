@@ -1,0 +1,95 @@
+name: phase1-evidence
+
+# Collect-all evidence lane for the Phase 1 branch.
+#
+# Purpose: produce compile, lint and test evidence for the Phase 1 source
+# (frozen WP1 contracts plus the Phase 1 daemon, harness, CLI, MCP and
+# platform work packages) on GitHub-hosted runners, which do not consume the
+# machine-wide heavy build slot that every local compile/test job must queue
+# behind.
+#
+# Every step runs even if an earlier one fails, so one run yields the full
+# picture instead of only the first error. The job verdict is red when any
+# step failed; that is intentional and truthful.
+#
+# This file is a bootstrap lane. The repository's own quality gate
+# (justfile + scripts/ + tests/integration/) is being ported to the Phase 1
+# tree under item 117 and will replace this workflow once it is in place.
+
+on:
+  push:
+    branches:
+      - zhpigh/phase1-integration
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+jobs:
+  phase1-evidence:
+    name: phase1 compile and test evidence
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: "2"
+      RUST_TEST_THREADS: "2"
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
+      MAKEFLAGS: "-j2"
+      MGO_RESOURCE_MODE: ci
+      MGO_TASK_BUDGET_MIB: "2048"
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: fmt
+        id: fmt
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: clippy
+        id: clippy
+        continue-on-error: true
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: test
+        id: test
+        continue-on-error: true
+        run: cargo test --workspace -- --test-threads=2
+
+      - name: ignored-tests
+        id: ignored
+        continue-on-error: true
+        run: cargo test --workspace -- --ignored --test-threads=2
+
+      - name: build
+        id: build
+        continue-on-error: true
+        run: cargo build -p mgo-daemon -p mgo-cli -p mgo-mcp
+
+      - name: verdict
+        env:
+          OUTCOME_FMT: ${{ steps.fmt.outcome }}
+          OUTCOME_CLIPPY: ${{ steps.clippy.outcome }}
+          OUTCOME_TEST: ${{ steps.test.outcome }}
+          OUTCOME_IGNORED: ${{ steps.ignored.outcome }}
+          OUTCOME_BUILD: ${{ steps.build.outcome }}
+        run: |
+          set -euo pipefail
+          status=0
+          for outcome in "$OUTCOME_FMT" "$OUTCOME_CLIPPY" "$OUTCOME_TEST" "$OUTCOME_IGNORED" "$OUTCOME_BUILD"; do
+            echo "step outcome: $outcome"
+            if [ "$outcome" != "success" ]; then
+              status=1
+            fi
+          done
+          if [ "$status" -ne 0 ]; then
+            echo "phase1-evidence: at least one step failed; see the individual step logs" >&2
+            exit 1
+          fi
+          echo "phase1-evidence: all steps succeeded"

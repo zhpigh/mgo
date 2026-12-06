@@ -1,0 +1,18 @@
+[package]
+name = "mgo-integration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Mock-only cross-work-package integration evidence for item 100"
+
+[dependencies]
+mgo-core.workspace = true
+mgo-protocol.workspace = true
+mgo-daemon.workspace = true
+mgo-peer.workspace = true
+mgo-phone-runtime.workspace = true
+mgo-harness.workspace = true
+mgo-observation.workspace = true
+mgo-conformance.workspace = true
+serde_json.workspace = true

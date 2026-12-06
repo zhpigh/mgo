@@ -1,5 +1,3 @@
-mod http;
-
 use mgo_backend_android::{MockAndroidBackend, MockFailure};
 use mgo_core::{Backend, Controller};
 use mgo_protocol::{Request, Response, handle, redact_action};
@@ -15,7 +13,6 @@ const MAX_REQUEST_BYTES: usize = 65_536;
 
 struct Config {
     tcp: Option<String>,
-    http: Option<String>,
     stdio: bool,
     failure: MockFailure,
     delay: Duration,
@@ -26,7 +23,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             tcp: Some("127.0.0.1:8787".into()),
-            http: None,
             stdio: false,
             failure: MockFailure::None,
             delay: Duration::ZERO,
@@ -53,7 +49,7 @@ fn parse_args() -> Result<Option<Config>, String> {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "mgo-daemon [127.0.0.1:8787] [--stdio] [--http 127.0.0.1:8788] [--mock-failure none|timeout|disconnect|error] [--mock-delay-ms N] [--read-timeout-ms N]\n\nMock backend only. No ADB, scrcpy, real-device input, frame stream, or host pointer/keyboard path."
+                    "mgo-daemon [127.0.0.1:8787] [--stdio] [--mock-failure none|timeout|disconnect|error] [--mock-delay-ms N] [--read-timeout-ms N]\n\nMock backend only. No ADB, scrcpy, real-device input, frame stream, or host pointer/keyboard path."
                 );
                 return Ok(None);
             }
@@ -62,7 +58,7 @@ fn parse_args() -> Result<Option<Config>, String> {
                 config.tcp = None;
             }
             "--http" => {
-                config.http = Some(args.next().ok_or("--http needs an address")?);
+                return Err("--http is not included in this contract-only workspace".into());
             }
             "--mock-failure" => {
                 let value = args.next().ok_or("--mock-failure needs a value")?;
@@ -94,13 +90,7 @@ fn parse_args() -> Result<Option<Config>, String> {
     {
         config.tcp = Some(bind);
     }
-    if config.stdio && config.http.is_some() {
-        return Err("--stdio cannot be combined with --http".into());
-    }
     if let Some(bind) = &config.tcp {
-        loopback_addr(bind)?;
-    }
-    if let Some(bind) = &config.http {
         loopback_addr(bind)?;
     }
     Ok(Some(config))
@@ -242,16 +232,8 @@ fn main() {
         .tcp
         .as_deref()
         .map(|bind| TcpListener::bind(bind).expect("bind tcp"));
-    let http_listener = config
-        .http
-        .as_deref()
-        .map(|bind| TcpListener::bind(bind).expect("bind http"));
     let backend: Arc<dyn Backend> = Arc::new(MockAndroidBackend::new(config.failure, config.delay));
     let core = Controller::new(Some(backend));
-    if let Some(listener) = http_listener {
-        let core = core.clone();
-        thread::spawn(move || http::serve(listener, core));
-    }
     eprintln!(
         "mgo-daemon session={} mock-only{}",
         core.session_id(),

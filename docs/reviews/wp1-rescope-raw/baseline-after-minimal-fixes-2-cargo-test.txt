@@ -1,0 +1,92 @@
+   Compiling mgo-core v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
+   Compiling mgo-client v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-client)
+   Compiling mgo-protocol v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol)
+   Compiling mgo-daemon v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-daemon)
+error[E0583]: file not found for module `http`
+ --> crates/mgo-daemon/src/main.rs:1:1
+  |
+1 | mod http;
+  | ^^^^^^^^^
+  |
+  = help: to create the module `http`, create file "crates/mgo-daemon/src/http.rs" or "crates/mgo-daemon/src/http/mod.rs"
+  = note: if there is a `mod http` elsewhere in the crate already, import it with `use crate::...` instead
+
+warning: unused imports: `ErrorCode` and `OperationOutcome`
+  --> crates/mgo-protocol/tests/phase1_wire.rs:8:28
+   |
+ 8 |     error::{ContractError, ErrorCode},
+   |                            ^^^^^^^^^
+...
+15 |     result::{OperationOutcome, OperationResult, OperationState, WasDispatched},
+   |              ^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+For more information about this error, try `rustc --explain E0583`.
+error[E0277]: `T` doesn't implement `Debug`
+    --> crates/mgo-protocol/tests/phase1_wire.rs:379:41
+     |
+ 379 |         serde_json::from_str::<T>(&raw).expect_err("unknown field must fail deserialization");
+     |                                         ^^^^^^^^^^ the trait `Debug` is not implemented for `T`
+     |
+note: required by a bound in `Result::<T, E>::expect_err`
+    --> /Users/zhanping/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/src/rust/library/core/src/result.rs:1293:12
+     |
+1291 |     pub fn expect_err(self, msg: &str) -> E
+     |            ---------- required by a bound in this associated function
+1292 |     where
+1293 |         T: fmt::Debug,
+     |            ^^^^^^^^^^ required by this bound in `Result::<T, E>::expect_err`
+help: consider further restricting type parameter `T` with trait `Debug`
+     |
+ 364 |     T: serde::de::DeserializeOwned + std::fmt::Debug,
+     |                                    +++++++++++++++++
+
+error: could not compile `mgo-daemon` (bin "mgo-daemon" test) due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
+For more information about this error, try `rustc --explain E0277`.
+warning: `mgo-protocol` (test "phase1_wire") generated 1 warning
+error: could not compile `mgo-protocol` (test "phase1_wire") due to 1 previous error; 1 warning emitted
+error[E0505]: cannot move out of `terminal` because it is borrowed
+    --> crates/mgo-core/tests/phase1_contract.rs:1298:17
+     |
+1254 |         let mut terminal = unknown_result();
+     |             ------------ binding `terminal` declared here
+...
+1292 |             authority.complete(
+     |                       -------- borrow later used by call
+...
+1297 |                 &terminal.operation_id,
+     |                 ---------------------- borrow of `terminal.operation_id` occurs here
+1298 |                 terminal,
+     |                 ^^^^^^^^ move out of `terminal` occurs here
+     |
+help: consider cloning the value if the performance cost is acceptable
+     |
+1297 |                 &terminal.operation_id.clone(),
+     |                                       ++++++++
+
+error[E0382]: use of moved value: `health`
+    --> crates/mgo-core/tests/phase1_contract.rs:1642:22
+     |
+1628 |       let health = AuditHealth {
+     |           ------ move occurs because `health` has type `AuditHealth`, which does not implement the `Copy` trait
+...
+1639 |           audit_admission(true, true, health),
+     |                                       ------ value moved here
+...
+1642 |       let no_journal = AuditHealth {
+     |  ______________________^
+1643 | |         fence_journal: FenceJournalState::Full,
+1644 | |         ..health
+1645 | |     };
+     | |_____^ value used here after move
+     |
+help: consider cloning the value if the performance cost is acceptable
+     |
+1639 |         audit_admission(true, true, health.clone()),
+     |                                           ++++++++
+
+Some errors have detailed explanations: E0382, E0505.
+For more information about an error, try `rustc --explain E0382`.
+error: could not compile `mgo-core` (test "phase1_contract") due to 2 previous errors

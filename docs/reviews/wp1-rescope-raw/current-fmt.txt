@@ -1,0 +1,511 @@
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/src/lib.rs:797:
+     }
+ }
+ 
+-pub mod phase1;
+ pub mod peer_ports;
++pub mod phase1;
+ 
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/src/peer_ports.rs:233:
+ 
+ /// Runtime-supplied native policy hook, applied before any remote mutation.
+ pub trait PeerPolicyHook: Send + Sync {
+-    fn authorize(&self, actor: &ActorIdentity, operation: PeerBridgeOperation) -> Result<(), PeerBridgeError>;
++    fn authorize(
++        &self,
++        actor: &ActorIdentity,
++        operation: PeerBridgeOperation,
++    ) -> Result<(), PeerBridgeError>;
+ }
+ 
+ /// WP3/WP4 construct this port; WP4b implements it. All operations fail closed
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/src/phase1/action.rs:190:
+ impl DispatchReceipt {
+     /// Cross-check dispatch facts independently of mutation order. An accepted
+     /// receipt requires exactly matching dispatch evidence/timestamps.
+-    pub fn validate_against_result(&self, result: &crate::phase1::result::OperationResult) -> Result<(), ContractError> {
++    pub fn validate_against_result(
++        &self,
++        result: &crate::phase1::result::OperationResult,
++    ) -> Result<(), ContractError> {
+         match self.acceptance {
+             DispatchAcceptance::Accepted => {
+                 if result.was_dispatched != crate::phase1::result::WasDispatched::True
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/src/phase1/action.rs:212:
+                 }
+             }
+         }
+-        if self.accepted_at.is_some_and(|accepted| accepted > self.observed_at) {
++        if self
++            .accepted_at
++            .is_some_and(|accepted| accepted > self.observed_at)
++        {
+             return Err(ContractError::InvalidResultTransition);
+         }
+         Ok(())
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/src/phase1/domain.rs:121:
+                 }
+             }
+             TargetKind::PhoneAppSurface => {
+-                if self.device_id.is_some()
+-                    || self.app_id.is_none()
+-                    || self.surface_id.is_none()
+-                {
++                if self.device_id.is_some() || self.app_id.is_none() || self.surface_id.is_none() {
+                     return Err(ContractError::InvalidScope);
+                 }
+             }
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/src/phase1/idempotency.rs:7:
+     domain::AuthorityScope,
+     error::{ContractError, ErrorCode, ProtocolError},
+     identity::{
+-        ActorId, ClaimEpoch, DeviceId, FenceEpoch, IdempotencyKey, OperationId,
+-        SessionGeneration, SessionId, TimestampMs,
++        ActorId, ClaimEpoch, DeviceId, FenceEpoch, IdempotencyKey, OperationId, SessionGeneration,
++        SessionId, TimestampMs,
+     },
+     result::OperationResult,
+ };
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/src/phase1/idempotency.rs:189:
+             return Err(ContractError::InvalidRequest);
+         }
+         if let Some(receipt) = &self.backend_receipt {
+-            if receipt.accepted_at.is_some_and(|accepted| accepted < self.accepted_at)
++            if receipt
++                .accepted_at
++                .is_some_and(|accepted| accepted < self.accepted_at)
+                 || receipt.observed_at < self.accepted_at
+             {
+                 return Err(ContractError::InvalidRequest);
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/src/phase1/identity.rs:76:
+ opaque_id!(TargetId, "Opaque logical control target identity.");
+ opaque_id!(PeerId, "Opaque authenticated peer identity.");
+ opaque_id!(PairingId, "Opaque pairing authority identity.");
+-opaque_id!(RemotePrincipalId, "Opaque authenticated remote principal identity.");
++opaque_id!(
++    RemotePrincipalId,
++    "Opaque authenticated remote principal identity."
++);
+ opaque_id!(AppId, "Opaque application identity on a target.");
+ opaque_id!(SurfaceId, "Opaque application surface identity.");
+-opaque_id!(TargetLineageId, "Stable identity lineage across authority transfer.");
++opaque_id!(
++    TargetLineageId,
++    "Stable identity lineage across authority transfer."
++);
+ opaque_id!(TransferId, "Opaque authority-transfer identity.");
+-opaque_id!(OperationLineageId, "Stable operation lineage across authority transfer.");
+-opaque_id!(IdempotencyAlias, "Authenticated retained-key alias during authority transfer.");
++opaque_id!(
++    OperationLineageId,
++    "Stable operation lineage across authority transfer."
++);
++opaque_id!(
++    IdempotencyAlias,
++    "Authenticated retained-key alias during authority transfer."
++);
+ opaque_id!(BootId, "Opaque daemon boot identity.");
+ opaque_id!(
+     BackendInstanceId,
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/src/phase1/mod.rs:18:
+ pub mod version;
+ 
+ pub use action::{
+-    redact_action, ActionAuditSummary, ActionEnvelope, ActionPayload, CancelOutcome, CancelRequest,
+-    CancelResult, Deadline, DispatchAcceptance, DispatchReceipt, RedactionPolicy,
++    ActionAuditSummary, ActionEnvelope, ActionPayload, CancelOutcome, CancelRequest, CancelResult,
++    Deadline, DispatchAcceptance, DispatchReceipt, RedactionPolicy, redact_action,
+ };
+ pub use audit::{
+-    audit_admission, validate_fence_transition, AuditActor, AuditEvent, AuditHealth, AuditRecord,
+-    FenceJournalRecord, OperationResultSummary,
++    AuditActor, AuditEvent, AuditHealth, AuditRecord, FenceJournalRecord, OperationResultSummary,
++    audit_admission, validate_fence_transition,
+ };
+ pub use capability::{CapabilityRecord, CapabilitySnapshot, EvidenceLevel, EvidenceReference};
+ pub use claim::{ClaimLease, ClaimScope, ClaimState};
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/src/phase1/mod.rs:30:
+ pub use domain::{AuthorityScope, ControlDirection, DeploymentMode, TargetKind};
+ pub use error::{ContractError, ErrorCode, ProtocolError};
+ pub use human::{
+-    validate_emergency_fence_decision, validate_takeover_decision, ActorClass, ActorIdentity,
+-    CredentialExpectation, EmergencyFenceDecision, EmergencyFenceRequest, HumanActionGrant,
+-    HumanActionScope, HumanTakeoverCredential, HumanTakeoverDecision, HumanTakeoverVerifier,
++    ActorClass, ActorIdentity, CredentialExpectation, EmergencyFenceDecision,
++    EmergencyFenceRequest, HumanActionGrant, HumanActionScope, HumanTakeoverCredential,
++    HumanTakeoverDecision, HumanTakeoverVerifier, validate_emergency_fence_decision,
++    validate_takeover_decision,
+ };
+ pub use idempotency::{
+     CanonicalRequestHash, ClaimScopedIdempotencyAuthority, IdempotencyReserveOutcome,
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/src/phase1/mod.rs:43:
+     SessionGeneration, SessionId,
+ };
+ pub use observation::{
+-    validate_frame_stream_event, validate_tree_invalidation, validate_ui_reference,
+-    validate_ui_reference_with_expected, validate_ui_tree_cache_policy, BackpressurePolicy,
+-    FrameDeliveryToken, FrameDropReason, FrameMetadata, FrameStreamEvent, FrameSubscriptionKey,
+-    FrameSubscriptionRequest, TreeInvalidated, UiNodeReference, UiTreeSnapshot,
++    BackpressurePolicy, FrameDeliveryToken, FrameDropReason, FrameMetadata, FrameStreamEvent,
++    FrameSubscriptionKey, FrameSubscriptionRequest, TreeInvalidated, UiNodeReference,
++    UiTreeSnapshot, validate_frame_stream_event, validate_tree_invalidation, validate_ui_reference,
++    validate_ui_reference_with_expected, validate_ui_tree_cache_policy,
+ };
+ pub use result::{OperationOutcome, OperationResult, OperationState, WasDispatched};
+ pub use session::{DeviceSession, DeviceSessionState, Lease, LeaseKey};
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/src/phase1/session.rs:2:
+ 
+ use crate::phase1::{
+     capability::CapabilitySnapshot,
+-    claim::{validate_claim, ClaimLease},
++    claim::{ClaimLease, validate_claim},
+     error::{ContractError, ErrorCode, ProtocolError},
+     identity::{
+         ActorId, BackendInstanceId, BootId, ClaimEpoch, ClaimId, DeviceId, FenceEpoch, LeaseId,
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/tests/phase1_contract.rs:1:
+ use std::{
+     collections::{BTreeMap, BTreeSet},
+     sync::{
+-        atomic::{AtomicUsize, Ordering},
+         Mutex,
++        atomic::{AtomicUsize, Ordering},
+     },
+ };
+ 
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/tests/phase1_contract.rs:9:
+ use mgo_core::phase1::{
+     action::{
+-        redact_action, validate_action_envelope, ActionEnvelope, ActionPayload, CancelOutcome,
+-        CancelResult, Deadline, DispatchAcceptance, DispatchReceipt, RedactedValue,
+-        RedactionPolicy, SensitiveText,
++        ActionEnvelope, ActionPayload, CancelOutcome, CancelResult, Deadline, DispatchAcceptance,
++        DispatchReceipt, RedactedValue, RedactionPolicy, SensitiveText, redact_action,
++        validate_action_envelope,
+     },
+-    audit::{audit_admission, AuditHealth, AuditSinkState, FenceJournalState},
++    audit::{AuditHealth, AuditSinkState, FenceJournalState, audit_admission},
+     capability::{
+         CancellationSemantics, CapabilitySnapshot, EvidenceKind, EvidenceReference, Sha256,
+     },
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/tests/phase1_contract.rs:19:
+-    claim::{validate_claim, AuthenticatedClaimHandle, ClaimLease, ClaimScope, ClaimState},
++    claim::{AuthenticatedClaimHandle, ClaimLease, ClaimScope, ClaimState, validate_claim},
+     error::{ContractError, ErrorCode},
+     human::{
++        ActorClass, ActorIdentity, CredentialExpectation, CredentialProof, EmergencyFenceDecision,
++        EmergencyFenceRequest, HumanActionGrant, HumanActionKind, HumanActionRequest,
++        HumanActionScope, HumanActionValidationError, HumanCredentialError, HumanGrantState,
++        HumanTakeoverCredential, HumanTakeoverDecision, HumanTakeoverRequest,
++        HumanTakeoverVerifier, TakeoverFenceTransition, VerifiedHumanIdentity,
+         validate_emergency_fence_decision, validate_human_action, validate_takeover_decision,
+-        validate_takeover_transition, ActorClass, ActorIdentity, CredentialExpectation,
+-        CredentialProof, EmergencyFenceDecision, EmergencyFenceRequest, HumanActionGrant,
+-        HumanActionKind, HumanActionRequest, HumanActionScope, HumanActionValidationError,
+-        HumanCredentialError, HumanGrantState, HumanTakeoverCredential, HumanTakeoverDecision,
+-        HumanTakeoverRequest, HumanTakeoverVerifier, TakeoverFenceTransition,
+-        VerifiedHumanIdentity,
++        validate_takeover_transition,
+     },
+     idempotency::{
+-        validate_claim_handle, CanonicalRequestHash, ClaimScopedIdempotencyAuthority,
+-        CurrentValidity, DispatchIntent, IdempotencyAuthorityError, IdempotencyLookupOutcome,
+-        IdempotencyReconcileOutcome, IdempotencyRecord, IdempotencyRecordState,
+-        IdempotencyReservationRequest, IdempotencyReserveOutcome,
++        CanonicalRequestHash, ClaimScopedIdempotencyAuthority, CurrentValidity, DispatchIntent,
++        IdempotencyAuthorityError, IdempotencyLookupOutcome, IdempotencyReconcileOutcome,
++        IdempotencyRecord, IdempotencyRecordState, IdempotencyReservationRequest,
++        IdempotencyReserveOutcome, validate_claim_handle,
+     },
+     identity::{
+         ActorId, BackendInstanceId, BootId, ClaimEpoch, ClaimId, CorrelationId, CredentialId,
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/tests/phase1_contract.rs:40:
+         StreamId, SubscriptionId, TimestampMs, TransportGeneration, TreeId, UiRevision,
+     },
+     observation::{
++        FrameCreditGrant, FrameDeliveryToken, FrameDrop, FrameDropReason, FrameMetadata,
++        FrameStreamEvent, FrameSubscriptionKey, ScreenRotation, TreeInvalidated,
++        TreeInvalidationReason, UiNodeReference, UiNodeSummary, UiTreeCachePolicy, UiTreeSnapshot,
+         validate_frame_stream_event, validate_tree_invalidation, validate_ui_reference,
+-        validate_ui_tree, validate_ui_tree_cache_policy, FrameCreditGrant, FrameDeliveryToken,
+-        FrameDrop, FrameDropReason, FrameMetadata, FrameStreamEvent, FrameSubscriptionKey,
+-        ScreenRotation, TreeInvalidated, TreeInvalidationReason, UiNodeReference, UiNodeSummary,
+-        UiTreeCachePolicy, UiTreeSnapshot,
++        validate_ui_tree, validate_ui_tree_cache_policy,
+     },
+     result::{OperationOutcome, OperationResult, OperationState, WasDispatched},
+     session::{
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/tests/phase1_contract.rs:51:
+-        validate_lease, validate_session, DeviceSession, DeviceSessionState, Lease, LeaseKey,
+-        LeaseState,
++        DeviceSession, DeviceSessionState, Lease, LeaseKey, LeaseState, validate_lease,
++        validate_session,
+     },
+     version::{CompatibilityWindow, ProtocolVersion, SchemaVersion},
+ };
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/tests/phase1_contract.rs:1067:
+         &fixture.request.actor_id,
+         &fixture.request.idempotency_key,
+     );
+-    let stored_scope = fixture.authority.ledger_snapshot().get(&key).unwrap().original_scope.clone();
++    let stored_scope = fixture
++        .authority
++        .ledger_snapshot()
++        .get(&key)
++        .unwrap()
++        .original_scope
++        .clone();
+     assert_eq!(stored_scope.claim_scope, original_scope);
+     assert_eq!(stored_scope.session_id, fixture.action.session_id);
+     assert_eq!(stored_scope.fence_epoch, fixture.action.fence_epoch);
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/tests/phase1_contract.rs:1512:
+         broker.verify_and_consume(&unconsumed, &wrong_scope),
+         Err(HumanCredentialError::WrongScope)
+     );
+-    assert!(broker
+-        .verify_and_consume(&unconsumed, &expectation())
+-        .is_ok());
++    assert!(
++        broker
++            .verify_and_consume(&unconsumed, &expectation())
++            .is_ok()
++    );
+ 
+     let mut wrong_nonce = credential("nonce-0000000003");
+     wrong_nonce.credential_id = CredentialId::new("credential-c").unwrap();
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/tests/phase1_contract.rs:1531:
+         broker.verify_and_consume(&not_yet_valid_credential, &not_yet_valid),
+         Err(HumanCredentialError::Invalid)
+     );
+-    assert!(broker
+-        .verify_and_consume(&not_yet_valid_credential, &expectation())
+-        .is_ok());
++    assert!(
++        broker
++            .verify_and_consume(&not_yet_valid_credential, &expectation())
++            .is_ok()
++    );
+ }
+ 
+ #[test]
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/tests/phase1_contract.rs:1586:
+     );
+     let mut inactive_grant = transition.grant.clone();
+     inactive_grant.state = HumanGrantState::Revoked;
+-    assert!(validate_human_action(
+-        &human_action,
+-        &inactive_grant,
+-        &current_session,
+-        &claim_scope(),
+-        TimestampMs(20),
+-    )
+-    .is_err());
++    assert!(
++        validate_human_action(
++            &human_action,
++            &inactive_grant,
++            &current_session,
++            &claim_scope(),
++            TimestampMs(20),
++        )
++        .is_err()
++    );
+ }
+ 
+ #[test]
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/tests/phase1_contract.rs:1833:
+     self_parent.nodes[0].parent_id = Some(self_parent.nodes[0].node_id.clone());
+     assert!(validate_ui_tree(&self_parent).is_err());
+     validate_ui_tree_cache_policy(&UiTreeCachePolicy::default()).unwrap();
+-    assert!(validate_ui_tree_cache_policy(&UiTreeCachePolicy {
+-        persist_node_text: true,
+-        ..UiTreeCachePolicy::default()
+-    })
+-    .is_err());
++    assert!(
++        validate_ui_tree_cache_policy(&UiTreeCachePolicy {
++            persist_node_text: true,
++            ..UiTreeCachePolicy::default()
++        })
++        .is_err()
++    );
+     let invalidation = TreeInvalidated {
+         tree_id: tree_id.clone(),
+         device_id: snapshot.device_id.clone(),
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core/tests/phase1_contract.rs:1885:
+         .unwrap(),
+         ProtocolVersion::new(1, 2)
+     );
+-    assert!(CompatibilityWindow::negotiate(
+-        client_window,
+-        ProtocolVersion::new(1, 0),
+-        CompatibilityWindow::new(ProtocolVersion::new(2, 0), ProtocolVersion::new(2, 0),).unwrap(),
+-        ProtocolVersion::new(2, 0),
+-    )
+-    .is_err());
++    assert!(
++        CompatibilityWindow::negotiate(
++            client_window,
++            ProtocolVersion::new(1, 0),
++            CompatibilityWindow::new(ProtocolVersion::new(2, 0), ProtocolVersion::new(2, 0),)
++                .unwrap(),
++            ProtocolVersion::new(2, 0),
++        )
++        .is_err()
++    );
+ }
+ 
+ #[test]
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol/src/phase1/mod.rs:8:
+ pub mod validation;
+ 
+ pub use canonical::{
+-    canonical_action_bytes, canonical_action_value, canonical_json_bytes, CANONICALIZATION_ID,
+-    CANONICAL_ACTION_SCHEMA,
++    CANONICAL_ACTION_SCHEMA, CANONICALIZATION_ID, canonical_action_bytes, canonical_action_value,
++    canonical_json_bytes,
+ };
+ pub use envelope::{
+     AcquireLeaseRequest, ClientRequest, EventEnvelope, NegotiationRequest, ProtocolEnvelope,
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol/src/phase1/validation.rs:2:
+     action::{ActionEnvelope, ActionPayload},
+     audit::AuditRecord,
+     error::ContractError,
+-    human::{validate_takeover_transition, ActorClass, HumanTakeoverRequest},
++    human::{ActorClass, HumanTakeoverRequest, validate_takeover_transition},
+     identity::TimestampMs,
+     observation::{
+-        validate_credit_grant, validate_frame_stream_event, validate_frame_subscription,
+-        validate_tree_invalidation, validate_ui_reference, validate_ui_reference_with_expected,
++        FrameStreamEvent, UiTreeSnapshot, validate_credit_grant, validate_frame_stream_event,
++        validate_frame_subscription, validate_tree_invalidation, validate_ui_reference,
++        validate_ui_reference_with_expected,
+         validate_ui_tree as validate_ui_tree_snapshot_contract, validate_ui_tree_cache_policy,
+-        FrameStreamEvent, UiTreeSnapshot,
+     },
+     result::OperationResult,
+     session::MAX_LEASE_TTL_MS,
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol/tests/phase1_wire.rs:1:
+ use mgo_core::phase1::{
+     action::{
+-        redact_action, ActionPayload, CancelOutcome, CancelResult, RedactionPolicy, SensitiveText,
++        ActionPayload, CancelOutcome, CancelResult, RedactionPolicy, SensitiveText, redact_action,
+     },
+     audit::{AuditActor, AuditEvent},
+     capability::CancellationSemantics,
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol/tests/phase1_wire.rs:16:
+     version::SchemaVersion,
+ };
+ use mgo_protocol::phase1::{
+-    canonical_action_bytes, validate_action_reference, validate_action_shape,
+-    validate_client_request, validate_event_envelope, validate_frame_event,
++    ClientRequest, EventEnvelope, NegotiationRequest, ProtocolEnvelope, ResponseBody, ResponseData,
++    ServerEvent, ServerResponse, canonical_action_bytes, validate_action_reference,
++    validate_action_shape, validate_client_request, validate_event_envelope, validate_frame_event,
+     validate_operation_result, validate_reference, validate_request_envelope,
+-    validate_server_response, validate_ui_tree, ClientRequest, EventEnvelope, NegotiationRequest,
+-    ProtocolEnvelope, ResponseBody, ResponseData, ServerEvent, ServerResponse,
++    validate_server_response, validate_ui_tree,
+ };
+-use serde_json::{json, Value};
++use serde_json::{Value, json};
+ 
+ fn vector(name: &str) -> Value {
+     serde_json::from_str(match name {
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol/tests/phase1_wire.rs:129:
+             error: diagnostic_error,
+         },
+     };
+-    assert!(validate_server_response(
+-        &invalid_response,
+-        mgo_core::phase1::version::ProtocolVersion::CURRENT,
+-    )
+-    .is_err());
++    assert!(
++        validate_server_response(
++            &invalid_response,
++            mgo_core::phase1::version::ProtocolVersion::CURRENT,
++        )
++        .is_err()
++    );
+ }
+ 
+ #[test]
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol/tests/phase1_wire.rs:239:
+         mgo_core::phase1::identity::TimestampMs(20),
+     )
+     .unwrap();
+-    assert!(validate_reference(
+-        &reference,
+-        &snapshot,
+-        mgo_core::phase1::identity::TimestampMs(100),
+-    )
+-    .is_err());
++    assert!(
++        validate_reference(
++            &reference,
++            &snapshot,
++            mgo_core::phase1::identity::TimestampMs(100),
++        )
++        .is_err()
++    );
+ 
+     let mut wrong_revision = reference.clone();
+     wrong_revision.revision = mgo_core::phase1::identity::UiRevision::new(3);
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol/tests/phase1_wire.rs:251:
+-    assert!(validate_reference(
+-        &wrong_revision,
+-        &snapshot,
+-        mgo_core::phase1::identity::TimestampMs(20),
+-    )
+-    .is_err());
++    assert!(
++        validate_reference(
++            &wrong_revision,
++            &snapshot,
++            mgo_core::phase1::identity::TimestampMs(20),
++        )
++        .is_err()
++    );
+ 
+     let mut action = ActionPayload::UiReference {
+         reference,
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol/tests/phase1_wire.rs:273:
+     } else {
+         panic!("expected UI-reference action");
+     }
+-    assert!(validate_action_reference(
+-        &action,
+-        &snapshot,
+-        mgo_core::phase1::identity::TimestampMs(20),
+-    )
+-    .is_err());
++    assert!(
++        validate_action_reference(
++            &action,
++            &snapshot,
++            mgo_core::phase1::identity::TimestampMs(20),
++        )
++        .is_err()
++    );
+ }
+ 
+ #[test]
+Diff in /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol/tests/phase1_wire.rs:352:
+     validate_event_envelope(&event, mgo_core::phase1::version::ProtocolVersion::CURRENT).unwrap();
+     let mut mismatched = event;
+     mismatched.version = mgo_core::phase1::version::ProtocolVersion::new(2, 0);
+-    assert!(validate_event_envelope(
+-        &mismatched,
+-        mgo_core::phase1::version::ProtocolVersion::CURRENT,
+-    )
+-    .is_err());
++    assert!(
++        validate_event_envelope(
++            &mismatched,
++            mgo_core::phase1::version::ProtocolVersion::CURRENT,
++        )
++        .is_err()
++    );
+ }
+ 
+ fn assert_unknown_field_rejected<T>(value: &Value, path: &[&str])

@@ -1,0 +1,10 @@
+[package]
+name = "mgo-phone-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Mock-first WP4 phone-resident runtime boundary"
+
+[dependencies]
+mgo-core.workspace = true

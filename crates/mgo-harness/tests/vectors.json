@@ -1,0 +1,20 @@
+{
+  "schema": "mgo.harness.shared-vectors.v1",
+  "semantics": [
+    {"id":"stable-request-identity","rule":"All interfaces preserve request_id and correlation_id exactly."},
+    {"id":"authority-boundary","rule":"Adapters do not mint actor credentials, claims, leases, grants, or fence epochs."},
+    {"id":"capability-gate","rule":"Only runtime-advertised available mode+direction is supported; adapter presence never upgrades support."},
+    {"id":"uncertain-delivery","rule":"Unknown delivery is reconciled; no blind retry."},
+    {"id":"result-taxonomy","rule":"State, outcome, dispatch fact, and effect remain the WP1 OperationResult fields without adapter normalization."},
+    {"id":"privacy","rule":"Stable errors contain taxonomy messages only; sensitive text and diagnostics are not emitted by adapters."},
+    {"id":"bounded-io","rule":"Requests/responses are at most 1048576 bytes and waits at most 30 seconds."},
+    {"id":"workflow-order","rule":"Discovery, negotiate, session, observe, action with preconditions/waits/postconditions, cancellation/held-input cleanup, takeover/fence, release, and audit summary use the same protocol client."}
+  ],
+  "interfaces": ["mcp_tool","mcp_resource","cli","skill","custom_script","sdk"],
+  "unsupported": [
+    {"mode":"unknown_action","direction":"control","interface":"mcp_tool","expected":{"status":"unsupported","code":"unsupported_capability"}},
+    {"mode":"tap","direction":"stream","interface":"cli","expected":{"status":"unsupported","code":"unsupported_capability"}},
+    {"mode":"tap","direction":"control","interface":"sdk","availability":"permission_denied","expected":{"status":"unsupported","code":"permission_denied"}},
+    {"mode":"tap","direction":"observe","interface":"custom_script","availability":"unavailable","expected":{"status":"unsupported","code":"capability_unavailable"}}
+  ]
+}

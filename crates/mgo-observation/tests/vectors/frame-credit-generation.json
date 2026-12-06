@@ -1,0 +1,25 @@
+{
+  "schema": "mgo.observation.test-vector.v1",
+  "scenario": "credit_generation_invalidates_old_tokens_and_exhaustion_is_counted",
+  "request": {
+    "policy": "credit_based",
+    "initial_credits": 1,
+    "max_queued_frames": 2,
+    "max_queued_bytes": 1000,
+    "max_frame_age_ms": 1000
+  },
+  "grant": { "credit_generation": 2, "credits": 1, "expires_at": 2000 },
+  "frames": [
+    { "sequence": 1, "observed_at": 100, "byte_len": 100 },
+    { "sequence": 2, "observed_at": 110, "byte_len": 100 },
+    { "sequence": 3, "observed_at": 120, "byte_len": 100 }
+  ],
+  "expected": {
+    "old_token_valid_after_grant": false,
+    "delivered_sequence": 2,
+    "third_frame_drop_reason": "credit_exhausted",
+    "queued_frames_after_delivery": 0,
+    "available_credits_after_delivery": 0,
+    "dropped_frames": 2
+  }
+}

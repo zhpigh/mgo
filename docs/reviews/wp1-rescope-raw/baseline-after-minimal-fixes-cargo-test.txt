@@ -1,0 +1,96 @@
+   Compiling mgo-core v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
+   Compiling mgo-protocol v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol)
+   Compiling mgo-backend-android v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-backend-android)
+error[E0308]: mismatched types
+   --> crates/mgo-core/tests/phase1_contract.rs:160:22
+    |
+160 |         finished_at: TimestampMs(3),
+    |                      ^^^^^^^^^^^^^^ expected `Option<TimestampMs>`, found `TimestampMs`
+    |
+    = note: expected enum `Option<TimestampMs>`
+             found struct `TimestampMs`
+help: try wrapping the expression in `Some`
+    |
+160 |         finished_at: Some(TimestampMs(3)),
+    |                      +++++              +
+
+error[E0505]: cannot move out of `terminal` because it is borrowed
+    --> crates/mgo-core/tests/phase1_contract.rs:1142:13
+     |
+1104 |     let mut terminal = unknown_result();
+     |         ------------ binding `terminal` declared here
+...
+1136 |         .complete(
+     |          -------- borrow later used by call
+...
+1141 |             &terminal.operation_id,
+     |             ---------------------- borrow of `terminal.operation_id` occurs here
+1142 |             terminal,
+     |             ^^^^^^^^ move out of `terminal` occurs here
+     |
+help: consider cloning the value if the performance cost is acceptable
+     |
+1141 |             &terminal.operation_id.clone(),
+     |                                   ++++++++
+
+error[E0505]: cannot move out of `terminal` because it is borrowed
+    --> crates/mgo-core/tests/phase1_contract.rs:1298:17
+     |
+1254 |         let mut terminal = unknown_result();
+     |             ------------ binding `terminal` declared here
+...
+1292 |             authority.complete(
+     |                       -------- borrow later used by call
+...
+1297 |                 &terminal.operation_id,
+     |                 ---------------------- borrow of `terminal.operation_id` occurs here
+1298 |                 terminal,
+     |                 ^^^^^^^^ move out of `terminal` occurs here
+     |
+help: consider cloning the value if the performance cost is acceptable
+     |
+1297 |                 &terminal.operation_id.clone(),
+     |                                       ++++++++
+
+error[E0382]: use of moved value: `health`
+    --> crates/mgo-core/tests/phase1_contract.rs:1639:37
+     |
+1628 |     let health = AuditHealth {
+     |         ------ move occurs because `health` has type `AuditHealth`, which does not implement the `Copy` trait
+...
+1635 |         audit_admission(true, false, health),
+     |                                      ------ value moved here
+...
+1639 |         audit_admission(true, true, health),
+     |                                     ^^^^^^ value used here after move
+     |
+help: consider cloning the value if the performance cost is acceptable
+     |
+1635 |         audit_admission(true, false, health.clone()),
+     |                                            ++++++++
+
+error[E0382]: use of moved value: `health`
+    --> crates/mgo-core/tests/phase1_contract.rs:1642:22
+     |
+1628 |       let health = AuditHealth {
+     |           ------ move occurs because `health` has type `AuditHealth`, which does not implement the `Copy` trait
+...
+1639 |           audit_admission(true, true, health),
+     |                                       ------ value moved here
+...
+1642 |       let no_journal = AuditHealth {
+     |  ______________________^
+1643 | |         fence_journal: FenceJournalState::Full,
+1644 | |         ..health
+1645 | |     };
+     | |_____^ value used here after move
+     |
+help: consider cloning the value if the performance cost is acceptable
+     |
+1639 |         audit_admission(true, true, health.clone()),
+     |                                           ++++++++
+
+Some errors have detailed explanations: E0308, E0382, E0505.
+For more information about an error, try `rustc --explain E0308`.
+error: could not compile `mgo-core` (test "phase1_contract") due to 5 previous errors
+warning: build failed, waiting for other jobs to finish...

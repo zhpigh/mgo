@@ -1,0 +1,31 @@
+{
+  "counts": {
+    "cases": 634,
+    "fixture_files": 4,
+    "vector_files": 13
+  },
+  "files": {
+    "vectors/01-fixtures.json": "43e6b4e5a8937ccf961e02bac79ae8912f968013b5d7a60dbab9bf2b9c729d9c",
+    "vectors/02-authority-lifecycle.json": "716fd5e1efce96da37c1fe00cc426a0472c5b01ae104bc60cb6080a95d1722a6",
+    "vectors/03-idempotency-retry.json": "58e926cdebae9ca37fd7fbc3b9308824aee8cb631c59be5c285f5d0691f8f10c",
+    "vectors/04-observation.json": "4a3c2c1efdb439984ba891f844c225c5a1a7a7f5b5a1de0d7aa526db9b942e80",
+    "vectors/05-delivery-results.json": "40f24db361863856c197452ffbe815905d105e5508a3943b8816f0c1eef9bc68",
+    "vectors/06-human-policy.json": "702025bda73662f853dd3860f2d7c04d883dd2b8a58decd6c44e6fda77990989",
+    "vectors/07-transfer-host-to-phone.json": "0ee8fabc0a00b37881fcf3f22eda432fce0e2d6afaa5d330ab051f39472afc89",
+    "vectors/08-transfer-phone-to-host.json": "1f187a56b342b6b10448657ba5e5f73252c13c8e4f805ec302ce8a5cc4d284ab",
+    "vectors/09-harness-parity.json": "d8d87e8aa2361f616ee4f7b050d67696673f356a00815e8963b52c53e1450e8b",
+    "vectors/10-isolation-sentinels.json": "ad0d84e2ffe671af3bcc116c41a324f8c8b211b586522a86cdc0de2791bd67b5",
+    "vectors/11-version-capability.json": "eec0b71d16a17c56def0caea130a68d66e0d2edcdd1db8b85eea21c7017a3131",
+    "vectors/12-remote-lease-fence.json": "ca2c69f0f9c00177bc81238a7097428d0aa7a2d5b35f00a818d9424640689c35",
+    "vectors/13-audit-privacy.json": "963b1e90f9bd1cecad9a2eeefc679902094b2c7d146ec1ac72d58a5c5aa340bc"
+  },
+  "fixtures": {
+    "fixtures/connected-phone.json": "be54372f016b018498f91a1f5f97a3f35b2ccc55166d96a5fb68288f21e9933a",
+    "fixtures/desktop-local.json": "fcef1ac3ce72f1793353258955c04b826fb3b506f2cc5b915bc2352f6d49c174",
+    "fixtures/paired-computer-daemon.json": "5454c6fb3ec102688478f642842645f7fb68e02557779295d6c650582fc63e87",
+    "fixtures/phone-local.json": "2419d57354b3e53a83c8db039f22739917784f0e607b3cb848f28f406741585b"
+  },
+  "generator": "tools/generate_vectors.py",
+  "mock": true,
+  "schema": "mgo.conformance.vector-manifest.v1"
+}
