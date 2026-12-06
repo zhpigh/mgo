@@ -47,6 +47,23 @@ struct SessionBinding {
     recovery_only: bool,
 }
 
+/// The authority context of one dispatched operation.
+///
+/// The fields are grouped so the adapter carries a single named context
+/// instead of a positional argument list. Grouping is shape-only: the same
+/// device, session, claim, fence, actor, and action reach the transport.
+struct DispatchContext<'a> {
+    device_id: &'a DeviceId,
+    session_id: &'a SessionId,
+    claim_id: &'a ClaimId,
+    claim_epoch: ClaimEpoch,
+    fence_epoch: FenceEpoch,
+    operation_id: OperationId,
+    actor_id: ActorId,
+    action: &'a ActionPayload,
+    at: TimestampMs,
+}
+
 impl<T: HarmonyTransport> HarmonyOsInputAdapter<T> {
     pub fn new(control: HarmonyControlSession<T>) -> Self {
         Self {
@@ -90,18 +107,18 @@ impl<T: HarmonyTransport> HarmonyOsInputAdapter<T> {
         self.control.lock().expect("harmonyos adapter lock").fence()
     }
 
-    fn dispatch_for(
-        &self,
-        device_id: &DeviceId,
-        session_id: &SessionId,
-        claim_id: &ClaimId,
-        claim_epoch: ClaimEpoch,
-        fence_epoch: FenceEpoch,
-        operation_id: OperationId,
-        actor_id: ActorId,
-        action: &ActionPayload,
-        at: TimestampMs,
-    ) -> Result<AdapterDispatch, ErrorCode> {
+    fn dispatch_for(&self, dispatch: DispatchContext<'_>) -> Result<AdapterDispatch, ErrorCode> {
+        let DispatchContext {
+            device_id,
+            session_id,
+            claim_id,
+            claim_epoch,
+            fence_epoch,
+            operation_id,
+            actor_id,
+            action,
+            at,
+        } = dispatch;
         let action = to_device_action(action)?;
         let binding = self.binding.lock().expect("harmonyos adapter binding lock");
         let binding = binding.as_ref().ok_or(ErrorCode::InvalidLease)?;
@@ -225,17 +242,17 @@ impl<T: HarmonyTransport> InputAdapter for HarmonyOsInputAdapter<T> {
         // SessionRuntime has already performed admission. Recheck the backend
         // binding here so a caller cannot attach another authority's operation
         // to this connected mock device.
-        self.dispatch_for(
-            &envelope.device_id,
-            &envelope.session_id,
-            &envelope.claim_id,
-            envelope.claim_epoch,
-            envelope.fence_epoch,
-            envelope.operation_id.clone(),
-            envelope.actor.actor_id.clone(),
-            &envelope.action,
+        self.dispatch_for(DispatchContext {
+            device_id: &envelope.device_id,
+            session_id: &envelope.session_id,
+            claim_id: &envelope.claim_id,
+            claim_epoch: envelope.claim_epoch,
+            fence_epoch: envelope.fence_epoch,
+            operation_id: envelope.operation_id.clone(),
+            actor_id: envelope.actor.actor_id.clone(),
+            action: &envelope.action,
             at,
-        )
+        })
     }
 
     fn dispatch_human(
@@ -247,17 +264,17 @@ impl<T: HarmonyTransport> InputAdapter for HarmonyOsInputAdapter<T> {
         if submission.request.expected_fence_epoch != session.fence_epoch {
             return Err(ErrorCode::StaleFence);
         }
-        self.dispatch_for(
-            &session.device_id,
-            &session.session_id,
-            &session.claim_id,
-            session.claim_epoch,
-            session.fence_epoch,
-            submission.operation_id.clone(),
-            submission.request.actor.actor_id.clone(),
-            &submission.request.action,
+        self.dispatch_for(DispatchContext {
+            device_id: &session.device_id,
+            session_id: &session.session_id,
+            claim_id: &session.claim_id,
+            claim_epoch: session.claim_epoch,
+            fence_epoch: session.fence_epoch,
+            operation_id: submission.operation_id.clone(),
+            actor_id: submission.request.actor.actor_id.clone(),
+            action: &submission.request.action,
             at,
-        )
+        })
     }
 
     fn cancel_and_confirm(

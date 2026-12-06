@@ -20,7 +20,8 @@ use mgo_core::{
         action::{ActionEnvelope, DispatchAcceptance, DispatchReceipt},
         delivery::{DeliveryDisposition, EffectConfirmation},
         identity::{
-            ClaimEpoch, ClaimId, DeviceId, FenceEpoch, GrantId, OperationId, SessionId, TimestampMs,
+            ActorId, ClaimEpoch, ClaimId, DeviceId, FenceEpoch, GrantId, OperationId, SessionId,
+            TimestampMs,
         },
         result::{OperationOutcome, OperationResult, OperationState, WasDispatched},
         version::SchemaVersion,
@@ -38,6 +39,25 @@ struct Binding {
     claim_epoch: ClaimEpoch,
     fence_epoch: FenceEpoch,
     recovery_only: bool,
+}
+
+/// The authority context of one dispatched operation.
+///
+/// The fields are grouped so the adapter carries a single named context
+/// instead of a positional argument list. Grouping is shape-only: the same
+/// device, session, claim, fence, actor, human grant, and action reach the
+/// platform port.
+struct DispatchContext<'a> {
+    device_id: &'a DeviceId,
+    session_id: &'a SessionId,
+    claim_id: &'a ClaimId,
+    claim_epoch: ClaimEpoch,
+    fence_epoch: FenceEpoch,
+    operation_id: OperationId,
+    actor_id: ActorId,
+    action: &'a ActionPayload,
+    human_grant: Option<&'a str>,
+    at: TimestampMs,
 }
 
 pub struct IosInputAdapter {
@@ -124,19 +144,19 @@ impl IosInputAdapter {
         Ok(())
     }
 
-    fn dispatch_for(
-        &self,
-        device_id: &DeviceId,
-        session_id: &SessionId,
-        claim_id: &ClaimId,
-        claim_epoch: ClaimEpoch,
-        fence_epoch: FenceEpoch,
-        operation_id: OperationId,
-        actor_id: mgo_core::phase1::identity::ActorId,
-        action: &ActionPayload,
-        human_grant: Option<&str>,
-        at: TimestampMs,
-    ) -> Result<AdapterDispatch, ErrorCode> {
+    fn dispatch_for(&self, dispatch: DispatchContext<'_>) -> Result<AdapterDispatch, ErrorCode> {
+        let DispatchContext {
+            device_id,
+            session_id,
+            claim_id,
+            claim_epoch,
+            fence_epoch,
+            operation_id,
+            actor_id,
+            action,
+            human_grant,
+            at,
+        } = dispatch;
         let action = to_device_action(action)?;
         let _operation = self.operation.lock().unwrap();
         let binding = self.binding.lock().unwrap();
@@ -290,18 +310,18 @@ impl InputAdapter for IosInputAdapter {
         envelope: &ActionEnvelope,
         at: TimestampMs,
     ) -> Result<AdapterDispatch, ErrorCode> {
-        self.dispatch_for(
-            &envelope.device_id,
-            &envelope.session_id,
-            &envelope.claim_id,
-            envelope.claim_epoch,
-            envelope.fence_epoch,
-            envelope.operation_id.clone(),
-            envelope.actor.actor_id.clone(),
-            &envelope.action,
-            None,
+        self.dispatch_for(DispatchContext {
+            device_id: &envelope.device_id,
+            session_id: &envelope.session_id,
+            claim_id: &envelope.claim_id,
+            claim_epoch: envelope.claim_epoch,
+            fence_epoch: envelope.fence_epoch,
+            operation_id: envelope.operation_id.clone(),
+            actor_id: envelope.actor.actor_id.clone(),
+            action: &envelope.action,
+            human_grant: None,
             at,
-        )
+        })
     }
 
     fn dispatch_human(
@@ -314,18 +334,18 @@ impl InputAdapter for IosInputAdapter {
             return Err(ErrorCode::StaleFence);
         }
         let grant_id = submission.request.grant_id.as_str();
-        self.dispatch_for(
-            &session.device_id,
-            &session.session_id,
-            &session.claim_id,
-            session.claim_epoch,
-            session.fence_epoch,
-            submission.operation_id.clone(),
-            submission.request.actor.actor_id.clone(),
-            &submission.request.action,
-            Some(grant_id),
+        self.dispatch_for(DispatchContext {
+            device_id: &session.device_id,
+            session_id: &session.session_id,
+            claim_id: &session.claim_id,
+            claim_epoch: session.claim_epoch,
+            fence_epoch: session.fence_epoch,
+            operation_id: submission.operation_id.clone(),
+            actor_id: submission.request.actor.actor_id.clone(),
+            action: &submission.request.action,
+            human_grant: Some(grant_id),
             at,
-        )
+        })
     }
 
     fn cancel_and_confirm(
