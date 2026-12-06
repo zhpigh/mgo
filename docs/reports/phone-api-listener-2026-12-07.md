@@ -2,7 +2,7 @@
 
 Date: 2026-12-07
 Branch: `zhpigh/phone-api-listener`
-Base: current `master` (`c4d0726`, "Phase 1: desktop-direction harness surface")
+Base: based on `c4d0726` ("Phase 1: desktop-direction harness surface"); merged as `2a1c758` ("feat(phone): serve the eight closed phone routes from a loopback listener")
 Item: 154
 
 ## Summary

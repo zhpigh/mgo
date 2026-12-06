@@ -21,9 +21,10 @@ name: phase1-evidence
 #
 #   build-daemon:  cargo build -p mgo-daemon -p mgo-cli -p mgo-mcp
 #   integration:   daemon_smoke -> stdio_contract -> mock_contract ->
-#                  cli_contract -> mcp_contract -> failure_injection ->
-#                  disk_preflight_test -> resource_preflight_test ->
-#                  skill_package_contract -> source_drop_contract (gate contract)
+#                  phone_api_contract -> cli_contract -> mcp_contract ->
+#                  failure_injection -> disk_preflight_test ->
+#                  resource_preflight_test -> skill_package_contract ->
+#                  sdk_contract -> source_drop_contract (gate contract)
 #
 # `just integration` stops at the first failing script. This lane keeps that
 # order and environment but runs every script, names each one's result, and
@@ -197,7 +198,7 @@ jobs:
       # Runs the binary-contract scripts the `justfile` sequences in
       # `integration`, in that exact order. Every script runs even after an
       # earlier one fails; each result is named individually. `harness.py` is
-      # the shared helper the nine scripts import, so its result is an import
+      # the shared helper the seven scripts import, so its result is an import
       # check rather than a standalone run.
       - name: integration
         id: integration
@@ -245,7 +246,7 @@ jobs:
             fi
           done
 
-          # The source-drop gate's own contract. It is not one of the ten
+          # The source-drop gate's own contract. It is not one of the twelve
           # behavioural contract scripts above (it needs no built binary), so
           # it runs here as a separate gate contract and still reports its own
           # integration-result line. It proves the gate rejects a dropped file

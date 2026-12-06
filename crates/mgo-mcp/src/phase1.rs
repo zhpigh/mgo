@@ -698,7 +698,7 @@ pub fn phase1_tools() -> Vec<Value> {
         ),
         tool(
             "mgo_phase1_human_takeover",
-            "Request human takeover with a runtime-issued credential. AI action stops immediately.",
+            "Request human takeover with a runtime-issued credential. AI action stops immediately. Phase 1: the route is served but cannot succeed — no phone human credential provider exists, so once it reaches credential verification it is refused with broker_unavailable (earlier prerequisite failures are refused with their own codes) and no grant is issued.",
             map_of(vec![
                 ("api_version", api_version_property()),
                 ("actor", actor_property()),
@@ -708,7 +708,7 @@ pub fn phase1_tools() -> Vec<Value> {
         ),
         tool(
             "mgo_phase1_submit_human",
-            "Submit a human action under a runtime-issued grant. The surface creates no grant or counter.",
+            "Submit a human action under a runtime-issued grant. The surface creates no grant or counter. Phase 1: the route is served but cannot succeed — no grant can exist in this lane, so it is refused with human_action_not_authorized.",
             map_of(vec![
                 ("api_version", api_version_property()),
                 ("operation_id", string_property("Operation id.")),
@@ -745,7 +745,7 @@ pub fn phase1_tools() -> Vec<Value> {
         ),
         tool(
             "mgo_phase1_release_human_grant",
-            "Release a runtime-issued human grant. The daemon remains the only grant authority.",
+            "Release a runtime-issued human grant. The daemon remains the only grant authority. Phase 1: the route is served but cannot succeed — no grant can exist in this lane, so it is refused with human_action_not_authorized.",
             map_of(vec![
                 ("api_version", api_version_property()),
                 ("grant_id", string_property("Runtime-issued grant id.")),

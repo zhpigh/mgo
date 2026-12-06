@@ -33,11 +33,13 @@ this source drop. Read this before using a tool.
 | `mgo_phase1_negotiate`, `mgo_phase1_discover`, `mgo_phase1_session`, `mgo_phase1_observe_ui_tree`, `mgo_phase1_audit_summary` | **Not served.** No WP1 endpoint exists. They fail closed with `unsupported_capability` and the reason `no WP1 endpoint is served`. Do not retry them or present them as usable. |
 
 **The three human routes are served but cannot succeed in this lane.** Phase 1
-ships no phone human credential provider. Every `mgo_phase1_human_takeover` is
-refused by the daemon with `broker_unavailable` (the reply carries
-`outcome: "human_takeover"` with `decision: "rejected"`), and **no grant is
-ever issued**. Because no grant can exist, `mgo_phase1_submit_human` and
-`mgo_phase1_release_human_grant` are refused with
+ships no phone human credential provider. Every `mgo_phase1_human_takeover`
+that reaches credential verification is refused by the daemon with
+`broker_unavailable` (the reply carries `outcome: "human_takeover"` with
+`decision: "rejected"`); earlier prerequisite failures—a stale session or
+lease, wrong credential scope, or audit or fence unavailability—are refused
+with their own codes. **No grant is ever issued**. Because no grant can exist,
+`mgo_phase1_submit_human` and `mgo_phase1_release_human_grant` are refused with
 `human_action_not_authorized`. They stay listed as served because the routes
 are reachable and the refusal is a daemon authority decision, not a transport
 failure; a human workflow cannot succeed here until a phone human credential
@@ -102,8 +104,8 @@ workflow because this source drop serves no WP1 endpoint (see
 
 **Human takeover cannot succeed in this lane.** Phase 1 ships no phone human
 credential provider, so `mgo_phase1_human_takeover` / `mgo phase1 human-takeover`
-is always refused with `broker_unavailable`. Do not call it expecting a
-credential or a grant: no grant is ever issued, and
+is refused with `broker_unavailable` once it reaches credential verification.
+Do not call it expecting a credential or a grant: no grant is ever issued, and
 `mgo_phase1_submit_human` / `mgo_phase1_release_human_grant` can only be
 refused. To stop AI action, use `mgo_phase1_emergency_fence`.
 

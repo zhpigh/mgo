@@ -7,8 +7,9 @@ control of a target, or when AI action must stop immediately.
 
 > **Phase 1 reachability.** The three human routes are served in this lane but
 > cannot succeed. Phase 1 ships no phone human credential provider, so
-> `human-takeover` is always refused with `broker_unavailable` and no grant is
-> ever issued. With no grant in existence, `submit-human` and
+> `human-takeover` is refused with `broker_unavailable` once it reaches
+> credential verification (earlier prerequisite failures get their own codes),
+> and no grant is ever issued. With no grant in existence, `submit-human` and
 > `release-human-grant` are refused with `human_action_not_authorized`. Step 3
 > (`emergency-fence`) does work. The success shapes in steps 1, 2 and 4 are
 > therefore marked **unreachable in this lane**: each is the shape that would
