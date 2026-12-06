@@ -17,9 +17,6 @@ name: phase1-evidence
 # tree under item 117 and will replace this workflow once it is in place.
 
 on:
-  push:
-    branches:
-      - zhpigh/phase1-integration
   pull_request:
     branches:
       - master
