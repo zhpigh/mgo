@@ -41,7 +41,7 @@ use super::{
         DesktopReleaseCommand, DesktopRequestContext, DesktopReserveCommand, DesktopRuntimeError,
         UnavailableDesktopAuthorityStore,
     },
-    runtime::{DesktopAuthorityRuntime, ManualDesktopClock},
+    runtime::{DesktopAuthorityRuntime, DesktopClock, ManualDesktopClock},
 };
 
 #[derive(Default)]
