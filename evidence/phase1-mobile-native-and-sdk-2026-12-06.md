@@ -3,16 +3,21 @@
 Date: 2026-12-06
 Branch: `zhpigh/phase1-mobile-native-and-sdk`
 Pull request: <https://github.com/zhpigh/mgo/pull/13> (draft, not merged)
-Base: `zhpigh/phase1-integrated-all` at `c7bfc4bd1f6d4009489b55e1c3f5541b719f2138`
+Base: `zhpigh/phase1-integrated-all` (branch point
+`c7bfc4bd1f6d4009489b55e1c3f5541b719f2138`; merged forward to
+`34e0168610dce5f1f88433acb2fe736097ef6c68` before the final gate, resolving only
+`Cargo.lock` by regenerating it with cargo)
 
 ## Tested commit
 
 ```
-tested_sha = 889cef9bf51cb89429f0e2936312a28a7b18d85d
+tested_sha = e25daffc4a14be54a45bfcececb8e47f4ca5c502
 ```
 
-This is the commit the hosted lane tested. The commit after it only adds this
-evidence file.
+This is the merge commit (`dcc50d5` + base `34e0168`) the hosted lane tested.
+The commit after it only updates this evidence file and the report's base line.
+The earlier `889cef9` measurement (501 passed) is superseded; the delta comes
+from the base the branch was merged forward to.
 
 ## Toolchain
 
@@ -27,11 +32,11 @@ MGO_RESOURCE_MODE=ci, CARGO_BUILD_JOBS=2, RUST_TEST_THREADS=2
 
 | Workflow | Run ID | Event | Conclusion |
 |---|---|---|---|
-| `exact-head-and-merge-candidate` | 47663591400 | push | success |
-| `phase1-evidence` | 47663591436 | push | success |
-| `exact-head-and-merge-candidate` | 47663606086 | pull_request | success (head-check and merge-candidate) |
+| `exact-head-and-merge-candidate` | 47664842176 | push | success |
+| `phase1-evidence` | 47664842158 | push | success |
+| `exact-head-and-merge-candidate` | 47664847941 | pull_request | success (head-check and merge-candidate) |
 
-### Stage outcomes (`phase1-evidence`, run 47663591436)
+### Stage outcomes (`phase1-evidence`, run 47664842158)
 
 | Stage | Outcome |
 |---|---|
@@ -49,13 +54,15 @@ MGO_RESOURCE_MODE=ci, CARGO_BUILD_JOBS=2, RUST_TEST_THREADS=2
 Summed from the lane log over every `test result: ok. N passed` line:
 
 ```
-summed passed = 501
+summed passed = 626
 grep -c "test result: FAILED" = 0
 ```
 
-The integration-head floor is 482 passed; this head reports 501. The delta is
-the 39 `mgo-phone-runtime` tests (including the real-bridge and authenticator
-tests) and the 5 `mgo-sdk` tests.
+The integration-head floor is 482 passed; this head reports 626. The delta
+includes the 39 `mgo-phone-runtime` tests (including the real-bridge and
+authenticator tests), the 5 `mgo-sdk` tests, and the base the branch was merged
+forward to (`34e0168` added the HarmonyOS hdc, iOS transport and desktop
+native tests).
 
 ## Integration contract scripts
 
@@ -78,26 +85,40 @@ integration-result: PASS source_drop_contract.py
 
 `grep -c "integration-result: FAIL"` over the concrete result lines is 0.
 
-## Commands run locally (before push)
+## Commands run locally (merged head `e25daff`)
 
-The local resource guard permitted a targeted check (`ok: true`, no active
-heavy process at that moment). A later guard check reported another worker's
-cargo/rustc, so the full workspace test was left to the hosted lane.
+The resource guard permitted the run (`ok: true`, no active heavy process).
 
 ```
-cargo fmt --all -- --check
-cargo check -p mgo-phone-runtime -p mgo-sdk --all-targets
-cargo clippy -p mgo-phone-runtime -p mgo-sdk --all-targets -- -D warnings
-cargo test -p mgo-phone-runtime -p mgo-sdk -- --test-threads=2
-python3 tests/integration/sdk_contract.py
-python3 scripts/check_docs.py
-python3 scripts/check_source_drop.py
-python3 scripts/check_skill_package.py
-bash scripts/check_privacy.sh
+MGO_TASK_BUDGET_MIB=2048 just check
 ```
 
-Outcomes: fmt clean; check clean; clippy clean with `-D warnings`; 39 + 5
-tests passed; `sdk contract: PASS`; all four light policy gates passed.
+Outcome: **exit 101**. `preflight`, `fmt` and `clippy` (workspace,
+`-D warnings`) passed. `cargo test --workspace --no-fail-fast` reported
+622 passed and 2 failed; both failures are in base-owned crates this branch
+does not touch and are environment-dependent:
+
+* `an_unbounded_child_stream_is_cut_off_at_the_output_bound`
+  (`mgo-backend-harmonyos`) expected `BackendFailed` but the loaded host
+  (load15 ~9) hit the 2 s deadline first and returned `Timeout`. Re-run alone,
+  it passed in 1.69 s.
+* `native_macos_geometry_is_live_and_valid` (`mgo-backend-macos`) panicked with
+  "this Mac has an active main display: NotConnected" — the headless session
+  had no active display. The test is `#[cfg(target_os = "macos")]` and does not
+  run on the Linux hosted lane.
+
+The remaining stages were run separately and passed:
+
+```
+just policy        # check_docs, check_skill_package, check_source_drop, check_privacy: PASS
+just build-daemon  # mgo-daemon, mgo-cli, mgo-mcp built
+just integration   # 10/10 scripts PASS, including sdk_contract.py
+```
+
+The hosted lane is the authoritative compile/test channel because the two
+local failures are host-display and host-load artifacts, not code paths this
+branch changed. The branch does not modify any backend crate or any frozen
+Phase 1 contract path.
 
 ## What is real
 

@@ -2,7 +2,10 @@
 
 Date: 2026-12-06
 Branch: `zhpigh/phase1-mobile-native-and-sdk`
-Base: `zhpigh/phase1-integrated-all` at `c7bfc4bd1f6d4009489b55e1c3f5541b719f2138`
+Base: `zhpigh/phase1-integrated-all` (branch point
+`c7bfc4bd1f6d4009489b55e1c3f5541b719f2138`; the branch was merged forward to
+`34e0168610dce5f1f88433acb2fe736097ef6c68` before the final gate, resolving only
+`Cargo.lock` by regenerating it with cargo)
 Work item: 149
 
 ## What was missing
@@ -254,6 +257,15 @@ implying a working end-to-end device path.
   "deterministically tested".
 * The SDK is not published to a registry. A consumer pins a path or git
   dependency at the audited commit.
+* On the maintainer's macOS host, the full local `just check` gate fails two
+  base-owned, environment-dependent tests that this branch does not touch:
+  `an_unbounded_child_stream_is_cut_off_at_the_output_bound`
+  (`mgo-backend-harmonyos`) expects a bounded read to win a 2 s deadline, which
+  the loaded host missed; it passes when run alone. `native_macos_geometry_is_live_and_valid`
+  (`mgo-backend-macos`) needs an active main display, which the headless
+  session did not have; it is `#[cfg(target_os = "macos")]` and does not run on
+  the Linux hosted lane. Every other local stage passed. The hosted lane is the
+  authoritative compile/test channel.
 
 ## Reproduction
 
