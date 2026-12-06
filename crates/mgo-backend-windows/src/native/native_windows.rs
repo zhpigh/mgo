@@ -17,7 +17,8 @@
 //!   injected when the input desktop is not the interactive `Default` desktop.
 
 use std::{
-    ffi::{c_void, os::raw::c_int},
+    ffi::c_void,
+    os::raw::c_int,
     mem::size_of,
     ptr,
     sync::{Arc, Mutex, MutexGuard},
