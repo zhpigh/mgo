@@ -516,7 +516,6 @@ impl PeerAuditHook for NoopPeerAudit {
 
 struct Fixture {
     runtime: DesktopAuthorityRuntime,
-    store: Arc<MockDesktopAuthorityStore>,
     adapter: Arc<RecordingAdapter>,
     audit: Arc<RecordingAudit>,
     clock: Arc<ManualDesktopClock>,
@@ -593,7 +592,6 @@ impl Fixture {
         };
         Self {
             runtime,
-            store,
             adapter,
             audit,
             clock,
