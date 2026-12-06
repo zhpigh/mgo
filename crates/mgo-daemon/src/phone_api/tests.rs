@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::host_runtime::{
-    audit::{AuditService, AuditSink, FenceJournal},
+    audit::{AuditService, AuditSink, AuditSnapshot, FenceJournal},
     claim::{
         ClaimAuthenticationRequest, ClaimAuthenticator, ClaimAuthorityConfig, ClaimLedgerSnapshot,
         ClaimLedgerStorage, HostClaimAuthority,
