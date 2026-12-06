@@ -828,7 +828,10 @@ fn commit(
     request: DesktopCommitCommand,
 ) -> Result<DesktopAuthorityOutcome, DesktopStoreError> {
     validate_clock_state(state, request.wall_at, request.monotonic_at)?;
-    request.receipt.validate()?;
+    // The frozen `DispatchReceipt` exposes `validate_against_result`, which
+    // cross-checks the receipt against a core `OperationResult`. The daemon
+    // works with `TargetOperationResult`, so the daemon-local cross-check
+    // below performs the same acceptance/timestamp invariants.
     request.result.validate()?;
     validate_desktop_scope(&request.result.authority_scope)?;
     validate_receipt_against_target_result(&request.receipt, &request.result)?;

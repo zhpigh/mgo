@@ -804,7 +804,10 @@ fn validate_desktop_adapter_result(
     receipt: &mgo_core::phase1::action::DispatchReceipt,
     result: &mgo_core::phase1::target::TargetOperationResult,
 ) -> Result<(), DesktopRuntimeError> {
-    receipt.validate()?;
+    // The frozen `DispatchReceipt` exposes `validate_against_result`, which
+    // cross-checks the receipt against a core `OperationResult`. The daemon
+    // works with `TargetOperationResult`, so the daemon-local cross-check
+    // below performs the same acceptance/timestamp invariants.
     result.validate()?;
     validate_receipt_against_target_result(receipt, result)?;
     if result.operation_id != record.operation_id
