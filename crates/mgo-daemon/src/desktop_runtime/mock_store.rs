@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 
 use mgo_core::phase1::{
+    audit::FenceTrigger,
     claim::ClaimState,
     domain::ControlDirection,
     error::{ContractError, ErrorCode},
