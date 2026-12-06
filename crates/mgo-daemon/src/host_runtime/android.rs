@@ -309,6 +309,7 @@ fn map_android_error(error: AndroidError) -> ErrorCode {
         AndroidError::TrustRevoked => ErrorCode::PermissionDenied,
         AndroidError::VersionMismatch => ErrorCode::ProtocolVersionMismatch,
         AndroidError::Timeout => ErrorCode::BackendTimeout,
+        AndroidError::AdbUnavailable => ErrorCode::BackendDisconnected,
         AndroidError::BackendFailed => ErrorCode::BackendError,
         AndroidError::FrameTooLarge | AndroidError::UiTreeTooLarge => ErrorCode::InvalidRequest,
         AndroidError::HumanCredentialInvalid => ErrorCode::HumanCredentialInvalid,

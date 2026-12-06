@@ -10,6 +10,7 @@ pub enum AndroidError {
     TrustRevoked,
     VersionMismatch,
     Timeout,
+    AdbUnavailable,
     BackendFailed,
     FrameTooLarge,
     UiTreeTooLarge,
@@ -36,6 +37,7 @@ impl fmt::Display for AndroidError {
             Self::TrustRevoked => "Android device trust was revoked",
             Self::VersionMismatch => "Android protocol version mismatch",
             Self::Timeout => "Android backend operation timed out",
+            Self::AdbUnavailable => "adb executable is unavailable or could not be started",
             Self::BackendFailed => "Android backend operation failed",
             Self::FrameTooLarge => "Android frame exceeds the bounded read limit",
             Self::UiTreeTooLarge => "Android UI tree exceeds the bounded read limit",
@@ -79,6 +81,7 @@ impl From<AndroidError> for mgo_core::ControlError {
             | AndroidError::PairingRequired
             | AndroidError::TrustRevoked
             | AndroidError::VersionMismatch
+            | AndroidError::AdbUnavailable
             | AndroidError::BackendFailed => Self::BackendUnavailable,
         }
     }

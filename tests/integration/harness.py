@@ -222,7 +222,16 @@ def list_tests(binary: Path) -> list[str] | None:
         timeout=120,
     )
     if result.returncode != 0:
-        if "Unrecognized option" in result.stderr or "unexpected argument" in result.stderr:
+        # Non-test binaries in the cargo layouts refuse `--list` with their own
+        # argument-parser wording. The daemon binary (`cargo build` writes it
+        # into target/debug/deps as well) says "unknown option: --list"; a
+        # libtest harness never does. Recognizing these does not skip any test:
+        # a test binary whose listing fails for any other reason still raises.
+        if (
+            "Unrecognized option" in result.stderr
+            or "unexpected argument" in result.stderr
+            or "unknown option: --list" in result.stderr
+        ):
             return None
         raise RuntimeError(f"{binary} --list failed: {result.stderr}")
     names = []
