@@ -4,8 +4,6 @@
 //! device validation. WP1 remains authoritative for the shared contracts, and
 //! WP4b remains authoritative for the sole peer implementation.
 
-pub const WP1_ROOT: &str = "/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl";
-
 pub const WP1_MANIFEST_SHA256: &str =
     "3a0a0871fdeaccb96c780c75a5f943b0575af9e543016abe61580977bd848482";
 pub const WP1_CHANGED_FILES_SHA256: &str =
@@ -84,8 +82,6 @@ pub const WP1_SNAPSHOTS: &[(&str, &str)] = &[
         "81d4b90c13f4da48a86a64a710cef9b754c1e7a74ee92432c14b618564b35e62",
     ),
 ];
-
-pub const WP4B_ROOT: &str = "/Users/zhanping/orca/workspaces/mgo/penguin";
 
 pub const WP4B_SNAPSHOTS: &[(&str, &str)] = &[
     (
