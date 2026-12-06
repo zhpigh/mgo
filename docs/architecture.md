@@ -9,6 +9,8 @@ Browser console / daemon-backed CLI / MCP stdio server
      Android mock contract (default) / ADB backend (selectable, unverified)
 ```
 
+mgo has two deployment directions that share this daemon and its authority runtime. The diagram above is **phone control**: the phone is the device, and the ADB backend (when selected) is the real phone transport. The separate **desktop direction** targets the computer's own applications instead; it is described under "Desktop direction (Direction A)" below and does not replace or weaken the phone direction.
+
 The daemon owns one synthetic device, `local`. The JSON-lines TCP transport, the browser-console HTTP surface and every other listener bind only to numeric loopback addresses. `--stdio` serves newline-delimited JSON on stdin/stdout without binding TCP; stdout contains protocol responses only and diagnostics go to stderr. The browser console is the human's local HTTP observation/input/RPC surface, **not MCP**, and the phone API bridge is a daemon-local library surface that installs no transport of its own.
 
 ## Protocol and ownership
