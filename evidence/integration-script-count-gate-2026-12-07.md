@@ -48,23 +48,36 @@ the array, the files and the justfile at run time.
 | --- | --- | --- | --- |
 | base `2a1c758` | 12 | 11 | 7 |
 | PR19 tree (`origin/pr19`) | 12 | 11 | 7 |
-| PR20 tree (`origin/pr20`) | 13 | 12 | 8 |
+| PR20 tree (`origin/pr20`, two-delivery intermediate) | 13 | 12 | 8 |
+| **three-delivery merged tree (PR19 + PR20 + PR22 + the coordinator's array/justfile/chain lines)** | **14** | **13** | **9** |
 
-The vocabulary block must be pasted on the tree where it lands, with the values
-that check prints there. Do not copy these numbers blindly: if the merged tree
-differs, its computed values win. On the PR19+PR20 merged tree they are:
+Do **not** treat 13/12/8 as the final merged-tree state. Three deliveries add
+integration scripts: PR20 adds `desktop_api_contract.py`, and PR22 adds
+`sdk_phone_socket_contract.py` (which has `from harness import ROOT`). PR22's
+branch adds the script file only; the coordinator adds its array entry,
+justfile recipe line and header-chain token at rebase. On a synthetic tree
+combining PR20's files with PR22's script and those three additions, the gate
+prints and the tree computes 14 array entries, 13 behavioural scripts and 9
+harness importers.
+
+The rule for the block is: the numbers are whatever this gate prints for the
+tree it runs on. Verify on the actual merged tree before pasting; paste the
+gate's output rather than computing by hand. If the merged tree does not
+compute to 14/13/9, the gate's output is the truth and the difference must be
+investigated before the block lands. On that tree the block is:
 
 ```
 # integration-vocabulary:
-#   integration-array: 13
-#   behavioural-scripts: 12
-#   harness-importers: 8
+#   integration-array: 14
+#   behavioural-scripts: 13
+#   harness-importers: 9
 #   separate-gate: source_drop_contract.py
 ```
 
 The block belongs in the workflow header as its own contiguous comment block,
 after the integration prose. The header chain on that same tree must already
-include `desktop_api_contract.py` in justfile order and end with
+include `phone_api_contract.py`, `desktop_api_contract.py` and
+`sdk_phone_socket_contract.py` in justfile order and end with
 `source_drop_contract (gate contract)`.
 
 ## Deliberate-mismatch proof
@@ -128,7 +141,9 @@ stated counts (the coordinator's sequencing constraint).
    ```
 
    Also change the step comment at line 129 from "these four" to "these five",
-   and add the name to both summary rows at lines 170 and 172.
+   and add the name to both summary rows at lines 170 and 172. The matching
+   `JUSTFILE_REQUIRED` entry in (2) must land in the same step: the workflow
+   comment and the docs-gate list must agree on how many policy checks run.
 
 4. The evidence lane's `policy` step is a reporting complement, not the merge
    gate. Recommendation: register in **both** the trusted lane (1) and the
