@@ -18,8 +18,8 @@
 
 use std::{
     ffi::c_void,
-    os::raw::c_int,
     mem::size_of,
+    os::raw::c_int,
     ptr,
     sync::{Arc, Mutex, MutexGuard},
 };
