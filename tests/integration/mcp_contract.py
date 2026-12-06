@@ -1,11 +1,21 @@
 #!/usr/bin/env python3
-"""MCP stdio JSON-RPC contract tests against the mock daemon."""
+"""MCP stdio JSON-RPC contract tests against the mock daemon.
+
+Ported from the Phase 0 gate (commit 14e8aa515576ec56b869f790c0e5b23d538f0f1f).
+The Phase 1 MCP server keeps the same JSON-RPC stdio contract: the
+initialization handshake gates the tool routes, the tool schemas are pinned,
+tool results wrap the daemon response and carry ``isError``, and malformed or
+unknown messages are answered with the JSON-RPC error codes.
+
+Requires the heavy-gate build output; run ``just build-daemon`` first.
+"""
 import json
-import os
 import select
 import subprocess
 
-from harness import MCP, Daemon, fake_real_transport_env
+from harness import MCP, Daemon, fake_real_transport_env, require_binary
+
+EXPECTED_TOOL_COUNT = 12
 
 
 class Mcp:
@@ -63,6 +73,7 @@ def tool_data(response):
 
 
 def main():
+    require_binary(MCP)
     with fake_real_transport_env() as (env, marker):
         with Daemon(env=env) as daemon:
             mcp = Mcp(f"127.0.0.1:{daemon.port}", env)
@@ -89,6 +100,7 @@ def main():
 
                 listed = mcp.call(2, "tools/list")
                 names = {tool["name"] for tool in listed["result"]["tools"]}
+                assert len(listed["result"]["tools"]) == EXPECTED_TOOL_COUNT, listed
                 acquire_schema = next(
                     tool for tool in listed["result"]["tools"]
                     if tool["name"] == "mgo_acquire_lease"
@@ -124,16 +136,16 @@ def main():
                 executed, is_error = tool_data(mcp.tool(5, "mgo_execute", arguments))
                 assert not is_error and executed["ok"], executed
 
-                secret = "mcp-synthetic-secret-123"
+                probe = "mcp-synthetic-secret-123"
                 text_response = mcp.tool(
                     6,
                     "mgo_execute",
                     {
                         **arguments,
-                        "action": {"action": "input_text", "params": {"text": secret}},
+                        "action": {"action": "input_text", "params": {"text": probe}},
                     },
                 )
-                assert secret not in json.dumps(text_response)
+                assert probe not in json.dumps(text_response)
                 text_data, is_error = tool_data(text_response)
                 assert not is_error and text_data["ok"]
                 assert text_data["data"]["executed"]["input_text"] == "[redacted]"

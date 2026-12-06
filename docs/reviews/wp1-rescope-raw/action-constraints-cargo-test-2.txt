@@ -1,5 +1,5 @@
-   Compiling mgo-core v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
-   Compiling mgo-protocol v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol)
+   Compiling mgo-core v0.1.0 (~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
+   Compiling mgo-protocol v0.1.0 (~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 1.17s
      Running unittests src/lib.rs (target/debug/deps/mgo_core-2811f5cc77e07961)
 

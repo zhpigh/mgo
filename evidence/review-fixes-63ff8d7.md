@@ -11,7 +11,7 @@
 - Prior full-gate-tested source head: `02eaa7c89b434c4d0f3ed8cbfeb1b48aa5458f01`; its evidence-only head was `63ff8d7be29ecb0cbc6527911ffd2a856a3f8deb`.
 - Task / dispatch: `task_8b7fecb82611` / `ctx_6cfed827b0d4`.
 - Worker Orca session: `8eb87631-e795-4e48-acba-b2906aa637bb`.
-- Independent report: `/Users/zhanping/orca/workspaces/mgo/mgo-phase0-review-63ff8d7/docs/reviews/phase0-fresh-review-63ff8d7.md`.
+- Independent report: `~/orca/workspaces/mgo/mgo-phase0-review-63ff8d7/docs/reviews/phase0-fresh-review-63ff8d7.md`.
 
 The independent report's F1–F7 findings and the exact-TTL coverage gap were inspected against the local source before remediation. The fixes stay in the existing PR #2 lane. No new reviewer or agent was started, and no result was converted to a pass by rerunning until it passed.
 

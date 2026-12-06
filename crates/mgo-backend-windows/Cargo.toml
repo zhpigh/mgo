@@ -1,0 +1,11 @@
+[package]
+name = "mgo-backend-windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Fail-closed Windows desktop input adapter bound to the shared item 109 desktop authority seam"
+
+[dependencies]
+mgo-core.workspace = true
+mgo-daemon.workspace = true

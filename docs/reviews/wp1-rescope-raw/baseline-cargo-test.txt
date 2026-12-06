@@ -1,4 +1,4 @@
-   Compiling mgo-core v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
+   Compiling mgo-core v0.1.0 (~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
 warning: unused import: `ClaimScope`
  --> crates/mgo-core/src/phase1/session.rs:5:41
   |

@@ -1,3 +1,26 @@
+//! Android device transport ports for the daemon-local `InputAdapter`.
+//!
+//! The imported high-level backend, human-grant registry, request journal, and
+//! full mock adapter remain in the source tree as inactive reference material;
+//! none is compiled or exported here. `SessionRuntime` remains the sole
+//! claim/session/lease/fence/idempotency/audit/human authority.
+
+pub mod device;
+pub mod error;
+pub mod mock_transport;
+pub mod transport;
+
+pub use device::{
+    AndroidAdapter, AndroidCapability, AndroidCapabilityRecord, AndroidConnectRequest,
+    AndroidDeviceDescriptor, AndroidFrame, AndroidTransport, AndroidUiTree, CapabilityState,
+    MAX_FRAME_BYTES, PowerCommand, TransportKind, TrustState, UiNode, WindowCommand,
+};
+pub use error::AndroidError;
+pub use mock_transport::{MOCK_DEVICE_ID, MockAndroidTransport, MockFailure};
+pub use transport::{
+    ANDROID_PROTOCOL_VERSION, AdbTransport, MAX_ADB_OUTPUT_BYTES, MAX_UI_NODES, MAX_UI_TREE_BYTES,
+};
+
 use mgo_core::{Action, Backend, BackendStatus, Capability, ControlError};
 use serde::Serialize;
 use std::{
@@ -55,26 +78,6 @@ pub fn detect() -> AndroidProbe {
         scrcpy,
         real_device: devices.iter().any(|device| !device.contains("emulator")),
         devices,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MockFailure {
-    None,
-    Timeout,
-    Disconnect,
-    Error,
-}
-
-impl MockFailure {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "none" => Some(Self::None),
-            "timeout" => Some(Self::Timeout),
-            "disconnect" => Some(Self::Disconnect),
-            "error" => Some(Self::Error),
-            _ => None,
-        }
     }
 }
 
@@ -152,7 +155,7 @@ impl Backend for MockAndroidBackend {
                 self.online.store(false, Ordering::SeqCst);
                 Err(ControlError::Disconnected)
             }
-            MockFailure::Error => Err(ControlError::BackendFailed),
+            MockFailure::Error | MockFailure::Encoder => Err(ControlError::BackendFailed),
         }
     }
 

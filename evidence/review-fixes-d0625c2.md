@@ -8,7 +8,7 @@
 - Reviewed head: `d0625c2af6a1b98d8896881ba01f79f4913dd362`.
 - R1 full-gate-tested source commit: `b4ed4b873ce3bfa2189419edb7f50fa0edaeb4a4`.
 - Task / dispatch: `task_1fb173a519cd` / `ctx_cc554c3df3de`.
-- Independent review: `/Users/zhanping/orca/workspaces/mgo/mgo-phase0-review-d0625c2/docs/reviews/phase0-fresh-review-d0625c2.md`.
+- Independent review: `~/orca/workspaces/mgo/mgo-phase0-review-d0625c2/docs/reviews/phase0-fresh-review-d0625c2.md`.
 
 This increment addresses only review finding R1 in the existing PR #2 lane. It preserves F1 request/action correlation, F3–F7, exact `300000 ms` TTL coverage, lease/fencing/result semantics, and the prior ten review fixes. No new Phase 0 scope or review cycle was started.
 

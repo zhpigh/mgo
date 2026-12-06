@@ -1,6 +1,6 @@
 # Authoritative WP1 exact file-set manifest SHA-256: 3a0a0871fdeaccb96c780c75a5f943b0575af9e543016abe61580977bd848482
 # Authoritative WP1 canonical peer seam SHA-256: dcc9535cd53af293372af17d25a66e3f4c06f9e37d2e1aedf2ef09e6c27666b4
-# WP1 worktree: /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl
+# WP1 worktree: ~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl
 # WP1 commit: 1b10bbe5661cf3290ed180b661acf9483dd52b1a
 # WP5 consumed-source hashes from the verified 174-file frozen manifest
 7b7df82e5b1d7c5291f9bc85aa4fa2f02f7c7867092d52268832cbcf1563c5b4  crates/mgo-core/src/phase1/action.rs

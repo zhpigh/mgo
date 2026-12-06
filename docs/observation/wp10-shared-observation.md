@@ -19,13 +19,13 @@ service, commit, push, merge, release or PR was used.
 
 WP10 now consumes the frozen WP1 candidate identified by the coordinator:
 
-- Workspace: `/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl`.
+- Workspace: `~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl`.
 - Exact manifest: `docs/reviews/wp1-final-file-set-sha256.txt`.
 - Manifest SHA-256: `3a0a0871fdeaccb96c780c75a5f943b0575af9e543016abe61580977bd848482`.
 - Manifest verification: all 174 listed files matched; SHA-256 and exit evidence is retained in
   `docs/reports/wp10-frozen-wp1-refresh-2026-12-06.md`.
 - Freeze record:
-  `/Users/zhanping/orca/workspaces/mgo/wp1-final-independent-review/docs/reviews/wp1-contract-freeze-2026-12-06.md`.
+  `~/orca/workspaces/mgo/wp1-final-independent-review/docs/reviews/wp1-contract-freeze-2026-12-06.md`.
 
 Consumed frozen WP1 source hashes (paths are relative to the WP1 workspace):
 
@@ -45,7 +45,7 @@ c9626fdb1941de1c9524b0676560572c0f3d2f172953532d462372bdbdfb0c55  crates/mgo-pro
 
 The earlier provisional snapshot hashes in WP10 history are superseded by the frozen values above.
 The architecture contract read alongside the snapshot was
-`/Users/zhanping/orca/workspaces/mgo/phase1-system-architecture/docs/architecture/phase1-system-architecture.md`,
+`~/orca/workspaces/mgo/phase1-system-architecture/docs/architecture/phase1-system-architecture.md`,
 especially observation, adapter-boundary and §5.7–5.10 guidance. This document was context, not a
 runtime dependency or an implementation input file copied into this worktree.
 

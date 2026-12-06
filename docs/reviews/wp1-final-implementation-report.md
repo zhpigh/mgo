@@ -6,7 +6,7 @@ architecture-disposition authority.
 
 ## Scope and authoritative inputs
 
-Implementation workspace: `/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl`.
+Implementation workspace: `~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl`.
 
 | Input | SHA-256 |
 |---|---|

@@ -4,9 +4,12 @@
 //! hooks. The injected WP1 `PeerBridgePort` remains the only peer state-machine
 //! implementation.
 
+pub mod android;
 pub mod audit;
 pub mod claim;
+pub mod harmonyos;
 pub mod human;
+pub mod ios;
 pub mod peer_integration;
 pub mod runtime;
 pub mod security;

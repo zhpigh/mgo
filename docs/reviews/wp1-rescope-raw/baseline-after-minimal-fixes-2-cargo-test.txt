@@ -1,7 +1,7 @@
-   Compiling mgo-core v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
-   Compiling mgo-client v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-client)
-   Compiling mgo-protocol v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol)
-   Compiling mgo-daemon v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-daemon)
+   Compiling mgo-core v0.1.0 (~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
+   Compiling mgo-client v0.1.0 (~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-client)
+   Compiling mgo-protocol v0.1.0 (~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol)
+   Compiling mgo-daemon v0.1.0 (~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-daemon)
 error[E0583]: file not found for module `http`
  --> crates/mgo-daemon/src/main.rs:1:1
   |
@@ -30,7 +30,7 @@ error[E0277]: `T` doesn't implement `Debug`
      |                                         ^^^^^^^^^^ the trait `Debug` is not implemented for `T`
      |
 note: required by a bound in `Result::<T, E>::expect_err`
-    --> /Users/zhanping/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/src/rust/library/core/src/result.rs:1293:12
+    --> ~/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/src/rust/library/core/src/result.rs:1293:12
      |
 1291 |     pub fn expect_err(self, msg: &str) -> E
      |            ---------- required by a bound in this associated function

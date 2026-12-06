@@ -1,4 +1,17 @@
+# Rust build artifacts.
 /target
+
+# macOS metadata.
 .DS_Store
+
+# Local logs.
 *.log
+
+# Local credentials / environment overrides.
 .env
+.env.local
+.env.*.local
+
+# Python bytecode from the light gate scripts.
+__pycache__/
+*.pyc

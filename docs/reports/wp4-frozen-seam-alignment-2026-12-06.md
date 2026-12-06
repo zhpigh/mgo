@@ -1,7 +1,7 @@
 # WP4 frozen-seam source alignment handoff
 
 Date: 2026-12-06
-Workspace: `/Users/zhanping/orca/workspaces/mgo/naga`
+Workspace: `~/orca/workspaces/mgo/naga`
 Task: `task_905251b1c0ac`
 Dispatch: `ctx_ab89552046a6`
 Worker session: `91e72d2e-c2f6-4f88-9798-e8e63f45657c`
@@ -155,7 +155,7 @@ performed.
 | `rustfmt --edition 2024` on the five edited Rust files | Exit 0. Formatted `contract_checks.rs`, `model.rs`, and `peer_integration.rs`; the checker was formatted again after its final guard update. |
 | Read-only Python equivalent of `run_contract_checks()` over the actual WP4 modules | PASS: 14/14 source-boundary checks; 21 expected frozen peer methods; 21 exact `RecordingPort` methods. |
 | Full obsolete WP1 seam-hash search under WP4 `crates/` | PASS: no obsolete full hash remained. The checker retains only short negative-guard prefixes. |
-| `python3 -I /Users/zhanping/orca/workspaces/mgo/penguin/crates/mgo-peer/src/pairing/ownership_contract_check.py` | PASS: WP4b implements all 21 frozen methods; all five frozen artifact hashes matched; exactly one WP4b owner for pairing, transport, session, host endpoint, and mobile client; no second owner in WP3/WP4/packaging paths. |
+| `python3 -I ~/orca/workspaces/mgo/penguin/crates/mgo-peer/src/pairing/ownership_contract_check.py` | PASS: WP4b implements all 21 frozen methods; all five frozen artifact hashes matched; exactly one WP4b owner for pairing, transport, session, host endpoint, and mobile client; no second owner in WP3/WP4/packaging paths. |
 | `git diff --check` | Exit 0 with no output. Limitation: all WP4 Rust sources are untracked, so this command does not inspect them. |
 | `rustfmt --edition 2024 --check` on the five edited Rust files | Exit 0 with no output. |
 | Final read-only WP1/WP4b re-verification after source edits | PASS: 174 WP1 entries, zero mismatches; 19/19 WP4 consumed entries matched manifest and disk; all ten specified WP4b artifacts matched. |

@@ -7,5 +7,7 @@ edition.workspace = true
 mgo-core.workspace = true
 mgo-protocol.workspace = true
 mgo-backend-android.workspace = true
+mgo-backend-ios.workspace = true
+mgo-backend-harmonyos.workspace = true
 serde.workspace = true
 serde_json.workspace = true

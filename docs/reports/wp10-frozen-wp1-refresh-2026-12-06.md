@@ -7,18 +7,18 @@ The coordinator closes item 101 only after checking both WP5 and WP10 reports.
 
 ## Frozen WP1 verification
 
-Authoritative workspace: `/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl`  
+Authoritative workspace: `~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl`  
 Authoritative manifest: `docs/reviews/wp1-final-file-set-sha256.txt`  
 Expected and observed manifest SHA-256: `3a0a0871fdeaccb96c780c75a5f943b0575af9e543016abe61580977bd848482`  
-Freeze record: `/Users/zhanping/orca/workspaces/mgo/wp1-final-independent-review/docs/reviews/wp1-contract-freeze-2026-12-06.md`
+Freeze record: `~/orca/workspaces/mgo/wp1-final-independent-review/docs/reviews/wp1-contract-freeze-2026-12-06.md`
 
 Manifest verification command/result:
 
 ```text
-shasum -a 256 /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/docs/reviews/wp1-final-file-set-sha256.txt
+shasum -a 256 ~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/docs/reviews/wp1-final-file-set-sha256.txt
 3a0a0871fdeaccb96c780c75a5f943b0575af9e543016abe61580977bd848482  .../docs/reviews/wp1-final-file-set-sha256.txt
 
-cd /Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl && shasum -a 256 -c docs/reviews/wp1-final-file-set-sha256.txt
+cd ~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl && shasum -a 256 -c docs/reviews/wp1-final-file-set-sha256.txt
 ... all 174 entries: OK
 ```
 
@@ -59,7 +59,7 @@ unbounded queue or external-service behavior was introduced.
 
 ## Lightweight checks and exact outputs
 
-Commands run from `/Users/zhanping/orca/workspaces/mgo/anthias`:
+Commands run from `~/orca/workspaces/mgo/anthias`:
 
 ```text
 rustfmt --edition 2024 --check crates/mgo-observation/src/*.rs crates/mgo-observation/tests/observation_vectors.rs

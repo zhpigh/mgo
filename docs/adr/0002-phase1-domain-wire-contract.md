@@ -2,10 +2,10 @@
 
 - Status: proposed for WP1 integration
 - Scope: shared contract, deterministic mock conformance, and integrated Phase 0 working-tree validation
-- Normative architecture source: `/Users/zhanping/orca/workspaces/mgo/phase1-system-architecture/docs/architecture/phase1-system-architecture.md`
+- Normative architecture source: `~/orca/workspaces/mgo/phase1-system-architecture/docs/architecture/phase1-system-architecture.md`
 - Normative architecture SHA-256: `c3737d259976c0c79e1aff7fd144d1b1ae00c0e92ae6b4403473344e6fccc2cf`
 - Historical phone-only architecture SHA-256 retained as provenance: `57de65cbfd8f09b05b31116b9f74664c03f2c7ed7cf1d25aef42043c2ab7e0c0`
-- Work-package/DAG source: `/Users/zhanping/orca/workspaces/mgo/phase1-system-architecture/docs/architecture/phase1-work-packages-and-dag.md`
+- Work-package/DAG source: `~/orca/workspaces/mgo/phase1-system-architecture/docs/architecture/phase1-work-packages-and-dag.md`
 - Work-package/DAG SHA-256: `a5f2d349dbb0a9b5e59b1044ed5c2b0584162f1a35c2cddaea32ebe44bcf8fe5`
 
 This ADR records the shared Phase 1 contract added by WP1. It does not claim
