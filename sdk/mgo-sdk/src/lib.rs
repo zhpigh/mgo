@@ -38,7 +38,10 @@ pub use mgo_core::phase1::{
     ActionEnvelope, CancelRequest, CompatibilityWindow, DeviceId, EmergencyFenceRequest, ErrorCode,
     OperationOutcome, ProtocolVersion, TargetObservation, TargetSession,
 };
-pub use mgo_harness::phase1::PhoneApiRoute;
+pub use mgo_harness::phase1::{
+    DEFAULT_PHONE_API_TIMEOUT_MS, PHONE_API_VERSION, PhoneApiRoute, TcpTransport,
+    tcp_transport_from_env,
+};
 pub use mgo_harness::{
     AdapterError, CommonClient, DeliveryDisposition, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
     MAX_WAIT,
@@ -433,6 +436,10 @@ impl<C: CommonClient> MgoSdk<C> {
 
     /// Invoke one of the eight daemon-local phone routes. `recover` uses this
     /// path because it is not a WP1 wire operation.
+    ///
+    /// This always sends [`PHONE_API_VERSION`]. Use
+    /// [`Self::phone_with_api_version`] to probe a different version; an
+    /// unsupported version is refused locally, before any bytes are sent.
     pub fn phone(
         &self,
         route: PhoneApiRoute,
@@ -441,12 +448,38 @@ impl<C: CommonClient> MgoSdk<C> {
         body: &serde_json::Value,
         timeout: Duration,
     ) -> Result<serde_json::Value, SdkError> {
+        self.phone_with_api_version(
+            route,
+            request_id,
+            correlation_id,
+            PHONE_API_VERSION,
+            body,
+            timeout,
+        )
+    }
+
+    /// Invoke one phone route with an explicit API version.
+    ///
+    /// An unsupported `api_version` is refused with
+    /// [`ErrorCode::ProtocolVersionIncompatible`], `retryable == false` and
+    /// `delivery == NotSent`, so the caller can tell a version refusal from a
+    /// transport failure. This is additive: [`Self::phone`] keeps its
+    /// version-pinned signature.
+    pub fn phone_with_api_version(
+        &self,
+        route: PhoneApiRoute,
+        request_id: RequestId,
+        correlation_id: CorrelationId,
+        api_version: &str,
+        body: &serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, SdkError> {
         phase1::invoke_phone_checked(
             &self.client.0,
             route,
             &request_id,
             &correlation_id,
-            phase1::PHONE_API_VERSION,
+            api_version,
             body,
             timeout,
         )
