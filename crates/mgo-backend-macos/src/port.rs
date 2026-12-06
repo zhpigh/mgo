@@ -11,9 +11,9 @@ use crate::capability::{CapabilityRow, MacOsPermission, PermissionState};
 /// the content before it reaches any inspectable log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MacOsAction {
-    /// A short pointer click at logical display coordinates.
+    /// A short pointer click at main-display pixel coordinates.
     Tap { x: u32, y: u32 },
-    /// A pointer drag between logical display coordinates.
+    /// A pointer drag between main-display pixel coordinates.
     Swipe { x1: u32, y1: u32, x2: u32, y2: u32 },
     /// Unicode text injection.
     Text(String),
@@ -95,9 +95,10 @@ pub trait MacOsDesktopPort: Send + Sync {
 
     /// Stop any held input owned by this port and confirm the stop.
     ///
-    /// The mock and native scaffold only dispatch or hold no input, so this is
-    /// a bounded confirmation. It never claims that a completed event was
-    /// rolled back.
+    /// The native path releases a mouse button or key that a failed gesture
+    /// left held and reports only what it actually released: nothing held is
+    /// an honest confirmation, never a claim that a completed event was rolled
+    /// back. The mock holds no input and confirms the cancellation request.
     fn cancel_and_confirm(&self) -> Result<(), MacOsBackendError>;
 
     /// Report the current state of one macOS permission.

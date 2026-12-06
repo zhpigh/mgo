@@ -5,11 +5,13 @@
 //! durable store, the authority state machine or the idempotency ledger: the
 //! macOS backend contributes platform I/O only.
 //!
-//! The regressions were written as source only. They were never compiled or
-//! executed.
+//! The deterministic regressions run on every host, including the Linux CI,
+//! because the native failure paths are driven through injected fakes and
+//! never need a TCC grant. The one live macOS probe is `#[ignore]` and only
+//! runs when explicitly requested on a real macOS GUI session.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use mgo_core::phase1::{
     action::ActionPayload,
@@ -40,10 +42,10 @@ use mgo_daemon::desktop_runtime::{
 
 use crate::{
     adapter::MacOsDesktopInputAdapter,
-    capability::{CapabilityStatus, MacOsPermission},
+    capability::{CapabilityStatus, MacOsPermission, PermissionState},
     mock::{MacOsRecordedAction, MockMacOsBackend},
-    native::NativeMacOsBackend,
-    port::MacOsBackendError,
+    native::{DisplayGeometry, DisplayPoint, NativeMacOsBackend, VirtualKey},
+    port::{MacOsAction, MacOsBackendError, MacOsDesktopPort},
 };
 
 fn scope() -> AuthorityScope {
@@ -354,25 +356,445 @@ fn capability_matrix_distinguishes_implemented_blocked_and_unverified() {
     );
 }
 
+/// Deterministic permission prober: reports one explicit state.
+struct FakeProber(PermissionState);
+
+impl crate::native::PermissionProber for FakeProber {
+    fn permission_state(&self, _permission: MacOsPermission) -> PermissionState {
+        self.0
+    }
+}
+
+/// Deterministic display provider: one explicit geometry, or no session.
+struct FakeDisplay(Option<DisplayGeometry>);
+
+impl crate::native::DisplayProvider for FakeDisplay {
+    fn main_display(&self) -> Result<DisplayGeometry, MacOsBackendError> {
+        self.0.ok_or(MacOsBackendError::NotConnected)
+    }
+}
+
+/// One event that reached the fake injection boundary. Text and key content
+/// is deliberately not retained: only the event kind is recorded.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum InjectedEvent {
+    Tap(DisplayPoint),
+    Swipe(DisplayPoint, DisplayPoint),
+    Text,
+    Key(&'static str),
+}
+
+/// Deterministic injector with an optional ambiguous failure.
+#[derive(Default)]
+struct FakeInjector {
+    events: Mutex<Vec<InjectedEvent>>,
+    fail_with: Option<MacOsBackendError>,
+    release_error: Option<MacOsBackendError>,
+}
+
+impl FakeInjector {
+    fn failing(error: MacOsBackendError) -> Self {
+        Self {
+            fail_with: Some(error),
+            ..Self::default()
+        }
+    }
+
+    fn events(&self) -> Vec<InjectedEvent> {
+        self.events.lock().expect("fake injector poisoned").clone()
+    }
+
+    fn record(&self, event: InjectedEvent) -> Result<(), MacOsBackendError> {
+        self.events
+            .lock()
+            .expect("fake injector poisoned")
+            .push(event);
+        match self.fail_with {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+impl crate::native::EventInjector for FakeInjector {
+    fn tap(&self, point: DisplayPoint) -> Result<(), MacOsBackendError> {
+        self.record(InjectedEvent::Tap(point))
+    }
+
+    fn swipe(&self, from: DisplayPoint, to: DisplayPoint) -> Result<(), MacOsBackendError> {
+        self.record(InjectedEvent::Swipe(from, to))
+    }
+
+    fn text(&self, _text: &str) -> Result<(), MacOsBackendError> {
+        self.record(InjectedEvent::Text)
+    }
+
+    fn key(&self, key: VirtualKey) -> Result<(), MacOsBackendError> {
+        self.record(InjectedEvent::Key(key.name))
+    }
+
+    fn release_held(&self) -> Result<(), MacOsBackendError> {
+        match self.release_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+fn fake_geometry() -> DisplayGeometry {
+    DisplayGeometry {
+        display_id: 1,
+        origin_x: 0.0,
+        origin_y: 0.0,
+        width_points: 500.0,
+        height_points: 400.0,
+        pixel_width: 1_000,
+        pixel_height: 800,
+        scale: 2.0,
+    }
+}
+
+fn native_backend(
+    permission: PermissionState,
+    geometry: Option<DisplayGeometry>,
+    injector: Arc<FakeInjector>,
+) -> NativeMacOsBackend {
+    NativeMacOsBackend::with_dependencies(
+        Arc::new(FakeProber(permission)),
+        Arc::new(FakeDisplay(geometry)),
+        injector,
+    )
+}
+
 #[test]
-fn native_scaffold_fails_closed_for_every_action() {
+fn native_not_connected_fails_closed_before_any_event() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = native_backend(PermissionState::Granted, None, injector.clone());
+    assert_eq!(
+        backend.execute(&MacOsAction::Tap { x: 1, y: 2 }),
+        Err(MacOsBackendError::NotConnected)
+    );
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_undetermined_permission_fails_closed_before_any_event() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = native_backend(
+        PermissionState::NotDetermined,
+        Some(fake_geometry()),
+        injector.clone(),
+    );
+    assert_eq!(
+        backend.execute(&MacOsAction::Tap { x: 1, y: 2 }),
+        Err(MacOsBackendError::PermissionRequired)
+    );
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_denied_permission_fails_closed_before_any_event() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = native_backend(
+        PermissionState::Denied,
+        Some(fake_geometry()),
+        injector.clone(),
+    );
+    assert_eq!(
+        backend.execute(&MacOsAction::Text("hello".to_string())),
+        Err(MacOsBackendError::PermissionDenied)
+    );
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_restricted_permission_fails_closed_before_any_event() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = native_backend(
+        PermissionState::Restricted,
+        Some(fake_geometry()),
+        injector.clone(),
+    );
+    assert_eq!(
+        backend.execute(&MacOsAction::Key("return".to_string())),
+        Err(MacOsBackendError::PermissionDenied)
+    );
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_out_of_bounds_coordinates_are_refused_not_clamped() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = native_backend(
+        PermissionState::Granted,
+        Some(fake_geometry()),
+        injector.clone(),
+    );
+    // The main display is 1000x800 pixels. Pixel `1000` is one past the last
+    // column and pixel 800 is one past the last row. Neither may be clamped.
+    assert_eq!(
+        backend.execute(&MacOsAction::Tap { x: 1_000, y: 0 }),
+        Err(MacOsBackendError::InvalidInput)
+    );
+    assert_eq!(
+        backend.execute(&MacOsAction::Tap { x: 0, y: 800 }),
+        Err(MacOsBackendError::InvalidInput)
+    );
+    assert_eq!(
+        backend.execute(&MacOsAction::Swipe {
+            x1: 0,
+            y1: 0,
+            x2: 1_000,
+            y2: 0,
+        }),
+        Err(MacOsBackendError::InvalidInput)
+    );
+    // The gross payload bound is still refused before geometry.
+    assert_eq!(
+        backend.execute(&MacOsAction::Tap { x: 100_001, y: 0 }),
+        Err(MacOsBackendError::InvalidInput)
+    );
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_oversized_text_is_refused_not_truncated() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = native_backend(
+        PermissionState::Granted,
+        Some(fake_geometry()),
+        injector.clone(),
+    );
+    let oversized = "a".repeat(crate::mock::MAX_TEXT_BYTES + 1);
+    assert_eq!(
+        backend.execute(&MacOsAction::Text(oversized)),
+        Err(MacOsBackendError::InvalidInput)
+    );
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_unknown_key_is_refused() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = native_backend(
+        PermissionState::Granted,
+        Some(fake_geometry()),
+        injector.clone(),
+    );
+    assert_eq!(
+        backend.execute(&MacOsAction::Key("definitely-not-a-key".to_string())),
+        Err(MacOsBackendError::InvalidInput)
+    );
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_valid_actions_reach_the_injector_with_mapped_points() {
+    let injector = Arc::new(FakeInjector::default());
+    let backend = native_backend(
+        PermissionState::Granted,
+        Some(fake_geometry()),
+        injector.clone(),
+    );
+    backend
+        .execute(&MacOsAction::Tap { x: 10, y: 20 })
+        .expect("a validated tap is dispatched");
+    backend
+        .execute(&MacOsAction::Swipe {
+            x1: 0,
+            y1: 0,
+            x2: 100,
+            y2: 100,
+        })
+        .expect("a validated swipe is dispatched");
+    backend
+        .execute(&MacOsAction::Text("hello".to_string()))
+        .expect("a validated text payload is dispatched");
+    backend
+        .execute(&MacOsAction::Key("Return".to_string()))
+        .expect("a validated key is dispatched");
+    // 2x scale means pixel 10 lands at the centre of point 5.25, pixel 20 at
+    // 10.25. The main display origin is (0, 0).
+    assert_eq!(
+        injector.events(),
+        vec![
+            InjectedEvent::Tap(DisplayPoint { x: 5.25, y: 10.25 }),
+            InjectedEvent::Swipe(
+                DisplayPoint { x: 0.25, y: 0.25 },
+                DisplayPoint { x: 50.25, y: 50.25 },
+            ),
+            InjectedEvent::Text,
+            InjectedEvent::Key("return"),
+        ]
+    );
+    backend
+        .cancel_and_confirm()
+        .expect("nothing held is an honest confirmation");
+}
+
+#[test]
+fn native_ambiguous_injector_failure_is_not_a_no_effect_claim() {
     let fixture = Fixture::new();
-    let adapter = MacOsDesktopInputAdapter::new(Arc::new(NativeMacOsBackend::new()));
-    let envelope = fixture.envelope("000000000005");
+    let injector = Arc::new(FakeInjector::failing(MacOsBackendError::TransportFailure));
+    let adapter = MacOsDesktopInputAdapter::new(Arc::new(native_backend(
+        PermissionState::Granted,
+        Some(fake_geometry()),
+        injector,
+    )));
+    let envelope = fixture.envelope("000000000006");
+    let error = adapter
+        .dispatch(&envelope, fixture.clock.wall_at(), fixture.clock.wall_at())
+        .expect_err("an ambiguous event must not be committed as a no-effect result");
+    assert_eq!(error, ErrorCode::OutcomeUnknown);
+}
+
+#[test]
+fn native_known_no_effect_rejection_is_committed() {
+    let fixture = Fixture::new();
+    let injector = Arc::new(FakeInjector::default());
+    let adapter = MacOsDesktopInputAdapter::new(Arc::new(native_backend(
+        PermissionState::Denied,
+        Some(fake_geometry()),
+        injector.clone(),
+    )));
+    let envelope = fixture.envelope("000000000007");
     let dispatch = adapter
         .dispatch(&envelope, fixture.clock.wall_at(), fixture.clock.wall_at())
-        .expect("a platform-blocked rejection is a committed no-effect result");
+        .expect("a known pre-dispatch rejection is a committed no-effect result");
     assert_eq!(dispatch.result.was_dispatched, WasDispatched::False);
+    assert_eq!(dispatch.result.error, Some(ErrorCode::PermissionDenied));
+    assert!(injector.events().is_empty());
+}
+
+#[test]
+fn native_cancel_reports_an_unconfirmed_release() {
+    let injector = Arc::new(FakeInjector {
+        release_error: Some(MacOsBackendError::TransportFailure),
+        ..FakeInjector::default()
+    });
+    let backend = native_backend(PermissionState::Granted, Some(fake_geometry()), injector);
     assert_eq!(
-        dispatch.result.error,
-        Some(ErrorCode::UnsupportedCapability)
+        backend.cancel_and_confirm(),
+        Err(MacOsBackendError::TransportFailure)
     );
-    // A native backend that cannot confirm cancellation leaves the shared
-    // runtime uncertain instead of claiming a clean stop.
-    assert!(
-        adapter
-            .cancel_and_confirm(&fixture.binding, FenceEpoch::new(1))
-            .is_err()
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn native_fallback_fails_closed_off_macos() {
+    let backend = NativeMacOsBackend::new();
+    assert_eq!(
+        backend.permission_state(MacOsPermission::Accessibility),
+        PermissionState::NotDetermined
     );
-    assert!(fixture.backend.events().is_empty());
+    assert_eq!(
+        backend.execute(&MacOsAction::Tap { x: 1, y: 2 }),
+        Err(MacOsBackendError::Unsupported)
+    );
+    assert_eq!(
+        backend.execute(&MacOsAction::Text("hello".to_string())),
+        Err(MacOsBackendError::Unsupported)
+    );
+    assert_eq!(
+        backend.cancel_and_confirm(),
+        Err(MacOsBackendError::Unsupported)
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_macos_geometry_is_live_and_valid() {
+    let backend = NativeMacOsBackend::new();
+    let geometry = backend
+        .display_geometry()
+        .expect("this Mac has an active main display");
+    assert!(geometry.pixel_width > 0);
+    assert!(geometry.pixel_height > 0);
+    assert!(geometry.width_points > 0.0);
+    assert!(geometry.height_points > 0.0);
+    assert!(geometry.scale > 0.0);
+    // Every permission report is one of the four honest states; the probe
+    // never prompts and never invents `Granted`.
+    for permission in MacOsPermission::ALL {
+        let _ = backend.permission_state(permission);
+    }
+}
+
+/// Opt-in live behaviour probe. It is `#[ignore]` so the ordinary suite never
+/// touches the real desktop. Run it on macOS with
+/// `cargo test -p mgo-backend-macos --target aarch64-apple-darwin -- --ignored`.
+///
+/// Setting `MGO_MACOS_SCRATCH_PID` to a scratch process we own confines a real
+/// text/key injection to that process with `CGEventPostToPid`; without it, the
+/// probe only reports the read-only permission and display observations.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a real macOS GUI session; injection additionally needs MGO_MACOS_SCRATCH_PID"]
+fn native_macos_live_behaviour_probe() {
+    let backend = NativeMacOsBackend::new();
+    for permission in MacOsPermission::ALL {
+        std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "live-probe permission {} = {:?}\n",
+                permission.as_str(),
+                backend.permission_state(permission)
+            ),
+        )
+        .expect("write probe output");
+    }
+    let geometry = backend.display_geometry().expect("an active main display");
+    std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!(
+            "live-probe display id={} points={}x{} pixels={}x{} scale={}\n",
+            geometry.display_id,
+            geometry.width_points,
+            geometry.height_points,
+            geometry.pixel_width,
+            geometry.pixel_height,
+            geometry.scale
+        ),
+    )
+    .expect("write probe output");
+
+    let Ok(pid) = std::env::var("MGO_MACOS_SCRATCH_PID") else {
+        return;
+    };
+    let pid: i32 = pid.parse().expect("MGO_MACOS_SCRATCH_PID must be a number");
+    let (prober, display, _) = crate::native::native_macos::system_dependencies();
+    let confined = NativeMacOsBackend::with_dependencies(
+        prober,
+        display,
+        Arc::new(crate::native::native_macos::MacOsEventInjector::for_process(pid)),
+    );
+    match confined.execute(&MacOsAction::Text("mgo-probe".to_string())) {
+        Ok(()) => std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("live-probe injection dispatched to pid {pid}\n"),
+        )
+        .expect("write probe output"),
+        Err(error) => std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("live-probe injection refused: {error:?}\n"),
+        )
+        .expect("write probe output"),
+    }
+    let _ = confined.execute(&MacOsAction::Key("return".to_string()));
+    // A caller that owns a scratch window can also ask the probe to send a
+    // pointer tap at a pixel coordinate inside that window. The injector is
+    // still confined to the scratch pid, so no other application is touched.
+    if let (Ok(x), Ok(y)) = (
+        std::env::var("MGO_MACOS_SCRATCH_TAP_X"),
+        std::env::var("MGO_MACOS_SCRATCH_TAP_Y"),
+    ) {
+        let x: u32 = x.parse().expect("MGO_MACOS_SCRATCH_TAP_X must be a number");
+        let y: u32 = y.parse().expect("MGO_MACOS_SCRATCH_TAP_Y must be a number");
+        let result = confined.execute(&MacOsAction::Tap { x, y });
+        std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("live-probe pointer tap ({x},{y}) => {result:?}\n"),
+        )
+        .expect("write probe output");
+    }
 }
