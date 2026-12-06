@@ -1090,11 +1090,7 @@ fn audit_event(
                         .clone()
                         .ok_or(ErrorCode::AuditUnavailable)?,
                     claim_epoch: *claim_epoch,
-                    from: if to == ClaimState::Granted {
-                        ClaimState::Reserved
-                    } else {
-                        ClaimState::Reserved
-                    },
+                    from: ClaimState::Reserved,
                     to,
                     reason: None,
                 },
