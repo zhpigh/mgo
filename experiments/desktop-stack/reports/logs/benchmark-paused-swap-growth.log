@@ -1,0 +1,12 @@
+cooldown_start=2026-12-06T09:33:25Z
+cooldown_seconds=180
+reason=cooldown after the failed benchmark run and the harness launch-directory fix
+cooldown_end=2026-12-06T09:36:25Z
+command=MGO_TASK_BUDGET_MIB=6144 python3 -I tools/check_disk.py
+disk preflight: 179974 MiB free; 12288 MiB required (2x measured task budget, rounded-up watermarks) at ~/orca/workspaces/mgo/mgo-desktop-stack-spike
+disk_exit=0
+command=CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 CMAKE_BUILD_PARALLEL_LEVEL=2 MGO_RESOURCE_STATE=reports/raw/desktop-stack-spike-2026-12-06/resource-state.json python3 -I tools/check_resources.py
+resource preflight: pause: swap grew 354.8 MiB over at least 5 minutes (guard threshold 256 MiB)
+{"configured_caps": {"cargo_build_jobs": 2, "cmake_parallel_level": 2, "make_jobs": null, "ninja_jobs": null, "rust_test_threads": 2}, "errors": [], "load_consecutive_high": false, "metrics": {"active_heavy_count": 0, "active_heavy_processes": [], "data_free_mib": 179973.5, "load1": 8.23193359375, "load15": 10.396484375, "load5": 9.6123046875, "memory_free_percent": 43.0, "orca_renderer_percent": null, "platform": "Darwin", "swap_free_mib": 914.6199999999999, "swap_total_mib": 8192.0, "swap_used_mib": 7277.38, "timestamp": 1796549786.206262}, "mode": "local", "ok": false, "pause_reasons": ["swap grew 354.8 MiB over at least 5 minutes (guard threshold 256 MiB)"], "swap_delta_5m_mib": 354.7600000000002, "swap_free_mib": 914.6199999999999, "swap_used_percent": 88.835205078125, "warnings": []}
+resource_exit=1
+guard=PAUSED: GUI benchmark not started

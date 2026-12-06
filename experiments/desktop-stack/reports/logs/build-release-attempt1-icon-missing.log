@@ -1,0 +1,12 @@
+   Compiling mgo-desktop-tauri v0.1.0 (~/orca/workspaces/mgo/mgo-desktop-stack-spike/apps/tauri)
+   Compiling mgo-desktop-slint v0.1.0 (~/orca/workspaces/mgo/mgo-desktop-stack-spike/apps/slint)
+error: proc macro panicked
+   --> apps/tauri/src/main.rs:102:14
+    |
+102 |         .run(tauri::generate_context!())
+    |              ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: message: failed to open icon ~/orca/workspaces/mgo/mgo-desktop-stack-spike/apps/tauri/icons/icon.png: No such file or directory (os error 2)
+
+error: could not compile `mgo-desktop-tauri` (bin "mgo-desktop-tauri") due to 1 previous error
+warning: build failed, waiting for other jobs to finish...

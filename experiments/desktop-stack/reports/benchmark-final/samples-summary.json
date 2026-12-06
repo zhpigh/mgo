@@ -1,0 +1,7693 @@
+{
+  "source": "benchmark-final/raw/samples.jsonl",
+  "source_sha256": "cccbfe0323bb5fda99e4f59115e18e47688f446014cf0d54ff03223218846c3d",
+  "note": "Per-launch rows are complete (paths redacted to ~/...); per-sample idle rows keep the summary fields only and drop the per_process arrays. The full raw samples.jsonl is preserved locally as described in decision-record section 11.",
+  "counts": {
+    "total_rows": 622,
+    "startup_rows": 22,
+    "idle_rows": 600,
+    "startup_by_candidate": {
+      "tauri": 11,
+      "slint": 11
+    },
+    "idle_by_candidate": {
+      "tauri": 300,
+      "slint": 300
+    },
+    "idle_launch_index": [
+      10
+    ]
+  },
+  "startup_samples": [
+    {
+      "candidate": "tauri",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/00-process_cold/ready.txt",
+        "--auto-exit-ms",
+        "3000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 0,
+      "kind": "startup",
+      "label": "process_cold",
+      "launch_index": 0,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/00-process_cold/ready.txt",
+      "ready_payload": "1631736000",
+      "startup_ms": 2061.543875,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/00-process_cold/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/00-process_cold/stdout.log"
+    },
+    {
+      "candidate": "tauri",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/01-warm/ready.txt",
+        "--auto-exit-ms",
+        "3000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 0,
+      "kind": "startup",
+      "label": "warm",
+      "launch_index": 1,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/01-warm/ready.txt",
+      "ready_payload": "281136666",
+      "startup_ms": 297.088292,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/01-warm/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/01-warm/stdout.log"
+    },
+    {
+      "candidate": "tauri",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/02-warm/ready.txt",
+        "--auto-exit-ms",
+        "3000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 0,
+      "kind": "startup",
+      "label": "warm",
+      "launch_index": 2,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/02-warm/ready.txt",
+      "ready_payload": "291849625",
+      "startup_ms": 303.43925,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/02-warm/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/02-warm/stdout.log"
+    },
+    {
+      "candidate": "tauri",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/03-warm/ready.txt",
+        "--auto-exit-ms",
+        "3000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 0,
+      "kind": "startup",
+      "label": "warm",
+      "launch_index": 3,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/03-warm/ready.txt",
+      "ready_payload": "280679291",
+      "startup_ms": 304.534,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/03-warm/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/03-warm/stdout.log"
+    },
+    {
+      "candidate": "tauri",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/04-warm/ready.txt",
+        "--auto-exit-ms",
+        "3000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 0,
+      "kind": "startup",
+      "label": "warm",
+      "launch_index": 4,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/04-warm/ready.txt",
+      "ready_payload": "290518042",
+      "startup_ms": 310.171459,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/04-warm/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/04-warm/stdout.log"
+    },
+    {
+      "candidate": "tauri",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/05-warm/ready.txt",
+        "--auto-exit-ms",
+        "3000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 0,
+      "kind": "startup",
+      "label": "warm",
+      "launch_index": 5,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/05-warm/ready.txt",
+      "ready_payload": "315519917",
+      "startup_ms": 330.293209,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/05-warm/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/05-warm/stdout.log"
+    },
+    {
+      "candidate": "tauri",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/06-warm/ready.txt",
+        "--auto-exit-ms",
+        "3000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 0,
+      "kind": "startup",
+      "label": "warm",
+      "launch_index": 6,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/06-warm/ready.txt",
+      "ready_payload": "262409708",
+      "startup_ms": 269.333125,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/06-warm/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/06-warm/stdout.log"
+    },
+    {
+      "candidate": "tauri",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/07-warm/ready.txt",
+        "--auto-exit-ms",
+        "3000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 0,
+      "kind": "startup",
+      "label": "warm",
+      "launch_index": 7,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/07-warm/ready.txt",
+      "ready_payload": "322530584",
+      "startup_ms": 343.698166,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/07-warm/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/07-warm/stdout.log"
+    },
+    {
+      "candidate": "tauri",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/08-warm/ready.txt",
+        "--auto-exit-ms",
+        "3000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 0,
+      "kind": "startup",
+      "label": "warm",
+      "launch_index": 8,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/08-warm/ready.txt",
+      "ready_payload": "290349417",
+      "startup_ms": 302.584,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/08-warm/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/08-warm/stdout.log"
+    },
+    {
+      "candidate": "tauri",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/09-warm/ready.txt",
+        "--auto-exit-ms",
+        "3000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 0,
+      "kind": "startup",
+      "label": "warm",
+      "launch_index": 9,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/09-warm/ready.txt",
+      "ready_payload": "300305125",
+      "startup_ms": 308.571458,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/09-warm/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/09-warm/stdout.log"
+    },
+    {
+      "candidate": "tauri",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/10-idle/ready.txt",
+        "--auto-exit-ms",
+        "310000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 300,
+      "kind": "startup",
+      "label": "idle",
+      "launch_index": 10,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/10-idle/ready.txt",
+      "ready_payload": "309753000",
+      "startup_ms": 329.143417,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/10-idle/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/10-idle/stdout.log"
+    },
+    {
+      "candidate": "slint",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/00-process_cold/ready.txt",
+        "--auto-exit-ms",
+        "3000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 0,
+      "kind": "startup",
+      "label": "process_cold",
+      "launch_index": 0,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/00-process_cold/ready.txt",
+      "ready_payload": "892708500",
+      "startup_ms": 1253.491834,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/00-process_cold/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/00-process_cold/stdout.log"
+    },
+    {
+      "candidate": "slint",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/01-warm/ready.txt",
+        "--auto-exit-ms",
+        "3000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 0,
+      "kind": "startup",
+      "label": "warm",
+      "launch_index": 1,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/01-warm/ready.txt",
+      "ready_payload": "320859875",
+      "startup_ms": 332.264958,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/01-warm/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/01-warm/stdout.log"
+    },
+    {
+      "candidate": "slint",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/02-warm/ready.txt",
+        "--auto-exit-ms",
+        "3000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 0,
+      "kind": "startup",
+      "label": "warm",
+      "launch_index": 2,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/02-warm/ready.txt",
+      "ready_payload": "329017209",
+      "startup_ms": 343.108417,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/02-warm/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/02-warm/stdout.log"
+    },
+    {
+      "candidate": "slint",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/03-warm/ready.txt",
+        "--auto-exit-ms",
+        "3000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 0,
+      "kind": "startup",
+      "label": "warm",
+      "launch_index": 3,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/03-warm/ready.txt",
+      "ready_payload": "325117083",
+      "startup_ms": 333.860166,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/03-warm/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/03-warm/stdout.log"
+    },
+    {
+      "candidate": "slint",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/04-warm/ready.txt",
+        "--auto-exit-ms",
+        "3000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 0,
+      "kind": "startup",
+      "label": "warm",
+      "launch_index": 4,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/04-warm/ready.txt",
+      "ready_payload": "332623458",
+      "startup_ms": 344.607,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/04-warm/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/04-warm/stdout.log"
+    },
+    {
+      "candidate": "slint",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/05-warm/ready.txt",
+        "--auto-exit-ms",
+        "3000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 0,
+      "kind": "startup",
+      "label": "warm",
+      "launch_index": 5,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/05-warm/ready.txt",
+      "ready_payload": "324854208",
+      "startup_ms": 354.586125,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/05-warm/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/05-warm/stdout.log"
+    },
+    {
+      "candidate": "slint",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/06-warm/ready.txt",
+        "--auto-exit-ms",
+        "3000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 0,
+      "kind": "startup",
+      "label": "warm",
+      "launch_index": 6,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/06-warm/ready.txt",
+      "ready_payload": "337024167",
+      "startup_ms": 350.155875,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/06-warm/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/06-warm/stdout.log"
+    },
+    {
+      "candidate": "slint",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/07-warm/ready.txt",
+        "--auto-exit-ms",
+        "3000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 0,
+      "kind": "startup",
+      "label": "warm",
+      "launch_index": 7,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/07-warm/ready.txt",
+      "ready_payload": "355162125",
+      "startup_ms": 361.449292,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/07-warm/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/07-warm/stdout.log"
+    },
+    {
+      "candidate": "slint",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/08-warm/ready.txt",
+        "--auto-exit-ms",
+        "3000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 0,
+      "kind": "startup",
+      "label": "warm",
+      "launch_index": 8,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/08-warm/ready.txt",
+      "ready_payload": "349240625",
+      "startup_ms": 360.8855,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/08-warm/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/08-warm/stdout.log"
+    },
+    {
+      "candidate": "slint",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/09-warm/ready.txt",
+        "--auto-exit-ms",
+        "3000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 0,
+      "kind": "startup",
+      "label": "warm",
+      "launch_index": 9,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/09-warm/ready.txt",
+      "ready_payload": "316406750",
+      "startup_ms": 329.648292,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/09-warm/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/09-warm/stdout.log"
+    },
+    {
+      "candidate": "slint",
+      "command": [
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+        "--ready-file",
+        "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/10-idle/ready.txt",
+        "--auto-exit-ms",
+        "310000"
+      ],
+      "exit_code": 0,
+      "idle_sample_count": 300,
+      "kind": "startup",
+      "label": "idle",
+      "launch_index": 10,
+      "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/10-idle/ready.txt",
+      "ready_payload": "327575792",
+      "startup_ms": 342.73725,
+      "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/10-idle/stderr.log",
+      "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/10-idle/stdout.log"
+    }
+  ],
+  "idle_summary": {
+    "tauri": {
+      "sample_count": 300,
+      "rss_sum_kib": {
+        "first": 87392,
+        "last": 62928,
+        "max": 92544,
+        "median": 64120.0
+      },
+      "process_count_histogram": {
+        "1": 300
+      },
+      "max_process_count": 1
+    },
+    "slint": {
+      "sample_count": 300,
+      "rss_sum_kib": {
+        "first": 72096,
+        "last": 59168,
+        "max": 76560,
+        "median": 59280.0
+      },
+      "process_count_histogram": {
+        "1": 300
+      },
+      "max_process_count": 1
+    }
+  },
+  "idle_samples": [
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1689933599000,
+      "rss_sum_kib": 87392,
+      "cpu_time_seconds_sum": 0.19,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1690969819916,
+      "rss_sum_kib": 87712,
+      "cpu_time_seconds_sum": 0.2,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1691970040666,
+      "rss_sum_kib": 87712,
+      "cpu_time_seconds_sum": 0.2,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1692969095250,
+      "rss_sum_kib": 87760,
+      "cpu_time_seconds_sum": 0.2,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1693970455250,
+      "rss_sum_kib": 87760,
+      "cpu_time_seconds_sum": 0.2,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1694968761833,
+      "rss_sum_kib": 87760,
+      "cpu_time_seconds_sum": 0.2,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1695968021333,
+      "rss_sum_kib": 87488,
+      "cpu_time_seconds_sum": 0.2,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1696971361750,
+      "rss_sum_kib": 87488,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1697937765500,
+      "rss_sum_kib": 87488,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1698968990916,
+      "rss_sum_kib": 87488,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1699963703541,
+      "rss_sum_kib": 87488,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1700962687500,
+      "rss_sum_kib": 87488,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1701953644583,
+      "rss_sum_kib": 87488,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1702971069583,
+      "rss_sum_kib": 87488,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1703935365958,
+      "rss_sum_kib": 87488,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1704967375125,
+      "rss_sum_kib": 87488,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1705967646541,
+      "rss_sum_kib": 87568,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1706967427958,
+      "rss_sum_kib": 87568,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1707967679625,
+      "rss_sum_kib": 87552,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1708960569875,
+      "rss_sum_kib": 87552,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1709968154958,
+      "rss_sum_kib": 87552,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1710968319208,
+      "rss_sum_kib": 87488,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1711959732583,
+      "rss_sum_kib": 87488,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1712967392583,
+      "rss_sum_kib": 87488,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1713939046208,
+      "rss_sum_kib": 87488,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1714964638541,
+      "rss_sum_kib": 87488,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1715936485750,
+      "rss_sum_kib": 87488,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1716941811791,
+      "rss_sum_kib": 87488,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1717963458833,
+      "rss_sum_kib": 87488,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1718965191000,
+      "rss_sum_kib": 87488,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1719959443458,
+      "rss_sum_kib": 87488,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1720968484916,
+      "rss_sum_kib": 87520,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1721967891625,
+      "rss_sum_kib": 87520,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1722968700958,
+      "rss_sum_kib": 87520,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1723952605000,
+      "rss_sum_kib": 87520,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1724958493375,
+      "rss_sum_kib": 87520,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1725967151375,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1726933648416,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1727936714916,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1728953954458,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1729962526666,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1730941560708,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1731950560833,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1732959797833,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1733967128583,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1734960828083,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1735968426083,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1736966820333,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1737941533833,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1738932109125,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1739967606916,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1740965581000,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1741964717375,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1742955337875,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1743965606666,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1744968764916,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1745937979416,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1746967062250,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1747956436625,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1748950421916,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1749956444916,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1750967675166,
+      "rss_sum_kib": 87504,
+      "cpu_time_seconds_sum": 0.21,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1751969350250,
+      "rss_sum_kib": 92544,
+      "cpu_time_seconds_sum": 0.29,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1752948447750,
+      "rss_sum_kib": 89264,
+      "cpu_time_seconds_sum": 0.38,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1753971028583,
+      "rss_sum_kib": 89280,
+      "cpu_time_seconds_sum": 0.48,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1754968243875,
+      "rss_sum_kib": 89280,
+      "cpu_time_seconds_sum": 0.57,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1755933173541,
+      "rss_sum_kib": 89296,
+      "cpu_time_seconds_sum": 0.64,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1756965288375,
+      "rss_sum_kib": 89264,
+      "cpu_time_seconds_sum": 0.74,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1757967441375,
+      "rss_sum_kib": 89280,
+      "cpu_time_seconds_sum": 0.83,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1758966744291,
+      "rss_sum_kib": 89360,
+      "cpu_time_seconds_sum": 0.85,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1759949128375,
+      "rss_sum_kib": 89376,
+      "cpu_time_seconds_sum": 0.87,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1760967203833,
+      "rss_sum_kib": 89312,
+      "cpu_time_seconds_sum": 0.87,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1761967886125,
+      "rss_sum_kib": 89328,
+      "cpu_time_seconds_sum": 0.89,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1762936246958,
+      "rss_sum_kib": 89312,
+      "cpu_time_seconds_sum": 0.89,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1763966881791,
+      "rss_sum_kib": 89312,
+      "cpu_time_seconds_sum": 0.92,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1764956443416,
+      "rss_sum_kib": 89312,
+      "cpu_time_seconds_sum": 0.95,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1766057901500,
+      "rss_sum_kib": 89472,
+      "cpu_time_seconds_sum": 1.0,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1766962397416,
+      "rss_sum_kib": 76160,
+      "cpu_time_seconds_sum": 1.01,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1767968122791,
+      "rss_sum_kib": 76160,
+      "cpu_time_seconds_sum": 1.01,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1768966277583,
+      "rss_sum_kib": 76160,
+      "cpu_time_seconds_sum": 1.01,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1769955778875,
+      "rss_sum_kib": 74944,
+      "cpu_time_seconds_sum": 1.01,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1770965283291,
+      "rss_sum_kib": 74448,
+      "cpu_time_seconds_sum": 1.01,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1771966211750,
+      "rss_sum_kib": 74400,
+      "cpu_time_seconds_sum": 1.01,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1772939188416,
+      "rss_sum_kib": 74400,
+      "cpu_time_seconds_sum": 1.01,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1773970100625,
+      "rss_sum_kib": 74400,
+      "cpu_time_seconds_sum": 1.01,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1774938440000,
+      "rss_sum_kib": 74400,
+      "cpu_time_seconds_sum": 1.01,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1775942630000,
+      "rss_sum_kib": 74384,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1776950441875,
+      "rss_sum_kib": 74320,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1777959542791,
+      "rss_sum_kib": 74288,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1778951536833,
+      "rss_sum_kib": 74288,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1779944825458,
+      "rss_sum_kib": 74288,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1780942104833,
+      "rss_sum_kib": 74240,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1781946769041,
+      "rss_sum_kib": 74192,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1782944508791,
+      "rss_sum_kib": 74192,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1783963850416,
+      "rss_sum_kib": 74192,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1784957993458,
+      "rss_sum_kib": 74192,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1785956422333,
+      "rss_sum_kib": 74176,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1786954797416,
+      "rss_sum_kib": 74176,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1787975203958,
+      "rss_sum_kib": 74368,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1788972064958,
+      "rss_sum_kib": 74368,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1789945035250,
+      "rss_sum_kib": 74432,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1790965676208,
+      "rss_sum_kib": 74432,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1791966381541,
+      "rss_sum_kib": 74432,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1792958256166,
+      "rss_sum_kib": 74432,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1793962196541,
+      "rss_sum_kib": 74400,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1794965783958,
+      "rss_sum_kib": 74304,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1795967610000,
+      "rss_sum_kib": 74304,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1796935198166,
+      "rss_sum_kib": 74304,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1797935771750,
+      "rss_sum_kib": 74304,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1798932372916,
+      "rss_sum_kib": 74304,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1799937348708,
+      "rss_sum_kib": 74288,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1800933717333,
+      "rss_sum_kib": 74288,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1801936561125,
+      "rss_sum_kib": 74288,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1802939977791,
+      "rss_sum_kib": 74288,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1803932427250,
+      "rss_sum_kib": 74288,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1804938308625,
+      "rss_sum_kib": 74272,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1805936259833,
+      "rss_sum_kib": 74272,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1806936068541,
+      "rss_sum_kib": 74240,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1807936106541,
+      "rss_sum_kib": 74192,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1808935241833,
+      "rss_sum_kib": 74176,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1809936900958,
+      "rss_sum_kib": 73952,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1810933866666,
+      "rss_sum_kib": 64960,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1811937520750,
+      "rss_sum_kib": 59296,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1812943419708,
+      "rss_sum_kib": 59232,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1813937606958,
+      "rss_sum_kib": 63264,
+      "cpu_time_seconds_sum": 1.02,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1814938489291,
+      "rss_sum_kib": 64272,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1815938825750,
+      "rss_sum_kib": 64272,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1816935046375,
+      "rss_sum_kib": 64192,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1817935968875,
+      "rss_sum_kib": 64192,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1818940365625,
+      "rss_sum_kib": 64176,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1819961781583,
+      "rss_sum_kib": 64128,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1820963763416,
+      "rss_sum_kib": 64128,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1821962504916,
+      "rss_sum_kib": 64128,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1822967603208,
+      "rss_sum_kib": 64128,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1823952901708,
+      "rss_sum_kib": 64128,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1824935406416,
+      "rss_sum_kib": 64112,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1825983927541,
+      "rss_sum_kib": 64112,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1826967391250,
+      "rss_sum_kib": 64112,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1827966984250,
+      "rss_sum_kib": 64112,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1828937691041,
+      "rss_sum_kib": 64112,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1829935004041,
+      "rss_sum_kib": 64432,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1830968741916,
+      "rss_sum_kib": 64432,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1831969762458,
+      "rss_sum_kib": 64432,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1832930684833,
+      "rss_sum_kib": 64432,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1833931265541,
+      "rss_sum_kib": 64432,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1834936941666,
+      "rss_sum_kib": 64432,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1835935223291,
+      "rss_sum_kib": 64432,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1836936480041,
+      "rss_sum_kib": 64432,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1837937572875,
+      "rss_sum_kib": 64432,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1838937919333,
+      "rss_sum_kib": 64432,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1839937069958,
+      "rss_sum_kib": 64384,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1840935815666,
+      "rss_sum_kib": 64336,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1841933623291,
+      "rss_sum_kib": 64336,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1842939974750,
+      "rss_sum_kib": 64336,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1843940370583,
+      "rss_sum_kib": 64336,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1844951324875,
+      "rss_sum_kib": 64336,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1845941353000,
+      "rss_sum_kib": 64320,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1846939199541,
+      "rss_sum_kib": 64192,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1847940242208,
+      "rss_sum_kib": 60176,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1848943962708,
+      "rss_sum_kib": 59760,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1849936901208,
+      "rss_sum_kib": 59760,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1850940467875,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1851936959708,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1852937879250,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1853938535041,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1854961924791,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1855962761375,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1856932485458,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1857942361875,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1858954538791,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1859968573250,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1860947144875,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1861969394541,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1862968780583,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1863969067375,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1864969247291,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1865960717291,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1866968273250,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1867967819916,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1868945108916,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1869968545458,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1870957941208,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1871937615416,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1872967991208,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1873959356083,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1874968337291,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1875944886166,
+      "rss_sum_kib": 58608,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1876952194583,
+      "rss_sum_kib": 60240,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1877967935125,
+      "rss_sum_kib": 60240,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1878969072708,
+      "rss_sum_kib": 60240,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1879966669250,
+      "rss_sum_kib": 60240,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1880938386083,
+      "rss_sum_kib": 60240,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1881969540916,
+      "rss_sum_kib": 60416,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1882967796083,
+      "rss_sum_kib": 60416,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1883968712125,
+      "rss_sum_kib": 60416,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1884966825666,
+      "rss_sum_kib": 60416,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1885931895250,
+      "rss_sum_kib": 60416,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1886939822875,
+      "rss_sum_kib": 60416,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1887967074125,
+      "rss_sum_kib": 60416,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1888965140000,
+      "rss_sum_kib": 60416,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1889936281500,
+      "rss_sum_kib": 60416,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1890939832541,
+      "rss_sum_kib": 63104,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1891967734833,
+      "rss_sum_kib": 63104,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1892967098416,
+      "rss_sum_kib": 63104,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1893968190375,
+      "rss_sum_kib": 63104,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1894938250625,
+      "rss_sum_kib": 63104,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1895937095375,
+      "rss_sum_kib": 63072,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1896966155208,
+      "rss_sum_kib": 63072,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1897968723958,
+      "rss_sum_kib": 63072,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1898935738666,
+      "rss_sum_kib": 63072,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1899935682375,
+      "rss_sum_kib": 63072,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1900937271750,
+      "rss_sum_kib": 63072,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1901936128083,
+      "rss_sum_kib": 63072,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1902937137541,
+      "rss_sum_kib": 63072,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1903935462458,
+      "rss_sum_kib": 63072,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1904937731583,
+      "rss_sum_kib": 63072,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1905939268291,
+      "rss_sum_kib": 63072,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1906946551208,
+      "rss_sum_kib": 63072,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1907950348083,
+      "rss_sum_kib": 63072,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1908967730750,
+      "rss_sum_kib": 63072,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1909968548250,
+      "rss_sum_kib": 63072,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1910957366833,
+      "rss_sum_kib": 63072,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1911947835291,
+      "rss_sum_kib": 63072,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1912932125791,
+      "rss_sum_kib": 63056,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1913936921750,
+      "rss_sum_kib": 63056,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1914937326041,
+      "rss_sum_kib": 63056,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1915934689250,
+      "rss_sum_kib": 63056,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1916937675416,
+      "rss_sum_kib": 63056,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1917935882500,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1918936330416,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1919935813958,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1920937965791,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1921968382500,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1922967611250,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1923940008000,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1924971397500,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1925962352208,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1926933733166,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1927969028750,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1928968170458,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1929930271916,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1930940989583,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1931968048875,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1932967543541,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1933948790208,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1934956391666,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1935955962250,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1936969677416,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1937936221083,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1938962075833,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1939961446458,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1940967213291,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1941969264458,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1942965725791,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1943967241625,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1944969569541,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1945967279291,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1946958367791,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1947951740583,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1948967848375,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1949971997958,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1950941413541,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1951968482875,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1952935765916,
+      "rss_sum_kib": 62944,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1953969585291,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1954955552208,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1955971239166,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1956968653958,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1957967878791,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1958967711958,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1959964065291,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1960936335500,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1961967540500,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1962967193416,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1963968728791,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1964937042833,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1965935672416,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1966965796791,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1967963761958,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1968935119208,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1969968881083,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1970954920291,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1971965242875,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1972938673166,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1973969629000,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1974967886708,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1975942288083,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1976960355333,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1977957989208,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1978967353916,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1979935827208,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1980969849208,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1981958860583,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1982935203916,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1983967663333,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1984967990250,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1985935487333,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1986940862500,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1987939165791,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "tauri",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 1988936530166,
+      "rss_sum_kib": 62928,
+      "cpu_time_seconds_sum": 1.03,
+      "process_count": 1,
+      "pids": [
+        58847
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2032226726875,
+      "rss_sum_kib": 72096,
+      "cpu_time_seconds_sum": 0.31,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2033252922500,
+      "rss_sum_kib": 76544,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2034229864416,
+      "rss_sum_kib": 76544,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2035266072958,
+      "rss_sum_kib": 76544,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2036266565708,
+      "rss_sum_kib": 76544,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2037266923541,
+      "rss_sum_kib": 76560,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2038272077166,
+      "rss_sum_kib": 76528,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2039269304166,
+      "rss_sum_kib": 76528,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2040267265958,
+      "rss_sum_kib": 76528,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2041228909541,
+      "rss_sum_kib": 76528,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2042241849666,
+      "rss_sum_kib": 76528,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2043252572416,
+      "rss_sum_kib": 76480,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2044272529125,
+      "rss_sum_kib": 76480,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2045270172000,
+      "rss_sum_kib": 76480,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2046268660875,
+      "rss_sum_kib": 76144,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2047236024333,
+      "rss_sum_kib": 76144,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2048267500125,
+      "rss_sum_kib": 76144,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2049263569541,
+      "rss_sum_kib": 76144,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2050268523166,
+      "rss_sum_kib": 76144,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2051267488875,
+      "rss_sum_kib": 76144,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2052230427000,
+      "rss_sum_kib": 76144,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2053254020041,
+      "rss_sum_kib": 76144,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2054248933041,
+      "rss_sum_kib": 76144,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2055249834291,
+      "rss_sum_kib": 76144,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2056231582583,
+      "rss_sum_kib": 76144,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2057266030958,
+      "rss_sum_kib": 76144,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2058268736250,
+      "rss_sum_kib": 76144,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2059268976916,
+      "rss_sum_kib": 76144,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2060266087125,
+      "rss_sum_kib": 76144,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2061262395166,
+      "rss_sum_kib": 76144,
+      "cpu_time_seconds_sum": 0.36,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2062266254750,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2063270678166,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2064270686291,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2065266730166,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2066267176708,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2067244096708,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2068264560500,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2069268381500,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2070256784625,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2071266656666,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2072242635458,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2073270015833,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2074276345875,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2075268707333,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2076265322666,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2077269439083,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2078268346791,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2079265321958,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2080241406208,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2081263768833,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2082270563291,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2083271380375,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2084230513708,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2085270488083,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2086265298458,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2087259901000,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2088265715708,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2089269112208,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2090265457000,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2091268450333,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2092270131041,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2093265478000,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2094270202250,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2095255769083,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2096227863916,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2097264256166,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2098235382583,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2099268997541,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2100272575583,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2101236730750,
+      "rss_sum_kib": 76224,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2102262492500,
+      "rss_sum_kib": 76080,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2103268654666,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2104245727916,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2105231291583,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2106248851625,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2107229662291,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2108232392875,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2109270304458,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2110263816083,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2111267758125,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2112233157833,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2113260948291,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2114271297791,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2115267892125,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2116267635166,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2117269770541,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2118269914250,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2119265843875,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2120267282666,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2121261860458,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2122244884333,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2123269652333,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2124265532333,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2125259035833,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2126266103250,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2127277494250,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2128271620333,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2129270211833,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2130267506208,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2131270797208,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2132270619833,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2133265929750,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2134251353166,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2135282229500,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2136269305541,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2137272265750,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2138267634875,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2139259212541,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2140266470125,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2141269536000,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2142271104291,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2143269264541,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2144268425083,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2145271007166,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2146271155958,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2147271731708,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2148276417458,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2149269837875,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2150271310125,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2151270752708,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2152269865333,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2153258659333,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2154270122208,
+      "rss_sum_kib": 75616,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2155276659833,
+      "rss_sum_kib": 71808,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2156271015708,
+      "rss_sum_kib": 71696,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2157266505166,
+      "rss_sum_kib": 71696,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2158266305250,
+      "rss_sum_kib": 71696,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2159269047916,
+      "rss_sum_kib": 71696,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2160251178708,
+      "rss_sum_kib": 59296,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2161261633000,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2162238499083,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2163237182333,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2164271816125,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2165266696000,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2166277580166,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2167268894208,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2168271432500,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2169273899416,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2170248931083,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2171275950916,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2172248508666,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2173241249625,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2174275350083,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2175277688916,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2176270687291,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2177265819791,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2178266039958,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2179251496083,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2180252641375,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2181266972083,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2182267847958,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2183272620583,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2184273709000,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2185271193500,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2186272255875,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2187268320375,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2188249080166,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2189271043291,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2190273008708,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2191270508750,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2192271685041,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2193274628958,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2194224335416,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2195270471541,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2196270039041,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2197266477041,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2198255137000,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2199259872458,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2200271179291,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2201269921041,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2202274294708,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2203267303125,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2204230815750,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2205268685708,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2206267982500,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2207268108208,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2208257293041,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2209269739125,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2210269477875,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2211239881750,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2212266620791,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2213230303875,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2214266327083,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2215269393833,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2216271211500,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2217270371750,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2218271598458,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2219270291541,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2220254935833,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2221273462250,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2222246651583,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2223276080875,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2224266386166,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2225275838083,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2226267515791,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2227271537333,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2228230732666,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2229266766458,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2230266782500,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2231273211666,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2232257518916,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2233267114333,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2234271637541,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2235267577000,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2236274859666,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2237263254916,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2238266152083,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2239232679708,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2240274436125,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2241267170916,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2242270366916,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2243269870500,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2244269506000,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2245272068708,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2246272848041,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2247264912625,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2248268931041,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2249267807208,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2250269328541,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2251246268916,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2252267455375,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2253270804666,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2254257003500,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2255230343000,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2256263362583,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2257266696833,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2258257566125,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2259242835416,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2260265773375,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2261271398083,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2262270521208,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2263235024666,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2264272310041,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2265276868500,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2266268070125,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2267269177708,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2268267315291,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2269267083500,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2270268547500,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2271278824041,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2272269076916,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2273268636166,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2274253494875,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2275272029375,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2276269319625,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2277270748375,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2278266753291,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2279266637708,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2280281104125,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2281272014291,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2282233864416,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2283275185625,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2284257955083,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2285272326958,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2286263834500,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2287265799291,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2288259678416,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2289256228750,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2290241191500,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2291256057333,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2292270317375,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2293273558375,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2294266098541,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2295232475916,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2296267814083,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2297272589250,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2298268190708,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2299267964916,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2300267279083,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2301264674875,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2302274680375,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2303264990833,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2304277598375,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2305273418250,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2306268224375,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2307262810166,
+      "rss_sum_kib": 59280,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2308232700750,
+      "rss_sum_kib": 59216,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2309271241916,
+      "rss_sum_kib": 59216,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2310273707500,
+      "rss_sum_kib": 59216,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2311265729166,
+      "rss_sum_kib": 59216,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2312273144583,
+      "rss_sum_kib": 59216,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2313266128125,
+      "rss_sum_kib": 59216,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2314274296541,
+      "rss_sum_kib": 59216,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2315268604041,
+      "rss_sum_kib": 59216,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2316268836333,
+      "rss_sum_kib": 59216,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2317266509583,
+      "rss_sum_kib": 59216,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2318235376125,
+      "rss_sum_kib": 59168,
+      "cpu_time_seconds_sum": 0.37,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2319274096208,
+      "rss_sum_kib": 59168,
+      "cpu_time_seconds_sum": 0.38,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2320271863333,
+      "rss_sum_kib": 59168,
+      "cpu_time_seconds_sum": 0.38,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2321256426958,
+      "rss_sum_kib": 59168,
+      "cpu_time_seconds_sum": 0.38,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2322267636333,
+      "rss_sum_kib": 59168,
+      "cpu_time_seconds_sum": 0.38,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2323257855541,
+      "rss_sum_kib": 59168,
+      "cpu_time_seconds_sum": 0.38,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2324232757000,
+      "rss_sum_kib": 59168,
+      "cpu_time_seconds_sum": 0.38,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2325254171541,
+      "rss_sum_kib": 59168,
+      "cpu_time_seconds_sum": 0.38,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2326264171833,
+      "rss_sum_kib": 59168,
+      "cpu_time_seconds_sum": 0.38,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2327274058708,
+      "rss_sum_kib": 59168,
+      "cpu_time_seconds_sum": 0.38,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2328256404166,
+      "rss_sum_kib": 59168,
+      "cpu_time_seconds_sum": 0.38,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2329264344583,
+      "rss_sum_kib": 59168,
+      "cpu_time_seconds_sum": 0.38,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2330255830333,
+      "rss_sum_kib": 59168,
+      "cpu_time_seconds_sum": 0.38,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    },
+    {
+      "candidate": "slint",
+      "kind": "idle",
+      "launch_index": 10,
+      "timestamp_ns": 2331266640666,
+      "rss_sum_kib": 59168,
+      "cpu_time_seconds_sum": 0.38,
+      "process_count": 1,
+      "pids": [
+        76527
+      ]
+    }
+  ]
+}

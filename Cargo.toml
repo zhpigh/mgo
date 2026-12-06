@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["experiments/desktop-stack"]
 members = [
     "crates/mgo-core",
     "crates/mgo-daemon",
