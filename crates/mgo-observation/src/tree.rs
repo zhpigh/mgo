@@ -615,3 +615,619 @@ fn ensure_identity_continuity(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mgo_core::phase1::{
+        capability::{EvidenceKind, Sha256},
+        identity::{DeviceId, EvidenceId, FenceEpoch, NodeId, SessionId, TransformGeneration},
+        observation::{TreeInvalidationReason, UiNodeSummary},
+        version::SchemaVersion,
+    };
+
+    const NOW: TimestampMs = TimestampMs(1_000);
+    const SPECS: &[(&str, Option<&str>, &str)] = &[
+        ("root", None, "window"),
+        ("child-a", Some("root"), "button"),
+        ("child-b", Some("root"), "list"),
+    ];
+
+    fn scope() -> ObservationScope {
+        ObservationScope {
+            authority_scope: "authority-tree".into(),
+            target_id: "target-tree".into(),
+            device_id: DeviceId::new("device-tree").unwrap(),
+            session_id: SessionId::new("session-tree").unwrap(),
+            fence_epoch: FenceEpoch::new(1),
+        }
+    }
+
+    fn evidence() -> EvidenceReference {
+        EvidenceReference {
+            evidence_id: EvidenceId::new("evidence-tree").unwrap(),
+            kind: EvidenceKind::MockContract,
+            source: "mgo-observation-tree-tests".into(),
+            source_version: "1".into(),
+            observed_at: NOW,
+            hash: Sha256::from_bytes([3; 32]),
+            interpretation: "deterministic mock UI tree".into(),
+        }
+    }
+
+    fn parts(
+        scope: ObservationScope,
+        tree_id: &str,
+        revision: u64,
+        generation: u64,
+        specs: &[(&str, Option<&str>, &str)],
+    ) -> (ObservationScope, UiTreeSnapshot, Vec<StableUiElement>) {
+        let nodes = specs
+            .iter()
+            .map(|(stable_id, parent, role)| UiNodeSummary {
+                node_id: NodeId::new(*stable_id).unwrap(),
+                parent_id: (*parent).map(|parent| NodeId::new(parent).unwrap()),
+                bounds: None,
+                role: (*role).into(),
+                enabled: true,
+                visible: true,
+                focused: false,
+                text_redacted: true,
+            })
+            .collect();
+        let elements = specs
+            .iter()
+            .map(|(stable_id, parent, role)| StableUiElement {
+                stable_id: StableElementId::new(*stable_id).unwrap(),
+                node_id: NodeId::new(*stable_id).unwrap(),
+                parent_stable_id: (*parent).map(|parent| StableElementId::new(parent).unwrap()),
+                role: (*role).into(),
+                bounds: None,
+                provenance: ElementProvenance {
+                    source: ObservationSource::Mock,
+                    evidence: evidence(),
+                    identity_confidence: IdentityConfidence::Verified,
+                },
+            })
+            .collect();
+        let snapshot = UiTreeSnapshot {
+            schema_version: SchemaVersion::UI_TREE_V1,
+            tree_id: TreeId::new(tree_id).unwrap(),
+            device_id: scope.device_id.clone(),
+            session_id: scope.session_id.clone(),
+            ui_generation: UiGeneration::new(generation),
+            revision: UiRevision::new(revision),
+            captured_at: NOW,
+            transform_generation: TransformGeneration::new(1),
+            nodes,
+        };
+        (scope, snapshot, elements)
+    }
+
+    fn make_tree_in(
+        scope: ObservationScope,
+        tree_id: &str,
+        revision: u64,
+        generation: u64,
+        specs: &[(&str, Option<&str>, &str)],
+    ) -> ScopedUiTree {
+        let (scope, snapshot, elements) = parts(scope, tree_id, revision, generation, specs);
+        ScopedUiTree::new(scope, snapshot, elements).unwrap()
+    }
+
+    fn make_tree(
+        revision: u64,
+        generation: u64,
+        specs: &[(&str, Option<&str>, &str)],
+    ) -> ScopedUiTree {
+        make_tree_in(scope(), "tree-1", revision, generation, specs)
+    }
+
+    fn tree_id() -> TreeId {
+        TreeId::new("tree-1").unwrap()
+    }
+
+    fn cache_config(ttl: u64, snapshots: u32, scopes: u32) -> UiTreeCacheConfig {
+        UiTreeCacheConfig {
+            maximum_ttl_ms: ttl,
+            maximum_snapshots: snapshots,
+            maximum_invalidations: 4,
+            maximum_scopes: scopes,
+            maximum_history_bytes: 4_096,
+        }
+    }
+
+    #[test]
+    fn scoped_tree_builds_expected_structure_and_order() {
+        let tree = make_tree(1, 1, SPECS);
+        assert_eq!(tree.elements.len(), 3);
+        assert_eq!(tree.elements[0].stable_id.as_str(), "root");
+        assert!(tree.elements[0].parent_stable_id.is_none());
+        assert_eq!(tree.elements[1].stable_id.as_str(), "child-a");
+        assert_eq!(
+            tree.elements[1]
+                .parent_stable_id
+                .as_ref()
+                .map(StableElementId::as_str),
+            Some("root")
+        );
+        assert_eq!(tree.elements[2].stable_id.as_str(), "child-b");
+
+        let node_id = NodeId::new("child-a").unwrap();
+        let reference = tree.reference(&node_id, TimestampMs(2_000)).unwrap();
+        assert_eq!(reference.reference.node_id, node_id);
+        assert_eq!(reference.reference.device_id, tree.snapshot.device_id);
+        assert_eq!(reference.reference.session_id, tree.snapshot.session_id);
+        assert_eq!(reference.reference.tree_id, tree.snapshot.tree_id);
+        assert_eq!(reference.reference.revision, UiRevision::new(1));
+        assert_eq!(reference.reference.expires_at, TimestampMs(2_000));
+        assert_eq!(reference.stable_element_id.as_str(), "child-a");
+        assert_eq!(reference.scope, tree.scope);
+        assert_eq!(reference.provenance, tree.elements[1].provenance);
+
+        assert!(
+            tree.element(&StableElementId::new("root").unwrap())
+                .is_some()
+        );
+        assert_eq!(
+            tree.reference(&NodeId::new("missing").unwrap(), TimestampMs(2_000))
+                .unwrap_err(),
+            ObservationError::Stale
+        );
+    }
+
+    #[test]
+    fn scoped_tree_rejects_cyclic_or_malformed_parents() {
+        let base_scope = scope();
+
+        let cycle = &[("root", Some("root"), "window")];
+        let (cycle_scope, cycle_snapshot, cycle_elements) =
+            parts(base_scope.clone(), "tree-1", 1, 1, cycle);
+        assert_eq!(
+            ScopedUiTree::new(cycle_scope, cycle_snapshot, cycle_elements).unwrap_err(),
+            ObservationError::InvalidRequest
+        );
+
+        let dangling = &[
+            ("root", None, "window"),
+            ("child", Some("absent"), "button"),
+        ];
+        let (dangling_scope, dangling_snapshot, dangling_elements) =
+            parts(base_scope.clone(), "tree-1", 1, 1, dangling);
+        assert_eq!(
+            ScopedUiTree::new(dangling_scope, dangling_snapshot, dangling_elements).unwrap_err(),
+            ObservationError::InvalidRequest
+        );
+
+        let mut tree = make_tree(1, 1, SPECS);
+        tree.elements[1].parent_stable_id = None;
+        assert_eq!(
+            ScopedUiTree::new(
+                tree.scope.clone(),
+                tree.snapshot.clone(),
+                tree.elements.clone(),
+            )
+            .unwrap_err(),
+            ObservationError::InvalidRequest
+        );
+
+        let mut tree = make_tree(1, 1, SPECS);
+        tree.elements.pop();
+        assert_eq!(
+            ScopedUiTree::new(
+                tree.scope.clone(),
+                tree.snapshot.clone(),
+                tree.elements.clone(),
+            )
+            .unwrap_err(),
+            ObservationError::InvalidRequest
+        );
+
+        let mut tree = make_tree(1, 1, SPECS);
+        tree.elements[1].role = "checkbox".into();
+        assert_eq!(
+            ScopedUiTree::new(
+                tree.scope.clone(),
+                tree.snapshot.clone(),
+                tree.elements.clone(),
+            )
+            .unwrap_err(),
+            ObservationError::InvalidRequest
+        );
+
+        let mut tree = make_tree(1, 1, SPECS);
+        tree.elements[1].bounds = Some(DeviceBounds {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        });
+        assert_eq!(
+            ScopedUiTree::new(
+                tree.scope.clone(),
+                tree.snapshot.clone(),
+                tree.elements.clone(),
+            )
+            .unwrap_err(),
+            ObservationError::InvalidRequest
+        );
+
+        let mut tree = make_tree(1, 1, SPECS);
+        tree.elements[1].stable_id = tree.elements[0].stable_id.clone();
+        assert_eq!(
+            ScopedUiTree::new(
+                tree.scope.clone(),
+                tree.snapshot.clone(),
+                tree.elements.clone(),
+            )
+            .unwrap_err(),
+            ObservationError::InvalidRequest
+        );
+
+        let mut tree = make_tree(1, 1, SPECS);
+        tree.elements[1].provenance.identity_confidence = IdentityConfidence::Uncertain;
+        assert_eq!(
+            ScopedUiTree::new(
+                tree.scope.clone(),
+                tree.snapshot.clone(),
+                tree.elements.clone(),
+            )
+            .unwrap_err(),
+            ObservationError::InvalidRequest
+        );
+
+        let mut tree = make_tree(1, 1, SPECS);
+        tree.snapshot.nodes[1].text_redacted = false;
+        assert_eq!(
+            ScopedUiTree::new(
+                tree.scope.clone(),
+                tree.snapshot.clone(),
+                tree.elements.clone(),
+            )
+            .unwrap_err(),
+            ObservationError::InvalidRequest
+        );
+
+        let mut tree = make_tree(1, 1, SPECS);
+        tree.snapshot.device_id = DeviceId::new("device-other").unwrap();
+        assert_eq!(
+            ScopedUiTree::new(
+                tree.scope.clone(),
+                tree.snapshot.clone(),
+                tree.elements.clone(),
+            )
+            .unwrap_err(),
+            ObservationError::ScopeMismatch
+        );
+
+        let mut bad_scope = scope();
+        bad_scope.authority_scope = String::new();
+        let tree = make_tree(1, 1, SPECS);
+        assert_eq!(
+            ScopedUiTree::new(bad_scope, tree.snapshot, tree.elements).unwrap_err(),
+            ObservationError::InvalidRequest
+        );
+    }
+
+    #[test]
+    fn stable_element_identity_is_stable_and_the_identifier_is_bounded() {
+        assert!(StableElementId::new("tree:node-1_v2.3-x").is_ok());
+        let long = "a".repeat(129);
+        for invalid in ["", "has space", long.as_str()] {
+            assert_eq!(
+                StableElementId::new(invalid).unwrap_err(),
+                ObservationError::InvalidRequest
+            );
+        }
+
+        let first = StableElementId::new("node-1").unwrap();
+        let second = StableElementId::new("node-1").unwrap();
+        assert_eq!(first, second);
+        let mut identity_set = std::collections::BTreeSet::new();
+        identity_set.insert(first);
+        identity_set.insert(second);
+        assert_eq!(identity_set.len(), 1);
+        assert_ne!(
+            StableElementId::new("node-1").unwrap(),
+            StableElementId::new("node-2").unwrap()
+        );
+    }
+
+    #[test]
+    fn ui_tree_cache_rejects_stale_revisions_and_honours_ttl() {
+        let mut cache = UiTreeCache::with_config(cache_config(100, 4, 4));
+        let tree = make_tree(1, 1, SPECS);
+        cache.insert(tree.clone(), NOW).unwrap();
+        assert_eq!(cache.latest(&scope(), &tree_id(), NOW).unwrap(), &tree);
+
+        cache.insert(tree.clone(), NOW).unwrap();
+        assert_eq!(cache.latest(&scope(), &tree_id(), NOW).unwrap(), &tree);
+
+        // The accepted revision is also the revision floor: an older or
+        // equal-revision tree with different content is refused as invalidated.
+        assert_eq!(
+            cache.insert(make_tree(0, 1, SPECS), NOW).unwrap_err(),
+            ObservationError::TreeInvalidated
+        );
+        assert_eq!(
+            cache
+                .insert(make_tree(1, 1, &[("root", None, "window")]), NOW)
+                .unwrap_err(),
+            ObservationError::TreeInvalidated
+        );
+
+        assert_eq!(
+            cache
+                .latest(&scope(), &tree_id(), TimestampMs(NOW.0 + 100))
+                .unwrap(),
+            &tree
+        );
+        assert_eq!(
+            cache
+                .latest(&scope(), &tree_id(), TimestampMs(NOW.0 + 101))
+                .unwrap_err(),
+            ObservationError::Stale
+        );
+        assert!(
+            cache
+                .latest(&scope(), &tree_id(), TimestampMs(NOW.0 + 100))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn ui_tree_cache_applies_invalidation_floors_and_bounded_history() {
+        let mut cache = UiTreeCache::with_config(cache_config(30_000, 4, 4));
+        cache.insert(make_tree(2, 1, SPECS), NOW).unwrap();
+
+        let event = TreeInvalidated {
+            tree_id: tree_id(),
+            device_id: scope().device_id.clone(),
+            session_id: scope().session_id.clone(),
+            invalidated_revision: UiRevision::new(2),
+            reason: TreeInvalidationReason::Navigation,
+            invalidated_at: NOW,
+            replacement_revision: None,
+        };
+        assert_eq!(cache.invalidate(&event, NOW).unwrap(), 1);
+        assert_eq!(
+            cache.latest(&scope(), &tree_id(), NOW).unwrap_err(),
+            ObservationError::Stale
+        );
+        assert_eq!(cache.invalidations().count(), 1);
+
+        assert_eq!(
+            cache.insert(make_tree(2, 1, SPECS), NOW).unwrap_err(),
+            ObservationError::TreeInvalidated
+        );
+        cache.insert(make_tree(3, 1, SPECS), NOW).unwrap();
+        assert_eq!(
+            cache
+                .latest(&scope(), &tree_id(), NOW)
+                .unwrap()
+                .snapshot
+                .revision,
+            UiRevision::new(3)
+        );
+
+        let bad_event = TreeInvalidated {
+            invalidated_revision: UiRevision::new(3),
+            replacement_revision: Some(UiRevision::new(3)),
+            ..event.clone()
+        };
+        assert_eq!(
+            cache.invalidate(&bad_event, NOW).unwrap_err(),
+            ObservationError::InvalidRequest
+        );
+
+        let early_event = TreeInvalidated {
+            invalidated_at: TimestampMs(NOW.0 + 10),
+            ..event.clone()
+        };
+        assert_eq!(
+            cache.invalidate(&early_event, NOW).unwrap_err(),
+            ObservationError::InvalidRequest
+        );
+
+        for revision in 10..16 {
+            let next_event = TreeInvalidated {
+                invalidated_revision: UiRevision::new(revision),
+                ..event.clone()
+            };
+            cache.invalidate(&next_event, NOW).unwrap();
+        }
+        assert_eq!(cache.invalidations().count(), 4);
+    }
+
+    #[test]
+    fn ui_tree_cache_evicts_oldest_snapshots_and_scopes() {
+        let mut snapshots = UiTreeCache::with_config(cache_config(30_000, 1, 4));
+        let first = make_tree_in(scope(), "tree-a", 1, 1, SPECS);
+        snapshots.insert(first, NOW).unwrap();
+        let second = make_tree_in(scope(), "tree-b", 1, 1, SPECS);
+        snapshots
+            .insert(second.clone(), TimestampMs(NOW.0 + 1))
+            .unwrap();
+        assert_eq!(
+            snapshots
+                .latest(
+                    &scope(),
+                    &TreeId::new("tree-a").unwrap(),
+                    TimestampMs(NOW.0 + 1),
+                )
+                .unwrap_err(),
+            ObservationError::Stale
+        );
+        assert_eq!(
+            snapshots
+                .latest(
+                    &scope(),
+                    &TreeId::new("tree-b").unwrap(),
+                    TimestampMs(NOW.0 + 1),
+                )
+                .unwrap(),
+            &second
+        );
+
+        let mut scopes = UiTreeCache::with_config(cache_config(30_000, 4, 1));
+        let first_scope = scope();
+        let mut second_scope = scope();
+        second_scope.target_id = "target-2".into();
+        scopes
+            .insert(
+                make_tree_in(first_scope.clone(), "tree-1", 1, 1, SPECS),
+                NOW,
+            )
+            .unwrap();
+        scopes
+            .insert(
+                make_tree_in(second_scope.clone(), "tree-1", 1, 1, SPECS),
+                TimestampMs(NOW.0 + 1),
+            )
+            .unwrap();
+        assert_eq!(
+            scopes.latest(&first_scope, &tree_id(), NOW).unwrap_err(),
+            ObservationError::Stale
+        );
+        assert_eq!(
+            scopes
+                .latest(&second_scope, &tree_id(), TimestampMs(NOW.0 + 1))
+                .unwrap()
+                .scope,
+            second_scope
+        );
+    }
+
+    #[test]
+    fn ui_tree_cache_resolves_only_the_exact_scope_revision_and_provenance() {
+        let mut cache = UiTreeCache::with_config(cache_config(30_000, 4, 4));
+        let tree = make_tree(1, 1, SPECS);
+        cache.insert(tree.clone(), NOW).unwrap();
+
+        let reference = tree
+            .reference(&NodeId::new("child-a").unwrap(), TimestampMs(5_000))
+            .unwrap();
+        let resolved = cache.resolve(&reference, UiRevision::new(1), NOW).unwrap();
+        assert_eq!(resolved.element.stable_id.as_str(), "child-a");
+        assert_eq!(resolved.tree, &tree);
+
+        assert_eq!(
+            cache
+                .resolve(&reference, UiRevision::new(2), NOW)
+                .unwrap_err(),
+            ObservationError::Stale
+        );
+        assert_eq!(
+            cache
+                .resolve(&reference, UiRevision::new(1), TimestampMs(5_000))
+                .unwrap_err(),
+            ObservationError::Stale
+        );
+
+        let mut wrong_element = reference.clone();
+        wrong_element.stable_element_id = StableElementId::new("root").unwrap();
+        assert_eq!(
+            cache
+                .resolve(&wrong_element, UiRevision::new(1), NOW)
+                .unwrap_err(),
+            ObservationError::Stale
+        );
+
+        let mut wrong_provenance = reference.clone();
+        wrong_provenance.provenance.identity_confidence = IdentityConfidence::Provisional;
+        assert_eq!(
+            cache
+                .resolve(&wrong_provenance, UiRevision::new(1), NOW)
+                .unwrap_err(),
+            ObservationError::Stale
+        );
+
+        let mut wrong_scope = reference.clone();
+        wrong_scope.scope.target_id = "other-target".into();
+        assert_eq!(
+            cache
+                .resolve(&wrong_scope, UiRevision::new(1), NOW)
+                .unwrap_err(),
+            ObservationError::Stale
+        );
+    }
+
+    #[test]
+    fn ui_tree_cache_rejects_conflicting_stable_identity_across_revisions() {
+        let mut cache = UiTreeCache::with_config(cache_config(30_000, 4, 4));
+        cache.insert(make_tree(1, 1, SPECS), NOW).unwrap();
+
+        let renamed_role = make_tree(
+            2,
+            1,
+            &[
+                ("root", None, "link"),
+                ("child-a", Some("root"), "button"),
+                ("child-b", Some("root"), "list"),
+            ],
+        );
+        assert_eq!(
+            cache.insert(renamed_role, NOW).unwrap_err(),
+            ObservationError::IdentityConflict
+        );
+    }
+
+    #[test]
+    fn ui_tree_cache_config_is_fail_closed() {
+        UiTreeCacheConfig::default().validate().unwrap();
+        let invalid_configs = [
+            UiTreeCacheConfig {
+                maximum_ttl_ms: 0,
+                ..UiTreeCacheConfig::default()
+            },
+            UiTreeCacheConfig {
+                maximum_snapshots: 0,
+                ..UiTreeCacheConfig::default()
+            },
+            UiTreeCacheConfig {
+                maximum_invalidations: 0,
+                ..UiTreeCacheConfig::default()
+            },
+            UiTreeCacheConfig {
+                maximum_scopes: 0,
+                ..UiTreeCacheConfig::default()
+            },
+            UiTreeCacheConfig {
+                maximum_history_bytes: 0,
+                ..UiTreeCacheConfig::default()
+            },
+        ];
+        for invalid in invalid_configs {
+            assert_eq!(
+                invalid.validate().unwrap_err(),
+                ObservationError::InvalidRequest
+            );
+        }
+
+        let mut cache = UiTreeCache::with_config(UiTreeCacheConfig {
+            maximum_snapshots: 0,
+            ..UiTreeCacheConfig::default()
+        });
+        assert_eq!(
+            cache.insert(make_tree(1, 1, SPECS), NOW).unwrap_err(),
+            ObservationError::InvalidRequest
+        );
+        assert_eq!(cache.config().maximum_snapshots, 0);
+
+        let default_cache = UiTreeCache::default();
+        assert_eq!(default_cache.config(), UiTreeCacheConfig::default());
+        assert_eq!(default_cache.cache_policy(), &UiTreeCachePolicy::default());
+        assert!(!default_cache.cache_policy().persist_node_text);
+    }
+
+    #[test]
+    fn ui_tree_cache_prune_expires_snapshots() {
+        let mut cache = UiTreeCache::with_config(cache_config(100, 4, 4));
+        cache.insert(make_tree(1, 1, SPECS), NOW).unwrap();
+        cache.prune(TimestampMs(NOW.0 + 101)).unwrap();
+        assert_eq!(
+            cache.latest(&scope(), &tree_id(), NOW).unwrap_err(),
+            ObservationError::Stale
+        );
+    }
+}
