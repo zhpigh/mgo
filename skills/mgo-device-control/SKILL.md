@@ -40,7 +40,8 @@ that reaches credential verification is refused by the daemon with
 lease, wrong credential scope, or audit or fence unavailability—are refused
 with their own codes. **No grant is ever issued**. Because no grant can exist,
 `mgo_phase1_submit_human` and `mgo_phase1_release_human_grant` are refused with
-`human_action_not_authorized`. They stay listed as served because the routes
+`human_action_not_authorized` once a session is present (with no session the
+code is `stale_session`). They stay listed as served because the routes
 are reachable and the refusal is a daemon authority decision, not a transport
 failure; a human workflow cannot succeed here until a phone human credential
 provider exists. Use `mgo_phase1_emergency_fence` to stop AI action.

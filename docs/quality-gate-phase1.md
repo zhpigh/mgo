@@ -236,6 +236,8 @@ invocation would write a marker and fail the contract.
 | `failure_injection.py` | malformed/oversized/timeout/EOF input, lease expiry, mock failure modes, reconnect and restart fencing |
 | `disk_preflight_test.py` | missing/invalid budget and the fail-closed 2x watermark boundary |
 | `resource_preflight_test.py` | deterministic coverage of every revised resource stop condition |
+| `skill_package_contract.py` | the skill-package checker itself: the real tree passes, while temporary fixtures with a wrong MCP tool name, a default-mode tool name, a wrong CLI command, a wrong CLI flag, a wrong protocol-version pin, a wrong desktop tool/command/daemon flag, and unparseable MCP source are each rejected (or reported as "cannot verify") without cargo or a device |
+| `sdk_contract.py` | the external SDK surface: builds and runs the committed out-of-tree example in a temporary directory outside the workspace with a path dependency on `sdk/mgo-sdk`, checks the SDK manifest's versioning policy and public items, and confirms the example is its own workspace that does not reach past the SDK into harness, core or protocol |
 
 The transport-free phone API bridge (`crates/mgo-daemon/src/phone_api`) and the
 shared desktop authority runtime are library-only surfaces: they deliberately

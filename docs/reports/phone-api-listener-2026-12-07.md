@@ -63,7 +63,7 @@ is the compiled `AndroidInputAdapter` over `MockAndroidTransport`.
 |---|---|
 | `mgo_phase1_capabilities` | Yes, local inventory (no I/O) |
 | `mgo_phase1_claim_open`, `submit_ai`, `dispatch_next`, `emergency_fence`, `recover` | Yes, over `--backend phone` on a loopback address |
-| `mgo_phase1_human_takeover`, `submit_human`, `release_human_grant` | Served, but cannot succeed in this lane: there is no phone human credential provider, so takeover is refused with `broker_unavailable`, no grant is issued, and submit/release are refused with `human_action_not_authorized` |
+| `mgo_phase1_human_takeover`, `submit_human`, `release_human_grant` | Served, but cannot succeed in this lane: there is no phone human credential provider, so a takeover that reaches credential verification is refused with `broker_unavailable` (earlier prerequisite failures are refused with their own codes), no grant is issued, and submit/release are refused with `human_action_not_authorized` once a session is present (with no session the code is `stale_session`) |
 | `mgo_phase1_negotiate`, `discover`, `session`, `observe_ui_tree`, `audit_summary` | **No.** No WP1 endpoint exists; each fails with `unsupported_capability` and `no WP1 endpoint is served` |
 
 The skill package (`skills/mgo-device-control/SKILL.md`, `README.md`, examples)
@@ -79,11 +79,13 @@ free loopback port:
 
 1. **All eight routes over a real socket.** `recover` (empty runtime),
    `claim_open`, `submit_ai`, `dispatch_next` (the mock tap completes),
-   `human_takeover` (served, refused with `broker_unavailable` because Phase 1
-   has no human credential provider), `submit_human` and `release_human_grant`
-   (daemon authority refusal `human_action_not_authorized` for an unknown
-   grant, proving the request reached the authority), and `emergency_fence`
-   (fenced, journaled).
+   `human_takeover` (served; a takeover that reaches credential verification is
+   refused with `broker_unavailable` because Phase 1 has no human credential
+   provider, while earlier prerequisite failures are refused with their own
+   codes), `submit_human` and `release_human_grant` (daemon authority refusal
+   `human_action_not_authorized` for an unknown grant once a session is present
+   — with no session the code is `stale_session` — proving the request reached
+   the authority), and `emergency_fence` (fenced, journaled).
 2. **Closed DTO on the wire.** An unknown field, `api_version: "2"`, and a body
    over 65,536 bytes are each rejected; a rejected surface creates no claim (the
    same session/claim pair then opens successfully).
@@ -109,11 +111,16 @@ invariant.
 - The lane is device-free: no ADB process, device, emulator, account, real
   credential, network service, frame, or message body. No content is persisted
   or logged.
-- `human_takeover` is served but refused: every credential returns
-  `broker_unavailable`. This is a daemon authority decision, not a transport
-  failure, and no grant is created.
+- `human_takeover` is served but refused on the intended path: a credential
+  that reaches credential verification returns `broker_unavailable`. The
+  runtime checks prerequisites first and refuses an earlier failure with its own
+  code (`fence_journal_unavailable`, `audit_unavailable`, `invalid_request`,
+  `ownership_uncertain`, `stale_session`, or `human_credential_wrong_scope`).
+  This is a daemon authority decision, not a transport failure, and no grant is
+  created.
 - `submit_human` and `release_human_grant` are served but refuse an unknown
-  grant with `human_action_not_authorized`.
+  grant with `human_action_not_authorized` once a session is present; with no
+  session present the code is `stale_session`.
 - The listener is not a production transport: no caller authentication, no TLS,
   no pairing, no reconnect, no persistent authority store.
 

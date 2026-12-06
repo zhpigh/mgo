@@ -11,9 +11,11 @@
 //! The lane is deterministic and device-free. The effect path is the compiled
 //! `AndroidInputAdapter` over `MockAndroidTransport`, so no ADB binary, device,
 //! emulator, account, credential, or network service is contacted. Phase 1 has
-//! no human credential provider for this lane, so every takeover credential is
-//! refused by the runtime as `broker_unavailable`; the route is still served
-//! and the refusal is a daemon authority decision, not a transport failure.
+//! no human credential provider for this lane, so a takeover credential that
+//! reaches credential verification is refused by the runtime as
+//! `broker_unavailable` (earlier prerequisite failures are refused with their
+//! own codes); the route is still served and the refusal is a daemon authority
+//! decision, not a transport failure.
 //!
 //! The daemon parses and validates `--phone-api` with the same numeric
 //! loopback-only rule the desktop API and the browser console use before this
@@ -214,7 +216,8 @@ impl ClaimAuthenticator for HostedLaneClaimAuthenticator {
 
 /// Phase 1 has no human credential provider for the phone lane.
 ///
-/// Every credential is refused at the runtime boundary. The takeover route is
+/// Every credential that reaches this verifier is refused at the runtime
+/// boundary. The takeover route is
 /// served and reports a daemon refusal; no grant is created.
 struct NoHumanCredentialProvider;
 

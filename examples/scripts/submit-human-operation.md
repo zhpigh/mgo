@@ -3,12 +3,15 @@
 > **Phase 1 servability.** `human-takeover`, `submit-human` and
 > `release-human-grant` are served over `mgo-daemon --backend phone`, but in
 > this lane they cannot succeed: Phase 1 ships no phone human credential
-> provider, so takeover is refused with `broker_unavailable`, no grant is ever
-> issued, and submit-human and release-human-grant are refused with
-> `human_action_not_authorized`. The success shape below is **unreachable in
-> this lane**; it is what would occur once a phone human credential provider
-> exists. `audit-summary` below has **no endpoint** and fails closed with
-> `unsupported_capability` and the reason `no WP1 endpoint is served`.
+> provider, so a takeover that reaches credential verification is refused with
+> `broker_unavailable` (earlier prerequisite failures are refused with their own
+> codes), no grant is ever issued, and submit-human and release-human-grant are
+> then refused with `human_action_not_authorized` once a session is present (with
+> no session the code is `stale_session`). The success shape below is
+> **unreachable in this lane**; it is what would occur once a phone human
+> credential provider exists. `audit-summary` below has **no endpoint** and
+> fails closed with `unsupported_capability` and the reason `no WP1 endpoint is
+> served`.
 
 - WP1 protocol version: **1.0**
 - Daemon-local phone API version: **1**
@@ -86,7 +89,8 @@ human credential provider exists.
 }
 ```
 
-Actual response in this lane:
+Actual response in this lane once a session is present (with no session the code
+is `stale_session`):
 
 ```json
 {
@@ -105,21 +109,23 @@ Actual response in this lane:
 }
 ```
 
-In this lane the takeover call returns `outcome.outcome == "human_takeover"` with
+With the claim's session and lease in place, in this lane the takeover call
+returns `outcome.outcome == "human_takeover"` with
 `outcome.decision.decision == "rejected"` and
-`outcome.decision.error == "broker_unavailable"`; the submit-human and
-release-human-grant calls return `error.code == "human_action_not_authorized"`;
-the audit call fails closed with `unsupported_capability`. Once a credential
-provider exists, the release call would answer with
-`outcome.outcome == "human_grant_released"`, the takeover call with
-`"human_takeover"`, and the audit call still has no endpoint.
+`outcome.decision.error == "broker_unavailable"` once the credential reaches
+verification; the submit-human and release-human-grant calls return
+`error.code == "human_action_not_authorized"` once a session is present (with no
+session the code is `stale_session`); the audit call fails closed with
+`unsupported_capability`. Once a credential provider exists, the release call
+would answer with `outcome.outcome == "human_grant_released"`, the takeover call
+with `"human_takeover"`, and the audit call still has no endpoint.
 
 ## Error-handling rule
 
 | Situation | Exit | Rule |
 |---|---|---|
 | Grant or human authority refused | `4` | Stop. Do not try another credential, actor, or claim. In this lane no grant exists, so this refusal is the expected outcome. |
-| Takeover refused, `broker_unavailable` | `0` | The route is served and the daemon refused the credential; no grant exists in this lane. Stop the human path. |
+| Takeover refused at credential verification, `broker_unavailable` | `0` | The route is served and the daemon refused the credential; earlier prerequisite failures return their own codes instead. No grant exists in this lane. Stop the human path. |
 | Missing or malformed grant id | `2` | Fix the parameters; do not resend the same body. |
 | Version mismatch | `5` | Terminal. |
 | `delivery: "not_sent"` | `6` | Nothing was sent. Retry once with the **same** idempotency key while authority still holds. |

@@ -10,7 +10,8 @@ control of a target, or when AI action must stop immediately.
 > `human-takeover` is refused with `broker_unavailable` once it reaches
 > credential verification (earlier prerequisite failures get their own codes),
 > and no grant is ever issued. With no grant in existence, `submit-human` and
-> `release-human-grant` are refused with `human_action_not_authorized`. Step 3
+> `release-human-grant` are refused with `human_action_not_authorized` once a
+> session is present (with no session the code is `stale_session`). Step 3
 > (`emergency-fence`) does work. The success shapes in steps 1, 2 and 4 are
 > therefore marked **unreachable in this lane**: each is the shape that would
 > occur once a phone human credential provider exists. The actual responses in
@@ -55,8 +56,9 @@ The credential DTO carries `credential_id`, `issuer`, `subject_actor_id`,
 validates against **its own** clock. The surface never substitutes the
 caller's wall clock for them.
 
-Actual response in this lane (the route is served; the daemon refuses the
-takeover):
+Actual response in this lane once the request reaches credential verification
+(the route is served; the daemon refuses the takeover; earlier prerequisite
+failures are refused with their own codes):
 
 ```json
 {
@@ -108,8 +110,10 @@ Escalate to the operator instead of trying another credential.
 ## 2 — Submit one human action under the issued grant
 
 **Unreachable in this lane.** No takeover succeeds, so no grant exists to use
-here; this call is refused with `human_action_not_authorized` (exit `4`). The
-success shape below is what would occur once a credential provider exists.
+here; with a session present this call is refused with
+`human_action_not_authorized` (exit `4`; with no session the code is
+`stale_session`). The success shape below is what would occur once a credential
+provider exists.
 
 ```sh
 mgo phase1 submit-human \
@@ -145,7 +149,8 @@ local counter.
 }
 ```
 
-Actual response in this lane:
+Actual response in this lane once a session is present (with no session the code
+is `stale_session`):
 
 ```json
 {
@@ -206,8 +211,10 @@ epoch is daemon-owned; the surface does not track it locally.
 ## 4 — Release the human grant
 
 **Unreachable in this lane.** No grant is ever issued here, so there is nothing
-to release; the call is refused with `human_action_not_authorized` (exit `4`).
-The success shape below is what would occur once a credential provider exists.
+to release; with a session present the call is refused with
+`human_action_not_authorized` (exit `4`; with no session the code is
+`stale_session`). The success shape below is what would occur once a credential
+provider exists.
 
 ```sh
 mgo phase1 release-human-grant --api-version 1 --grant-id grant-abc
@@ -229,7 +236,8 @@ mgo phase1 release-human-grant --api-version 1 --grant-id grant-abc
 }
 ```
 
-Actual response in this lane:
+Actual response in this lane once a session is present (with no session the code
+is `stale_session`):
 
 ```json
 {
@@ -261,8 +269,10 @@ and never assume that a local cleanup ends the grant.
 - `delivery: "not_sent"` (exit `6`): nothing was sent. It is safe to send the
   same call once authority is confirmed.
 - `outcome.decision.error: "broker_unavailable"` (takeover; exit `0`): the route
-  is served and the daemon refused the credential because this lane has no
-  phone human credential provider. Stop; no grant exists.
+  is served and the daemon refused the credential once it reached credential
+  verification, because this lane has no phone human credential provider.
+  Earlier prerequisite failures return their own codes instead. Stop; no grant
+  exists.
 - Exit `4`: human authority was denied (for example `submit-human` or
   `release-human-grant` with no grant). Stop; do not attempt a different
   credential, actor, or claim.
