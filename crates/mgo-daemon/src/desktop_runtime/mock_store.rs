@@ -1276,13 +1276,19 @@ fn record_peer_activation(
     // A newly prepared remote session is a new generation of every authority
     // epoch. Equality is valid only for prepared -> confirmed evidence for the
     // already-retained receipt handled above.
-    if state
-        .fence_high_water
-        .get(&lineage)
-        .is_some_and(|epoch| *epoch >= receipt.lease.fence_epoch)
-    {
-        return Err(rejected(ErrorCode::StaleFence));
-    }
+    //
+    // The staleness dimensions are checked in the order the frozen WP1 contract
+    // uses: the session identity first, then the fence epoch, then the claim
+    // epoch. `mgo_core::phase1::session::validate_lease` reports
+    // `LeaseValidationError::StaleSession` before `StaleFence`, and
+    // `mgo_core::phase1::human::validate_human_action` reports
+    // `HumanActionValidationError::StaleSession` before `StaleFence`.
+    //
+    // Observable behaviour change: a request that is stale in more than one
+    // dimension is now rejected with `StaleSession` instead of `StaleFence`.
+    // The fail-closed property is unchanged - every stale input is still
+    // rejected and nothing that was previously rejected is admitted; only the
+    // reported error code differs.
     if state
         .session_high_water
         .get(&lineage)
@@ -1293,6 +1299,13 @@ fn record_peer_activation(
             .is_some_and(|generation| *generation >= receipt.binding.transport_generation)
     {
         return Err(rejected(ErrorCode::StaleSession));
+    }
+    if state
+        .fence_high_water
+        .get(&lineage)
+        .is_some_and(|epoch| *epoch >= receipt.lease.fence_epoch)
+    {
+        return Err(rejected(ErrorCode::StaleFence));
     }
     if state
         .claim_high_water
