@@ -1,6 +1,6 @@
 # mgo — Phase 0 prototype
 
-mgo aims to let humans and AI Harnesses share phone control through a local Phone Control Daemon. **This is not a usable phone controller yet.** The current runnable vertical slice is a mock-only Rust daemon with lease/fencing, a daemon-backed CLI, an MCP stdio server, and a browser observation console. Android remains a read-only probe plus an explicit mock contract backend; real device injection, frames, UI tree and production mirror are not implemented. Never let an AI use desktop-window coordinates, host mouse/keyboard automation, or focus-stealing for phone control.
+mgo aims to let humans and AI Harnesses share phone control through a local Phone Control Daemon. **This is not a usable phone controller yet.** The current runnable vertical slice is a mock-default Rust daemon with lease/fencing, a daemon-backed CLI, an MCP stdio server, and a browser observation console. Android has a read-only probe, an explicit mock contract backend (the default), and a selectable `--backend android` ADB backend that is implemented against public ADB behavior but **unverified against any real device**; it fails closed when adb is unavailable or no authorized device is attached and never falls back to the mock. Real device injection, frames, UI tree and production mirror are not verified. Never let an AI use desktop-window coordinates, host mouse/keyboard automation, or focus-stealing for phone control.
 
 ## Current capability
 
@@ -12,7 +12,7 @@ mgo aims to let humans and AI Harnesses share phone control through a local Phon
 | L3 | Recurrent device regression | Not reached |
 | L4 | Released supported product | Not reached |
 
-Android real input/mirror/UI tree: not implemented. iPhone and HarmonyOS: experimental/unverified. Latency values in the project plan are targets, not current claims. See [capability matrix](docs/device-capabilities.md), [security](docs/security.md), and [device evidence](evidence/device-probe.md).
+Android real input/mirror/UI tree: implemented code paths exist in the selectable ADB backend but are unverified against any real device; the default daemon is mock-only. iPhone and HarmonyOS: experimental/unverified. Latency values in the project plan are targets, not current claims. See [capability matrix](docs/device-capabilities.md), [security](docs/security.md), and [device evidence](evidence/device-probe.md).
 
 ## Build and check
 
@@ -67,4 +67,4 @@ MGO_DAEMON_ADDR=127.0.0.1:8787 cargo run -p mgo-mcp
 
 ## Safety and limitations
 
-Only numeric loopback bind addresses are accepted. No real-device controls are exposed. Tests use mock backends and marker-writing fake `adb`/`scrcpy` commands to prove mock mode performs no real transport calls. Never input sensitive content. No real account/message/data side effect tests were run. Backend cancellation cannot interrupt a backend that ignores its contract. Review exact-head CI and the evidence report before making capability claims.
+Only numeric loopback bind addresses are accepted. The default daemon exposes no real-device controls; `--backend android` selects an implemented-but-unverified ADB backend that fails closed without an authorized device and never falls back to the mock. Tests use mock backends and marker-writing fake `adb`/`scrcpy` commands to prove the mock path performs no real transport calls. Never input sensitive content. No real account/message/data side effect tests were run. Backend cancellation cannot interrupt a backend that ignores its contract. Review exact-head CI and the evidence report before making capability claims.

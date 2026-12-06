@@ -14,12 +14,17 @@ Covered here:
 1. the deterministic Phase 1 conformance fixtures (pure data, no binary);
 2. the daemon transport surface (loopback JSON-lines, stdio and the browser
    console; loopback-only and mock-only, with non-loopback binds refused);
-3. the daemon phone API bridge (``crates/mgo-daemon/src/phone_api``), which
+3. the daemon backend selection (``--backend mock|android``): the default is
+   the unchanged mock, the android mode is a real-device backend with no
+   device attached (or with an unauthorized device), an unknown name is
+   refused before binding, and neither android nor an unknown name can
+   silently yield a working mock;
+4. the daemon phone API bridge (``crates/mgo-daemon/src/phone_api``), which
    installs no transport of its own;
-4. the shared desktop authority runtime
+5. the shared desktop authority runtime
    (``crates/mgo-daemon/src/desktop_runtime``).
 
-Surfaces 3 and 4 are library-only: they deliberately install no transport, so
+Surfaces 4 and 5 are library-only: they deliberately install no transport, so
 there is no endpoint to call. They are exercised in two ways:
 
 * statically, by pinning the frozen source contract of the bridge and of the
@@ -35,16 +40,23 @@ Requires the heavy-gate build output; run ``just build-daemon`` and
 """
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
+import os
 import re
+import socket
 import subprocess
+import tempfile
 from pathlib import Path
 
 from harness import (
     DAEMON,
     ROOT,
     Daemon,
+    acquire,
+    execute,
+    fake_real_transport_env,
     free_port,
     require_binary,
     run_crate_tests,
@@ -213,6 +225,212 @@ def raw_http(port: int, method: str, path: str, *, body=None, headers=None):
         return response.status, response.read()
     finally:
         connection.close()
+
+
+@contextlib.contextmanager
+def fake_adb_env(devices_output: str):
+    """A deterministic fake ``adb``; never installs or drives a real one.
+
+    The daemon is pointed at it with ``--adb-path`` (and it is also first on
+    ``PATH``). The marker records that the daemon's read-only startup
+    enumeration ran. No device, no real adb process, no credential.
+    """
+    with tempfile.TemporaryDirectory(prefix="mgo-fake-adb-") as tmp:
+        root = Path(tmp)
+        output_file = root / "devices.txt"
+        output_file.write_text(devices_output, encoding="utf-8")
+        marker = root / "adb-invoked"
+        script = root / "adb"
+        script.write_text(
+            "#!/bin/sh\n"
+            f"printf 'invoked\\n' >> '{marker}'\n"
+            f"cat '{output_file}'\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        env = os.environ.copy()
+        # Never let an inherited override leak a real adb into this contract.
+        env.pop("MGO_ADB_PATH", None)
+        env["PATH"] = str(root) + os.pathsep + env.get("PATH", "")
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        yield env, marker, script
+
+
+def backend_status(daemon: Daemon) -> dict:
+    response = daemon.rpc({"op": "get_backend", "device_id": "local"})
+    require(response.get("ok") is True, f"get_backend failed: {response}")
+    return response["data"]["backend"]
+
+
+def backend_capabilities(daemon: Daemon) -> list:
+    response = daemon.rpc({"op": "get_status", "device_id": "local"})
+    require(response.get("ok") is True, f"get_status failed: {response}")
+    return response["data"]["capabilities"]
+
+
+def refused_lease(daemon: Daemon) -> dict:
+    return daemon.rpc(
+        {
+            "op": "acquire_lease",
+            "device_id": "local",
+            "ttl_ms": 1_000,
+            "actor_id": "backend-contract",
+        }
+    )
+
+
+def check_backend_selection() -> None:
+    """The daemon selects mock by default and can select the real ADB backend.
+
+    Direct assertions, not counts: the default mock keeps its status and
+    counters; ``--backend android`` is a non-mock real-device backend that is
+    offline with no authorized device; an unauthorized attached device stays
+    offline and pairing-required; and an unknown backend name is refused
+    before any listener is created, so neither path can silently become a
+    working mock.
+    """
+    # 1. Default is the mock, with unchanged status and counters.
+    with fake_real_transport_env() as (env, marker):
+        with Daemon(env=env) as daemon:
+            backend = backend_status(daemon)
+            require(backend["mock"] is True, backend)
+            require(backend["transport"] == "mock-contract", backend)
+            require(backend["real_device"] is False, backend)
+            require(backend["real_transport_calls"] == 0, backend)
+            require(
+                "mock_observation" in backend_capabilities(daemon),
+                "the default backend lost its mock observation capability",
+            )
+            lease = acquire(daemon, actor="backend-default")
+            executed = execute(
+                daemon, lease, {"action": "tap", "params": {"x": 1, "y": 2}}
+            )
+            require(executed.get("ok") is True, executed)
+            after = backend_status(daemon)
+            require(after["mock"] is True, after)
+            require(after["action_calls"] == 1, after)
+            require(after["real_transport_calls"] == 0, after)
+        require(not marker.exists(), "the default mock backend invoked adb/scrcpy")
+
+    # 2. android, adb available, no device attached: real backend, no device.
+    with fake_adb_env("List of devices attached\n") as (env, marker, script):
+        daemon = Daemon(
+            extra_args=("--backend", "android", "--adb-path", str(script)), env=env
+        )
+        try:
+            backend = backend_status(daemon)
+            require(backend["mock"] is False, "android was presented as the mock")
+            require(backend["real_device"] is False, backend)
+            require(backend["online"] is False, backend)
+            require(backend["transport"] == "adb", backend)
+            require(backend["name"] == "android-adb", backend)
+            require(
+                backend["real_transport_calls"] == 1,
+                f"one startup enumeration must be one honest transport call: {backend}",
+            )
+            capabilities = backend_capabilities(daemon)
+            require("touch" in capabilities, capabilities)
+            require(
+                "mock_observation" not in capabilities,
+                "the android backend advertised the mock observation capability",
+            )
+            refused = refused_lease(daemon)
+            require(refused.get("ok") is False, refused)
+            require(
+                refused["data"]["error"]["code"] == "backend_disconnected",
+                refused,
+            )
+            require(marker.exists(), "the android startup probe did not run adb")
+        finally:
+            stderr = daemon.stop()
+        require("no device attached" in stderr, stderr)
+        require("not falling back" in stderr, stderr)
+
+    # 3. android, adb override missing: explicit adb-unavailable, no fallback.
+    with fake_real_transport_env() as (env, marker):
+        daemon = Daemon(
+            extra_args=("--backend", "android", "--adb-path", "/nonexistent/mgo-adb"),
+            env=env,
+        )
+        try:
+            backend = backend_status(daemon)
+            require(backend["mock"] is False, backend)
+            require(backend["online"] is False, backend)
+            refused = refused_lease(daemon)
+            require(
+                refused.get("ok") is False
+                and refused["data"]["error"]["code"] == "backend_disconnected",
+                refused,
+            )
+        finally:
+            stderr = daemon.stop()
+        require("adb-unavailable" in stderr, stderr)
+        require(
+            not marker.exists(),
+            "a missing --adb-path silently fell through to another adb",
+        )
+
+    # 4. android, a present but unauthorized device: pairing required, offline.
+    unauthorized = (
+        "List of devices attached\n"
+        "SYNTHETICDEVICE01     unauthorized usb:1-1 transport_id:1\n"
+    )
+    with fake_adb_env(unauthorized) as (env, marker, script):
+        daemon = Daemon(
+            extra_args=("--backend", "android", "--adb-path", str(script)), env=env
+        )
+        try:
+            backend = backend_status(daemon)
+            require(backend["mock"] is False, backend)
+            require(backend["real_device"] is False, backend)
+            require(backend["online"] is False, backend)
+            refused = refused_lease(daemon)
+            require(
+                refused.get("ok") is False
+                and refused["data"]["error"]["code"] == "backend_disconnected",
+                refused,
+            )
+        finally:
+            stderr = daemon.stop()
+        require("pairing-required=1" in stderr, stderr)
+        require("approve the USB debugging prompt" in stderr, stderr)
+
+    # 5. Unknown names are refused before binding and never become the mock.
+    port = free_port()
+    refused_start = subprocess.run(
+        [str(DAEMON), f"127.0.0.1:{port}", "--backend", "adb"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    require(refused_start.returncode != 0, "the daemon accepted an unknown backend")
+    output = refused_start.stderr + refused_start.stdout
+    require("unsupported backend" in output, output)
+    require("mock" in output and "android" in output, output)
+    require(
+        "mock-only" not in output,
+        "an unknown backend unexpectedly started the mock backend",
+    )
+    with contextlib.suppress(OSError):
+        with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+            raise AssertionError("an unknown backend left a daemon listening")
+
+    missing_value = subprocess.run(
+        [str(DAEMON), "--backend"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    require(
+        missing_value.returncode != 0,
+        "--backend without a value was accepted",
+    )
+    require(
+        "mock, android" in (missing_value.stderr + missing_value.stdout),
+        missing_value.stderr,
+    )
 
 
 def check_transport_surface() -> None:
@@ -428,12 +646,15 @@ def check_desktop_runtime() -> list[str]:
 
 def main():
     fixtures = check_fixtures()
+    check_backend_selection()
     check_transport_surface()
     phone_api_tests = check_phone_api_bridge()
     desktop_tests = check_desktop_runtime()
     print(
         "mock contract: "
         f"{fixtures} deterministic fixtures, "
+        "mock-default and explicit android backend selection (android refused "
+        "for unknown names, offline without an authorized device), "
         "loopback JSON-lines, stdio and browser-console transports, "
         "a transport-free phone API bridge, "
         f"{len(phone_api_tests)} phone API bridge tests, "
