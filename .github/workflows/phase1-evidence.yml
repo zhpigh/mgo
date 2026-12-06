@@ -74,15 +74,23 @@ jobs:
         continue-on-error: true
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # `--no-fail-fast` makes cargo run every test target before exiting, so a
+      # red target cannot hide the unit tests of the crates after it. Without
+      # it, `cargo test --workspace` stops at the first failing target and the
+      # remaining crates' tests never execute. The captured log is used by the
+      # verdict step to name every failing target.
       - name: test
         id: test
         continue-on-error: true
-        run: cargo test --workspace -- --test-threads=2
+        run: |
+          set -o pipefail
+          cargo test --workspace --no-fail-fast -- --test-threads=2 2>&1 \
+            | tee "${RUNNER_TEMP:-/tmp}/cargo-test.log"
 
       - name: ignored-tests
         id: ignored
         continue-on-error: true
-        run: cargo test --workspace -- --ignored --test-threads=2
+        run: cargo test --workspace --no-fail-fast -- --ignored --test-threads=2
 
       # Light policy gate. The `justfile` runs these two in sequence; this lane
       # runs both and reports each one so one failure cannot hide the other.
@@ -203,14 +211,49 @@ jobs:
         run: |
           set -euo pipefail
           status=0
-          for outcome in "$OUTCOME_FMT" "$OUTCOME_CLIPPY" "$OUTCOME_TEST" "$OUTCOME_IGNORED" "$OUTCOME_POLICY" "$OUTCOME_BUILD" "$OUTCOME_INTEGRATION"; do
-            echo "step outcome: $outcome"
+          {
+            echo "### phase1-evidence stages"
+            echo "| stage | outcome |"
+            echo "| --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for pair in \
+            "fmt:$OUTCOME_FMT" \
+            "clippy:$OUTCOME_CLIPPY" \
+            "test:$OUTCOME_TEST" \
+            "ignored-tests:$OUTCOME_IGNORED" \
+            "policy:$OUTCOME_POLICY" \
+            "build:$OUTCOME_BUILD" \
+            "integration:$OUTCOME_INTEGRATION"; do
+            stage="${pair%%:*}"
+            outcome="${pair#*:}"
+            echo "step outcome: ${stage}=${outcome}"
+            echo "| ${stage} | ${outcome} |" >> "$GITHUB_STEP_SUMMARY"
             if [ "$outcome" != "success" ]; then
               status=1
             fi
           done
+
+          # Name every failing test target. The `test` step captures cargo's
+          # `--no-fail-fast` output; this derives the summary from that log
+          # rather than inventing one.
+          test_log="${RUNNER_TEMP:-/tmp}/cargo-test.log"
+          echo "### failing test targets" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "$test_log" ]; then
+            failures="$(grep -E '^(error: test failed, to rerun pass|error: could not compile)' "$test_log" || true)"
+            if [ -n "$failures" ]; then
+              echo "failing test targets derived from the test log:" >&2
+              printf '%s\n' "$failures" | sed 's/^/- /' | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              echo "no failing test target was recorded in the test log"
+              echo "none recorded" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "test log missing at ${test_log}; cannot name failing targets" >&2
+            echo "test log not available" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
           if [ "$status" -ne 0 ]; then
-            echo "phase1-evidence: at least one step failed; see the individual step logs" >&2
+            echo "phase1-evidence: at least one stage failed; see the per-stage logs" >&2
             exit 1
           fi
-          echo "phase1-evidence: all steps succeeded"
+          echo "phase1-evidence: all stages succeeded"
