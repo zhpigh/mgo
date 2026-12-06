@@ -38,18 +38,10 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use crate::{
-    IosError,
-    plist::Plist,
-    transport::PortForward,
-};
+use crate::{IosError, plist::Plist, transport::PortForward};
 
 #[cfg(unix)]
-use crate::{
-    plist,
-    transport::map_io_error,
-};
-
+use crate::{plist, transport::map_io_error};
 
 /// The documented default usbmuxd socket on macOS and Linux.
 pub const DEFAULT_USBMUX_SOCKET: &str = "/var/run/usbmuxd";
