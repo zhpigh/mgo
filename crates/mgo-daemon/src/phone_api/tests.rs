@@ -155,7 +155,8 @@ impl MockAdapter {
     }
 }
 
-fn completed_result(
+/// The frozen result identity of one completed mock operation.
+struct ResultIdentity {
     operation_id: OperationId,
     device_id: DeviceId,
     session_id: SessionId,
@@ -164,7 +165,19 @@ fn completed_result(
     fence_epoch: FenceEpoch,
     actor_id: ActorId,
     at: TimestampMs,
-) -> OperationResult {
+}
+
+fn completed_result(identity: ResultIdentity) -> OperationResult {
+    let ResultIdentity {
+        operation_id,
+        device_id,
+        session_id,
+        claim_id,
+        claim_epoch,
+        fence_epoch,
+        actor_id,
+        at,
+    } = identity;
     OperationResult {
         schema_version: SchemaVersion::RESULT_V1,
         operation_id,
@@ -196,16 +209,16 @@ impl InputAdapter for MockAdapter {
         at: TimestampMs,
     ) -> Result<AdapterDispatch, ErrorCode> {
         self.envelopes.lock().unwrap().push(envelope.clone());
-        let result = completed_result(
-            envelope.operation_id.clone(),
-            envelope.device_id.clone(),
-            envelope.session_id.clone(),
-            envelope.claim_id.clone(),
-            envelope.claim_epoch,
-            envelope.fence_epoch,
-            envelope.actor.actor_id.clone(),
+        let result = completed_result(ResultIdentity {
+            operation_id: envelope.operation_id.clone(),
+            device_id: envelope.device_id.clone(),
+            session_id: envelope.session_id.clone(),
+            claim_id: envelope.claim_id.clone(),
+            claim_epoch: envelope.claim_epoch,
+            fence_epoch: envelope.fence_epoch,
+            actor_id: envelope.actor.actor_id.clone(),
             at,
-        );
+        });
         Ok(AdapterDispatch {
             receipt: DispatchReceipt {
                 acceptance: DispatchAcceptance::Accepted,
@@ -227,16 +240,16 @@ impl InputAdapter for MockAdapter {
             .lock()
             .unwrap()
             .push(submission.clone());
-        let result = completed_result(
-            submission.operation_id.clone(),
-            session.device_id.clone(),
-            session.session_id.clone(),
-            session.claim_id.clone(),
-            session.claim_epoch,
-            session.fence_epoch,
-            submission.request.actor.actor_id.clone(),
+        let result = completed_result(ResultIdentity {
+            operation_id: submission.operation_id.clone(),
+            device_id: session.device_id.clone(),
+            session_id: session.session_id.clone(),
+            claim_id: session.claim_id.clone(),
+            claim_epoch: session.claim_epoch,
+            fence_epoch: session.fence_epoch,
+            actor_id: submission.request.actor.actor_id.clone(),
             at,
-        );
+        });
         Ok(AdapterDispatch {
             receipt: DispatchReceipt {
                 acceptance: DispatchAcceptance::Accepted,

@@ -32,6 +32,11 @@ use super::{
 };
 use crate::host_runtime::{claim::ClaimRequest, runtime::HumanActionSubmission};
 
+/// The eight phone API routes.
+///
+/// `submit_ai` and `human_takeover` carry the two largest payloads and are
+/// boxed so the enum's inline size stays bounded. `Box<T>` is transparent for
+/// serde, so the request bytes and the eight route names are unchanged.
 #[derive(Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PhoneApiRequest {
@@ -41,7 +46,7 @@ pub enum PhoneApiRequest {
     },
     SubmitAi {
         api_version: String,
-        request: SubmitAiRequestWire,
+        request: Box<SubmitAiRequestWire>,
     },
     DispatchNext {
         api_version: String,
@@ -49,7 +54,7 @@ pub enum PhoneApiRequest {
     },
     HumanTakeover {
         api_version: String,
-        request: HumanTakeoverRequestWire,
+        request: Box<HumanTakeoverRequestWire>,
     },
     SubmitHuman {
         api_version: String,

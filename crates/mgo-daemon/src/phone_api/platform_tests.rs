@@ -261,16 +261,30 @@ fn platform_dispatch<A: InputAdapter>(
     fixture.dispatcher.dispatch_json(&bytes, context)
 }
 
-fn platform_open<A: InputAdapter>(
-    fixture: &PlatformFixture<A>,
-    device_id: &str,
-    session_id: &str,
-    claim_id: &str,
+/// The `claim_open` inputs of one platform session.
+struct OpenRequest<'a> {
+    device_id: &'a str,
+    session_id: &'a str,
+    claim_id: &'a str,
     generation: u64,
     fence: u64,
     now: u64,
     at: u64,
+}
+
+fn platform_open<A: InputAdapter>(
+    fixture: &PlatformFixture<A>,
+    open: OpenRequest<'_>,
 ) -> DeviceSession {
+    let OpenRequest {
+        device_id,
+        session_id,
+        claim_id,
+        generation,
+        fence,
+        now,
+        at,
+    } = open;
     let response = platform_dispatch(
         fixture,
         &platform_claim(device_id, session_id, claim_id, generation, fence),
@@ -287,7 +301,7 @@ fn envelope_for(session: &DeviceSession, operation_id: &str, key: &str) -> Actio
     let bytes = serde_json::to_vec(&platform_action(session, operation_id, key)).unwrap();
     let request: PhoneApiRequest = serde_json::from_slice(&bytes).unwrap();
     match request {
-        PhoneApiRequest::SubmitAi { request, .. } => request
+        PhoneApiRequest::SubmitAi { request, .. } => (*request)
             .into_envelope(MonotonicMillis(101), TimestampMs(1_001))
             .unwrap(),
         _ => panic!("expected submit_ai request"),
@@ -295,7 +309,18 @@ fn envelope_for(session: &DeviceSession, operation_id: &str, key: &str) -> Actio
 }
 
 fn assert_platform_dispatcher_flow<A: InputAdapter>(fixture: &PlatformFixture<A>, device_id: &str) {
-    let session = platform_open(fixture, device_id, "session-1", "claim-1", 1, 1, 100, 1_000);
+    let session = platform_open(
+        fixture,
+        OpenRequest {
+            device_id,
+            session_id: "session-1",
+            claim_id: "claim-1",
+            generation: 1,
+            fence: 1,
+            now: 100,
+            at: 1_000,
+        },
+    );
     assert_eq!(session.claim_epoch, ClaimEpoch::new(1));
     assert_eq!(session.fence_epoch, FenceEpoch::new(1));
 
@@ -539,15 +564,23 @@ fn assert_fresh_process_recovery<A: InputAdapter + 'static>(
     device_id: &str,
     new_adapter: Arc<A>,
 ) {
+    // A fresh process binds a new platform adapter. Reusing the previous
+    // instance would keep the old device authority alive across the restart.
+    assert!(
+        !Arc::ptr_eq(&old_fixture.adapter, &new_adapter),
+        "fresh-process recovery must not reuse the previous adapter instance"
+    );
     let old = platform_open(
         &old_fixture,
-        device_id,
-        "session-1",
-        "claim-1",
-        1,
-        1,
-        100,
-        1_000,
+        OpenRequest {
+            device_id,
+            session_id: "session-1",
+            claim_id: "claim-1",
+            generation: 1,
+            fence: 1,
+            now: 100,
+            at: 1_000,
+        },
     );
     let old_envelope = envelope_for(&old, OP_1, "recovery-key-1");
     platform_dispatch(
@@ -579,13 +612,15 @@ fn assert_fresh_process_recovery<A: InputAdapter + 'static>(
 
     let fresh = platform_open(
         &recovered,
-        device_id,
-        "session-2",
-        "claim-2",
-        2,
-        2,
-        201,
-        2_001,
+        OpenRequest {
+            device_id,
+            session_id: "session-2",
+            claim_id: "claim-2",
+            generation: 2,
+            fence: 2,
+            now: 201,
+            at: 2_001,
+        },
     );
     assert_eq!(fresh.claim_epoch, ClaimEpoch::new(2));
     assert_ne!(fresh.session_id, old.session_id);
