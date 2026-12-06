@@ -493,9 +493,9 @@ fn action_request_json(session: &DeviceSession, operation_id: &str, key: &str) -
                 "harness": null
             },
             "action": {"action": "tap", "params": {"x": 3, "y": 4}},
-            "preconditions": [{"predicate": "target_available"}],
+            "preconditions": [{"predicate": {"predicate": "target_available"}}],
             "wait_predicate": null,
-            "postconditions": [{"predicate": "target_available"}],
+            "postconditions": [{"predicate": {"predicate": "target_available"}}],
             "held_inputs": [],
             "deadline": {"clock_id": session.daemon_boot_id.as_str(), "millis": 600},
             "timeout_ms": 500,
