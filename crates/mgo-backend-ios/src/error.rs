@@ -121,6 +121,7 @@ impl From<ControlError> for IosError {
             ControlError::HumanOwnsControl => Self::HumanActionNotAuthorized,
             ControlError::BackendUnavailable => Self::CapabilityUnavailable,
             ControlError::Timeout => Self::Timeout,
+            ControlError::DeadlineExceeded => Self::Timeout,
             ControlError::BackendFailed => Self::BackendFailed,
             ControlError::Disconnected => Self::TransportDisconnected,
             ControlError::Paused => Self::CapabilityUnavailable,

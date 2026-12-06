@@ -49,6 +49,7 @@ impl From<TakeoverAdapterError> for ErrorCode {
                 ControlError::HumanOwnsControl => Self::HumanActionNotAuthorized,
                 ControlError::BackendUnavailable => Self::BackendError,
                 ControlError::Timeout => Self::BackendTimeout,
+                ControlError::DeadlineExceeded => Self::DeadlineExceeded,
                 ControlError::BackendFailed => Self::BackendError,
                 ControlError::Disconnected => Self::BackendDisconnected,
                 ControlError::Paused => Self::InvalidRequest,

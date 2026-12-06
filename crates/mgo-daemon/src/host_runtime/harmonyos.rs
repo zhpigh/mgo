@@ -310,6 +310,7 @@ fn map_control_error(error: ControlError) -> ErrorCode {
         ControlError::HumanOwnsControl => ErrorCode::HumanActionNotAuthorized,
         ControlError::BackendUnavailable => ErrorCode::BackendError,
         ControlError::Timeout => ErrorCode::BackendTimeout,
+        ControlError::DeadlineExceeded => ErrorCode::DeadlineExceeded,
         ControlError::BackendFailed => ErrorCode::BackendError,
         ControlError::Disconnected => ErrorCode::BackendDisconnected,
         ControlError::Paused => ErrorCode::InvalidRequest,
