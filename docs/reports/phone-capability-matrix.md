@@ -274,17 +274,38 @@ reachable; the surface itself adds no platform authority.
 
 ## Summary counts
 
+The live-transport tables counted here are Android ADB transport (11 rows),
+Android deterministic mock transport (11 rows), iOS merged native transport
+(10 rows), iOS deterministic mock adapter (10 rows), and HarmonyOS (9 rows):
+**51** capability rows. The Android on-device bridge table is counted
+separately below. The iOS `PublicPlatformBoundary` table and the status
+vocabulary at the top are not rows in this total.
+
 - Rows that are **blocked** or **platform blocked** in the live transports: 2
   (Android ADB adapter: clipboard read, clipboard write) + 5 (iOS native:
   trusted local pairing, screen observation, UI tree, clipboard read, clipboard
   write) + 4 (HarmonyOS: trusted pairing, accessibility tree, clipboard, human
   takeover) = **11**.
-- Rows that are **implemented transport, not real-device verified**: 9 (Android
-  ADB adapter: discovery, video, UI tree, touch, key, text, power, window,
+- Rows that are **implemented and not real-device verified**: 9 (Android ADB
+  adapter: discovery, video, UI tree, touch, key, text, power, window,
   human takeover) + 5 (iOS native: discovery, touch, key, text, human takeover)
-  + 5 (HarmonyOS: discovery, screen, touch, key, text) = **19**.
-- Rows that are **mock only**: 10 (Android mock transport) + 10 (iOS mock
-  adapter) + 5 (HarmonyOS mock) = **25**.
+  + 5 (HarmonyOS: discovery, screen, touch, key, text) = **19**. The Android
+  rows carry the status `not real-device verified`; the iOS and HarmonyOS rows
+  carry `implemented transport, not real-device verified`.
+- Rows that are **implemented (mock)**: 10 (Android mock transport) + 10 (iOS
+  mock adapter) = **20**. HarmonyOS has no mock capability rows in this matrix:
+  its `capability_matrix()` (`crates/mgo-backend-harmonyos/src/lib.rs:79-123`)
+  reports only the five transport and four platform-blocked rows tabulated
+  above. `MockHarmonyTransport` (`crates/mgo-backend-harmonyos/src/lib.rs:267-359`)
+  is a deterministic test double for the `HarmonyTransport` seam (discover,
+  connect, request_permission, observe, input, cancel_and_confirm, close); the
+  crate declares no per-capability mock statuses, and its mock-status variant
+  `MockImplementedNotRealDeviceVerified` (`lib.rs:52`) is never used.
+- Rows that are **not implemented in the mock transport**: 1 (Android mock
+  transport: `human_takeover`, whose status is "not implemented in this mock
+  transport").
+- The categories above sum to 11 + 19 + 20 + 1 = **51**, matching the five
+  live-transport tables.
 - Android on-device bridge rows (separate table): **8**, all implemented and
   deterministically tested where the platform supports the operation; the
   Android service half is a documented contract. None is device-verified.
