@@ -231,6 +231,7 @@ invocation would write a marker and fail the contract.
 | `stdio_contract.py` | no TCP bind under `--stdio`, protocol-only stdout, bounded reads and EOF classification |
 | `mock_contract.py` | Phase 1 fixtures, loopback JSON-lines/stdio/browser-console transport surface, the transport-free daemon phone API bridge and the shared desktop authority runtime |
 | `phone_api_contract.py` | the real `--backend phone` listener: all eight closed phone routes served over a loopback socket, closed-DTO enforcement (unknown field, wrong `api_version`, oversized body), non-loopback bind refusal, the eight MCP phone tools reaching the live daemon, and the five WP1 tools reporting `no WP1 endpoint is served` |
+| `desktop_api_contract.py` | the real `--backend desktop` listener: all twelve closed desktop routes served over a loopback socket, closed-DTO enforcement, non-loopback bind refusal, the twelve MCP desktop tools and the twelve `mgo desktop` CLI commands reaching the live listener, and the documented heartbeat and `human_takeover` refusals asserted rather than hidden |
 | `cli_contract.py` | daemon-backed commands, session fencing, stdin privacy, concurrent deadlines and transport errors |
 | `mcp_contract.py` | MCP JSON-RPC initialize, tools/list, tools/call, fencing and error codes |
 | `failure_injection.py` | malformed/oversized/timeout/EOF input, lease expiry, mock failure modes, reconnect and restart fencing |
@@ -238,6 +239,7 @@ invocation would write a marker and fail the contract.
 | `resource_preflight_test.py` | deterministic coverage of every revised resource stop condition |
 | `skill_package_contract.py` | the skill-package checker itself: the real tree passes, while temporary fixtures with a wrong MCP tool name, a default-mode tool name, a wrong CLI command, a wrong CLI flag, a wrong protocol-version pin, a wrong desktop tool/command/daemon flag, and unparseable MCP source are each rejected (or reported as "cannot verify") without cargo or a device |
 | `sdk_contract.py` | the external SDK surface: builds and runs the committed out-of-tree example in a temporary directory outside the workspace with a path dependency on `sdk/mgo-sdk`, checks the SDK manifest's versioning policy and public items, and confirms the example is its own workspace that does not reach past the SDK into harness, core or protocol |
+| `sdk_phone_socket_contract.py` | the SDK's phone path over a real socket: drives `MgoSdk::phone` against a live `--backend phone` listener through all eight closed phone routes, keeps the pre-transport SDK refusals (`delivery == not_sent`, `retryable == false`) apart from the on-the-wire daemon refusals (`delivery == response_received`), and has no skip path — the out-of-tree driver is rebuilt from the current source and must print its runtime marker |
 
 The transport-free phone API bridge (`crates/mgo-daemon/src/phone_api`) and the
 shared desktop authority runtime are library-only surfaces: they deliberately

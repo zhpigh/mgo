@@ -373,7 +373,19 @@ def main() -> int:
             ("harness-importers", len(importers), "harness importers"),
         )
         for key, computed, label in checks:
-            stated, line, _ = stated_int(block, key)
+            try:
+                stated, line, _ = stated_int(block, key)
+            except CannotVerify as error:
+                # A malformed value cannot be compared against the computed
+                # count. The docstring promises exit 2 for a malformed block,
+                # so it must not surface as an uncaught traceback (which would
+                # exit 1 and read as a disagreement rather than "cannot
+                # verify"). Name the file, the line and the offending value,
+                # then report that the counts could not be verified.
+                print(
+                    f"check_integration_scripts: cannot verify: {error}", file=sys.stderr
+                )
+                return 2
             if stated != computed:
                 fail(
                     f"{WORKFLOW}:{line}: '{key}' says {stated}, but the computed "
