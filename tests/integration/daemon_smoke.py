@@ -32,6 +32,11 @@ def main():
                 {"action": "tap", "params": {"x": 10, "y": 20}},
             )
             assert action["ok"] and "executed" in action["data"], action
+            after_action = daemon.rpc({"op": "get_backend", "device_id": "local"})
+            backend = after_action["data"]["backend"]
+            assert backend["action_calls"] == 1, backend
+            assert backend["action_attempts"] == 1, backend
+            assert backend["input_reached_device"] is False, backend
 
             takeover = daemon.rpc({"op": "take_over", "device_id": "local"})
             assert takeover["ok"] and takeover["data"]["owner"] == "human"

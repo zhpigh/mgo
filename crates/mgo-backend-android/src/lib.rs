@@ -140,7 +140,10 @@ pub fn detect() -> AndroidProbe {
 /// There is deliberately no ADB, scrcpy, host pointer, keyboard, frame, or UI-tree path.
 pub struct MockAndroidBackend {
     online: AtomicBool,
+    /// Executed actions only: incremented when `execute` returns `Ok`.
     calls: AtomicU64,
+    /// Every `execute` call, including refused and timed-out attempts.
+    attempts: AtomicU64,
     last_action: Mutex<Option<String>>,
     failure: MockFailure,
     delay: Duration,
@@ -151,6 +154,7 @@ impl MockAndroidBackend {
         Self {
             online: AtomicBool::new(true),
             calls: AtomicU64::new(0),
+            attempts: AtomicU64::new(0),
             last_action: Mutex::new(None),
             failure,
             delay,
@@ -180,38 +184,48 @@ impl Backend for MockAndroidBackend {
             real_device: false,
             online: self.online.load(Ordering::SeqCst),
             action_calls: self.calls.load(Ordering::SeqCst),
+            action_attempts: self.attempts.load(Ordering::SeqCst),
             // MockAndroidBackend has no real transport field or process-spawn path.
             real_transport_calls: 0,
             last_action: self.last_action.lock().unwrap().clone(),
+            // A mock never reaches a real device, even when it executes.
+            input_reached_device: false,
         }
     }
 
     fn execute(&self, action: &Action, timeout: Duration) -> Result<(), ControlError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        *self.last_action.lock().unwrap() = Some(action.kind().to_string());
-        if !self.online.load(Ordering::SeqCst) {
-            return Err(ControlError::Disconnected);
-        }
-        match self.failure {
-            MockFailure::None => {
-                if self.delay > timeout {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        let result = if !self.online.load(Ordering::SeqCst) {
+            Err(ControlError::Disconnected)
+        } else {
+            match self.failure {
+                MockFailure::None => {
+                    if self.delay > timeout {
+                        std::thread::sleep(timeout);
+                        Err(ControlError::Timeout)
+                    } else {
+                        std::thread::sleep(self.delay);
+                        Ok(())
+                    }
+                }
+                MockFailure::Timeout => {
                     std::thread::sleep(timeout);
                     Err(ControlError::Timeout)
-                } else {
-                    std::thread::sleep(self.delay);
-                    Ok(())
                 }
+                MockFailure::Disconnect => {
+                    self.online.store(false, Ordering::SeqCst);
+                    Err(ControlError::Disconnected)
+                }
+                MockFailure::Error | MockFailure::Encoder => Err(ControlError::BackendFailed),
             }
-            MockFailure::Timeout => {
-                std::thread::sleep(timeout);
-                Err(ControlError::Timeout)
-            }
-            MockFailure::Disconnect => {
-                self.online.store(false, Ordering::SeqCst);
-                Err(ControlError::Disconnected)
-            }
-            MockFailure::Error | MockFailure::Encoder => Err(ControlError::BackendFailed),
+        };
+        // Only a successful execution counts as an action and becomes the last
+        // action. A refused or timed-out attempt is an attempt, not a success.
+        if result.is_ok() {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            *self.last_action.lock().unwrap() = Some(action.kind().to_string());
         }
+        result
     }
 
     fn reconnect(&self) -> Result<(), ControlError> {
@@ -236,8 +250,10 @@ impl Backend for AdbProbeBackend {
             real_device: false,
             online: true,
             action_calls: 0,
+            action_attempts: 0,
             real_transport_calls: 0,
             last_action: None,
+            input_reached_device: false,
         }
     }
 
@@ -297,8 +313,28 @@ mod tests {
         }
         assert_eq!(backend.calls(), 4);
         let status = backend.status();
+        assert_eq!(status.action_calls, 4);
+        assert_eq!(status.action_attempts, 4);
         assert_eq!(status.last_action.as_deref(), Some("press_key"));
+        assert!(!status.input_reached_device);
         assert!(!format!("{status:?}").contains("secret123"));
+    }
+
+    #[test]
+    fn failed_mock_attempt_is_not_an_executed_action() {
+        let backend = MockAndroidBackend::new(MockFailure::None, Duration::from_millis(50));
+        assert_eq!(
+            backend.execute(&Action::Tap { x: 0, y: 0 }, Duration::from_millis(5)),
+            Err(ControlError::Timeout)
+        );
+        let status = backend.status();
+        assert_eq!(
+            status.action_calls, 0,
+            "a timed-out attempt must not be reported as executed"
+        );
+        assert_eq!(status.action_attempts, 1);
+        assert_eq!(status.last_action, None);
+        assert!(!status.input_reached_device);
     }
 
     #[test]

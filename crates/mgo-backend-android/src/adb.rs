@@ -17,7 +17,7 @@ use mgo_core::{
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -25,7 +25,17 @@ use std::{
 pub struct AdbAndroidBackend {
     transport: Arc<AdbTransport>,
     human: Option<Arc<HumanGrantRegistry>>,
+    /// Input actions that were executed successfully against the device.
+    executed_actions: AtomicU64,
+    /// Input actions the caller asked this backend to execute, whatever the
+    /// outcome. Attempts are a different fact from executions.
+    action_attempts: AtomicU64,
+    /// Every call that crossed the real transport boundary, whatever its
+    /// purpose or outcome.
     real_transport_calls: AtomicU64,
+    /// Set only after an input executed successfully, so it never implies
+    /// that a refused or timed-out attempt reached the device.
+    input_reached_device: AtomicBool,
     last_action: std::sync::Mutex<Option<String>>,
 }
 
@@ -37,13 +47,33 @@ impl AdbAndroidBackend {
         Self {
             transport: Arc::new(AdbTransport::new(adb_path)),
             human: verifier.map(|verifier| Arc::new(HumanGrantRegistry::new(verifier))),
+            executed_actions: AtomicU64::new(0),
+            action_attempts: AtomicU64::new(0),
             real_transport_calls: AtomicU64::new(0),
+            input_reached_device: AtomicBool::new(false),
             last_action: std::sync::Mutex::new(None),
         }
     }
 
     fn counted<T>(&self, result: Result<T, AndroidError>) -> Result<T, AndroidError> {
         self.real_transport_calls.fetch_add(1, Ordering::SeqCst);
+        result
+    }
+
+    /// Record one device-input attempt and, only when it returned `Ok`, one
+    /// executed action. `last_action` and `input_reached_device` are set only
+    /// on success; a refused attempt must never look executed.
+    fn record_input<T>(
+        &self,
+        action_kind: &str,
+        result: Result<T, AndroidError>,
+    ) -> Result<T, AndroidError> {
+        self.action_attempts.fetch_add(1, Ordering::SeqCst);
+        if result.is_ok() {
+            self.executed_actions.fetch_add(1, Ordering::SeqCst);
+            self.input_reached_device.store(true, Ordering::SeqCst);
+            *self.last_action.lock().unwrap() = Some(action_kind.into());
+        }
         result
     }
 }
@@ -72,16 +102,20 @@ impl Backend for AdbAndroidBackend {
             mock: false,
             real_device: connected.is_some(),
             online: connected.is_some(),
-            action_calls: self.real_transport_calls.load(Ordering::SeqCst),
+            action_calls: self.executed_actions.load(Ordering::SeqCst),
+            action_attempts: self.action_attempts.load(Ordering::SeqCst),
             real_transport_calls: self.real_transport_calls.load(Ordering::SeqCst),
             last_action: self.last_action.lock().unwrap().clone(),
+            input_reached_device: self.input_reached_device.load(Ordering::SeqCst),
         }
     }
 
     fn execute(&self, action: &Action, timeout: Duration) -> Result<(), ControlError> {
-        *self.last_action.lock().unwrap() = Some(action.kind().into());
-        self.counted(self.transport.execute_device_input(action, timeout))
-            .map_err(ControlError::from)
+        self.record_input(
+            action.kind(),
+            self.counted(self.transport.execute_device_input(action, timeout)),
+        )
+        .map_err(ControlError::from)
     }
 
     fn cancel(&self) {
@@ -179,9 +213,10 @@ impl AndroidAdapter for AdbAndroidBackend {
             PowerCommand::ScreenOn => "224",
             PowerCommand::ScreenOff => "223",
         };
-        self.counted(
-            self.transport
-                .execute_device_input(&Action::PressKey { key: key.into() }, timeout),
+        let action = Action::PressKey { key: key.into() };
+        self.record_input(
+            action.kind(),
+            self.counted(self.transport.execute_device_input(&action, timeout)),
         )
     }
 
@@ -191,9 +226,10 @@ impl AndroidAdapter for AdbAndroidBackend {
             WindowCommand::Back => "4",
             WindowCommand::Recents => "187",
         };
-        self.counted(
-            self.transport
-                .execute_device_input(&Action::PressKey { key: key.into() }, timeout),
+        let action = Action::PressKey { key: key.into() };
+        self.record_input(
+            action.kind(),
+            self.counted(self.transport.execute_device_input(&action, timeout)),
         )
     }
 
@@ -300,6 +336,47 @@ mod tests {
         (script, marker, directory)
     }
 
+    /// A deterministic fake `adb` that presents one trusted synthetic device
+    /// and answers the connect/input subcommands a successful execute needs.
+    /// No physical device, credential or account is involved.
+    #[cfg(unix)]
+    fn fake_connected_adb() -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let unique = format!(
+            "mgo-adb-connected-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let directory = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&directory).unwrap();
+        let marker = directory.join("invoked");
+        let script = directory.join("adb");
+        let mut file = std::fs::File::create(&script).unwrap();
+        writeln!(file, "#!/bin/sh").unwrap();
+        writeln!(file, "printf 'invoked\\n' >> \"{}\"", marker.display()).unwrap();
+        writeln!(file, "case \"$*\" in").unwrap();
+        writeln!(
+            file,
+            "  *\"devices -l\"*) printf 'List of devices attached\\nSYNTHETICDEVICE01     device usb:1-1 transport_id:1\\n' ;;"
+        )
+        .unwrap();
+        writeln!(
+            file,
+            "  *\"getprop ro.build.version.sdk\"*) printf '34\\n' ;;"
+        )
+        .unwrap();
+        writeln!(file, "  *\"shell input \"*) printf 'ok\\n' ;;").unwrap();
+        writeln!(file, "  *) : ;;").unwrap();
+        writeln!(file, "esac").unwrap();
+        drop(file);
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (script, marker, directory)
+    }
+
     #[cfg(unix)]
     #[test]
     fn adb_backend_fails_closed_without_a_connected_device() {
@@ -312,6 +389,10 @@ mod tests {
         assert!(!status.real_device);
         assert!(!status.online);
         assert_eq!(status.real_transport_calls, 0);
+        assert_eq!(status.action_calls, 0);
+        assert_eq!(status.action_attempts, 0);
+        assert_eq!(status.last_action, None);
+        assert!(!status.input_reached_device);
         assert_eq!(
             backend.execute(&Action::Tap { x: 1, y: 2 }, Duration::from_secs(1)),
             Err(ControlError::Disconnected)
@@ -319,7 +400,24 @@ mod tests {
         // The attempted device-bound call is counted honestly even though the
         // transport rejected it before spawning anything (the marker stays
         // absent); there is no success and no mock fallback.
-        assert_eq!(backend.status().real_transport_calls, 1);
+        let refused = backend.status();
+        assert_eq!(
+            refused.real_transport_calls, 1,
+            "a refused execute is still an honest real transport attempt"
+        );
+        assert_eq!(
+            refused.action_calls, 0,
+            "a refused execute must not be reported as an executed action"
+        );
+        assert_eq!(
+            refused.action_attempts, 1,
+            "the refused execute is still one attempt"
+        );
+        assert_eq!(
+            refused.last_action, None,
+            "last_action must not imply a refused attempt reached the device"
+        );
+        assert!(!refused.input_reached_device);
         assert!(
             !marker.exists(),
             "a no-device execute must not spawn adb at all"
@@ -354,6 +452,13 @@ mod tests {
         );
         assert!(!status.online);
         assert_eq!(status.real_transport_calls, 2);
+        assert_eq!(
+            status.action_calls, 0,
+            "read-only discovery must never count as an executed action"
+        );
+        assert_eq!(status.action_attempts, 0);
+        assert_eq!(status.last_action, None);
+        assert!(!status.input_reached_device);
 
         // Pairing is required: connect must refuse before any shell/input call.
         let request = AndroidConnectRequest {
@@ -370,7 +475,12 @@ mod tests {
             backend.execute(&Action::Tap { x: 1, y: 2 }, Duration::from_secs(1)),
             Err(ControlError::Disconnected)
         );
-        assert!(!backend.status().real_device);
+        let refused = backend.status();
+        assert!(!refused.real_device);
+        assert_eq!(refused.action_calls, 0);
+        assert_eq!(refused.action_attempts, 1);
+        assert_eq!(refused.last_action, None);
+        assert!(!refused.input_reached_device);
         assert!(
             marker.exists(),
             "discovery must run through the real transport path"
@@ -393,6 +503,8 @@ mod tests {
             1,
             "a failed discovery is still an honest real transport attempt"
         );
+        assert_eq!(backend.status().action_calls, 0);
+        assert_eq!(backend.status().action_attempts, 0);
         assert_eq!(
             backend.execute(&Action::Tap { x: 1, y: 2 }, Duration::from_secs(1)),
             Err(ControlError::Disconnected)
@@ -405,6 +517,128 @@ mod tests {
             status.real_transport_calls, 2,
             "the fail-closed execute attempt is counted too"
         );
+        assert_eq!(
+            status.action_calls, 0,
+            "a failed discovery and a refused execute execute nothing"
+        );
+        assert_eq!(status.action_attempts, 1);
+        assert_eq!(status.last_action, None);
+        assert!(!status.input_reached_device);
+    }
+
+    /// Read-only enumeration is a transport call, never an executed action.
+    #[cfg(unix)]
+    #[test]
+    fn adb_backend_read_only_discovery_is_not_an_executed_action() {
+        let (script, _marker, directory) = fake_connected_adb();
+        let backend = AdbAndroidBackend::new(script.display().to_string(), None);
+        let devices = backend.discover_devices().unwrap();
+        assert_eq!(devices.len(), 1);
+        let status = backend.status();
+        assert_eq!(status.real_transport_calls, 1);
+        assert_eq!(
+            status.action_calls, 0,
+            "discover must not be reported as an executed action"
+        );
+        assert_eq!(status.action_attempts, 0);
+        assert_eq!(status.last_action, None);
+        assert!(!status.input_reached_device);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// One successful device input is exactly one executed action.
+    #[cfg(unix)]
+    #[test]
+    fn adb_backend_counts_a_successful_input_as_exactly_one_executed_action() {
+        let (script, marker, directory) = fake_connected_adb();
+        let backend = AdbAndroidBackend::new(script.display().to_string(), None);
+        let request = AndroidConnectRequest {
+            device_id: "android-1".into(),
+            transport: TransportKind::UsbAdb,
+            endpoint: None,
+            expected_protocol_version: ANDROID_PROTOCOL_VERSION.into(),
+        };
+        backend
+            .connect_device(&request, Duration::from_secs(1))
+            .unwrap();
+        let connected = backend.status();
+        assert!(connected.real_device && connected.online);
+        assert_eq!(
+            connected.action_calls, 0,
+            "connect is a transport call, not an executed action"
+        );
+        assert_eq!(connected.action_attempts, 0);
+        assert_eq!(connected.last_action, None);
+        assert!(!connected.input_reached_device);
+
+        backend
+            .execute(&Action::Tap { x: 1, y: 2 }, Duration::from_secs(1))
+            .unwrap();
+        let after = backend.status();
+        assert_eq!(
+            after.action_calls, 1,
+            "one successful input is exactly one executed action"
+        );
+        assert_eq!(after.action_attempts, 1);
+        assert_eq!(after.last_action.as_deref(), Some("tap"));
+        assert!(after.input_reached_device);
+        assert_eq!(
+            after.real_transport_calls, 2,
+            "connect is one backend transport call and the input shell call is the second"
+        );
+        assert!(marker.exists(), "the input must run through adb");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// `action_calls` and `action_attempts` mean the same thing on the ADB and
+    /// mock backends. Only `input_reached_device` distinguishes real delivery.
+    #[cfg(unix)]
+    #[test]
+    fn executed_action_counter_has_the_same_meaning_for_mock_and_adb() {
+        let (script, _marker, directory) = fake_connected_adb();
+        let adb = AdbAndroidBackend::new(script.display().to_string(), None);
+        let request = AndroidConnectRequest {
+            device_id: "android-1".into(),
+            transport: TransportKind::UsbAdb,
+            endpoint: None,
+            expected_protocol_version: ANDROID_PROTOCOL_VERSION.into(),
+        };
+        adb.connect_device(&request, Duration::from_secs(1))
+            .unwrap();
+        adb.execute(&Action::Tap { x: 1, y: 2 }, Duration::from_secs(1))
+            .unwrap();
+
+        let mock = crate::MockAndroidBackend::new(crate::MockFailure::None, Duration::ZERO);
+        mock.execute(&Action::Tap { x: 1, y: 2 }, Duration::from_secs(1))
+            .unwrap();
+
+        let adb_status = adb.status();
+        let mock_status = mock.status();
+        assert_eq!(adb_status.action_calls, 1);
+        assert_eq!(mock_status.action_calls, 1);
+        assert_eq!(adb_status.action_attempts, 1);
+        assert_eq!(mock_status.action_attempts, 1);
+        assert_eq!(adb_status.last_action, mock_status.last_action);
+        assert!(adb_status.input_reached_device);
+        assert!(
+            !mock_status.input_reached_device,
+            "a mock execution never reached a device"
+        );
+
+        // A failed attempt raises the attempt count but not the executed count,
+        // on both backends.
+        let failed_mock =
+            crate::MockAndroidBackend::new(crate::MockFailure::Disconnect, Duration::ZERO);
+        assert_eq!(
+            failed_mock.execute(&Action::Tap { x: 0, y: 0 }, Duration::from_secs(1)),
+            Err(ControlError::Disconnected)
+        );
+        let failed = failed_mock.status();
+        assert_eq!(failed.action_calls, 0);
+        assert_eq!(failed.action_attempts, 1);
+        assert_eq!(failed.last_action, None);
+        assert!(!failed.input_reached_device);
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]

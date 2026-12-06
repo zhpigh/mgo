@@ -42,20 +42,31 @@ def tap_args(addr, lease, x, y, timeout_ms):
     )
 
 
-def action_calls(daemon):
+def backend_field(daemon, field):
     response = daemon.rpc({"op": "get_backend", "device_id": "local"})
     assert response["ok"], response
-    return response["data"]["backend"]["action_calls"]
+    return response["data"]["backend"][field]
 
 
-def wait_for_action_calls(daemon, expected, timeout=2):
+def action_calls(daemon):
+    """Successfully executed actions, not attempts or transport calls."""
+    return backend_field(daemon, "action_calls")
+
+
+def action_attempts(daemon):
+    """Every execute() attempt, including refused and timed-out ones."""
+    return backend_field(daemon, "action_attempts")
+
+
+def wait_for_action_attempts(daemon, expected, timeout=2):
+    """Wait until an action has reached the backend, executed or not."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        calls = action_calls(daemon)
-        if calls >= expected:
-            return calls
+        attempts = action_attempts(daemon)
+        if attempts >= expected:
+            return attempts
         time.sleep(0.01)
-    raise AssertionError(f"backend action calls did not reach {expected}: {calls}")
+    raise AssertionError(f"backend action attempts did not reach {expected}: {attempts}")
 
 
 def main():
@@ -217,7 +228,7 @@ def main():
                     env=env,
                     timeout=14,
                 )
-                wait_for_action_calls(queued, 1)
+                wait_for_action_attempts(queued, 1)
                 started = time.monotonic()
                 second = run_cli(
                     *tap_args(queued_addr, queued_lease, 201, 202, 1000),
@@ -233,6 +244,7 @@ def main():
             assert second_response["executed"] is False
             assert 0.8 <= elapsed < 7, "queued request outlived its defined pre-client deadline"
             assert action_calls(queued) == 1, "expired queued action executed after the response"
+            assert action_attempts(queued) == 1, "the expired queued action never reached the backend"
             assert queued.rpc({"op": "get_status", "device_id": "local"})["data"]["queued"] == 0
             assert not marker.exists(), "queued CLI/mock daemon invoked adb/scrcpy"
 
@@ -246,7 +258,7 @@ def main():
                     env=env,
                     timeout=14,
                 )
-                wait_for_action_calls(concurrent, 1)
+                wait_for_action_attempts(concurrent, 1)
                 started = time.monotonic()
                 second = run_cli(
                     *tap_args(concurrent_addr, concurrent_lease, 401, 402, 10000),
@@ -259,9 +271,11 @@ def main():
             assert second.returncode == 1, second.stderr
             assert json.loads(second.stdout)["data"]["error"]["code"] == "backend_timeout"
             assert 8 <= elapsed < 14, "executor wait was not included in the action deadline"
-            assert action_calls(concurrent) == 2
+            assert action_attempts(concurrent) == 2, "the timed-out action never reached the backend"
+            assert action_calls(concurrent) == 1, "only the successful action was executed"
             time.sleep(1.2)
-            assert action_calls(concurrent) == 2, "action executed after the timeout response"
+            assert action_attempts(concurrent) == 2, "a new attempt appeared after the timeout response"
+            assert action_calls(concurrent) == 1, "action executed after the timeout response"
             assert concurrent.rpc({"op": "get_status", "device_id": "local"})["data"]["queued"] == 0
             assert not marker.exists(), "concurrent CLI/mock daemon invoked adb/scrcpy"
 

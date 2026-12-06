@@ -59,6 +59,14 @@ pub enum Owner {
     Ai,
 }
 
+/// Backend-agnostic status of the device boundary.
+///
+/// The counters deliberately separate three different facts: what the backend
+/// was asked to do, what it actually executed, and what crossed the real
+/// transport. Only `action_calls` (with `input_reached_device`) is evidence
+/// that an input action was executed, and only `input_reached_device` is
+/// evidence that it reached a real device. Transport traffic is never action
+/// evidence, and an attempt is never a success.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct BackendStatus {
     pub name: String,
@@ -66,9 +74,33 @@ pub struct BackendStatus {
     pub mock: bool,
     pub real_device: bool,
     pub online: bool,
+    /// Input actions the backend executed successfully (the device-boundary
+    /// call returned `Ok`). Same meaning for every backend. It never counts
+    /// discovery, connection, pairing, reconnect, frame capture, UI-tree
+    /// snapshots, shutdown, or an action that was refused or timed out.
     pub action_calls: u64,
+    /// Every input action the backend was asked to execute, including refused
+    /// and timed-out attempts. This is the attempt counter `action_calls`
+    /// deliberately is not; it proves an attempt happened, never a success.
+    pub action_attempts: u64,
+    /// Calls that crossed the real transport boundary, whatever their purpose
+    /// or outcome. Always `0` on a backend with no real transport.
     pub real_transport_calls: u64,
+    /// The most recent successfully executed action kind, or `None` when no
+    /// action has executed. A refused or timed-out attempt does not set it.
     pub last_action: Option<String>,
+    /// `true` only once an input action was executed successfully against a
+    /// real device. Always `false` for a mock backend, so the payload alone
+    /// distinguishes mock execution from real-device delivery without the
+    /// reader knowing which backend is selected.
+    ///
+    /// The success it records is the transport's success, not the UI's: an
+    /// ADB `execute_device_input` returning `Ok` means the transport accepted
+    /// the command and the device's shell reported success. It does not by
+    /// itself prove that the UI changed or that the intended effect occurred.
+    /// A device report must not cite this flag as proof that an action took
+    /// effect; only an observation of the device state can establish that.
+    pub input_reached_device: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -607,8 +639,10 @@ mod tests {
                 real_device: false,
                 online: self.online.load(Ordering::SeqCst),
                 action_calls: self.calls.load(Ordering::SeqCst) as u64,
+                action_attempts: self.calls.load(Ordering::SeqCst) as u64,
                 real_transport_calls: 0,
                 last_action: None,
+                input_reached_device: false,
             }
         }
         fn execute(&self, action: &Action, _: Duration) -> Result<(), ControlError> {
@@ -640,8 +674,10 @@ mod tests {
                 real_device: false,
                 online: true,
                 action_calls: self.calls.load(Ordering::SeqCst) as u64,
+                action_attempts: self.calls.load(Ordering::SeqCst) as u64,
                 real_transport_calls: 0,
                 last_action: None,
+                input_reached_device: false,
             }
         }
         fn execute(&self, _: &Action, _: Duration) -> Result<(), ControlError> {

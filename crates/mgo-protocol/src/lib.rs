@@ -366,8 +366,10 @@ mod tests {
                 real_device: false,
                 online: true,
                 action_calls: 0,
+                action_attempts: 0,
                 real_transport_calls: 0,
                 last_action: None,
+                input_reached_device: false,
             }
         }
 

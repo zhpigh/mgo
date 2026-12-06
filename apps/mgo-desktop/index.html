@@ -232,12 +232,15 @@
               <small>This is a deterministic state mirror, not video, a screenshot, or a UI tree.</small>
             </div>
           </div>
-          <div class="device-bottom"><span id="lastAction">last: none</span><span>L0 / L1</span></div>
+          <div class="device-bottom"><span id="lastAction">last executed: none</span><span>L0 / L1</span></div>
         </div>
         <dl class="readout">
           <dt>Backend</dt><dd id="backendName">loading</dd>
           <dt>Transport</dt><dd id="backendTransport">loading</dd>
           <dt>Real device</dt><dd id="realDevice">unknown</dd>
+          <dt>Actions executed</dt><dd id="executedCalls">unknown</dd>
+          <dt>Action attempts</dt><dd id="attemptedCalls">unknown</dd>
+          <dt>Input reached device</dt><dd id="inputReached">unknown</dd>
           <dt>Real transport calls</dt><dd id="realCalls">unknown</dd>
           <dt>Queue</dt><dd id="queue">unknown</dd>
         </dl>
@@ -384,8 +387,11 @@
       $("backendMode").textContent = backend.mock ? "MOCK CONTRACT" : "non-mock / unverified";
       $("backendOnline").textContent = String(Boolean(backend.online));
       $("realDevice").textContent = backend.real_device ? "true" : "false";
+      $("executedCalls").textContent = String(backend.action_calls ?? "unknown");
+      $("attemptedCalls").textContent = String(backend.action_attempts ?? "unknown");
+      $("inputReached").textContent = backend.input_reached_device ? "true" : "false";
       $("realCalls").textContent = String(backend.real_transport_calls ?? "unknown");
-      $("lastAction").textContent = `last: ${backend.last_action || "none"}`;
+      $("lastAction").textContent = `last executed: ${backend.last_action || "none"}`;
       $("capabilities").textContent = (status.capabilities || []).join(", ") || "none";
       $("acquire").disabled = status.owner === "human" || status.paused || !status.online;
       $("aiTap").disabled = !lease || status.owner !== "ai" || status.paused || !status.online;
