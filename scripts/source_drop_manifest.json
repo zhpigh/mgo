@@ -121,6 +121,16 @@
       ]
     },
     {
+      "feature": "Phone API listener",
+      "documented_at": [
+        "docs/reports/phone-api-listener-2026-12-07.md:1",
+        "docs/architecture.md:14"
+      ],
+      "paths": [
+        "crates/mgo-daemon/src/phone_api_server.rs"
+      ]
+    },
+    {
       "feature": "Integration contracts",
       "documented_at": [
         "docs/quality-gate-phase1.md:147"

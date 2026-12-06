@@ -1,5 +1,10 @@
 # Pattern: one human action under a runtime-issued grant
 
+> **Phase 1 servability.** `human-takeover`, `submit-human` and
+> `release-human-grant` are served over `mgo-daemon --backend phone`.
+> `audit-summary` below has **no endpoint** and fails closed with
+> `unsupported_capability` and the reason `no WP1 endpoint is served`.
+
 - WP1 protocol version: **1.0**
 - Daemon-local phone API version: **1**
 - Transport: `MGO_PHONE_API_ADDR` (operator-configured)

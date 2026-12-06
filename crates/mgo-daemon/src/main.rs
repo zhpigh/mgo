@@ -3,6 +3,7 @@ use mgo_backend_android::{
     resolve_adb_path,
 };
 use mgo_core::{Backend, Controller};
+use mgo_daemon::phone_api_server::{DEFAULT_PHONE_API_ADDR, PHONE_DEVICE_ID, PhoneApiServer};
 use mgo_desktop_host::{DesktopBackendMode, DesktopHost, DesktopPlatform};
 use mgo_desktop_runtime::{
     api::{DesktopApiDispatcher, DesktopApiServer},
@@ -35,6 +36,11 @@ enum BackendKind {
     /// behind the daemon-local desktop API. It never falls back to a phone or
     /// mock phone target.
     Desktop,
+    /// Phone API direction: one hosted-lane `SessionRuntime` behind the
+    /// loopback-only phone API listener that serves the eight closed routes the
+    /// `--phase1` harness tools speak. It is deterministic and device-free; it
+    /// never falls back to a mock authority.
+    Phone,
 }
 
 impl BackendKind {
@@ -43,8 +49,9 @@ impl BackendKind {
             "mock" => Ok(Self::Mock),
             "android" => Ok(Self::Android),
             "desktop" => Ok(Self::Desktop),
+            "phone" => Ok(Self::Phone),
             _ => Err(format!(
-                "unsupported backend {value:?}; supported backends are: mock, android, desktop"
+                "unsupported backend {value:?}; supported backends are: mock, android, desktop, phone"
             )),
         }
     }
@@ -54,6 +61,7 @@ impl BackendKind {
             Self::Mock => "mock",
             Self::Android => "android-adb",
             Self::Desktop => "desktop",
+            Self::Phone => "phone",
         }
     }
 }
@@ -179,6 +187,7 @@ struct Config {
     desktop_store: DesktopStoreArg,
     desktop_api: Option<String>,
     desktop_flags_used: bool,
+    phone_api: Option<String>,
 }
 
 impl Default for Config {
@@ -197,6 +206,7 @@ impl Default for Config {
             desktop_store: DesktopStoreArg::Memory,
             desktop_api: None,
             desktop_flags_used: false,
+            phone_api: None,
         }
     }
 }
@@ -219,8 +229,9 @@ fn parse_args() -> Result<Option<Config>, String> {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "mgo-daemon [127.0.0.1:8787] [--stdio] [--http 127.0.0.1:8788] [--backend mock|android|desktop] [--adb-path PATH] [--mock-failure none|timeout|disconnect|error] [--mock-delay-ms N] [--read-timeout-ms N]\n\
-                     \x20 [--desktop-platform macos|windows|linux] [--desktop-mode mock|native] [--desktop-store memory|unavailable] [--desktop-api 127.0.0.1:8790]\n\n\
+                    "mgo-daemon [127.0.0.1:8787] [--stdio] [--http 127.0.0.1:8788] [--backend mock|android|desktop|phone] [--adb-path PATH] [--mock-failure none|timeout|disconnect|error] [--mock-delay-ms N] [--read-timeout-ms N]\n\
+                     \x20 [--desktop-platform macos|windows|linux] [--desktop-mode mock|native] [--desktop-store memory|unavailable] [--desktop-api 127.0.0.1:8790]\n\
+                     \x20 [--phone-api 127.0.0.1:8791]\n\n\
                      Backend selection:\n\
                      \x20 --backend mock (default): deterministic mock contract. No ADB, scrcpy,\n\
                      \x20   real-device input, frame stream, or host pointer/keyboard path.\n\
@@ -234,11 +245,19 @@ fn parse_args() -> Result<Option<Config>, String> {
                      \x20   to a phone or mock-phone target. Defaults: --desktop-platform is the host\n\
                      \x20   OS, --desktop-mode mock, --desktop-store memory, --desktop-api 127.0.0.1:8790.\n\
                      \x20   The memory store is non-durable. Native mode is unverified and fails closed\n\
-                     \x20   when the platform gate is missing.\n\n\
+                     \x20   when the platform gate is missing.\n\
+                     \x20 --backend phone: the phone API direction. It binds one deterministic hosted-lane\n\
+                     \x20   SessionRuntime to a loopback-only phone API listener serving the eight closed\n\
+                     \x20   routes the --phase1 harness tools speak, with the compiled AndroidInputAdapter\n\
+                     \x20   over the mock transport. No real device, ADB, credential, or account is used.\n\
+                     \x20   It owns no mock fallback authority. Default: --phone-api 127.0.0.1:8791.\n\n\
                      The mock options (--mock-failure, --mock-delay-ms) apply only to\n\
                      --backend mock. --adb-path overrides adb discovery for --backend android.\n\
                      The --desktop-* options apply only to --backend desktop; --stdio, --http and\n\
-                     a positional TCP address are rejected there."
+                     a positional TCP address are rejected there. --phone-api applies only to\n\
+                     --backend phone; --stdio, --http, --adb-path, the --mock-* options, the\n\
+                     --desktop-* options and a positional TCP address are rejected there.\n\
+                     Every bind address must be numeric loopback."
                 );
                 return Ok(None);
             }
@@ -252,7 +271,7 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--backend" => {
                 let value = args
                     .next()
-                    .ok_or("--backend needs a value (supported: mock, android)")?;
+                    .ok_or("--backend needs a value (supported: mock, android, desktop, phone)")?;
                 config.backend = BackendKind::parse(&value)?;
             }
             "--adb-path" => {
@@ -299,6 +318,10 @@ fn parse_args() -> Result<Option<Config>, String> {
                 config.desktop_api = Some(value);
                 config.desktop_flags_used = true;
             }
+            "--phone-api" => {
+                let value = args.next().ok_or("--phone-api needs an address")?;
+                config.phone_api = Some(value);
+            }
             _ if arg.starts_with('-') => return Err(format!("unknown option: {arg}")),
             _ => {
                 if positional.replace(arg).is_some() {
@@ -320,6 +343,15 @@ fn finalize_config(mut config: Config, positional: Option<String>) -> Result<Con
         }
         // The desktop direction starts no phone controller and no legacy TCP
         // listener. Keep the default address out of the phone path.
+        config.tcp = None;
+    } else if config.backend == BackendKind::Phone {
+        if positional.is_some() {
+            return Err(
+                "--backend phone does not take a positional TCP address; use --phone-api".into(),
+            );
+        }
+        // The phone direction serves only the closed phone API listener. It
+        // starts no legacy controller, so it binds no legacy TCP listener.
         config.tcp = None;
     } else if !config.stdio
         && let Some(bind) = positional
@@ -345,6 +377,9 @@ fn validate_config(config: &Config) -> Result<(), String> {
     if config.backend != BackendKind::Desktop && config.desktop_flags_used {
         return Err("--desktop-* options require --backend desktop".into());
     }
+    if config.backend != BackendKind::Phone && config.phone_api.is_some() {
+        return Err("--phone-api requires --backend phone".into());
+    }
     if config.backend == BackendKind::Desktop {
         if config.stdio {
             return Err("--backend desktop cannot be combined with --stdio".into());
@@ -360,6 +395,22 @@ fn validate_config(config: &Config) -> Result<(), String> {
             .as_deref()
             .unwrap_or(DEFAULT_DESKTOP_API_ADDR);
         loopback_addr(desktop_api)?;
+    }
+    if config.backend == BackendKind::Phone {
+        if config.stdio {
+            return Err("--backend phone cannot be combined with --stdio".into());
+        }
+        if config.http.is_some() {
+            return Err("--backend phone cannot be combined with --http".into());
+        }
+        if config.adb_path.is_some() {
+            return Err("--backend phone does not use --adb-path".into());
+        }
+        let phone_api = config
+            .phone_api
+            .as_deref()
+            .unwrap_or(DEFAULT_PHONE_API_ADDR);
+        loopback_addr(phone_api)?;
     }
     if let Some(bind) = &config.tcp {
         loopback_addr(bind)?;
@@ -612,6 +663,39 @@ fn run_desktop(config: &Config) {
     }
 }
 
+/// Start the phone API direction. It binds one deterministic hosted-lane
+/// `SessionRuntime` to the loopback-only phone API listener. No real device,
+/// ADB, credential, account, or network service is contacted, and there is no
+/// fallback to another authority.
+fn run_phone(config: &Config) {
+    let server = match PhoneApiServer::new() {
+        Ok(server) => Arc::new(server),
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
+    let addr = config
+        .phone_api
+        .as_deref()
+        .unwrap_or(DEFAULT_PHONE_API_ADDR);
+    let listener = match TcpListener::bind(addr) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("phone api bind {addr} failed: {error}");
+            std::process::exit(2);
+        }
+    };
+    eprintln!(
+        "mgo-daemon backend=phone phone_api={addr} authority=session-runtime-v1 \
+         device={PHONE_DEVICE_ID} store=memory(durable=false) device_operations=none"
+    );
+    if let Err(error) = mgo_daemon::phone_api_server::serve(listener, server) {
+        eprintln!("phone api error: {error}");
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     let config = match parse_args() {
         Ok(Some(config)) => config,
@@ -623,6 +707,10 @@ fn main() {
     };
     if config.backend == BackendKind::Desktop {
         run_desktop(&config);
+        return;
+    }
+    if config.backend == BackendKind::Phone {
+        run_phone(&config);
         return;
     }
     // Construct and probe the backend before binding listeners so a slow or
@@ -643,6 +731,7 @@ fn main() {
             backend_label = format!("backend={} {report}", config.backend.label());
         }
         BackendKind::Desktop => unreachable!("desktop handled above"),
+        BackendKind::Phone => unreachable!("phone handled above"),
     }
     let tcp_listener = config
         .tcp
@@ -763,12 +852,111 @@ mod tests {
         assert_eq!(BackendKind::parse("mock"), Ok(BackendKind::Mock));
         assert_eq!(BackendKind::parse("android"), Ok(BackendKind::Android));
         assert_eq!(BackendKind::parse("desktop"), Ok(BackendKind::Desktop));
+        assert_eq!(BackendKind::parse("phone"), Ok(BackendKind::Phone));
         let error = BackendKind::parse("adb").unwrap_err();
         assert!(error.contains("unsupported backend"), "{error}");
         assert!(error.contains("mock"), "{error}");
         assert!(error.contains("android"), "{error}");
         assert!(error.contains("desktop"), "{error}");
+        assert!(error.contains("phone"), "{error}");
         assert_eq!(BackendKind::Desktop.label(), "desktop");
+        assert_eq!(BackendKind::Phone.label(), "phone");
+    }
+
+    #[test]
+    fn phone_backend_rejects_every_legacy_option() {
+        let phone = Config {
+            backend: BackendKind::Phone,
+            ..Config::default()
+        };
+        assert!(finalize_config(phone, None).is_ok());
+
+        for rejected in [
+            Config {
+                backend: BackendKind::Phone,
+                stdio: true,
+                tcp: None,
+                ..Config::default()
+            },
+            Config {
+                backend: BackendKind::Phone,
+                http: Some("127.0.0.1:8788".into()),
+                ..Config::default()
+            },
+            Config {
+                backend: BackendKind::Phone,
+                adb_path: Some("adb".into()),
+                ..Config::default()
+            },
+            Config {
+                backend: BackendKind::Phone,
+                delay: Duration::from_millis(5),
+                ..Config::default()
+            },
+            Config {
+                backend: BackendKind::Phone,
+                desktop_flags_used: true,
+                ..Config::default()
+            },
+        ] {
+            assert!(finalize_config(rejected, None).is_err());
+        }
+
+        let positional = Config {
+            backend: BackendKind::Phone,
+            ..Config::default()
+        };
+        let error = finalize_config(positional, Some("127.0.0.1:8787".into())).unwrap_err();
+        assert!(error.contains("positional"), "{error}");
+        assert!(error.contains("--phone-api"), "{error}");
+
+        let phone_flags_on_mock = Config {
+            phone_api: Some("127.0.0.1:8791".into()),
+            ..Config::default()
+        };
+        let error = finalize_config(phone_flags_on_mock, None).unwrap_err();
+        assert!(error.contains("--backend phone"), "{error}");
+    }
+
+    #[test]
+    fn phone_api_address_must_be_numeric_loopback() {
+        for accepted in ["127.0.0.1:8791", "[::1]:8791"] {
+            let config = Config {
+                backend: BackendKind::Phone,
+                phone_api: Some(accepted.into()),
+                ..Config::default()
+            };
+            assert!(finalize_config(config, None).is_ok(), "{accepted}");
+        }
+        for rejected in ["0.0.0.0:8791", "192.168.1.2:8791", "localhost:8791"] {
+            let config = Config {
+                backend: BackendKind::Phone,
+                phone_api: Some(rejected.into()),
+                ..Config::default()
+            };
+            assert!(finalize_config(config, None).is_err(), "{rejected}");
+        }
+        // The documented default is itself numeric loopback.
+        assert!(loopback_addr(DEFAULT_PHONE_API_ADDR).is_ok());
+    }
+
+    #[test]
+    fn phone_backend_never_keeps_the_legacy_tcp_listener() {
+        let config = finalize_config(
+            Config {
+                backend: BackendKind::Phone,
+                ..Config::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert!(
+            config.tcp.is_none(),
+            "phone must not bind the legacy controller listener"
+        );
+        assert!(config.http.is_none());
+        assert!(!config.stdio);
+        assert!(config.phone_api.is_none());
     }
 
     #[test]

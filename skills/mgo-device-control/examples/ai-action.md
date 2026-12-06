@@ -1,5 +1,11 @@
 # Submit one AI action, dispatch, confirm, and audit
 
+> **Phase 1 servability.** `submit-ai` and `dispatch-next` below are served by
+> `mgo-daemon --backend phone` on a loopback address. The `observe-ui-tree` and
+> `audit-summary` steps have **no endpoint** here and fail closed with
+> `unsupported_capability` and the reason `no WP1 endpoint is served`; do not
+> rely on them for effect confirmation or audit in this source drop.
+
 Version-matched example for WP1 protocol **1.0** and phone API **version 1**.
 Use this only after the discovery/claim/observation sequence in
 `discover-and-observe.md` has succeeded and the daemon has admitted a claim for

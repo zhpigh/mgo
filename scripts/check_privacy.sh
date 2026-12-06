@@ -37,6 +37,7 @@ SCANNED=0
 
 PHASE1_SCOPES=(
   "crates/mgo-daemon/src/phone_api"
+  "crates/mgo-daemon/src/phone_api_server.rs"
   "crates/mgo-desktop-runtime"
   "crates/mgo-backend-android"
   "crates/mgo-backend-macos"
@@ -159,6 +160,8 @@ for scope in "${PHASE1_SCOPES[@]}"; do
   if [ -d "$scope" ]; then
     count="$(find "$scope" -type f 2>/dev/null | wc -l | tr -d ' ')"
     printf 'privacy: scope scanned: %s (%s files)\n' "$scope" "$count" >&2
+  elif [ -f "$scope" ]; then
+    printf 'privacy: scope scanned: %s (1 file)\n' "$scope" >&2
   else
     printf 'privacy: scope absent (not present in this tree): %s\n' "$scope" >&2
   fi

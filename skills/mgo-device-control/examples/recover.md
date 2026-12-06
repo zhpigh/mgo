@@ -1,5 +1,11 @@
 # Recover after a daemon restart
 
+> **Phase 1 servability.** `recover` is served by `mgo-daemon --backend phone`
+> on a loopback address. `audit-summary`, used in step 1 to rule out an
+> uncertain action, has **no endpoint** here and fails closed with
+> `unsupported_capability` and the reason `no WP1 endpoint is served`; keep an
+> uncertain action unknown rather than substituting another tool.
+
 WP1 protocol **1.0**, daemon-local phone API **version 1**. Suppose a mock
 session was fenced, the daemon restarted, and the operator has authorized
 recovery on the configured transport. Keep AI submissions and dispatch stopped.
