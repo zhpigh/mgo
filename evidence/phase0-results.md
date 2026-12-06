@@ -1,17 +1,104 @@
 # Phase 0 evidence (2026-12-06)
 
-- Initial review commit: `b9d2ca5e49129cdfe917ac3ac2ef05dce8d92e94`; updated exact head is recorded in PR #2 and the final worker report after protocol/disk-governance changes.
-- Tool versions: rustc 1.98.0 (88d9e12ae 2026-08-18), cargo 1.98.0 (797e8a9bc 2026-08-05), just 1.59.0, Python 3.11.9.
-- `MGO_TASK_BUDGET_MIB=2048 just check`: passed after updates; fmt, clippy `-D warnings`, 6 unit tests, doc/privacy checks, daemon build, loopback integration smoke and deterministic disk preflight tests.
-- Preflight output before final check: 95,052 MiB free vs 4,096 MiB required; after final check: 94,859 MiB free. The 2,048 MiB stage budget was operator-supplied after measuring the existing 159 MiB `target/` and expected rebuild headroom; it is not a universal threshold. See `disk-governance.md` for ownership, retention, cleanup and metrics.
-- Loopback smoke confirmed lease acquisition, mock action execution, takeover response and rejection of a late action. The action wire shape is now `{"action":"tap","params":{"x":10,"y":20}}`; an earlier manual probe with nested `{"tap":{...}}` was rejected, and this was fixed with a real subprocess regression test.
-- Initial `just check` exposed a hanging daemon unit test caused by a listener/accept deadlock; the invalid network fixture was removed and a real subprocess loopback integration test added. No rerun-pass fix was used.
-- Device probe: adb/scrcpy/emulator not found. No physical device established; model/OS/build/backend versions unavailable. No real account/message/data-changing tests.
-- Claim level: L0 implementation and L1 mock/sandbox only. Real input/frame/UI-tree/takeover/performance unverified. iPhone/HarmonyOS experimental/unverified.
-- Remaining risks: production MCP handshake and daemon-connected CLI are not implemented; desktop is a nonfunctional visual stub; backend cancellation cannot interrupt a blocking backend; no real-device or latency evidence.
+## Scope and exact revisions
 
-## File lifecycle
+- Base branch / base SHA: `master` / `1b10bbe5661cf3290ed180b661acf9483dd52b1a`.
+- Independent reviewed/frozen head: `a41ceb7e81763d555ded06b949992747e20d657c`.
+- Fix branch: `zhpigh/mgo-phase0`; PR: <https://github.com/zhpigh/mgo/pull/2>.
+- Final fix-head SHA is recorded in PR #2 and the final worker report after the evidence commit. Exact-head and merge-candidate CI must be checked against that final SHA.
+- Resumed task / dispatch: `task_45abae1a210e` / `ctx_b0da1a613e13`.
+- Resumed worker Orca session: `8eb87631-e795-4e48-acba-b2906aa637bb`.
+- Previous checkpoint task / dispatch / session: `task_a1a9cf8cd204` / `ctx_3863366d9b88` / `98163982-be3e-4fe1-93b6-9ad1a8c76e7e`. Its recorded results are retained below as a prior checkpoint, not final verification of the resumed head.
 
-- Retained: all mgo sources/docs/tests/evidence, existing `target/` (159 MiB observed, not removed), `.agent/`, Git/worktree state.
-- Removed: only task-created `scripts/__pycache__/check_disk.cpython-311.pyc` (2,493 bytes), its empty directory, and `pr-body.md` / `pr-evidence-comment.md` after their content was posted to PR #2 and evidence retained. The disk preflight test now disables bytecode writes.
-- No emo or Orca artifacts were inspected, modified, or removed. No existing build or temporary data was cleaned.
+## Performance-release observations
+
+These are observations, not universal baselines and not measured mgo performance:
+
+- Owner-reported 2026-12-06 00:49 CST: load about `19/34/51`, swap about `1.92 GiB/3 GiB`, Data about `137 GiB` free, prior six-`rustc` fan-out, and mgo heavy work paused.
+- Resume observation at 01:22 CST: load `3.00/2.42/7.44`, swap `1854.75/3072 MiB`, Data about `136 GiB` free, Orca renderer about `0.9%` of one core, and no cargo/rustc/heavy test observed.
+- Coordinator status at 01:24 CST: the Orca desktop renderer had exited normally and the headless runtime remained alive. `ANECompilerService` was about `97%` of one core, but it is another system process and was not handled or killed.
+- Worker preflight at 01:26:58 CST: load `3.45/3.08/6.32`, swap `1854.75/3072 MiB` (60.4%), Data `139,299 MiB` free, system-wide memory free `56%`, active heavy processes `0`, configured Cargo/test/CMake caps `2`, and Orca renderer metric unavailable (`null`, not zero). Disk preflight required `4,096 MiB` against the measured `2,048 MiB` task budget.
+
+The performance policy and deterministic resource-policy tests are recorded in `../docs/rsi.md` and `../tests/integration/resource_preflight_test.py`.
+
+A lightweight preflight at 2026-12-06 02:17:15 CST failed closed before any heavy action. Disk reported `144,193 MiB` free against the `4,096 MiB` watermark, and formatting/diff/docs checks passed. Resource preflight reported swap `4972.56/6144 MiB` (80.93%), up `3181.81 MiB` over at least five minutes, load `5.64/5.05/9.17`, memory free `47%`, Data `144192.84 MiB` free, active heavy processes `0`, and pause reason `swap 80.9% is above 75% and rose 3181.8 MiB over at least 5 minutes`. Emo also reported that PR #8 occupied the single machine-wide heavy slot. Both blockers remained in force; no heavy command, commit, push, CI run, merge, release, device contact or cleanup was performed.
+
+After the coordinator's Phase 0 priority handoff, a refreshed lightweight preflight at 2026-12-06 13:05:56 CST passed with explicit caps `2`: load `2.65/3.17/4.95`, swap `2692.31/4096 MiB` (65.73%) with no qualifying five-minute delta, Data `93609.34 MiB` free, memory free `56%`, active heavy processes `0`, and no pause reasons. Disk preflight reported `93609 MiB` free against `4096 MiB` required. This host observation is not slot authorization: the pending emo request remains the gate, and no heavy command started without explicit assignment. Lightweight deterministic `resource_preflight_test.py` and `disk_preflight_test.py` also passed after the resume.
+
+## Resumed heavy-check attempts
+
+- First resumed heavy attempt started and ended at 2026-12-06 01:30:39 CST (0 seconds). `MGO_TASK_BUDGET_MIB=2048 just check` passed disk/resource preflight, then failed deterministically at `cargo fmt --all -- --check` because the expired-lease regression in `crates/mgo-core/src/lib.rs` needed a three-line `acquire_ai` call. No clippy, test, build or integration stage ran. The formatting was corrected, and lightweight `cargo fmt --all -- --check` plus `git diff --check` then passed. This was not converted to a pass by rerun-pass; the cause was fixed before the next full check.
+- First-attempt after-sample at 01:30:39 CST: load `2.05/2.54/5.32`, swap `1838.75/3072 MiB` (59.86%), Data `139,066 MiB` free, memory free `56%`, active heavy processes `0`, observed peak compiler jobs `0`, and peak build-tool processes `1` (`cargo fmt` only). The single heavy slot was reported released to emo with these metrics; the required cooldown elapsed at 01:32:39 CST before the slot was requested again.
+- Second resumed heavy attempt ran at 2026-12-06 01:33:23–01:33:29 CST (6 seconds) with `MGO_TASK_BUDGET_MIB=2048 just check`. Disk/resource preflight, `cargo fmt --all -- --check`, clippy with warnings denied and workspace-test compilation passed. The `mgo-protocol` test selection then reported 8 passed / 1 failed: `invalid_lease_ttl_is_rejected_without_state_change`. The protocol's core-level assertion showed that `mgo-core::Controller::acquire_ai(Duration::from_millis(u64::MAX), ...)` returned a lease instead of `InvalidAction`; zero TTL was already rejected, but the core had no maximum TTL bound and the platform's `Instant::checked_add` did not overflow for that value. Raw logs are retained at `../target/mgo-just-check-49906.log`.
+- Second-attempt preflight at 01:33:23 CST: load `1.95/2.23/4.70`, swap `1814.75/3072 MiB` (59.07%), Data `139053.71 MiB` free, memory free `53%`, active heavy processes `0`, and configured Cargo/test/CMake caps `2`. After-sample at 01:33:29 CST: load `2.12/2.26/4.70`, swap `1790.75/3072 MiB` (58.29%), Data `139053.31 MiB` free, memory free `59%`, active heavy processes `0`; the separate disk preflight reported `139060 MiB` free. Raw samples are retained at `../target/mgo-resource-after-49906.json` and `../target/mgo-disk-after-49906.txt`.
+- TTL remediation: `mgo-core` now owns `MAX_LEASE_TTL_MS = 300_000` and `acquire_ai` rejects zero, above-maximum and extreme durations before mutating state. `mgo-protocol` imports the same constant rather than keeping a duplicate. The focused core regression `lease_ttl_bounds_are_enforced_without_state_change` checks zero, maximum-plus-one and `u64::MAX` millisecond durations, then verifies ownership remains Idle with no lease. Lightweight `cargo fmt --all -- --check` passed after this fix. No compile, clippy, test, build or integration command has run after the fix; final exact-head verification remains pending explicit heavy-slot assignment.
+- Peak-jobs investigation: the old monitor reported `max_compiler_jobs: 3` and `max_build_tools: 4`, but it counted `rustc`, `cc`, `c++`, `clang` and `clang++` together and retained no process identities. Its result therefore did not prove Cargo exceeded two concurrent `rustc` jobs; two `rustc` processes plus one linker driver, with Cargo itself making four build-tool processes, was a plausible but unproven classification. The old JSON is retained at `../target/mgo-heavy-monitor-49906.json` and is not replaced or hidden. `justfile` and CI both configure Cargo/build/test/CMake/make at two, the second-attempt resource output confirmed caps `2`, and the command used `--test-threads=2`. The replacement monitor at `../target/mgo-heavy-monitor.py` separately records `rustc`, linker drivers, Cargo and just, including PID/PPID snapshots at peaks. The successful 13:07 run below resolves the classification: maximum `rustc` jobs were `2`; aggregate compiler jobs `3` were two `rustc` processes plus one `clang` linker child; build tools `4` were `just`, Cargo, two `rustc`, and that `clang`. There was no actual `rustc` fan-out above the configured cap.
+- Final resumed heavy gate: after emo explicitly assigned the single slot and fresh preflight passed, exactly one `MGO_TASK_BUDGET_MIB=2048 CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 CMAKE_BUILD_PARALLEL_LEVEL=2 MAKEFLAGS=-j2 just check` ran at 2026-12-06 13:07:27–13:07:37 CST (10 seconds), exit `0`. It passed disk/resource preflight, format, clippy with warnings denied, all 38 workspace unit tests, ignored-test selection, docs/privacy checks, daemon/CLI/MCP builds, and all seven integration/preflight scripts. Raw command output and exit metadata are retained at `../target/mgo-just-check-130715.log`, `../target/mgo-just-check-130715.exit` and `../target/mgo-heavy-time-130715.txt`.
+- Final-run metrics: preflight load `2.48/2.97/4.71`, swap `2692.31/4096 MiB` (65.73%), Data `93604.91 MiB` free, memory free `56%`, active heavy processes `0`; after load `2.61/2.96/4.65`, swap unchanged at `65.73%`, Data `93601.71 MiB` free, memory free `54%`, active heavy processes `0`; separate disk preflight after the run reported `93602 MiB` free. The replacement monitor recorded `max_rustc_jobs: 2`, `max_linker_drivers: 1`, `max_cargo_processes: 1`, `max_just_processes: 1`, with PID/PPID peak evidence at `../target/mgo-heavy-monitor-130715.json`. No UI/input stutter was observed by the worker (`unknown` for independent measurement). Cooldown began at 13:07:37 CST; no other heavy work may start before 13:09:37 CST, and the full 2–5 minute window is to be observed.
+
+## Implemented mock-only vertical slice
+
+- Rust workspace with core lease/fencing state machine, normalized JSON protocol, Android mock contract backend, read-only Android probe, numeric-loopback JSON-lines daemon, daemon-backed CLI, MCP stdio JSON-RPC server and loopback HTTP browser console.
+- MCP implements `initialize`, `notifications/initialized`, `ping`, `shutdown`, `tools/list` and `tools/call` using protocol version `2024-11-05`. The HTTP surface is explicitly an observation/RPC shim, not MCP.
+- Browser console is visibly mock-only and exposes Human/AI/Idle, paused/offline state, takeover, human device-level input, AI lease controls and redacted status. It does not render frames or use desktop coordinates/host input.
+- Device, session, lease, fence and actor identity are validated end to end. Lease IDs and fencing tokens are independent. Human input crosses the daemon/backend boundary and invalidates AI work.
+- Backend execution is serialized. A post-dispatch takeover/expiry is reported separately from the fact that the backend call executed; cooperative cancellation limitations remain explicit.
+- Daemon, HTTP, CLI and client readers are bounded. EOF, timeout, malformed and oversized requests have stable classifications and close resources. Stdio mode binds no TCP listener and keeps stdout protocol-only.
+- Android mock mode uses deterministic device-level actions and failure injection. Marker-writing fake `adb`/`scrcpy` commands prove mock scenarios make no real transport calls. Real ADB/scrcpy transport remains unimplemented and unverified.
+
+## Previous worker checkpoint verification
+
+The results in this section were recorded by the previous worker before the performance-release resume. They are retained as historical checkpoint evidence and do not verify the final resumed head. The resumed worker's exact-head verification is recorded separately below after the single heavy check and CI complete.
+
+Tool versions:
+
+- rustc `1.98.0 (88d9e12ae 2026-08-18)`
+- cargo `1.98.0 (797e8a9bc 2026-08-05)`
+- just `1.59.0`
+- Python `3.11.9`
+- Node `v26.5.0` (available; not required by the check)
+- Host: macOS Darwin 24.6.0 (arm64)
+
+Required full command:
+
+```sh
+MGO_TASK_BUDGET_MIB=2048 just check
+```
+
+Result: **passed**. Exact stages and outcomes:
+
+- Disk preflight: 141,912 MiB free; 4,096 MiB required (2x the measured 2,048 MiB stage budget).
+- `cargo fmt --all -- --check`: passed.
+- `cargo clippy --workspace --all-targets -- -D warnings`: passed.
+- `cargo test --workspace`: passed, 36 unit tests, 0 failed, 0 ignored; 0 doc tests.
+- `cargo test --workspace -- --ignored`: passed, 0 tests selected (36 filtered out).
+- `python3 scripts/check_docs.py`: passed; capability levels/platform caveats present.
+- `bash scripts/check_privacy.sh`: passed; redaction unit test passed and no obvious raw-text print path was found.
+- `cargo build -p mgo-daemon -p mgo-cli -p mgo-mcp`: passed.
+- `python3 tests/integration/daemon_smoke.py`: passed; loopback, mock backend, lease, takeover and exact late-action no-side-effect rejection.
+- `python3 tests/integration/stdio_contract.py`: passed; no TCP bind, bounded reads, EOF classification and protocol-only stdout.
+- `python3 tests/integration/mock_contract.py`: passed; browser mirror, human fencing, privacy and no-real-transport proof.
+- `python3 tests/integration/cli_contract.py`: passed; daemon-backed commands, actual fence/session use, stdin privacy and transport errors.
+- `python3 tests/integration/mcp_contract.py`: passed; initialize, tools/list, tools/call, fencing and JSON-RPC errors.
+- `python3 tests/integration/failure_injection.py`: passed; EOF/timeouts, malformed input, expiry, disconnect/reconnect and restart.
+- `python3 tests/integration/disk_preflight_test.py`: passed; missing-budget and watermark-boundary cases.
+
+The ten independent frozen-head review findings and their focused regressions are recorded in `review-fixes-a41ceb7.md`. No result was converted to a pass by rerunning until it passed.
+
+## Device and capability limits
+
+- Prior safe probe (`evidence/device-probe.md`) found no `adb`, `scrcpy` or `emulator`; no physical device was established. Device model, OS/build and backend version remain unavailable.
+- No real account, message or data-changing tests were performed.
+- Claim level: L0 implementation and L1 mock/sandbox only. Real Android input, frames, UI tree, production mirror, named-device takeover, latency and production security are unverified.
+- iPhone and HarmonyOS remain experimental/unverified.
+- Backend cancellation cannot interrupt a backend that ignores the cooperative cancellation contract.
+
+## Previous worker checkpoint file lifecycle and disk
+
+- Before the previous increment's heavy checks: 143,439 MiB free; existing `target/` 371,972 KiB (about 363.3 MiB).
+- Immediately before the final full check: 141,912 MiB free.
+- After the final full check: `df -k` reported 145,316,624 KiB available (about 141,911 MiB); `target/` was 377,020 KiB (about 368.2 MiB).
+- The observed free-space change is mixed task/other-system activity and is not attributed solely to mgo. The 2,048 MiB stage budget was operator-supplied after measuring existing build size and expected rebuild headroom; it is not a universal threshold.
+- Retained in this increment: all sources/docs/tests/evidence, existing `target/`, `.agent/`, Git/worktree state and pre-existing untracked test bytecode.
+- Removed in this increment: nothing. No source, Git/worktree, target, evidence or user data was deleted. No emo or Orca artifact was inspected, modified or removed.
+- Historical cleanup from the earlier Phase 0 task is retained in `disk-governance.md`; it is not represented as cleanup performed by this increment.

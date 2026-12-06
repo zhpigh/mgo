@@ -2,6 +2,12 @@ name: exact-head-and-merge-candidate
 on: [push, pull_request]
 permissions:
   contents: read
+env:
+  CARGO_BUILD_JOBS: "2"
+  RUST_TEST_THREADS: "2"
+  CMAKE_BUILD_PARALLEL_LEVEL: "2"
+  MAKEFLAGS: "-j2"
+  MGO_RESOURCE_MODE: ci
 jobs:
   head-check:
     runs-on: ubuntu-latest
@@ -18,6 +24,7 @@ jobs:
         run: printf 'checked_sha=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
   merge-candidate:
     if: github.event_name == 'pull_request'
+    needs: head-check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

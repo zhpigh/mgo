@@ -26,9 +26,19 @@ dependencies = [
 name = "mgo-cli"
 version = "0.1.0"
 dependencies = [
+ "mgo-client",
  "mgo-core",
  "mgo-protocol",
  "serde_json",
+]
+
+[[package]]
+name = "mgo-client"
+version = "0.1.0"
+dependencies = [
+ "mgo-protocol",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -50,9 +60,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mgo-mcp"
+version = "0.1.0"
+dependencies = [
+ "mgo-client",
+ "mgo-core",
+ "mgo-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mgo-protocol"
 version = "0.1.0"
 dependencies = [
+ "mgo-backend-android",
  "mgo-core",
  "serde",
  "serde_json",

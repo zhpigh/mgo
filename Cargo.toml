@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/mgo-core", "crates/mgo-daemon", "crates/mgo-cli", "crates/mgo-backend-android", "crates/mgo-protocol"]
+members = ["crates/mgo-core", "crates/mgo-daemon", "crates/mgo-cli", "crates/mgo-backend-android", "crates/mgo-protocol", "crates/mgo-client", "crates/mgo-mcp"]
 
 [workspace.package]
 edition = "2024"
@@ -14,3 +14,4 @@ thiserror = "2"
 mgo-core = { path = "crates/mgo-core" }
 mgo-protocol = { path = "crates/mgo-protocol" }
 mgo-backend-android = { path = "crates/mgo-backend-android" }
+mgo-client = { path = "crates/mgo-client" }

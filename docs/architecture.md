@@ -1,16 +1,31 @@
 # Architecture
 
 ```text
-CLI / MCP-style stdio JSON-lines protocol / desktop prototype
-                         │ loopback TCP or stdin/stdout
+Browser console / daemon-backed CLI / MCP stdio server
+                         │ loopback HTTP, TCP JSON-lines, or stdio
                   Phone Control Daemon
-             Lease + fencing + serialized actions
-                         │ backend trait
-                Mock backend / Android probe
+             device + actor identity, lease/fencing, queue
+                         │ serialized backend trait
+                Android mock contract / read-only probe
 ```
 
-The current daemon serves JSON-lines on IPv4 loopback only; it accepts an optional `--stdio` mode for harness framing. The protocol is JSON tagged requests (`list_devices`, `acquire_lease`, `release_lease`, `take_over`, `execute`, `get_status`). Actions use `{"action":"tap","params":{"x":10,"y":20}}`; swipe uses `{"action":"swipe","params":{"x1":0,"y1":0,"x2":1,"y2":1}}`, and text uses `{"action":"input_text","params":{"text":"..."}}`. The current lease and action executor are in-process prototypes, not production hard real-time cancellation. Backend interface has timeout and cancellation hooks; cancellation cannot interrupt a backend that ignores its contract. The mock backend only logs action type/redacted values. Android backend probes tool presence and attached device IDs; no injection.
+The daemon owns one synthetic device, `local`. TCP and HTTP bind only to numeric loopback addresses. `--stdio` serves newline-delimited JSON on stdin/stdout without binding TCP; stdout contains protocol responses only and diagnostics go to stderr. The browser console is a local HTTP observation/RPC surface, **not MCP**.
 
-Desktop prototype is a browser page and not connected to real video; its fetch interface is illustrative, as the daemon currently speaks newline-delimited TCP rather than HTTP. It performs no host input automation.
+## Protocol and ownership
 
-MCP compatibility is currently limited to stdio-friendly JSON-lines rather than the full MCP handshake/tool schema; use only for protocol iteration.
+Requests are typed JSON before any logging or redaction. Lease acquisition requires `device_id` and a non-empty `actor_id`; lease reuse is actor-scoped. Release and execution also carry `device_id`, `lease_id`, `fence`, and `session_id`. Lease IDs and fencing tokens are independent values. Unknown devices, stale sessions, expired leases, wrong fences, and actor mismatches fail closed.
+
+Actions use the normalized envelope `{"action":"tap","params":{"x":10,"y":20}}`; swipe uses `{"action":"swipe","params":{"x1":0,"y1":0,"x2":1,"y2":1}}`, and text uses `{"action":"input_text","params":{"text":"..."}}`. Coordinates are synthetic device coordinates, never desktop coordinates.
+
+Execution validates and admits work before backend dispatch. `drain_one` returns an explicit `NotQueued` or `Executed { lease_valid }` outcome. If takeover, pause, expiry, disconnect, or reconnect happens during a backend call, the response reports the side effect and `executed_but_lease_invalidated` separately instead of retroactively claiming rejection. A dequeue that finds no queued action returns `action_not_queued`, never a false execution claim.
+
+Human input crosses the same backend trait as AI input. It fences AI work and clears the AI queue before waiting for the serialized executor. Backend cancellation is cooperative; a backend that ignores its contract cannot be preempted.
+
+## Transport boundaries
+
+- Daemon TCP/stdio: JSON-lines, 65,536-byte request limit, explicit `invalid_request`, `request_too_large`, and `request_timeout` responses. EOF, timeout, and oversized input close the client stream; daemon termination closes the listener.
+- CLI: every command uses `mgo-client` to connect to the running daemon. Text is read from stdin with a bounded line reader and is not echoed.
+- MCP: `mgo-mcp` implements MCP JSON-RPC 2.0 over stdio, protocol version `2024-11-05`, with `initialize`, `tools/list`, and `tools/call`. It is a client of the daemon, not an alternate control path.
+- HTTP: serves the browser console and loopback RPC/status endpoints. It has bounded headers/body and no frame stream.
+
+The Android mock contract reports deterministic action counters and failure injection. It has no ADB, scrcpy, frame, UI-tree, host-pointer, or host-keyboard path. The separate Android probe is read-only and advertises no input capability. Real transport remains unimplemented and unverified.

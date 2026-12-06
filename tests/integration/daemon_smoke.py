@@ -1,69 +1,41 @@
 #!/usr/bin/env python3
 """Safe loopback-only mock smoke test. Never talks to ADB or real devices."""
-import json
-import socket
-import subprocess
-import sys
-import time
-from pathlib import Path
-
-ROOT = Path(__file__).resolve().parents[2]
-
-
-def rpc(sock_file, request):
-    sock_file.write((json.dumps(request) + "\n").encode())
-    sock_file.flush()
-    return json.loads(sock_file.readline())
+from harness import Daemon, acquire, error_code, execute
 
 
 def main():
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    port = listener.getsockname()[1]
-    listener.close()
-    proc = subprocess.Popen(
-        [str(ROOT / "target/debug/mgo-daemon"), f"127.0.0.1:{port}"],
-        cwd=ROOT,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-    try:
-        deadline = time.monotonic() + 5
-        while True:
-            try:
-                conn = socket.create_connection(("127.0.0.1", port), timeout=1)
-                break
-            except OSError:
-                if proc.poll() is not None:
-                    raise RuntimeError(proc.stderr.read().decode())
-                if time.monotonic() > deadline:
-                    raise TimeoutError("daemon did not listen")
-                time.sleep(0.02)
-        with conn, conn.makefile("rwb") as stream:
-            devices = rpc(stream, {"op": "list_devices"})
-            assert devices["ok"] and devices["data"]["devices"][0]["id"] == "local"
-            lease = rpc(stream, {"op": "acquire_lease", "device_id": "local", "ttl_ms": 5000, "actor_id": "smoke"})
-            assert lease["ok"], lease
-            fence = lease["data"]["fence"]
-            action = rpc(stream, {"op": "execute", "lease_id": fence, "fence": fence, "action": {"action": "tap", "params": {"x": 10, "y": 20}}})
-            assert action["ok"] and "executed" in action["data"], action
-            takeover = rpc(stream, {"op": "take_over", "device_id": "local"})
-            assert takeover["ok"] and takeover["data"]["owner"] == "human"
-            late = rpc(stream, {"op": "execute", "lease_id": fence, "fence": fence, "action": {"tap": {"x": 10, "y": 20}}})
-            assert not late["ok"], late
-        print("integration smoke: loopback, lease acquisition, takeover and late-action rejection passed")
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+    with Daemon() as daemon:
+        devices = daemon.rpc({"op": "list_devices"})
+        assert devices["ok"], devices
+        device = devices["data"]["devices"][0]
+        assert device["id"] == "local"
+        assert device["backend"]["mock"] is True
+        assert device["backend"]["real_device"] is False
+        assert device["backend"]["real_transport_calls"] == 0
+
+        lease = acquire(daemon, actor="smoke")
+        action = execute(
+            daemon,
+            lease,
+            {"action": "tap", "params": {"x": 10, "y": 20}},
+        )
+        assert action["ok"] and "executed" in action["data"], action
+
+        takeover = daemon.rpc({"op": "take_over", "device_id": "local"})
+        assert takeover["ok"] and takeover["data"]["owner"] == "human"
+        before_late = daemon.rpc({"op": "get_backend", "device_id": "local"})
+        assert before_late["ok"], before_late
+        late = execute(
+            daemon,
+            lease,
+            {"action": "tap", "params": {"x": 10, "y": 20}},
+        )
+        assert error_code(late) == "invalid_lease", late
+        after_late = daemon.rpc({"op": "get_backend", "device_id": "local"})
+        assert after_late["data"]["backend"]["action_calls"] == before_late["data"]["backend"]["action_calls"]
+        assert after_late["data"]["backend"]["last_action"] == before_late["data"]["backend"]["last_action"]
+    print("integration smoke: loopback, mock backend, lease, takeover and late-action rejection passed")
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as exc:
-        print(f"integration smoke FAILED: {exc}", file=sys.stderr)
-        raise
+    main()
