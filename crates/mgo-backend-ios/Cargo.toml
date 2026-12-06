@@ -9,3 +9,9 @@ mgo-peer.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+
+# Dev-only: the end-to-end regression drives the real shared `SessionRuntime`.
+# `mgo-daemon` depends on this crate, so this must stay a dev-dependency
+# (cargo permits dev-dependency cycles; a normal dependency would not).
+[dev-dependencies]
+mgo-daemon.workspace = true
