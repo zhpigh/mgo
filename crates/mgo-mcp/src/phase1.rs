@@ -32,7 +32,9 @@ pub trait Phase1ClientFactory {
 ///
 /// `MGO_PHONE_API_ADDR` is intentionally separate from the legacy
 /// `MGO_DAEMON_ADDR`: the legacy mock daemon cannot parse Phase 1 envelopes or
-/// phone API DTOs. No listener is shipped by the daemon.
+/// phone API DTOs. The daemon's `--backend phone` ships a loopback-only
+/// listener that serves the eight closed phone routes; this factory refuses a
+/// non-loopback address so a misconfiguration fails closed before any I/O.
 #[derive(Debug, Clone, Default)]
 pub struct TcpTransportFactory {
     addr: Option<SocketAddr>,
@@ -42,7 +44,8 @@ impl TcpTransportFactory {
     pub fn from_env() -> Self {
         let addr = std::env::var("MGO_PHONE_API_ADDR")
             .ok()
-            .and_then(|raw| raw.parse::<SocketAddr>().ok());
+            .and_then(|raw| raw.parse::<SocketAddr>().ok())
+            .filter(|addr| addr.ip().is_loopback());
         Self { addr }
     }
 }
@@ -177,7 +180,10 @@ impl<F: Phase1ClientFactory> Phase1McpServer<F> {
             .timeout_ms
             .map(Duration::from_millis)
             .unwrap_or_else(|| Duration::from_millis(DEFAULT_PHONE_API_TIMEOUT_MS));
-        let result = if command == Phase1Command::Capabilities {
+        // Capabilities are local, and Phase 1 serves no WP1 endpoint: those five
+        // tools must fail closed with the specific unserved reason and must not
+        // be treated as a missing phone transport.
+        let result = if command == Phase1Command::Capabilities || command.is_wp1() {
             phase1::execute_surface(
                 &UnavailableClient,
                 command,

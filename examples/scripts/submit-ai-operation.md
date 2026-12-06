@@ -1,5 +1,10 @@
 # Pattern: submit one admitted AI operation
 
+> **Phase 1 servability.** `submit-ai` and `dispatch-next` are served over
+> `mgo-daemon --backend phone`. `observe-ui-tree` and `audit-summary` below have
+> **no endpoint** and fail closed with `unsupported_capability` and the reason
+> `no WP1 endpoint is served`.
+
 - WP1 protocol version: **1.0**
 - Daemon-local phone API version: **1**
 - Transport: `MGO_PHONE_API_ADDR` (operator-configured)

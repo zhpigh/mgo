@@ -1,5 +1,12 @@
 # Discover, claim, and observe
 
+> **Phase 1 servability.** This source drop serves only the eight closed phone
+> routes over `mgo-daemon --backend phone` (loopback only). The `negotiate`,
+> `discover`, `session` and `observe-ui-tree` steps below have **no endpoint**;
+> each fails closed with `unsupported_capability` and the reason
+> `no WP1 endpoint is served`. Only `capabilities` and `claim-open` from this
+> example are served today; the rest documents the frozen WP1 intent.
+
 Version-matched example for the additive Phase 1 surface.
 
 - WP1 protocol version: **1.0**

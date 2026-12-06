@@ -152,7 +152,10 @@ pub fn run(args: &[String]) -> i32 {
         .map(Duration::from_millis)
         .unwrap_or_else(|| Duration::from_millis(DEFAULT_PHONE_API_TIMEOUT_MS));
 
-    let result = if command == Phase1Command::Capabilities {
+    // Capabilities are local, and Phase 1 serves no WP1 endpoint: those five
+    // tools must fail closed with the specific unserved reason and must not be
+    // treated as a missing phone transport.
+    let result = if command == Phase1Command::Capabilities || command.is_wp1() {
         phase1::execute_surface(
             &UnavailableClient,
             command,

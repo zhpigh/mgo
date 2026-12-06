@@ -12,6 +12,17 @@ The platform citations below were re-checked against the landed tree. Android
 `transport.rs` line ranges were recomputed after rustfmt; they are the landed
 line numbers, not the pre-rustfmt source line numbers.
 
+> **Status update (2026-12-07).** The production listener and the daemon-side
+> reply encoder described as missing below now exist:
+> `crates/mgo-daemon/src/phone_api_server.rs` plus `mgo-daemon --backend phone`
+> serve all eight closed phone routes over a loopback-only socket through the
+> existing `PhoneApiDispatcher`. The five WP1 tools
+> (`negotiate`, `discover`, `session`, `observe-ui-tree`, `audit-summary`)
+> remain unserved and fail closed with `unsupported_capability` and the reason
+> `no WP1 endpoint is served`. Capability statuses are unchanged; a listener
+> proves reachability, not device verification. See
+> [`phone-api-listener-2026-12-07.md`](phone-api-listener-2026-12-07.md).
+
 > Follow-up correction (2026-12-06, `task_5339907605ed`): the platform
 > citations in this report and in `docs/reports/phone-capability-matrix.md`
 > were repointed from inactive reference files (`adb.rs`, `mock.rs`) to the
@@ -475,6 +486,9 @@ None of these were exercised: no device, emulator, or simulator was contacted.
   not a platform capability.
 
 ## Missing production pieces
+
+Items 1, 2 and 5 are **superseded by the 2026-12-07 listener** and are retained
+here as history. Items 3, 4, 6 and 7 still hold.
 
 1. **No production transport.** The JSON-lines TCP transport
    (`crates/mgo-harness/src/phase1.rs:942`) is a framing adapter for a future

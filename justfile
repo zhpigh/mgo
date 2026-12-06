@@ -65,6 +65,7 @@ integration:
     python3 tests/integration/daemon_smoke.py
     python3 tests/integration/stdio_contract.py
     python3 tests/integration/mock_contract.py
+    python3 tests/integration/phone_api_contract.py
     python3 tests/integration/cli_contract.py
     python3 tests/integration/mcp_contract.py
     python3 tests/integration/failure_injection.py

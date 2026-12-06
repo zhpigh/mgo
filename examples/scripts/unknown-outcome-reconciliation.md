@@ -1,5 +1,11 @@
 # Pattern: reconcile an uncertain operation without blind retry
 
+> **Phase 1 servability.** `submit-ai` is served over `mgo-daemon --backend
+> phone`. `audit-summary`, `session` and `observe-ui-tree` below have **no
+> endpoint** and fail closed with `unsupported_capability` and the reason
+> `no WP1 endpoint is served`; when they are unavailable, keep the outcome
+> unknown and do not resend under a new idempotency key.
+
 - WP1 protocol version: **1.0**
 - Daemon-local phone API version: **1**
 

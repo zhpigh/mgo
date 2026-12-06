@@ -6,16 +6,34 @@ description: Control supported phone targets or the local desktop direction thro
 # MGO device control (Phase 1)
 
 This skill targets the frozen WP1 protocol **1.0**, the daemon-local phone API
-**version 1**, and the daemon-local desktop API **version 1**. It is a
-**source-only** integration: no production API listener, caller
-authentication, persistent authority store, or real-device verification is
-shipped. Use it only where an authorized daemon transport has been explicitly
-configured.
+**version 1**, and the daemon-local desktop API **version 1**.
+
+The daemon now ships a **loopback-only phone API listener** (`mgo-daemon
+--backend phone`, default `127.0.0.1:8791`, overridable with `--phone-api`). It
+serves the eight closed phone routes through the existing
+`PhoneApiDispatcher` and one `SessionRuntime`. The lane is deterministic and
+device-free: the effect path is the compiled Android adapter over the mock
+transport. It is **not** real-device verification, it provides **no caller
+authentication**, and its claim ledger is **in-memory and non-durable**.
 
 The phone direction and the desktop direction are **separate**: separate
 backends, listeners, request envelopes, tool namespaces, and CLI families.
 Never send a desktop request through the phone surface or a phone request
 through the desktop surface, and never fall back between them.
+
+## Tool availability (Phase 1)
+
+The 14 `mgo_phase1_*` tools are a closed inventory, but not all are served by
+this source drop. Read this before using a tool.
+
+| Tool | Status |
+|---|---|
+| `mgo_phase1_capabilities` | Live. Local inventory; no I/O. |
+| `mgo_phase1_claim_open`, `mgo_phase1_submit_ai`, `mgo_phase1_dispatch_next`, `mgo_phase1_human_takeover`, `mgo_phase1_submit_human`, `mgo_phase1_release_human_grant`, `mgo_phase1_emergency_fence`, `mgo_phase1_recover` | Live over `mgo-daemon --backend phone` on a loopback address (`MGO_PHONE_API_ADDR`). |
+| `mgo_phase1_negotiate`, `mgo_phase1_discover`, `mgo_phase1_session`, `mgo_phase1_observe_ui_tree`, `mgo_phase1_audit_summary` | **Not served.** No WP1 endpoint exists. They fail closed with `unsupported_capability` and the reason `no WP1 endpoint is served`. Do not retry them or present them as usable. |
+
+`mgo_phase1_capabilities` reports the same split at runtime
+(`transport.listener_shipped: true`, `transport.wp1_endpoint_served: false`).
 
 ## Authority boundary
 
@@ -33,44 +51,40 @@ through the desktop surface, and never fall back between them.
 - Human identity can come only from a runtime-issued grant/credential. Never
   fabricate, persist, echo, or log a pairing secret or human credential.
 
-## Standard workflow
+## Phone workflow (served routes)
 
-Run the steps in order. Stop at the first failure unless the step explicitly
-describes recovery.
+Run the served steps in order. Stop at the first failure unless the step
+explicitly describes recovery. The five WP1 tools are not part of this
+workflow because this source drop serves no WP1 endpoint (see
+[Tool availability](#tool-availability-phase-1)).
 
 1. **Discover capabilities.** Call `mgo_phase1_capabilities` or
    `mgo phase1 capabilities`. Confirm that the surface reports the expected
    protocol/API versions and that the target platform is not blocked.
-2. **Negotiate.** Call `mgo_phase1_negotiate` or `mgo phase1 negotiate` with
-   `version: 1.0`, `client_version: 1.0`, and a supported window. A version
-   failure is terminal; do not downgrade silently.
-3. **Discover targets.** Call `mgo_phase1_discover` or `mgo phase1 discover`.
-   Use an opaque actor identity; discovery does not grant control authority.
-4. **Claim.** Call `mgo_phase1_claim_open` or `mgo phase1 claim-open` with
+2. **Recover only when the daemon needs it.** If the daemon independently needs
+   recovery (for example, after a restart), an authorized operator can call
+   `mgo_phase1_recover` / `mgo phase1 recover --api-version 1`. This is a daemon
+   authority transition, not a local reset: the daemon cleans up old authority
+   and leaves no active session. A `recovered` reply does not report any
+   action's result.
+3. **Claim.** Call `mgo_phase1_claim_open` / `mgo phase1 claim-open` with
    `api_version: "1"` and the daemon-issued/validated claim fields. Keep the
    returned claim/session/fence values only for the immediate authorized
    workflow; do not turn them into a second authority store.
-5. **Observe.** Read the session with `mgo_phase1_session` / `mgo phase1 session`,
-   then read the tree with `mgo_phase1_observe_ui_tree` / `mgo phase1 observe-ui-tree`.
-   Confirm the target, session, and current UI revision. Observation never grants authority.
-6. **Act.** Submit one action with `mgo_phase1_submit_ai` / `mgo phase1 submit-ai`
+4. **Act.** Submit one action with `mgo_phase1_submit_ai` / `mgo phase1 submit-ai`
    using a stable **idempotency key**, then call `mgo_phase1_dispatch_next` /
    `mgo phase1 dispatch-next`. Never dispatch an action that was not admitted by
    the daemon.
-7. **Confirm effect.** Use postconditions, the returned operation result, and a
-   fresh UI observation. "Request accepted" is not proof that the intended
-   effect occurred.
-8. **Audit.** Call `mgo_phase1_audit_summary` / `mgo phase1 audit-summary` and
-   retain only the daemon's redacted summary in the workflow record.
-9. **Recover a failed session only when required.** If an action's outcome is
-   unknown, stop and reconcile it first using its original idempotency key and
-   the audit summary for its operation id. If the evidence is inconclusive,
-   keep the outcome unknown; do not call recover to clear it. If the daemon
-   independently needs recovery (for example, after a restart), an authorized
-   operator can call `mgo_phase1_recover` / `mgo phase1 recover --api-version 1`.
-   This is a daemon authority transition, not a local reset: the daemon cleans
-   up old authority and leaves no active session. A `recovered` reply does not
-   report any action's result. Obtain a fresh claim and session before acting.
+5. **Confirm effect.** Use postconditions and the returned operation result.
+   "Request accepted" is not proof that the intended effect occurred. This
+   source drop serves no UI-tree observation or audit-summary endpoint, so do
+   not substitute `mgo_phase1_observe_ui_tree` or `mgo_phase1_audit_summary`
+   here; they fail closed as unserved.
+6. **Recover a failed session only when required.** If an action's outcome is
+   unknown, keep it unknown and reconcile through the daemon using the original
+   idempotency key and operation id. Do not call recover to clear an unknown
+   action result. Use `mgo_phase1_recover` only for a daemon authority
+   transition, then obtain a fresh claim before acting.
 
 ## Takeover, fence, and release
 
@@ -154,15 +168,17 @@ Do not describe any platform as real-device capable based on this source tree.
 
 - MCP: start `mgo-mcp --phase1`, initialize JSON-RPC, list the fourteen
   `mgo_phase1_*` tools, and call them by name. The legacy mock server remains a
-  separate default mode.
+  separate default mode. The five WP1 tools fail closed as unserved; the eight
+  phone tools reach the daemon only when `MGO_PHONE_API_ADDR` is set.
 - CLI: use `mgo phase1 <command>` or, for the desktop direction,
   `mgo desktop <command>`. Stdout is one stable JSON object and always includes
   `request_id`. Exit codes are `0` success, `2` invalid request, `4`
   permission/human authority, `5` protocol version, `6` backend/broker
   unavailable, and `1` any other failure.
 
-The opt-in phone transport address is `MGO_PHONE_API_ADDR`. There is no
-listener in this source tree; without an explicitly provided authorized
-transport, calls fail closed with `backend_disconnected` and `not_sent`. The
-desktop direction uses `MGO_DESKTOP_API_ADDR` instead and never reads the phone
-address.
+Start the phone listener with `mgo-daemon --backend phone` (default
+`--phone-api 127.0.0.1:8791`), then point the client at it with
+`MGO_PHONE_API_ADDR`. Both the daemon and the client refuse a non-loopback
+address. When `MGO_PHONE_API_ADDR` is absent, phone calls fail closed with
+`backend_disconnected` and `not_sent`. The desktop direction uses
+`MGO_DESKTOP_API_ADDR` instead and never reads the phone address.

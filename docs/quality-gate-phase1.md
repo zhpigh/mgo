@@ -230,19 +230,27 @@ invocation would write a marker and fail the contract.
 | `daemon_smoke.py` | list devices, mock backend flags, lease acquisition, tap, takeover and late-action rejection |
 | `stdio_contract.py` | no TCP bind under `--stdio`, protocol-only stdout, bounded reads and EOF classification |
 | `mock_contract.py` | Phase 1 fixtures, loopback JSON-lines/stdio/browser-console transport surface, the transport-free daemon phone API bridge and the shared desktop authority runtime |
+| `phone_api_contract.py` | the real `--backend phone` listener: all eight closed phone routes served over a loopback socket, closed-DTO enforcement (unknown field, wrong `api_version`, oversized body), non-loopback bind refusal, the eight MCP phone tools reaching the live daemon, and the five WP1 tools reporting `no WP1 endpoint is served` |
 | `cli_contract.py` | daemon-backed commands, session fencing, stdin privacy, concurrent deadlines and transport errors |
 | `mcp_contract.py` | MCP JSON-RPC initialize, tools/list, tools/call, fencing and error codes |
 | `failure_injection.py` | malformed/oversized/timeout/EOF input, lease expiry, mock failure modes, reconnect and restart fencing |
 | `disk_preflight_test.py` | missing/invalid budget and the fail-closed 2x watermark boundary |
 | `resource_preflight_test.py` | deterministic coverage of every revised resource stop condition |
 
-The daemon phone API bridge and the shared desktop authority runtime are
-library-only Phase 1 surfaces: they deliberately install no transport, so
-there is no new endpoint to call. `mock_contract.py` pins their frozen source
-contracts and then runs the unit-test binaries that the heavy gate already
-built for the `mgo-daemon` crate. It never invokes Cargo. A filter that
-matches no test is a failure, so an absent Phase 1 surface cannot silently
-pass.
+The transport-free phone API bridge (`crates/mgo-daemon/src/phone_api`) and the
+shared desktop authority runtime are library-only surfaces: they deliberately
+install no transport. `mock_contract.py` pins their frozen source contracts and
+then runs the unit-test binaries that the heavy gate already built for the
+`mgo-daemon` crate. It never invokes Cargo. A filter that matches no test is a
+failure, so an absent Phase 1 surface cannot silently pass.
+
+The production listener is separate, in
+`crates/mgo-daemon/src/phone_api_server.rs`. `phone_api_contract.py` starts the
+real `mgo-daemon --backend phone` binary on a free loopback port and proves the
+eight closed routes over a socket, enforces the closed DTO and the numeric
+loopback bind rule, and drives the MCP `--phase1` surface against the live
+daemon. The five WP1 tools are exercised only to prove they report the specific
+`no WP1 endpoint is served` reason; no WP1 endpoint exists.
 
 ## Light-only validation performed for this port
 

@@ -1,16 +1,22 @@
 //! Additive Phase 1 mapping layer for MCP, CLI, skills, and scripts.
 //!
-//! WP1-level calls reuse the frozen [`ProtocolEnvelope<ClientRequest>`] and
-//! [`invoke_checked`] path. Phone-control calls reuse the daemon's closed
+//! Phone-control calls reuse the daemon's closed
 //! [`mgo_daemon::phone_api::PhoneApiRequest`] DTOs and the eight existing phone
 //! API routes only. This module owns no claim, session, lease, fence,
 //! idempotency, audit, or human-authority state.
 //!
-//! [`TcpTransport`] is deliberately a *non-production*, unauthenticated,
-//! client-side JSON-lines framing adapter. The daemon does not ship a phone API
-//! listener, caller authentication, or a persistent authority store. A future
-//! production transport must implement [`CommonClient`] without moving any
-//! authority out of the daemon's `SessionRuntime`.
+//! Phase 1 serves no WP1 protocol endpoint. The five WP1 commands validate the
+//! frozen request shape and [`ProtocolVersion`] locally, then fail closed with
+//! an `unsupported_capability` error and the specific
+//! [`NO_WP1_ENDPOINT_DETAIL`] reason. They never open a socket and never report
+//! a generic backend disconnect.
+//!
+//! The daemon's `--backend phone` listener is loopback-only and deterministic.
+//! [`TcpTransport`] is still a *non-production*, unauthenticated, client-side
+//! JSON-lines framing adapter: the listener ships, but caller authentication
+//! and a persistent authority store do not. A future production transport must
+//! implement [`CommonClient`] without moving any authority out of the daemon's
+//! `SessionRuntime`.
 
 use std::{
     env,
@@ -22,19 +28,17 @@ use std::{
 };
 
 use mgo_core::phase1::{
-    error::{ContractError, ErrorCode},
+    error::ErrorCode,
     identity::{CorrelationId, RequestId},
     version::ProtocolVersion,
 };
-use mgo_protocol::phase1::{
-    ClientRequest, ProtocolEnvelope, ResponseBody, ServerResponse, validate_request_envelope,
-};
+use mgo_protocol::phase1::{ClientRequest, ProtocolEnvelope, ServerResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
     AdapterError, CommonClient, DeliveryDisposition, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
-    MAX_WAIT, envelope, invoke_checked,
+    MAX_WAIT,
 };
 
 /// Version of the daemon-local phone API. This is independent of the WP1
@@ -48,6 +52,14 @@ pub const MAX_PHONE_API_TIMEOUT_MS: u64 = 10_000;
 pub const DEFAULT_PHONE_API_TIMEOUT_MS: u64 = 3_000;
 /// Legacy mock identity. It is rejected at this boundary before any I/O.
 pub const LEGACY_LOCAL_DEVICE_ID: &str = "local";
+
+/// Whether Phase 1 ships a WP1 protocol endpoint. It does not: the daemon phone
+/// API serves only the eight closed phone routes. The five WP1 tools therefore
+/// fail closed locally with [`NO_WP1_ENDPOINT_DETAIL`] and an
+/// `unsupported_capability` code, never a generic backend disconnect.
+pub const WP1_ENDPOINT_SERVED: bool = false;
+/// The specific, honest reason every WP1 tool reports.
+pub const NO_WP1_ENDPOINT_DETAIL: &str = "no WP1 endpoint is served: the daemon phone API serves only the eight closed phone routes (claim-open, submit-ai, dispatch-next, human-takeover, submit-human, release-human-grant, emergency-fence, recover); no negotiate/discover/session/observe-ui-tree/audit-summary endpoint exists";
 
 /// Stable surface inventory. Keep this list in sync with the MCP tool schemas
 /// and the CLI command parser; the capability tool reports it to callers.
@@ -183,6 +195,16 @@ impl Phase1Command {
 
     pub const fn is_phone(self) -> bool {
         matches!(self, Self::Phone(_))
+    }
+
+    /// True for the five WP1 commands (`negotiate`, `discover`, `session`,
+    /// `observe-ui-tree`, `audit-summary`).
+    ///
+    /// Phase 1 serves no WP1 endpoint. These commands must fail closed with a
+    /// specific reason instead of a generic transport disconnect, so `execute`
+    /// handles them locally and never opens a socket.
+    pub const fn is_wp1(self) -> bool {
+        self.wp1_op().is_some()
     }
 
     /// Version reported in the stable result envelope.
@@ -645,6 +667,38 @@ pub fn execute<C: CommonClient>(
         );
     }
 
+    if command.is_wp1() {
+        // Phase 1 serves no WP1 endpoint. Validate the frozen envelope shape and
+        // version so a malformed caller is told `invalid_request`, then fail
+        // closed with the specific unserved reason. The params payload is not
+        // deserialized because no endpoint exists to consume it, and no
+        // transport is needed or contacted.
+        return match validate_wp1_shape(input) {
+            Ok(_) => Phase1Result::failure(
+                surface,
+                command_name,
+                request_id,
+                correlation_id,
+                api_version,
+                AdapterError {
+                    code: ErrorCode::UnsupportedCapability,
+                    retryable: false,
+                    delivery: DeliveryDisposition::NotSent,
+                },
+                Some(NO_WP1_ENDPOINT_DETAIL),
+            ),
+            Err(error) => Phase1Result::failure(
+                surface,
+                command_name,
+                request_id,
+                correlation_id,
+                api_version,
+                error,
+                None,
+            ),
+        };
+    }
+
     let result: Result<Value, AdapterError> = match command {
         Phase1Command::Phone(route) => match parse_phone_input(input) {
             Ok((version, body)) => invoke_phone_checked(
@@ -659,21 +713,7 @@ pub fn execute<C: CommonClient>(
             Err(error) => Err(error),
         },
         Phase1Command::Capabilities => unreachable!("capabilities handled above"),
-        _ => match build_wp1_envelope(command, input, request_id, correlation_id) {
-            Ok(envelope) => {
-                invoke_checked(client, &envelope).and_then(|response| match response.body {
-                    ResponseBody::Ok { data } => {
-                        serde_json::to_value(data).map_err(|_| internal_response_error())
-                    }
-                    ResponseBody::Err { error } => Err(AdapterError {
-                        code: error.code,
-                        retryable: error.retryable,
-                        delivery: DeliveryDisposition::ResponseReceived,
-                    }),
-                })
-            }
-            Err(error) => Err(error),
-        },
+        _ => unreachable!("WP1 commands are handled locally before dispatch"),
     };
 
     match result {
@@ -715,12 +755,12 @@ fn parse_phone_input(input: &Value) -> Result<(String, Value), AdapterError> {
     Ok((api_version, Value::Object(body)))
 }
 
-fn build_wp1_envelope(
-    command: Phase1Command,
-    input: &Value,
-    request_id: &RequestId,
-    correlation_id: &CorrelationId,
-) -> Result<ProtocolEnvelope<ClientRequest>, AdapterError> {
+/// Validate the frozen WP1 request shape (`version` + `params`) and version.
+///
+/// The params payload is intentionally not deserialized: Phase 1 serves no WP1
+/// endpoint, so the honest answer is [`NO_WP1_ENDPOINT_DETAIL`], not a promise
+/// that a well-formed payload would be accepted anywhere.
+fn validate_wp1_shape(input: &Value) -> Result<(), AdapterError> {
     let object = input.as_object().ok_or_else(invalid_not_sent)?;
     if object.len() != 2 || !object.contains_key("version") || !object.contains_key("params") {
         return Err(invalid_not_sent());
@@ -737,17 +777,7 @@ fn build_wp1_envelope(
             delivery: DeliveryDisposition::NotSent,
         });
     }
-    let op = command.wp1_op().ok_or_else(invalid_not_sent)?;
-    let params = object.get("params").cloned().ok_or_else(invalid_not_sent)?;
-    let payload: ClientRequest = serde_json::from_value(json!({"op": op, "params": params}))
-        .map_err(|_| invalid_not_sent())?;
-    let envelope = envelope(request_id.clone(), correlation_id.clone(), payload, version);
-    validate_request_envelope(&envelope, version).map_err(|error: ContractError| AdapterError {
-        code: error.into(),
-        retryable: false,
-        delivery: DeliveryDisposition::NotSent,
-    })?;
-    Ok(envelope)
+    Ok(())
 }
 
 /// Validate and invoke one existing daemon phone API route.
@@ -910,10 +940,17 @@ pub fn surface_capabilities() -> Value {
         "transport": {
             "environment_variable": "MGO_PHONE_API_ADDR",
             "framing": "one JSON value per line",
-            "listener_shipped": false,
+            "listener_shipped": true,
+            "listener_backend": "phone",
+            "listener_default_address": "127.0.0.1:8791",
             "caller_authentication": false,
             "persistent_store": false,
-            "note": "The TCP transport is a non-production client-side framing adapter. The daemon exposes no phone API listener."
+            "wp1_endpoint_served": WP1_ENDPOINT_SERVED,
+            "served_phone_routes": PhoneApiRoute::ALL
+                .iter()
+                .map(|route| route.surface_name())
+                .collect::<Vec<_>>(),
+            "note": "The daemon --backend phone binds a loopback-only listener that serves the eight closed phone routes through the existing PhoneApiDispatcher. The five WP1 tools have no endpoint: they fail closed with unsupported_capability and the reason \"no WP1 endpoint is served\". The listener is deterministic and device-free; it is not a real-device authority and provides no caller authentication or persistent store."
         },
         "platforms": [
             {
@@ -1027,6 +1064,11 @@ pub fn tcp_transport_from_env(timeout: Duration) -> Result<TcpTransport, Adapter
         delivery: DeliveryDisposition::NotSent,
     })?;
     let addr = raw.parse::<SocketAddr>().map_err(|_| invalid_not_sent())?;
+    // The daemon binds only numeric loopback. Mirror that rule here so a
+    // misconfigured non-loopback address fails closed before any I/O.
+    if !addr.ip().is_loopback() {
+        return Err(invalid_not_sent());
+    }
     Ok(TcpTransport::new(addr, timeout))
 }
 

@@ -1,7 +1,14 @@
 # MGO Device Control Skill
 
-Source-only Agent Skill for the additive Phase 1 phone-control and local
+Agent Skill source for the additive Phase 1 phone-control and local
 desktop-control surfaces.
+
+The daemon now ships a loopback-only phone API listener
+(`mgo-daemon --backend phone`, default `127.0.0.1:8791`) that serves the eight
+closed phone routes. The five WP1 tools (`negotiate`, `discover`, `session`,
+`observe-ui-tree`, `audit-summary`) have **no endpoint** and fail closed with
+`unsupported_capability` and the reason `no WP1 endpoint is served`. See
+[Tool availability](SKILL.md#tool-availability-phase-1) in `SKILL.md`.
 
 ## Version
 
@@ -46,8 +53,9 @@ authority state.
 
 ## Important limitations
 
-This package does **not** ship a production listener, caller authentication,
-persistent store, or real-device verification. Android ADB support is
+This package ships a **loopback-only, deterministic** phone API listener. It
+does **not** ship caller authentication, a persistent authority store, real
+device operations, or real-device verification. Android ADB support is
 implemented but not real-device verified; iOS is platform-blocked; HarmonyOS
 has an implemented, deterministically tested `hdc` transport that is not
 real-device verified, with pairing, accessibility tree, clipboard and takeover

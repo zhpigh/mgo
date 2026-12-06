@@ -105,6 +105,7 @@ JUSTFILE_REQUIRED = (
     "python3 tests/integration/daemon_smoke.py",
     "python3 tests/integration/stdio_contract.py",
     "python3 tests/integration/mock_contract.py",
+    "python3 tests/integration/phone_api_contract.py",
     "python3 tests/integration/cli_contract.py",
     "python3 tests/integration/mcp_contract.py",
     "python3 tests/integration/failure_injection.py",
@@ -164,6 +165,7 @@ INTEGRATION_SCRIPTS = (
     "tests/integration/daemon_smoke.py",
     "tests/integration/stdio_contract.py",
     "tests/integration/mock_contract.py",
+    "tests/integration/phone_api_contract.py",
     "tests/integration/cli_contract.py",
     "tests/integration/mcp_contract.py",
     "tests/integration/failure_injection.py",
@@ -173,7 +175,7 @@ INTEGRATION_SCRIPTS = (
     "tests/integration/sdk_contract.py",
 )
 
-# The source-drop gate is a separate light gate, not one of the eleven
+# The source-drop gate is a separate light gate, not one of the twelve
 # behavioural contract scripts above. Its declaration and its own contract must
 # be present, and the justfile must run the gate (checked through
 # JUSTFILE_REQUIRED).
