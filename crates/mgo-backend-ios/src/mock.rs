@@ -428,7 +428,7 @@ impl IosAdapter for MockIosAdapter {
                     height: 4,
                     encoding: "mock-rgba8".into(),
                     captured_at_ms: now,
-                    bytes: vec![0x4d, 0x47, 0x4f, 0xff].repeat(16),
+                    bytes: [0x4d, 0x47, 0x4f, 0xff].repeat(16),
                 };
                 frame.validate()?;
                 serde_json::to_value(frame).map_err(|_| IosError::InvalidData)
@@ -463,6 +463,8 @@ impl IosAdapter for MockIosAdapter {
         if timeout.is_zero() {
             return Err(IosError::InvalidRequest);
         }
+        validate_device_input(&request.action)?;
+        checked_timeout(request.timeout_ms)?;
         if self.config.failure == MockFailure::InputTimeout {
             return Err(IosError::Timeout);
         }

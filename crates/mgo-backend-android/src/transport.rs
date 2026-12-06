@@ -69,7 +69,7 @@ impl AdbTransport {
         state
             .serials
             .iter()
-            .find(|(_, value)| value == serial)
+            .find(|(_, value)| *value == serial)
             .map(|(id, _)| id.clone())
     }
 
@@ -94,11 +94,9 @@ impl AdbTransport {
             (device_id, transport, serial)
         };
         if transport == TransportKind::LanAdb {
-            run_command(
-                self.adb().arg("connect").arg(&serial),
-                timeout,
-                MAX_ADB_OUTPUT_BYTES,
-            )?;
+            let mut command = self.adb();
+            command.arg("connect").arg(&serial);
+            run_command(command, timeout, MAX_ADB_OUTPUT_BYTES)?;
         }
         let request = AndroidConnectRequest {
             device_id,
@@ -132,11 +130,9 @@ impl AndroidTransport for AdbTransport {
     }
 
     fn discover(&self, timeout: Duration) -> Result<Vec<AndroidDeviceDescriptor>, AndroidError> {
-        let output = run_command(
-            self.adb().arg("devices").arg("-l"),
-            timeout,
-            MAX_ADB_OUTPUT_BYTES,
-        )?;
+        let mut command = self.adb();
+        command.arg("devices").arg("-l");
+        let output = run_command(command, timeout, MAX_ADB_OUTPUT_BYTES)?;
         let text = String::from_utf8(output).map_err(|_| AndroidError::InvalidData)?;
         let mut state = self.state.lock().unwrap();
         let mut devices = Vec::new();
@@ -197,11 +193,9 @@ impl AndroidTransport for AdbTransport {
             if !valid_lan_endpoint(endpoint) {
                 return Err(AndroidError::InvalidRequest);
             }
-            run_command(
-                self.adb().arg("connect").arg(endpoint),
-                timeout,
-                MAX_ADB_OUTPUT_BYTES,
-            )?;
+            let mut command = self.adb();
+            command.arg("connect").arg(endpoint);
+            run_command(command, timeout, MAX_ADB_OUTPUT_BYTES)?;
         } else if request.transport != TransportKind::UsbAdb {
             return Err(AndroidError::InvalidRequest);
         }
@@ -322,11 +316,9 @@ impl AndroidTransport for AdbTransport {
             )
         };
         if let (Some(serial), Some(TransportKind::LanAdb)) = (serial, transport) {
-            run_command(
-                self.adb().arg("disconnect").arg(serial),
-                Duration::from_secs(5),
-                1024,
-            )?;
+            let mut command = self.adb();
+            command.arg("disconnect").arg(serial);
+            run_command(command, Duration::from_secs(5), 1024)?;
         }
         Ok(())
     }
@@ -342,11 +334,9 @@ impl AdbTransport {
         if !valid_lan_endpoint(endpoint) || pairing_code.len() < 4 || pairing_code.len() > 16 {
             return Err(AndroidError::InvalidRequest);
         }
-        run_command(
-            self.adb().arg("pair").arg(endpoint).arg(pairing_code),
-            timeout,
-            1024,
-        )?;
+        let mut command = self.adb();
+        command.arg("pair").arg(endpoint).arg(pairing_code);
+        run_command(command, timeout, 1024)?;
         self.discover(timeout)?;
         Ok(())
     }
