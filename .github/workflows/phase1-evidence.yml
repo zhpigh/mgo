@@ -2,30 +2,50 @@ name: phase1-evidence
 
 # Collect-all evidence lane for the Phase 1 branch.
 #
-# Purpose: produce compile, lint and test evidence for the Phase 1 source
-# (frozen WP1 contracts plus the Phase 1 daemon, harness, CLI, MCP and
-# platform work packages) on GitHub-hosted runners, which do not consume the
-# machine-wide heavy build slot that every local compile/test job must queue
-# behind.
+# Purpose: produce compile, lint, test, policy and binary-contract evidence for
+# the Phase 1 source (frozen WP1 contracts plus the Phase 1 daemon, harness,
+# CLI, MCP and platform work packages) on GitHub-hosted runners, which do not
+# consume the machine-wide heavy build slot that every local compile/test job
+# must queue behind.
 #
 # Every step runs even if an earlier one fails, so one run yields the full
 # picture instead of only the first error. The job verdict is red when any
 # step failed; that is intentional and truthful.
 #
-# This file is a bootstrap lane. The repository's own quality gate
-# (justfile + scripts/ + tests/integration/) is being ported to the Phase 1
-# tree under item 117 and will replace this workflow once it is in place.
+# This lane is the collect-all complement to `.github/workflows/check.yml`.
+# `check.yml` is the strict, sequential merge-candidate gate: its `just check`
+# stops at the first red stage, which is correct there. This lane exists so the
+# stages after a red `just test` still execute and report their own outcome.
+#
+# The build and integration stages below mirror the `justfile`:
+#
+#   build-daemon:  cargo build -p mgo-daemon -p mgo-cli -p mgo-mcp
+#   integration:   daemon_smoke -> stdio_contract -> mock_contract ->
+#                  cli_contract -> mcp_contract -> failure_injection ->
+#                  disk_preflight_test -> resource_preflight_test
+#
+# `just integration` stops at the first failing script. This lane keeps that
+# order and environment but runs every script, names each one's result, and
+# fails the step only after all nine have been attempted.
+#
+# On every push so a pushed Phase 1 branch produces evidence for its exact
+# SHA; pull requests to master and manual dispatches are also covered.
 
 on:
+  push:
   pull_request:
     branches:
       - master
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   phase1-evidence:
     name: phase1 compile and test evidence
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: "2"
       RUST_TEST_THREADS: "2"
@@ -64,10 +84,112 @@ jobs:
         continue-on-error: true
         run: cargo test --workspace -- --ignored --test-threads=2
 
+      # Light policy gate. The `justfile` runs these two in sequence; this lane
+      # runs both and reports each one so one failure cannot hide the other.
+      - name: policy
+        id: policy
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          status=0
+          if python3 scripts/check_docs.py; then
+            echo "policy-result: PASS check_docs.py"
+          else
+            result=$?
+            echo "policy-result: FAIL check_docs.py (exit ${result})"
+            status=1
+          fi
+          if bash scripts/check_privacy.sh; then
+            echo "policy-result: PASS check_privacy.sh"
+          else
+            result=$?
+            echo "policy-result: FAIL check_privacy.sh (exit ${result})"
+            status=1
+          fi
+          {
+            echo "### policy steps"
+            echo "| check | result |"
+            echo "| --- | --- |"
+            if [ "$status" -eq 0 ]; then
+              echo "| \`check_docs.py\` + \`check_privacy.sh\` | pass |"
+            else
+              echo "| \`check_docs.py\` + \`check_privacy.sh\` | **fail** (see policy-result lines) |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      # This is exactly `just build-daemon`. The contract scripts locate the
+      # binaries through tests/integration/harness.py at
+      # `target/debug/mgo-daemon`, `target/debug/mgo-cli` and
+      # `target/debug/mgo-mcp`, so the paths are asserted and recorded here.
       - name: build
         id: build
         continue-on-error: true
-        run: cargo build -p mgo-daemon -p mgo-cli -p mgo-mcp
+        run: |
+          cargo build -p mgo-daemon -p mgo-cli -p mgo-mcp
+          {
+            echo "### build artifacts"
+            echo "| binary | path |"
+            echo "| --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for binary in mgo-daemon mgo-cli mgo-mcp; do
+            test -x "target/debug/${binary}"
+            echo "build-artifact: target/debug/${binary}"
+            echo "| \`${binary}\` | \`target/debug/${binary}\` |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      # Runs the binary-contract scripts the `justfile` sequences in
+      # `integration`, in that exact order. Every script runs even after an
+      # earlier one fails; each result is named individually. `harness.py` is
+      # the shared helper the eight scripts import, so its result is an import
+      # check rather than a standalone run.
+      - name: integration
+        id: integration
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          set +e
+          scripts=(
+            harness.py
+            daemon_smoke.py
+            stdio_contract.py
+            mock_contract.py
+            cli_contract.py
+            mcp_contract.py
+            failure_injection.py
+            disk_preflight_test.py
+            resource_preflight_test.py
+          )
+          failures=0
+          {
+            echo "### integration contract scripts"
+            echo ""
+            echo "| script | result |"
+            echo "| --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for script in "${scripts[@]}"; do
+            echo "::group::integration: ${script}"
+            if [ "${script}" = "harness.py" ]; then
+              ( cd tests/integration && python3 -c "import harness" )
+            else
+              python3 "tests/integration/${script}"
+            fi
+            status=$?
+            echo "::endgroup::"
+            if [ "${status}" -eq 0 ]; then
+              echo "integration-result: PASS ${script}"
+              echo "| \`${script}\` | pass |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "integration-result: FAIL ${script} (exit ${status})"
+              echo "| \`${script}\` | **fail** (exit ${status}) |" >> "$GITHUB_STEP_SUMMARY"
+              failures=$((failures + 1))
+            fi
+          done
+          if [ "${failures}" -ne 0 ]; then
+            echo "integration: ${failures} contract script(s) failed; see the per-script results above" >&2
+            exit 1
+          fi
+          echo "integration: all contract scripts passed"
 
       - name: verdict
         env:
@@ -75,11 +197,13 @@ jobs:
           OUTCOME_CLIPPY: ${{ steps.clippy.outcome }}
           OUTCOME_TEST: ${{ steps.test.outcome }}
           OUTCOME_IGNORED: ${{ steps.ignored.outcome }}
+          OUTCOME_POLICY: ${{ steps.policy.outcome }}
           OUTCOME_BUILD: ${{ steps.build.outcome }}
+          OUTCOME_INTEGRATION: ${{ steps.integration.outcome }}
         run: |
           set -euo pipefail
           status=0
-          for outcome in "$OUTCOME_FMT" "$OUTCOME_CLIPPY" "$OUTCOME_TEST" "$OUTCOME_IGNORED" "$OUTCOME_BUILD"; do
+          for outcome in "$OUTCOME_FMT" "$OUTCOME_CLIPPY" "$OUTCOME_TEST" "$OUTCOME_IGNORED" "$OUTCOME_POLICY" "$OUTCOME_BUILD" "$OUTCOME_INTEGRATION"; do
             echo "step outcome: $outcome"
             if [ "$outcome" != "success" ]; then
               status=1
