@@ -8,6 +8,28 @@
   English prose) was rejected because it is coupled to another delivery's exact
   wording and cannot be checked without depending on word order.
 
+## What is gated today and what is only derived
+
+This distinction is the honest state of the gate. Read it before treating the
+PR as "the counts are now checked".
+
+| property | on the current tree | after the vocabulary block lands |
+| --- | --- | --- |
+| workflow array == `harness.py` + justfile `integration` recipe, same order | **gated unconditionally** | gated |
+| each array/justfile script exists under `tests/integration/` | **gated unconditionally** | gated |
+| `harness.py` has its import-check branch; `source_drop_contract.py` is invoked separately | **gated unconditionally** | gated |
+| stated `integration-array` count == computed | only derived, **NOT gated** | gated |
+| stated `behavioural-scripts` count == computed | only derived, **NOT gated** | gated |
+| stated `harness-importers` count == computed | only derived, **NOT gated** | gated |
+| header chain == justfile order with the separate gate last and marked | only derived, **NOT gated** | gated |
+
+On the current tree the header chain is **not** verified by this gate: it still
+omits `phone_api_contract.py` and `sdk_contract.py`. It was verified only by the
+coordinator's manual correction on a copy. The check enforces the chain only
+once the block exists, because the chain is prose that another delivery owns.
+No count is written in the check; every number and the chain are derived from
+the array, the files and the justfile at run time.
+
 ## What is derived (no literal count in the check)
 
 `scripts/check_integration_scripts.py` computes, at run time:
@@ -18,12 +40,7 @@
 | behavioural scripts | array entries minus `harness.py` (import check only) |
 | harness importers | files under `tests/integration/` whose text contains `from harness import` |
 | separate gate contract | `source_drop_contract.py` |
-| header chain | must equal the justfile `integration` recipe, same order, with the gate contract last and marked |
-
-Structural invariants (array vs justfile, file existence, the harness
-import-check branch, the separate-gate invocation) run unconditionally and
-contain no hardcoded count. Stated counts are verified only when the
-vocabulary block exists.
+| header chain | compared to the justfile `integration` recipe, same order, gate contract last and marked |
 
 ## Counts this checkout computes
 
@@ -32,6 +49,23 @@ vocabulary block exists.
 | base `2a1c758` | 12 | 11 | 7 |
 | PR19 tree (`origin/pr19`) | 12 | 11 | 7 |
 | PR20 tree (`origin/pr20`) | 13 | 12 | 8 |
+
+The vocabulary block must be pasted on the tree where it lands, with the values
+that check prints there. Do not copy these numbers blindly: if the merged tree
+differs, its computed values win. On the PR19+PR20 merged tree they are:
+
+```
+# integration-vocabulary:
+#   integration-array: 13
+#   behavioural-scripts: 12
+#   harness-importers: 8
+#   separate-gate: source_drop_contract.py
+```
+
+The block belongs in the workflow header as its own contiguous comment block,
+after the integration prose. The header chain on that same tree must already
+include `desktop_api_contract.py` in justfile order and end with
+`source_drop_contract (gate contract)`.
 
 ## Deliberate-mismatch proof
 
@@ -46,11 +80,61 @@ copy lives outside the tree; no tracked file was mutated.
 - adopted copy, `integration-array: 11`: exit **1**, names `11` vs computed `12`
 - adopted PR20 copy, `harness-importers: 9`: exit **1**, names `9` vs computed `8`
 - real tree, block absent: exit **0** with an explicit `NOT VERIFIED` banner
-  that names what was not checked and prints the computed block; structural
-  invariants were verified. This is not a pass for the stated counts.
+  that names what was not checked and prints the computed block; the
+  unconditional structural invariants were verified. This is not a pass for the
+  stated counts.
 
 `git status --porcelain` printed nothing after the code commit; the temporary
 copies are under the OS temp directory.
+
+## Registration lines the coordinator must add
+
+**Before the block lands: register nowhere.** The check exits 0 with
+`NOT VERIFIED`; registering it would add a green step that does not gate the
+stated counts (the coordinator's sequencing constraint).
+
+**After the block lands**, add all four of the following.
+
+1. `justfile`, `policy` recipe — after line 33 `python3 scripts/check_docs.py`:
+
+   ```
+       python3 scripts/check_integration_scripts.py
+   ```
+
+   This puts the gate in the trusted lane, because `.github/workflows/check.yml`
+   runs `just check`, which runs `just policy`. This is the registration that
+   actually blocks a merge.
+
+2. `scripts/check_docs.py`, `JUSTFILE_REQUIRED` — after
+   `"python3 scripts/check_docs.py",`:
+
+   ```python
+       "python3 scripts/check_integration_scripts.py",
+   ```
+
+   This makes the docs gate fail if the justfile line in (1) is removed.
+
+3. `.github/workflows/phase1-evidence.yml`, `policy` step — after the
+   `check_docs.py` block that ends at line 143:
+
+   ```yaml
+             if python3 scripts/check_integration_scripts.py; then
+               echo "policy-result: PASS check_integration_scripts.py"
+             else
+               result=$?
+               echo "policy-result: FAIL check_integration_scripts.py (exit ${result})"
+               status=1
+             fi
+   ```
+
+   Also change the step comment at line 129 from "these four" to "these five",
+   and add the name to both summary rows at lines 170 and 172.
+
+4. The evidence lane's `policy` step is a reporting complement, not the merge
+   gate. Recommendation: register in **both** the trusted lane (1) and the
+   evidence lane (3). The trusted lane is what blocks a merge; the evidence
+   lane gives the per-check `policy-result:` line. If only one is acceptable,
+   the trusted lane is the one that matters.
 
 ## Local gate results
 
@@ -58,15 +142,14 @@ copies are under the OS temp directory.
 - `python3 scripts/check_skill_package.py`: exit 0
 - `python3 scripts/check_source_drop.py`: exit 0
 - `bash scripts/check_privacy.sh`: exit 0
-- `just check-fast`: not run to completion locally; `preflight` paused because
-  the machine-wide heavy slot was occupied by another agent's cargo/rustc.
-  Heavy work is delegated to the hosted lanes.
+- `just check-fast`: not completed locally; `preflight` paused because the
+  machine-wide heavy slot was occupied by another agent's cargo/rustc. Heavy
+  work is delegated to the hosted lanes.
 
-## Limitation / wiring
+## Limitation
 
 The workflow and justfile are owned by other deliveries, so this branch does
-not edit them and the check is not yet registered. Until the vocabulary block
-lands the check reports `NOT VERIFIED` and exits 0; it must not be registered
-in the trusted lane before that block is applied. Registration lines are in the
-delivery report. The check hard-fails on the first disagreement once the block
-exists, so it is safe to rebase from files: every number is derived at run time.
+not edit them and the check is not registered. The check is safe to rebase
+because every number is derived at run time; it hard-fails on the first
+disagreement once the block exists. It makes a separate chain-equality parser
+redundant once the block lands, but does not replace one before then.
