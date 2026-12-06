@@ -1,4 +1,4 @@
-   Compiling mgo-core v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
+   Compiling mgo-core v0.1.0 (~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 1.37s
      Running tests/phase1_contract.rs (target/debug/deps/phase1_contract-1478e1aa346e25db)
 

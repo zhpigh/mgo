@@ -1,7 +1,7 @@
 # WP100 first frozen-WP1 integration report
 
 Date: 2026-12-06  
-Workspace: `/Users/zhanping/orca/workspaces/mgo/phase1-integration-frozen-wp1`  
+Workspace: `~/orca/workspaces/mgo/phase1-integration-frozen-wp1`  
 Branch: `zhpigh/phase1-integration-frozen-wp1`  
 Base HEAD: `1b10bbe5661cf3290ed180b661acf9483dd52b1a`
 
@@ -44,7 +44,7 @@ All commands were run from the integration worktree. Python checkers used
 ## 3. Frozen inputs and assembly
 
 Frozen WP1 workspace:
-`/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl`
+`~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl`
 
 | Frozen artifact | SHA-256 |
 |---|---|

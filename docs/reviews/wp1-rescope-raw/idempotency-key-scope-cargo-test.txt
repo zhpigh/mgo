@@ -1,4 +1,4 @@
-   Compiling mgo-core v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
+   Compiling mgo-core v0.1.0 (~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
 warning: methods `replace_record_for_test` and `remove_record_for_test` are never used
    --> crates/mgo-core/tests/phase1_contract.rs:560:8
     |

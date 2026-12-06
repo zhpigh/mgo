@@ -9,12 +9,12 @@ ok human-credential-replay-scope.json
 ok emergency-fence-only.json
 ok privacy-redaction.json
 Traceback (most recent call last):
-  File "/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol/test-vectors/phase1/check_vectors.py", line 241, in <module>
+  File "~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol/test-vectors/phase1/check_vectors.py", line 241, in <module>
     raise SystemExit(main())
                      ^^^^^^
-  File "/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol/test-vectors/phase1/check_vectors.py", line 235, in main
+  File "~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol/test-vectors/phase1/check_vectors.py", line 235, in main
     check_manifest(vector_dir)
-  File "/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol/test-vectors/phase1/check_vectors.py", line 215, in check_manifest
+  File "~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol/test-vectors/phase1/check_vectors.py", line 215, in check_manifest
     assert digest == entry["sha256"], f"manifest hash mismatch: {entry['file']}"
            ^^^^^^^^^^^^^^^^^^^^^^^^^
 AssertionError: manifest hash mismatch: canonical-action.json

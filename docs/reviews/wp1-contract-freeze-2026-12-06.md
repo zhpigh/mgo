@@ -16,11 +16,11 @@ This is the coordinator freeze record for item 87. It approves only the exact WP
 | Canonical `crates/mgo-core/src/peer_ports.rs` | `dcc9535cd53af293372af17d25a66e3f4c06f9e37d2e1aedf2ef09e6c27666b4` |
 | Independent exact-SHA review | `ea800dcfa0a699afe4b60c6ea251ba40337e361f6023468c3a1e9f16fed41f04` |
 
-Manifest: `docs/reviews/wp1-final-file-set-sha256.txt` in `/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl`.
+Manifest: `docs/reviews/wp1-final-file-set-sha256.txt` in `~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl`.
 
 The manifest contains 174 unique files. The changed-file list contains 38 unique current hash entries: 18 added, 20 changed, 0 removed. Coordinator and independent reviewer verified every listed hash with no drift before/after review.
 
-Independent review report: `/Users/zhanping/orca/workspaces/mgo/wp1-final-independent-review/docs/reviews/wp1-second-remediation-fixes-independent-review.md`.
+Independent review report: `~/orca/workspaces/mgo/wp1-final-independent-review/docs/reviews/wp1-second-remediation-fixes-independent-review.md`.
 
 Review verdict: **ready to freeze — no remaining WP1 source/contract blocker identified**.
 
