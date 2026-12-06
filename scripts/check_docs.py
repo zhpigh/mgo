@@ -176,6 +176,7 @@ INTEGRATION_SCRIPTS = (
     "tests/integration/skill_package_contract.py",
     "tests/integration/sdk_contract.py",
     "tests/integration/sdk_phone_socket_contract.py",
+    "tests/integration/sdk_desktop_socket_contract.py",
 )
 
 # The source-drop gate is a separate light gate, not one of the behavioural
