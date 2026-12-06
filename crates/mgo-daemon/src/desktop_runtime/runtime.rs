@@ -625,7 +625,7 @@ impl DesktopAuthorityRuntime {
         let DesktopAdapterDispatch { receipt, result } = dispatch;
         if let Err(error) = validate_desktop_adapter_result(&record, &receipt, &result) {
             self.set_backend_uncertain(true);
-            return Err(error.into());
+            return Err(error);
         }
         match self.apply(DesktopAuthorityCommand::Commit(DesktopCommitCommand {
             key_scope,
