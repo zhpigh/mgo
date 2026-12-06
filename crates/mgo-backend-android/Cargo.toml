@@ -1,0 +1,8 @@
+[package]
+name = "mgo-backend-android"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mgo-core.workspace = true
+serde.workspace = true
