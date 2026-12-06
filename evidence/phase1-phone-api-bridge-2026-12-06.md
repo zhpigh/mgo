@@ -120,8 +120,10 @@ The code fix is `ab9a8e9990648d8fc205fb994d3e0bbd8d47edf8`; the branch tip is `4
 | 47651180047 | `4273327` | `exact-head-and-merge-candidate` | `failure` (only `Run just check`) |
 | 47651387184 | `8082dc3` | `phase1-evidence` | `failure` (only the `verdict` step) |
 | 47651386402 | `8082dc3` | `exact-head-and-merge-candidate` | `failure` (only `Run just check`) |
+| 47651567855 | `9ce6a50` | `phase1-evidence` | `failure` (only the `verdict` step) |
+| 47651567908 | `9ce6a50` | `exact-head-and-merge-candidate` | `failure` (only `Run just check`) |
 
-Every one of these six runs reports `test=success` and "no failing test target was recorded in the test log", with the same 390 passed / 0 failed inventory. The `exact-head-and-merge-candidate` runs fail only at `Run just check`, and only on `tests/integration/cli_contract.py`.
+Every one of these eight runs reports `test=success` and "no failing test target was recorded in the test log", with the same 390 passed / 0 failed inventory. The `exact-head-and-merge-candidate` runs fail only at `Run just check`, and only on `tests/integration/cli_contract.py`.
 
 The `phase1-evidence` run reports these stage outcomes:
 
