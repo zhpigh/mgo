@@ -1,0 +1,26 @@
+cooldown_start=2026-12-06T11:02:47Z
+cooldown_seconds=660
+reason=quiet window before the benchmark preflight, so the 5-minute swap baseline falls entirely inside a window in which this worker ran nothing
+cooldown_end=2026-12-06T11:13:47Z
+command=MGO_TASK_BUDGET_MIB=6144 python3 -I tools/check_disk.py
+disk preflight: 170602 MiB free; 12288 MiB required (2x measured task budget, rounded-up watermarks) at ~/orca/workspaces/mgo/mgo-desktop-stack-spike
+disk_exit=0
+command=CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 CMAKE_BUILD_PARALLEL_LEVEL=2 MGO_RESOURCE_STATE=reports/raw/desktop-stack-spike-2026-12-06/resource-state-benchmark-final.json python3 -I tools/check_resources.py
+resource_preflight_attempt=1
+{"configured_caps": {"cargo_build_jobs": 2, "cmake_parallel_level": 2, "make_jobs": null, "ninja_jobs": null, "rust_test_threads": 2}, "errors": [], "load_consecutive_high": false, "metrics": {"active_heavy_count": 0, "active_heavy_processes": [], "data_free_mib": 170602.16796875, "load1": 5.14501953125, "load15": 9.7568359375, "load5": 6.6884765625, "memory_free_percent": 53.0, "orca_renderer_percent": null, "platform": "Darwin", "swap_free_mib": 1212.75, "swap_total_mib": 4096.0, "swap_used_mib": 2883.25, "timestamp": 1796555627.974715}, "mode": "local", "ok": true, "pause_reasons": [], "swap_delta_5m_mib": -4684.94, "swap_free_mib": 1212.75, "swap_used_percent": 70.391845703125, "warnings": []}
+resource_exit=0
+guard=CLEAR
+command=python3 -I tools/benchmark.py run --tauri target/release/mgo-desktop-tauri --slint target/release/mgo-desktop-slint --output reports/raw/desktop-stack-spike-2026-12-06/benchmark-final --iterations 10 --idle-seconds 300 --build-command "CARGO_BUILD_JOBS=2 cargo build --release -p mgo-desktop-tauri -p mgo-desktop-slint -j 2 --offline"
+benchmarking tauri: target/release/mgo-desktop-tauri
+benchmarking slint: target/release/mgo-desktop-slint
+wrote ~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/result.json
+benchmark_exit=0
+command=python3 -I tools/benchmark.py validate reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/result.json
+result schema: PASS
+validate_exit=0
+command=python3 -I tools/benchmark.py summary reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/result.json
+slint: binary=8910912 bytes; startup p50=347.38 ms p95=852.07 ms; idle RSS median=59280.0 KiB; idle CPU=0.023% of one core
+tauri: binary=4923248 bytes; startup p50=306.55 ms p95=1288.51 ms; idle RSS median=64120.0 KiB; idle CPU=0.281% of one core
+Windows/Linux: unverified; cold cache: blocked; GPU utilization: blocked
+summary_exit=0
+benchmark_finished=2026-12-06T11:25:15Z

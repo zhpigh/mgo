@@ -1,0 +1,12 @@
+stage=build-release-after-csp-fix
+started=2026-12-06T09:19:02Z
+command=CARGO_BUILD_JOBS=2 cargo build --release -p mgo-desktop-tauri -p mgo-desktop-slint -j 2 --offline
+   Compiling mgo-desktop-tauri v0.1.0 (~/orca/workspaces/mgo/mgo-desktop-stack-spike/apps/tauri)
+    Finished `release` profile [optimized] target(s) in 42.96s
+exit=0
+finished=2026-12-06T09:19:45Z
+--- artifact hashes ---
+bbf661c681ee89ce3932fdfe36d4007b0893de1829a36d0060a3c47cbb7b0ca2  target/release/mgo-desktop-tauri
+8e30902992951dc1d10a97c2377040d3102c8a13299b1284eb294aa483f4672d  target/release/mgo-desktop-slint
+-rwxr-xr-x@ 1 zhanping  staff  10116048 Dec  6 16:48 target/release/mgo-desktop-slint
+-rwxr-xr-x@ 1 zhanping  staff   4923248 Dec  6 17:19 target/release/mgo-desktop-tauri

@@ -1,0 +1,726 @@
+{
+  "benchmark": {
+    "idle_seconds": 300,
+    "iterations": 10,
+    "launch_timeout_seconds": 30.0,
+    "sample_interval_seconds": 1.0
+  },
+  "build": {
+    "cargo_jobs": 2,
+    "command": "CARGO_BUILD_JOBS=2 cargo build --release -p mgo-desktop-tauri -p mgo-desktop-slint -j 2 --offline",
+    "profile": "release",
+    "profile_settings": {
+      "codegen-units": 1,
+      "lto": "thin",
+      "opt-level": "s",
+      "panic": "abort",
+      "strip": true
+    }
+  },
+  "candidates": {
+    "slint": {
+      "artifact": {
+        "binary": {
+          "file_count": 1,
+          "files": [
+            {
+              "path": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/target/release/mgo-desktop-slint",
+              "sha256": "c0f74c0a988d5302987affb5bb3a5ee068bb95be6c3ad4aa5fb5188c24c2574c",
+              "size_bytes": 8910912
+            }
+          ],
+          "kind": "release-binary",
+          "path": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/target/release/mgo-desktop-slint",
+          "sha256": "c0f74c0a988d5302987affb5bb3a5ee068bb95be6c3ad4aa5fb5188c24c2574c",
+          "size_bytes": 8910912
+        },
+        "bundle_note": "Minimal unsigned .app assembled by the harness; not a Tauri/Slint installer.",
+        "launch_note": "The launched executable is a byte-identical copy of the release binary inside the assembled .app, so the process has a bundle context.",
+        "launched_executable": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+        "minimal_app_bundle": {
+          "file_count": 2,
+          "files": [
+            {
+              "path": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/Info.plist",
+              "sha256": "e0f07e54097d342a90423cc421368636672e629f0030aabcd7988560ea79b727",
+              "size_bytes": 605
+            },
+            {
+              "path": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+              "sha256": "c0f74c0a988d5302987affb5bb3a5ee068bb95be6c3ad4aa5fb5188c24c2574c",
+              "size_bytes": 8910912
+            }
+          ],
+          "kind": "harness-assembled-app-bundle",
+          "path": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app",
+          "sha256": null,
+          "size_bytes": 8911517
+        }
+      },
+      "gpu": {
+        "reason": "GPU utilization was not measured; macOS powermetrics requires privileges not used in this run.",
+        "status": "blocked"
+      },
+      "idle": {
+        "cpu_percent_one_core": 0.023408246448640712,
+        "duration_seconds": 299.039913791,
+        "final_process_tree": [
+          {
+            "command": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+            "cpu_time_seconds": 0.38,
+            "pid": 76527,
+            "ppid": 58588,
+            "rss_kib": 59168
+          }
+        ],
+        "max_process_count": 1,
+        "rss_note": "Summed process RSS; shared pages may be counted more than once.",
+        "rss_sum_kib": {
+          "first": 72096,
+          "last": 59168,
+          "max": 76560,
+          "median": 59280.0
+        },
+        "sample_count": 300
+      },
+      "scope": "minimal UI shell over deterministic mock state; no media or real device",
+      "startup": {
+        "all_ms": [
+          1253.491834,
+          332.264958,
+          343.108417,
+          333.860166,
+          344.607,
+          354.586125,
+          350.155875,
+          361.449292,
+          360.8855,
+          329.648292
+        ],
+        "cache_control": "none; no reboot or cache purge",
+        "cold_cache": {
+          "reason": "True OS cold-cache startup requires a controlled reboot/cache reset not performed in this run.",
+          "status": "blocked"
+        },
+        "definition": "Process spawn to app-declared UI-ready marker; not compositor presentation.",
+        "p50_ms": 347.3814375,
+        "p95_ms": 852.072690099999,
+        "process_cold_ms": [
+          1253.491834
+        ],
+        "samples": [
+          {
+            "candidate": "slint",
+            "command": [
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+              "--ready-file",
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/00-process_cold/ready.txt",
+              "--auto-exit-ms",
+              "3000"
+            ],
+            "exit_code": 0,
+            "idle_samples": [],
+            "kind": "startup",
+            "label": "process_cold",
+            "launch_index": 0,
+            "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/00-process_cold/ready.txt",
+            "ready_payload": "892708500",
+            "startup_ms": 1253.491834,
+            "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/00-process_cold/stderr.log",
+            "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/00-process_cold/stdout.log"
+          },
+          {
+            "candidate": "slint",
+            "command": [
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+              "--ready-file",
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/01-warm/ready.txt",
+              "--auto-exit-ms",
+              "3000"
+            ],
+            "exit_code": 0,
+            "idle_samples": [],
+            "kind": "startup",
+            "label": "warm",
+            "launch_index": 1,
+            "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/01-warm/ready.txt",
+            "ready_payload": "320859875",
+            "startup_ms": 332.264958,
+            "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/01-warm/stderr.log",
+            "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/01-warm/stdout.log"
+          },
+          {
+            "candidate": "slint",
+            "command": [
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+              "--ready-file",
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/02-warm/ready.txt",
+              "--auto-exit-ms",
+              "3000"
+            ],
+            "exit_code": 0,
+            "idle_samples": [],
+            "kind": "startup",
+            "label": "warm",
+            "launch_index": 2,
+            "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/02-warm/ready.txt",
+            "ready_payload": "329017209",
+            "startup_ms": 343.108417,
+            "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/02-warm/stderr.log",
+            "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/02-warm/stdout.log"
+          },
+          {
+            "candidate": "slint",
+            "command": [
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+              "--ready-file",
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/03-warm/ready.txt",
+              "--auto-exit-ms",
+              "3000"
+            ],
+            "exit_code": 0,
+            "idle_samples": [],
+            "kind": "startup",
+            "label": "warm",
+            "launch_index": 3,
+            "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/03-warm/ready.txt",
+            "ready_payload": "325117083",
+            "startup_ms": 333.860166,
+            "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/03-warm/stderr.log",
+            "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/03-warm/stdout.log"
+          },
+          {
+            "candidate": "slint",
+            "command": [
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+              "--ready-file",
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/04-warm/ready.txt",
+              "--auto-exit-ms",
+              "3000"
+            ],
+            "exit_code": 0,
+            "idle_samples": [],
+            "kind": "startup",
+            "label": "warm",
+            "launch_index": 4,
+            "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/04-warm/ready.txt",
+            "ready_payload": "332623458",
+            "startup_ms": 344.607,
+            "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/04-warm/stderr.log",
+            "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/04-warm/stdout.log"
+          },
+          {
+            "candidate": "slint",
+            "command": [
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+              "--ready-file",
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/05-warm/ready.txt",
+              "--auto-exit-ms",
+              "3000"
+            ],
+            "exit_code": 0,
+            "idle_samples": [],
+            "kind": "startup",
+            "label": "warm",
+            "launch_index": 5,
+            "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/05-warm/ready.txt",
+            "ready_payload": "324854208",
+            "startup_ms": 354.586125,
+            "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/05-warm/stderr.log",
+            "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/05-warm/stdout.log"
+          },
+          {
+            "candidate": "slint",
+            "command": [
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+              "--ready-file",
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/06-warm/ready.txt",
+              "--auto-exit-ms",
+              "3000"
+            ],
+            "exit_code": 0,
+            "idle_samples": [],
+            "kind": "startup",
+            "label": "warm",
+            "launch_index": 6,
+            "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/06-warm/ready.txt",
+            "ready_payload": "337024167",
+            "startup_ms": 350.155875,
+            "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/06-warm/stderr.log",
+            "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/06-warm/stdout.log"
+          },
+          {
+            "candidate": "slint",
+            "command": [
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+              "--ready-file",
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/07-warm/ready.txt",
+              "--auto-exit-ms",
+              "3000"
+            ],
+            "exit_code": 0,
+            "idle_samples": [],
+            "kind": "startup",
+            "label": "warm",
+            "launch_index": 7,
+            "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/07-warm/ready.txt",
+            "ready_payload": "355162125",
+            "startup_ms": 361.449292,
+            "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/07-warm/stderr.log",
+            "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/07-warm/stdout.log"
+          },
+          {
+            "candidate": "slint",
+            "command": [
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+              "--ready-file",
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/08-warm/ready.txt",
+              "--auto-exit-ms",
+              "3000"
+            ],
+            "exit_code": 0,
+            "idle_samples": [],
+            "kind": "startup",
+            "label": "warm",
+            "launch_index": 8,
+            "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/08-warm/ready.txt",
+            "ready_payload": "349240625",
+            "startup_ms": 360.8855,
+            "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/08-warm/stderr.log",
+            "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/08-warm/stdout.log"
+          },
+          {
+            "candidate": "slint",
+            "command": [
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-slint.app/Contents/MacOS/mgo-desktop-slint",
+              "--ready-file",
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/09-warm/ready.txt",
+              "--auto-exit-ms",
+              "3000"
+            ],
+            "exit_code": 0,
+            "idle_samples": [],
+            "kind": "startup",
+            "label": "warm",
+            "launch_index": 9,
+            "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/09-warm/ready.txt",
+            "ready_payload": "316406750",
+            "startup_ms": 329.648292,
+            "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/09-warm/stderr.log",
+            "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/slint/09-warm/stdout.log"
+          }
+        ],
+        "warm_ms": [
+          332.264958,
+          343.108417,
+          333.860166,
+          344.607,
+          354.586125,
+          350.155875,
+          361.449292,
+          360.8855,
+          329.648292
+        ]
+      }
+    },
+    "tauri": {
+      "artifact": {
+        "binary": {
+          "file_count": 1,
+          "files": [
+            {
+              "path": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/target/release/mgo-desktop-tauri",
+              "sha256": "bbf661c681ee89ce3932fdfe36d4007b0893de1829a36d0060a3c47cbb7b0ca2",
+              "size_bytes": 4923248
+            }
+          ],
+          "kind": "release-binary",
+          "path": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/target/release/mgo-desktop-tauri",
+          "sha256": "bbf661c681ee89ce3932fdfe36d4007b0893de1829a36d0060a3c47cbb7b0ca2",
+          "size_bytes": 4923248
+        },
+        "bundle_note": "Minimal unsigned .app assembled by the harness; not a Tauri/Slint installer.",
+        "launch_note": "The launched executable is a byte-identical copy of the release binary inside the assembled .app, so the process has a bundle context.",
+        "launched_executable": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+        "minimal_app_bundle": {
+          "file_count": 2,
+          "files": [
+            {
+              "path": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/Info.plist",
+              "sha256": "7b42f587ee8f0e500456d0532ef385c753a24f91fa775f83466c5b6145da2228",
+              "size_bytes": 605
+            },
+            {
+              "path": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+              "sha256": "bbf661c681ee89ce3932fdfe36d4007b0893de1829a36d0060a3c47cbb7b0ca2",
+              "size_bytes": 4923248
+            }
+          ],
+          "kind": "harness-assembled-app-bundle",
+          "path": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app",
+          "sha256": null,
+          "size_bytes": 4923853
+        }
+      },
+      "gpu": {
+        "reason": "GPU utilization was not measured; macOS powermetrics requires privileges not used in this run.",
+        "status": "blocked"
+      },
+      "idle": {
+        "cpu_percent_one_core": 0.28093370079159863,
+        "duration_seconds": 299.002931166,
+        "final_process_tree": [
+          {
+            "command": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+            "cpu_time_seconds": 1.03,
+            "pid": 58847,
+            "ppid": 58588,
+            "rss_kib": 62928
+          }
+        ],
+        "max_process_count": 1,
+        "rss_note": "Summed process RSS; shared pages may be counted more than once.",
+        "rss_sum_kib": {
+          "first": 87392,
+          "last": 62928,
+          "max": 92544,
+          "median": 64120.0
+        },
+        "sample_count": 300
+      },
+      "scope": "minimal UI shell over deterministic mock state; no media or real device",
+      "startup": {
+        "all_ms": [
+          2061.543875,
+          297.088292,
+          303.43925,
+          304.534,
+          310.171459,
+          330.293209,
+          269.333125,
+          343.698166,
+          302.584,
+          308.571458
+        ],
+        "cache_control": "none; no reboot or cache purge",
+        "cold_cache": {
+          "reason": "True OS cold-cache startup requires a controlled reboot/cache reset not performed in this run.",
+          "status": "blocked"
+        },
+        "definition": "Process spawn to app-declared UI-ready marker; not compositor presentation.",
+        "p50_ms": 306.552729,
+        "p95_ms": 1288.513305949998,
+        "process_cold_ms": [
+          2061.543875
+        ],
+        "samples": [
+          {
+            "candidate": "tauri",
+            "command": [
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+              "--ready-file",
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/00-process_cold/ready.txt",
+              "--auto-exit-ms",
+              "3000"
+            ],
+            "exit_code": 0,
+            "idle_samples": [],
+            "kind": "startup",
+            "label": "process_cold",
+            "launch_index": 0,
+            "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/00-process_cold/ready.txt",
+            "ready_payload": "1631736000",
+            "startup_ms": 2061.543875,
+            "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/00-process_cold/stderr.log",
+            "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/00-process_cold/stdout.log"
+          },
+          {
+            "candidate": "tauri",
+            "command": [
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+              "--ready-file",
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/01-warm/ready.txt",
+              "--auto-exit-ms",
+              "3000"
+            ],
+            "exit_code": 0,
+            "idle_samples": [],
+            "kind": "startup",
+            "label": "warm",
+            "launch_index": 1,
+            "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/01-warm/ready.txt",
+            "ready_payload": "281136666",
+            "startup_ms": 297.088292,
+            "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/01-warm/stderr.log",
+            "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/01-warm/stdout.log"
+          },
+          {
+            "candidate": "tauri",
+            "command": [
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+              "--ready-file",
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/02-warm/ready.txt",
+              "--auto-exit-ms",
+              "3000"
+            ],
+            "exit_code": 0,
+            "idle_samples": [],
+            "kind": "startup",
+            "label": "warm",
+            "launch_index": 2,
+            "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/02-warm/ready.txt",
+            "ready_payload": "291849625",
+            "startup_ms": 303.43925,
+            "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/02-warm/stderr.log",
+            "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/02-warm/stdout.log"
+          },
+          {
+            "candidate": "tauri",
+            "command": [
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+              "--ready-file",
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/03-warm/ready.txt",
+              "--auto-exit-ms",
+              "3000"
+            ],
+            "exit_code": 0,
+            "idle_samples": [],
+            "kind": "startup",
+            "label": "warm",
+            "launch_index": 3,
+            "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/03-warm/ready.txt",
+            "ready_payload": "280679291",
+            "startup_ms": 304.534,
+            "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/03-warm/stderr.log",
+            "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/03-warm/stdout.log"
+          },
+          {
+            "candidate": "tauri",
+            "command": [
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+              "--ready-file",
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/04-warm/ready.txt",
+              "--auto-exit-ms",
+              "3000"
+            ],
+            "exit_code": 0,
+            "idle_samples": [],
+            "kind": "startup",
+            "label": "warm",
+            "launch_index": 4,
+            "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/04-warm/ready.txt",
+            "ready_payload": "290518042",
+            "startup_ms": 310.171459,
+            "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/04-warm/stderr.log",
+            "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/04-warm/stdout.log"
+          },
+          {
+            "candidate": "tauri",
+            "command": [
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+              "--ready-file",
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/05-warm/ready.txt",
+              "--auto-exit-ms",
+              "3000"
+            ],
+            "exit_code": 0,
+            "idle_samples": [],
+            "kind": "startup",
+            "label": "warm",
+            "launch_index": 5,
+            "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/05-warm/ready.txt",
+            "ready_payload": "315519917",
+            "startup_ms": 330.293209,
+            "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/05-warm/stderr.log",
+            "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/05-warm/stdout.log"
+          },
+          {
+            "candidate": "tauri",
+            "command": [
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+              "--ready-file",
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/06-warm/ready.txt",
+              "--auto-exit-ms",
+              "3000"
+            ],
+            "exit_code": 0,
+            "idle_samples": [],
+            "kind": "startup",
+            "label": "warm",
+            "launch_index": 6,
+            "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/06-warm/ready.txt",
+            "ready_payload": "262409708",
+            "startup_ms": 269.333125,
+            "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/06-warm/stderr.log",
+            "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/06-warm/stdout.log"
+          },
+          {
+            "candidate": "tauri",
+            "command": [
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+              "--ready-file",
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/07-warm/ready.txt",
+              "--auto-exit-ms",
+              "3000"
+            ],
+            "exit_code": 0,
+            "idle_samples": [],
+            "kind": "startup",
+            "label": "warm",
+            "launch_index": 7,
+            "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/07-warm/ready.txt",
+            "ready_payload": "322530584",
+            "startup_ms": 343.698166,
+            "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/07-warm/stderr.log",
+            "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/07-warm/stdout.log"
+          },
+          {
+            "candidate": "tauri",
+            "command": [
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+              "--ready-file",
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/08-warm/ready.txt",
+              "--auto-exit-ms",
+              "3000"
+            ],
+            "exit_code": 0,
+            "idle_samples": [],
+            "kind": "startup",
+            "label": "warm",
+            "launch_index": 8,
+            "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/08-warm/ready.txt",
+            "ready_payload": "290349417",
+            "startup_ms": 302.584,
+            "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/08-warm/stderr.log",
+            "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/08-warm/stdout.log"
+          },
+          {
+            "candidate": "tauri",
+            "command": [
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/artifacts/mgo-desktop-tauri.app/Contents/MacOS/mgo-desktop-tauri",
+              "--ready-file",
+              "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/09-warm/ready.txt",
+              "--auto-exit-ms",
+              "3000"
+            ],
+            "exit_code": 0,
+            "idle_samples": [],
+            "kind": "startup",
+            "label": "warm",
+            "launch_index": 9,
+            "ready_file": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/09-warm/ready.txt",
+            "ready_payload": "300305125",
+            "startup_ms": 308.571458,
+            "stderr_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/09-warm/stderr.log",
+            "stdout_log": "~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark-final/raw/launches/tauri/09-warm/stdout.log"
+          }
+        ],
+        "warm_ms": [
+          297.088292,
+          303.43925,
+          304.534,
+          310.171459,
+          330.293209,
+          269.333125,
+          343.698166,
+          302.584,
+          308.571458
+        ]
+      }
+    }
+  },
+  "ended_at": "2026-12-06T11:25:14.912938+00:00",
+  "platform": "macos",
+  "platform_version": "15.8.1",
+  "platforms": {
+    "linux": "unverified",
+    "windows": "unverified"
+  },
+  "raw_evidence": [
+    "raw/samples.jsonl"
+  ],
+  "schema_version": 1,
+  "scope": "minimal UI shell only; no media, device, transport, native API, or account access",
+  "started_at": "2026-12-06T11:13:48.027878+00:00",
+  "tool_versions": {
+    "cargo": {
+      "command": [
+        "cargo",
+        "--version"
+      ],
+      "exit_code": 0,
+      "stderr": "",
+      "stdout": "cargo 1.98.0 (797e8a9bc 2026-08-05)"
+    },
+    "git_head": {
+      "command": [
+        "git",
+        "rev-parse",
+        "HEAD"
+      ],
+      "stdout": "1b10bbe5661cf3290ed180b661acf9483dd52b1a"
+    },
+    "node": {
+      "command": [
+        "node",
+        "--version"
+      ],
+      "exit_code": 0,
+      "stderr": "",
+      "stdout": "v26.5.0"
+    },
+    "npm": {
+      "command": [
+        "npm",
+        "--version"
+      ],
+      "exit_code": 0,
+      "stderr": "",
+      "stdout": "12.0.1"
+    },
+    "python3": {
+      "command": [
+        "python3",
+        "--version"
+      ],
+      "exit_code": 0,
+      "stderr": "",
+      "stdout": "Python 3.11.9"
+    },
+    "rustc": {
+      "command": [
+        "rustc",
+        "--version"
+      ],
+      "exit_code": 0,
+      "stderr": "",
+      "stdout": "rustc 1.98.0 (88d9e12ae 2026-08-18)"
+    },
+    "sw_vers": {
+      "command": [
+        "sw_vers"
+      ],
+      "exit_code": 0,
+      "stderr": "",
+      "stdout": "ProductName:\t\tmacOS\nProductVersion:\t\t15.8.1\nBuildVersion:\t\t24H32"
+    },
+    "uname": {
+      "command": [
+        "uname",
+        "-a"
+      ],
+      "exit_code": 0,
+      "stderr": "",
+      "stdout": "Darwin <host> 24.6.0 Darwin Kernel Version 24.6.0: Sun Aug 23 20:35:37 PDT 2026; root:xnu-11417.140.69.712.69~1/RELEASE_ARM64_T8103 arm64"
+    },
+    "xcodebuild": {
+      "command": [
+        "xcodebuild",
+        "-version"
+      ],
+      "exit_code": 0,
+      "stderr": "",
+      "stdout": "Xcode 26.3\nBuild version 17C529"
+    }
+  }
+}

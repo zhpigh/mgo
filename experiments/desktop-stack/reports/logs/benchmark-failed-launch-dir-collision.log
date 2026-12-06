@@ -1,0 +1,61 @@
+cooldown_start=2026-12-06T09:23:25Z
+cooldown_seconds=180
+reason=cooldown after the workspace test stage and the deterministic self-checks
+cooldown_end=2026-12-06T09:26:25Z
+command=MGO_TASK_BUDGET_MIB=6144 python3 -I tools/check_disk.py
+disk preflight: 180480 MiB free; 12288 MiB required (2x measured task budget, rounded-up watermarks) at ~/orca/workspaces/mgo/mgo-desktop-stack-spike
+disk_exit=0
+command=CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 CMAKE_BUILD_PARALLEL_LEVEL=2 MGO_RESOURCE_STATE=reports/raw/desktop-stack-spike-2026-12-06/resource-state.json python3 -I tools/check_resources.py
+{"configured_caps": {"cargo_build_jobs": 2, "cmake_parallel_level": 2, "make_jobs": null, "ninja_jobs": null, "rust_test_threads": 2}, "errors": [], "load_consecutive_high": false, "metrics": {"active_heavy_count": 0, "active_heavy_processes": [], "data_free_mib": 180479.79296875, "load1": 6.74658203125, "load15": 11.017578125, "load5": 7.99755859375, "memory_free_percent": 36.0, "orca_renderer_percent": null, "platform": "Darwin", "swap_free_mib": 1269.38, "swap_total_mib": 8192.0, "swap_used_mib": 6922.62, "timestamp": 1796549185.864245}, "mode": "local", "ok": true, "pause_reasons": [], "swap_delta_5m_mib": -25.19000000000051, "swap_free_mib": 1269.38, "swap_used_percent": 84.504638671875, "warnings": []}
+resource_exit=0
+guard=CLEAR: starting the 10-iteration GUI benchmark
+benchmark_started=2026-12-06T09:26:25Z
+benchmarking tauri: target/release/mgo-desktop-tauri
+benchmarking slint: target/release/mgo-desktop-slint
+benchmark incomplete: [Errno 17] File exists: '~/orca/workspaces/mgo/mgo-desktop-stack-spike/reports/raw/desktop-stack-spike-2026-12-06/benchmark/raw/launches/00-process_cold'
+benchmark_exit=1
+benchmark_finished=2026-12-06T09:32:16Z
+--- validate ---
+Traceback (most recent call last):
+  File "~/orca/workspaces/mgo/mgo-desktop-stack-spike/tools/benchmark.py", line 683, in <module>
+    raise SystemExit(main())
+                     ^^^^^^
+  File "~/orca/workspaces/mgo/mgo-desktop-stack-spike/tools/benchmark.py", line 652, in main
+    return args.func(args)
+           ^^^^^^^^^^^^^^^
+  File "~/orca/workspaces/mgo/mgo-desktop-stack-spike/tools/benchmark.py", line 645, in <lambda>
+    validate.set_defaults(func=lambda args: validate_command(args))
+                                            ^^^^^^^^^^^^^^^^^^^^^^
+  File "~/orca/workspaces/mgo/mgo-desktop-stack-spike/tools/benchmark.py", line 656, in validate_command
+    result = json.loads(args.result.read_text())
+                        ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Library/Frameworks/Python.framework/Versions/3.11/lib/python3.11/pathlib.py", line 1058, in read_text
+    with self.open(mode='r', encoding=encoding, errors=errors) as f:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Library/Frameworks/Python.framework/Versions/3.11/lib/python3.11/pathlib.py", line 1044, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: 'reports/raw/desktop-stack-spike-2026-12-06/benchmark/result.json'
+validate_exit=1
+--- summary ---
+Traceback (most recent call last):
+  File "~/orca/workspaces/mgo/mgo-desktop-stack-spike/tools/benchmark.py", line 683, in <module>
+    raise SystemExit(main())
+                     ^^^^^^
+  File "~/orca/workspaces/mgo/mgo-desktop-stack-spike/tools/benchmark.py", line 652, in main
+    return args.func(args)
+           ^^^^^^^^^^^^^^^
+  File "~/orca/workspaces/mgo/mgo-desktop-stack-spike/tools/benchmark.py", line 649, in <lambda>
+    summary.set_defaults(func=lambda args: summary_command(args))
+                                           ^^^^^^^^^^^^^^^^^^^^^
+  File "~/orca/workspaces/mgo/mgo-desktop-stack-spike/tools/benchmark.py", line 667, in summary_command
+    result = json.loads(args.result.read_text())
+                        ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Library/Frameworks/Python.framework/Versions/3.11/lib/python3.11/pathlib.py", line 1058, in read_text
+    with self.open(mode='r', encoding=encoding, errors=errors) as f:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Library/Frameworks/Python.framework/Versions/3.11/lib/python3.11/pathlib.py", line 1044, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: 'reports/raw/desktop-stack-spike-2026-12-06/benchmark/result.json'
+summary_exit=1

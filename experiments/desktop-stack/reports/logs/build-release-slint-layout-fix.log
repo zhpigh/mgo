@@ -1,0 +1,6 @@
+command=CARGO_BUILD_JOBS=2 cargo build --release -p mgo-desktop-slint -j 2 --offline
+started=2026-12-06T10:13:55Z
+   Compiling mgo-desktop-slint v0.1.0 (~/orca/workspaces/mgo/mgo-desktop-stack-spike/apps/slint)
+    Finished `release` profile [optimized] target(s) in 38.26s
+build_exit=0
+finished=2026-12-06T10:14:33Z
