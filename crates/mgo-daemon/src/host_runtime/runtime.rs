@@ -39,7 +39,7 @@ use mgo_core::{
             OriginalOperationScope,
         },
         identity::{
-            ActorId, BackendInstanceId, BootId, CapabilityRevision, ClaimEpoch, DeviceId,
+            ActorId, BackendInstanceId, BootId, CapabilityRevision, ClaimEpoch, ClaimId, DeviceId,
             FenceEpoch, GrantId, IdempotencyKey, MonotonicMillis, OperationId, PairingId, PeerId,
             RemotePrincipalId, SessionGeneration, SessionId, TimestampMs,
         },
