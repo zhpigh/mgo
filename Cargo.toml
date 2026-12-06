@@ -21,6 +21,7 @@ members = [
     "crates/mgo-harness",
     "crates/mgo-observation",
     "crates/mgo-integration",
+    "sdk/mgo-sdk",
 ]
 
 [workspace.package]

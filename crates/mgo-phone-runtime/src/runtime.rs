@@ -57,9 +57,22 @@ impl EmbeddedRuntime {
         operation_id: OperationId,
         timeout_ms: u64,
     ) -> Result<(), AuthorityError> {
+        self.submit_with_payload(target_id, actor, operation_id, timeout_ms, String::new())
+    }
+
+    /// Submit an operation with the opaque action payload the native seam will
+    /// receive at dispatch time.
+    pub fn submit_with_payload(
+        &mut self,
+        target_id: &str,
+        actor: LocalActor,
+        operation_id: OperationId,
+        timeout_ms: u64,
+        payload: String,
+    ) -> Result<(), AuthorityError> {
         let deadline = MonotonicMillis(self.authority.now().0.saturating_add(timeout_ms));
         self.authority
-            .submit(target_id, actor, operation_id, deadline)
+            .submit_with_payload(target_id, actor, operation_id, deadline, payload)
     }
 
     pub fn execute(

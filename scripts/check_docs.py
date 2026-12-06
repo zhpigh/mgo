@@ -111,6 +111,7 @@ JUSTFILE_REQUIRED = (
     "python3 tests/integration/disk_preflight_test.py",
     "python3 tests/integration/resource_preflight_test.py",
     "python3 tests/integration/skill_package_contract.py",
+    "python3 tests/integration/sdk_contract.py",
 )
 
 # The Skill package and custom scripts are the surface a third party reads to
@@ -169,11 +170,13 @@ INTEGRATION_SCRIPTS = (
     "tests/integration/disk_preflight_test.py",
     "tests/integration/resource_preflight_test.py",
     "tests/integration/skill_package_contract.py",
+    "tests/integration/sdk_contract.py",
 )
 
-# The source-drop gate is a separate light gate, not one of the ten behavioural
-# contract scripts above. Its declaration and its own contract must be present,
-# and the justfile must run the gate (checked through JUSTFILE_REQUIRED).
+# The source-drop gate is a separate light gate, not one of the eleven
+# behavioural contract scripts above. Its declaration and its own contract must
+# be present, and the justfile must run the gate (checked through
+# JUSTFILE_REQUIRED).
 SOURCE_DROP_FILES = (
     "scripts/check_source_drop.py",
     "scripts/source_drop_manifest.json",

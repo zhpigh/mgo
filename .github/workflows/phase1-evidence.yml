@@ -27,9 +27,9 @@ name: phase1-evidence
 #
 # `just integration` stops at the first failing script. This lane keeps that
 # order and environment but runs every script, names each one's result, and
-# fails the step only after all ten behavioural scripts have been attempted.
+# fails the step only after all eleven behavioural scripts have been attempted.
 # The source-drop gate's own contract runs afterwards as a separate gate
-# contract; it is not a behavioural binary contract, so the ten above stay
+# contract; it is not a behavioural binary contract, so the eleven above stay
 # exactly as they are.
 #
 # On every push so a pushed Phase 1 branch produces evidence for its exact
@@ -207,6 +207,7 @@ jobs:
             disk_preflight_test.py
             resource_preflight_test.py
             skill_package_contract.py
+            sdk_contract.py
           )
           failures=0
           {

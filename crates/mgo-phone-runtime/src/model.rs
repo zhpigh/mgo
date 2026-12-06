@@ -235,6 +235,9 @@ pub struct QueuedOperation {
     pub actor: LocalActor,
     pub lease_id: String,
     pub deadline: Deadline,
+    /// Opaque action payload supplied by the host app when the operation was
+    /// submitted. It is handed to the native seam unchanged and never logged.
+    pub payload: String,
     pub status: OperationStatus,
     pub cancellation_requested: bool,
     pub approval_id: Option<String>,

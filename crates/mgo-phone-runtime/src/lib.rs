@@ -5,6 +5,8 @@
 //! consent presentation, commands, and host-visible state. No peer state machine
 //! or transport is implemented here.
 
+#[cfg(unix)]
+pub mod android_accessibility;
 pub mod authority;
 pub mod contract_checks;
 pub mod harness;
@@ -12,6 +14,8 @@ pub mod host_app;
 pub mod lifecycle;
 pub mod model;
 pub mod native;
+#[cfg(unix)]
+pub mod peer_cred;
 pub mod peer_integration;
 pub mod recovery;
 pub mod runtime;
@@ -20,9 +24,16 @@ pub mod snapshot;
 #[cfg(test)]
 mod tests;
 
+#[cfg(unix)]
+pub use android_accessibility::AndroidAccessibilityBridge;
 pub use authority::PhoneResidentAuthority;
+#[cfg(unix)]
+pub use host_app::PeerCredentialBroker;
+pub use host_app::{
+    AppPeerEvidence, BrokeredLocalIpcAuthenticator, HumanPresence, OsEvidenceBroker,
+};
 pub use model::*;
-pub use native::NativeBridge;
+pub use native::{NativeBridge, NativeExecution};
 pub use runtime::EmbeddedRuntime;
 
 /// Scan the actual WP4 implementation modules, excluding this checker itself.

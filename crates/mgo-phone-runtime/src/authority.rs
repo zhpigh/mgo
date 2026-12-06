@@ -217,6 +217,19 @@ impl PhoneResidentAuthority {
         operation_id: OperationId,
         deadline_ms: MonotonicMillis,
     ) -> Result<(), AuthorityError> {
+        self.submit_with_payload(target_id, actor, operation_id, deadline_ms, String::new())
+    }
+
+    /// Submit an operation together with the opaque action payload the native
+    /// seam will receive at dispatch time.
+    pub fn submit_with_payload(
+        &mut self,
+        target_id: &str,
+        actor: LocalActor,
+        operation_id: OperationId,
+        deadline_ms: MonotonicMillis,
+        payload: String,
+    ) -> Result<(), AuthorityError> {
         if self
             .retained
             .contains_key(&(target_id.into(), operation_id.to_string()))
@@ -271,6 +284,7 @@ impl PhoneResidentAuthority {
                         .expect("the static mock boot identifier is valid"),
                     millis: deadline_ms,
                 },
+                payload,
                 status: OperationStatus::queued(),
                 cancellation_requested: false,
                 approval_id: None,
@@ -315,7 +329,7 @@ impl PhoneResidentAuthority {
         self.record("operation.dispatch_intent")?;
         let dispatched = OperationStatus::dispatched();
         self.set_operation_status(target_id, index, operation_id, dispatched);
-        match native.execute(operation_id.as_str(), "mock_payload") {
+        match native.execute(operation_id.as_str(), queued.payload.as_str()) {
             Ok(NativeExecution::Pending) => {
                 self.record("operation.dispatched")?;
                 Ok(dispatched)
