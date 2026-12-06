@@ -26,6 +26,10 @@ name: phase1-evidence
 #                  resource_preflight_test -> skill_package_contract ->
 #                  sdk_contract -> source_drop_contract (gate contract)
 #
+# The integration array therefore has twelve entries: the eleven behavioural
+# scripts above, plus `harness.py`, which this lane runs only as an import
+# check. `source_drop_contract.py` is a separate gate contract, outside both.
+#
 # `just integration` stops at the first failing script. This lane keeps that
 # order and environment but runs every script, names each one's result, and
 # fails the step only after all eleven behavioural scripts (plus the
