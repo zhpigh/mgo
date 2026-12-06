@@ -11,7 +11,7 @@
 - Resumed worker Orca session: `8eb87631-e795-4e48-acba-b2906aa637bb`
 - Previous checkpoint task / dispatch / session: `task_a1a9cf8cd204` / `ctx_3863366d9b88` / `98163982-be3e-4fe1-93b6-9ad1a8c76e7e`
 - PR: <https://github.com/zhpigh/mgo/pull/2>
-- Final fix-head SHA: recorded in PR #2 and the final worker report after the evidence commit; exact-head and merge-candidate CI are required to refer to that final SHA.
+- Verified evidence-only head before this docs-only correction: `2ade815f121c6848561ea8e6c36d62972fe83ff2`.
 
 The independent review of the frozen head confirmed the ten defects below. This worker did not start another reviewer and did not merge or release. The fixes were applied to the existing advanced mock-work branch without resetting or rewriting it. Old-head failure evidence is the independent review's confirmed findings at `a41ceb7e81763d555ded06b949992747e20d657c`; new-head evidence is the focused regression and command results below. No failing result was converted to a pass by rerunning until it passed.
 
@@ -32,7 +32,7 @@ The independent review of the frozen head confirmed the ten defects below. This 
 
 ## Previous worker checkpoint verification
 
-The commands and results in this section were recorded before the performance-release resume. They are retained as checkpoint evidence; the resumed worker's final exact-head results are recorded separately after the single heavy check and CI complete.
+The commands and results in this section were recorded before the performance-release resume. They are retained as checkpoint evidence; the resumed worker's final exact-head results are recorded separately below.
 
 Tool versions recorded for the previous checkpoint:
 
@@ -63,7 +63,7 @@ Previous worker checkpoint full-check command:
 MGO_TASK_BUDGET_MIB=2048 just check
 ```
 
-Result: **passed**. Preflight reported 141,912 MiB free against a 4,096 MiB high watermark. Format, clippy with warnings denied, all 36 workspace unit tests, ignored-test selection, docs/privacy checks, daemon/CLI/MCP builds and all seven integration/preflight scripts passed. Detailed stage output and final disk observations are recorded in `phase0-results.md`; PR #2 records the final exact-head and merge-candidate CI result.
+Result: **passed**. Preflight reported 141,912 MiB free against a 4,096 MiB high watermark. Format, clippy with warnings denied, all 36 workspace unit tests, ignored-test selection, docs/privacy checks, daemon/CLI/MCP builds and all seven integration/preflight scripts passed. Detailed stage output and final disk observations are recorded in `phase0-results.md`, which also records the final exact-head and merge-candidate CI results.
 
 ## Resumed verification
 
@@ -75,7 +75,7 @@ The same second attempt retained an old monitor result of compiler jobs `3` / bu
 
 After explicit emo slot assignment and fresh preflight, the final resumed `MGO_TASK_BUDGET_MIB=2048 CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 CMAKE_BUILD_PARALLEL_LEVEL=2 MAKEFLAGS=-j2 just check` ran at 2026-12-06 13:07:27–13:07:37 CST and passed with exit `0`: format, clippy, all 38 workspace unit tests, ignored selection, docs/privacy, builds and all integration/preflight contracts. The replacement monitor resolved the earlier anomaly: maximum `rustc` jobs were `2`; aggregate compiler jobs `3` were two `rustc` processes plus one `clang` linker child; build tools `4` were `just`, Cargo, two `rustc`, and `clang`. No actual `rustc` fan-out exceeded two. Raw output and PID/PPID evidence are retained at `../target/mgo-just-check-130715.log` and `../target/mgo-heavy-monitor-130715.json`. Cooldown began at 13:07:37 CST.
 
-The full-gate-tested source head `02eaa7c89b434c4d0f3ed8cbfeb1b48aa5458f01` passed exact-head CI on both push and PR events, and the PR event passed merge-candidate CI. The final evidence-only commit and its exact-head/merge-candidate CI are recorded in PR #2 and the final worker report.
+The full-gate-tested source head `02eaa7c89b434c4d0f3ed8cbfeb1b48aa5458f01` passed exact-head CI on both push and PR events, and the PR event passed merge-candidate CI. The verified evidence-only head `2ade815f121c6848561ea8e6c36d62972fe83ff2` passed exact `head-check` and synthetic-merge `merge-candidate` in PR workflow <https://github.com/zhpigh/mgo/actions/runs/47611818887>; push workflow <https://github.com/zhpigh/mgo/actions/runs/47611814618> passed exact `head-check`, with `merge-candidate` skipped for the push event.
 
 ## Capability boundary
 

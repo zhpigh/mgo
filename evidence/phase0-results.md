@@ -5,7 +5,8 @@
 - Base branch / base SHA: `master` / `1b10bbe5661cf3290ed180b661acf9483dd52b1a`.
 - Independent reviewed/frozen head: `a41ceb7e81763d555ded06b949992747e20d657c`.
 - Fix branch: `zhpigh/mgo-phase0`; PR: <https://github.com/zhpigh/mgo/pull/2>.
-- Full-gate-tested source head: `02eaa7c89b434c4d0f3ed8cbfeb1b48aa5458f01`. Exact-head and merge-candidate CI passed on this source/evidence commit; the final evidence-only commit head and its CI results are to be recorded in PR #2 and the final worker report.
+- Full-gate-tested source head: `02eaa7c89b434c4d0f3ed8cbfeb1b48aa5458f01`. Exact-head and merge-candidate CI passed on this source/evidence commit.
+- Verified evidence-only head before this docs-only correction: `2ade815f121c6848561ea8e6c36d62972fe83ff2`. PR workflow <https://github.com/zhpigh/mgo/actions/runs/47611818887> passed exact `head-check` and synthetic-merge `merge-candidate`; push workflow <https://github.com/zhpigh/mgo/actions/runs/47611814618> passed exact `head-check`, with `merge-candidate` skipped for the push event.
 - Resumed task / dispatch: `task_45abae1a210e` / `ctx_b0da1a613e13`.
 - Resumed worker Orca session: `8eb87631-e795-4e48-acba-b2906aa637bb`.
 - Previous checkpoint task / dispatch / session: `task_a1a9cf8cd204` / `ctx_3863366d9b88` / `98163982-be3e-4fe1-93b6-9ad1a8c76e7e`. Its recorded results are retained below as a prior checkpoint, not final verification of the resumed head.
