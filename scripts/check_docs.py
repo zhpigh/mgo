@@ -97,6 +97,7 @@ JUSTFILE_REQUIRED = (
     "cargo test --workspace --no-fail-fast -- --test-threads=2",
     "cargo test --workspace -- --ignored --test-threads=2",
     "python3 scripts/check_docs.py",
+    "python3 scripts/check_skill_package.py",
     "bash scripts/check_privacy.sh",
     "cargo build -p {{DAEMON_CRATE}} -p {{CLI_CRATE}} -p {{MCP_CRATE}}",
     "python3 tests/integration/daemon_smoke.py",
@@ -107,6 +108,23 @@ JUSTFILE_REQUIRED = (
     "python3 tests/integration/failure_injection.py",
     "python3 tests/integration/disk_preflight_test.py",
     "python3 tests/integration/resource_preflight_test.py",
+    "python3 tests/integration/skill_package_contract.py",
+)
+
+# The Skill package and custom scripts are the surface a third party reads to
+# drive mgo; their existence is a light-gate requirement. Their *contents* are
+# checked against the code by scripts/check_skill_package.py.
+SKILL_FILES = (
+    "skills/mgo-device-control/SKILL.md",
+    "skills/mgo-device-control/README.md",
+    "skills/mgo-device-control/examples/ai-action.md",
+    "skills/mgo-device-control/examples/discover-and-observe.md",
+    "skills/mgo-device-control/examples/human-takeover-and-fence.md",
+    "skills/mgo-device-control/examples/recover.md",
+    "examples/scripts/README.md",
+    "examples/scripts/submit-ai-operation.md",
+    "examples/scripts/submit-human-operation.md",
+    "examples/scripts/unknown-outcome-reconciliation.md",
 )
 
 WORKFLOW_REQUIRED = (
@@ -148,6 +166,7 @@ INTEGRATION_SCRIPTS = (
     "tests/integration/failure_injection.py",
     "tests/integration/disk_preflight_test.py",
     "tests/integration/resource_preflight_test.py",
+    "tests/integration/skill_package_contract.py",
 )
 
 
@@ -156,7 +175,7 @@ def main() -> int:
     require_all(gate_doc, GATE_DOC_REQUIRED, GATE_DOC)
     forbid_all(gate_doc, GATE_DOC_FORBIDDEN, GATE_DOC)
 
-    for relative in PHASE1_DOCS + PHASE1_FIXTURES + INTEGRATION_SCRIPTS:
+    for relative in PHASE1_DOCS + PHASE1_FIXTURES + INTEGRATION_SCRIPTS + SKILL_FILES:
         require((ROOT / relative).exists(), f"missing required file: {relative}")
 
     justfile = read_text("justfile")

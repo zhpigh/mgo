@@ -27,9 +27,10 @@ preflight:
     python3 scripts/check_disk.py
     python3 scripts/check_resources.py
 
-# Light policy gate: gate documentation and repository privacy scan.
+# Light policy gate: gate documentation, skill-package drift, and privacy scan.
 policy:
     python3 scripts/check_docs.py
+    python3 scripts/check_skill_package.py
     bash scripts/check_privacy.sh
 
 # Light checks only: preflight + policy. Safe to run without the heavy slot.
@@ -59,6 +60,7 @@ integration:
     python3 tests/integration/failure_injection.py
     python3 tests/integration/disk_preflight_test.py
     python3 tests/integration/resource_preflight_test.py
+    python3 tests/integration/skill_package_contract.py
 
 # Full gate. The order below is the Phase 0 order and is preserved exactly:
 #   disk -> resources -> fmt -> clippy -> test -> ignored test -> docs ->

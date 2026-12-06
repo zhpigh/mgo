@@ -22,11 +22,12 @@ name: phase1-evidence
 #   build-daemon:  cargo build -p mgo-daemon -p mgo-cli -p mgo-mcp
 #   integration:   daemon_smoke -> stdio_contract -> mock_contract ->
 #                  cli_contract -> mcp_contract -> failure_injection ->
-#                  disk_preflight_test -> resource_preflight_test
+#                  disk_preflight_test -> resource_preflight_test ->
+#                  skill_package_contract
 #
 # `just integration` stops at the first failing script. This lane keeps that
 # order and environment but runs every script, names each one's result, and
-# fails the step only after all nine have been attempted.
+# fails the step only after all ten have been attempted.
 #
 # On every push so a pushed Phase 1 branch produces evidence for its exact
 # SHA; pull requests to master and manual dispatches are also covered.
@@ -92,8 +93,8 @@ jobs:
         continue-on-error: true
         run: cargo test --workspace --no-fail-fast -- --ignored --test-threads=2
 
-      # Light policy gate. The `justfile` runs these two in sequence; this lane
-      # runs both and reports each one so one failure cannot hide the other.
+      # Light policy gate. The `justfile` runs these three in sequence; this lane
+      # runs all of them and reports each one so one failure cannot hide another.
       - name: policy
         id: policy
         continue-on-error: true
@@ -105,6 +106,13 @@ jobs:
           else
             result=$?
             echo "policy-result: FAIL check_docs.py (exit ${result})"
+            status=1
+          fi
+          if python3 scripts/check_skill_package.py; then
+            echo "policy-result: PASS check_skill_package.py"
+          else
+            result=$?
+            echo "policy-result: FAIL check_skill_package.py (exit ${result})"
             status=1
           fi
           if bash scripts/check_privacy.sh; then
@@ -119,9 +127,9 @@ jobs:
             echo "| check | result |"
             echo "| --- | --- |"
             if [ "$status" -eq 0 ]; then
-              echo "| \`check_docs.py\` + \`check_privacy.sh\` | pass |"
+              echo "| \`check_docs.py\` + \`check_skill_package.py\` + \`check_privacy.sh\` | pass |"
             else
-              echo "| \`check_docs.py\` + \`check_privacy.sh\` | **fail** (see policy-result lines) |"
+              echo "| \`check_docs.py\` + \`check_skill_package.py\` + \`check_privacy.sh\` | **fail** (see policy-result lines) |"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
@@ -149,7 +157,7 @@ jobs:
       # Runs the binary-contract scripts the `justfile` sequences in
       # `integration`, in that exact order. Every script runs even after an
       # earlier one fails; each result is named individually. `harness.py` is
-      # the shared helper the eight scripts import, so its result is an import
+      # the shared helper the nine scripts import, so its result is an import
       # check rather than a standalone run.
       - name: integration
         id: integration
@@ -167,6 +175,7 @@ jobs:
             failure_injection.py
             disk_preflight_test.py
             resource_preflight_test.py
+            skill_package_contract.py
           )
           failures=0
           {
