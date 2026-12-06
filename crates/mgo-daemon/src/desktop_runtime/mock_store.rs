@@ -1095,7 +1095,9 @@ fn recover(
                 claim.state = ClaimState::Uncertain;
                 to_fence.insert(claim.session_id.clone());
             }
-            ClaimState::Expired => to_fence.insert(claim.session_id.clone()),
+            ClaimState::Expired => {
+                to_fence.insert(claim.session_id.clone());
+            }
             ClaimState::Revoked => {}
         }
     }
