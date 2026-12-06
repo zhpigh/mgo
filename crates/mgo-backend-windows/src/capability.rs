@@ -97,6 +97,12 @@ pub enum CapabilityStatus {
     /// Windows host: this project has no Windows host. It must not be reported
     /// as a working capability.
     NativeImplemented,
+    /// The native Windows implementation was executed against a named host and
+    /// the observed result is recorded in `evidence/`. This project has no
+    /// Windows host, so **no Windows row carries this status**; the variant
+    /// exists so the three platform vocabularies stay one-for-one and
+    /// "implemented" can never be collapsed into "verified".
+    VerifiedOnNamedHost,
     /// The capability cannot be implemented honestly at this boundary. The
     /// backend fails closed and never emulates the missing platform behavior.
     Blocked,

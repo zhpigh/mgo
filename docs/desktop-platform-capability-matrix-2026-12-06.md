@@ -30,9 +30,10 @@ grant.
 > fail-closed paths are deterministically tested with injected fakes. **No
 > Windows host and no Linux host were available to this project**, so no
 > capability row claims `VerifiedOnNamedHost` and no observation on a running
-> Windows or Linux host exists. The macOS section below still describes the
-> base-branch scaffold, which this branch did not touch. The compile evidence
-> is in `evidence/windows-linux-native-input-2026-12-06.md`.
+> Windows or Linux host exists. The macOS native transport stage (PR #8) is
+> merged into this branch; the macOS update note below supersedes the original
+> item-116 macOS table. The Windows/Linux compile evidence is in
+> `evidence/windows-linux-native-input-2026-12-06.md`.
 
 ## Status vocabulary
 
@@ -40,15 +41,18 @@ grant.
 |---|---|
 | `Implemented` | The deterministic mock I/O path and the corresponding adapter translation are implemented in source and a regression is authored. This is not evidence of native or device execution. |
 | `NativeImplemented` | The native implementation exists in source, compiles (including the cross-target check), and its fail-closed paths are exercised deterministically with injected dependencies. It has **not** been behaviour-verified on a running host of that platform. It must not be reported as working on hardware. |
+| `VerifiedOnNamedHost` | The native implementation was executed against a named host and the observed result is recorded in `evidence/`. This is host evidence, not recurring device CI and not released support. Only macOS rows carry it, and only where `evidence/phase1-macos-native-transport.md` records the observation. |
 | `Blocked` | The capability cannot be implemented honestly at the declared platform boundary. Both mock and native surfaces refuse it; no permission bypass, mirror-window route or typed-text emulation exists. |
 | `NotRealDeviceVerified` | The capability is specified and permission-gated in source, but this tree contains no native implementation for it and no real-device evidence. It must not be reported as working on hardware. |
 
 `Implemented but unverified on real hardware` below means only the deterministic
 mock implementation exists. It is deliberately **not** called a native
-implementation. `NativeImplemented` is used only for the Windows and Linux
+implementation. `NativeImplemented` is used for the Windows and Linux
 capabilities whose native code exists; those rows are still not host-verified.
-No row uses a `VerifiedOnNamedHost` status, because this project has no Windows
-or Linux host. Native status for every blocked capability is `Blocked`.
+No Windows or Linux row uses a `VerifiedOnNamedHost` status, because this
+project has no Windows or Linux host. `VerifiedOnNamedHost` appears only in the
+macOS update note, where `evidence/phase1-macos-native-transport.md` records the
+observation. Native status for every blocked capability is `Blocked`.
 
 The shared `DesktopInputAdapter` seam is defined at
 `crates/mgo-daemon/src/desktop_runtime/model.rs:992-1013`. Each platform port owns
@@ -59,6 +63,32 @@ no `DeviceId`, claim, epoch, lease, idempotency key, audit record or peer identi
 `crates/mgo-backend-linux/src/port.rs:87-107`).
 
 ## macOS
+
+> **Update: Phase 1 macOS native transport (branch `zhpigh/phase1-macos-native-transport`).**
+> The table below is the item-116 source-evidence snapshot and was accurate when
+> it landed: at that time `native.rs` was a fail-closed scaffold. It has since
+> been replaced by a real native port, so the historical `Native status` column
+> and the line references below are superseded. Current native status:
+>
+> | Capability | Current native status | Recorded evidence |
+> |---|---|---|
+> | `app_discovery` | `NotRealDeviceVerified` | No native enumeration implemented. |
+> | `window_discovery` | `NotRealDeviceVerified` | No native `CGWindowList` path. |
+> | `screen_observation` | `NotRealDeviceVerified` | No native capture path. |
+> | `ui_accessibility` | `NotRealDeviceVerified` | No native `AXUIElement` inspection. |
+> | `pointer_input` | `VerifiedOnNamedHost` | Real `CGEvent` tap observed on a scratch AppKit surface the project owns; drag path compile-proved and deterministically tested, not independently observed. |
+> | `keyboard_input` | `VerifiedOnNamedHost` | Real Return key press (keycode 36) observed on the same scratch surface; unknown names refused. |
+> | `text_input` | `VerifiedOnNamedHost` | Unicode payload observed in the scratch text field; empty/oversized refused. |
+> | `clipboard_read` | `Blocked` | Still always refused and never emulated through input. |
+> | `human_takeover` | `NativeImplemented` | Native `cancel_and_confirm` releases a held button/key; deterministic regressions pass. Not behaviour-verified with a held input. |
+> | `permission_probe` | `VerifiedOnNamedHost` | Read-only `AXIsProcessTrusted` / `IOHIDCheckAccess` / `CGPreflightScreenCaptureAccess` observed; never prompts. |
+> | `display_geometry` | `VerifiedOnNamedHost` | Live `CGMainDisplayID` / `CGDisplayBounds` / pixel-size geometry observed. |
+>
+> "Named host" is the owner's macOS 15.8.1 / Darwin 24.6.0 / aarch64 Mac. This is
+> host-scoped evidence, not recurring device CI, released support or a claim that
+> arbitrary third-party applications are controlled reliably. Current truth:
+> `docs/architecture.md`, `docs/product.md`, `docs/device-capabilities.md` and
+> `evidence/phase1-macos-native-transport.md`.
 
 Permission vocabulary and exact TCC service names:
 `crates/mgo-backend-macos/src/capability.rs:15-48`.
