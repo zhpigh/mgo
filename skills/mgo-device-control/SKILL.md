@@ -44,9 +44,9 @@ describes recovery.
    `api_version: "1"` and the daemon-issued/validated claim fields. Keep the
    returned claim/session/fence values only for the immediate authorized
    workflow; do not turn them into a second authority store.
-5. **Observe.** Call `mgo_phase1_session` and `mgo_phase1_observe_ui_tree` (or
-   their CLI equivalents). Confirm the target, session, and current UI
-   revision. Observation never grants authority.
+5. **Observe.** Read the session with `mgo_phase1_session` / `mgo phase1 session`,
+   then read the tree with `mgo_phase1_observe_ui_tree` / `mgo phase1 observe-ui-tree`.
+   Confirm the target, session, and current UI revision. Observation never grants authority.
 6. **Act.** Submit one action with `mgo_phase1_submit_ai` / `mgo phase1 submit-ai`
    using a stable **idempotency key**, then call `mgo_phase1_dispatch_next` /
    `mgo phase1 dispatch-next`. Never dispatch an action that was not admitted by
@@ -56,6 +56,15 @@ describes recovery.
    effect occurred.
 8. **Audit.** Call `mgo_phase1_audit_summary` / `mgo phase1 audit-summary` and
    retain only the daemon's redacted summary in the workflow record.
+9. **Recover a failed session only when required.** If an action's outcome is
+   unknown, stop and reconcile it first using its original idempotency key and
+   the audit summary for its operation id. If the evidence is inconclusive,
+   keep the outcome unknown; do not call recover to clear it. If the daemon
+   independently needs recovery (for example, after a restart), an authorized
+   operator can call `mgo_phase1_recover` / `mgo phase1 recover --api-version 1`.
+   This is a daemon authority transition, not a local reset: the daemon cleans
+   up old authority and leaves no active session. A `recovered` reply does not
+   report any action's result. Obtain a fresh claim and session before acting.
 
 ## Takeover, fence, and release
 
@@ -74,6 +83,9 @@ describes recovery.
 - Held input is **cleaned up, not rolled back**. Follow the daemon result and
   cleanup timeout; do not assume a reverse gesture undoes a held key, pointer,
   gesture, modal, or temporary session.
+- If a fenced session requires daemon recovery, keep AI action stopped. Use
+  `mgo_phase1_recover` / `mgo phase1 recover` as in the [recovery example](examples/recover.md).
+  Do not use recover in place of grant release or resume under the old claim.
 
 ## Unknown or uncertain outcome
 
