@@ -391,19 +391,19 @@ fn connect(
             .claim_high_water
             .get(&lineage)
             .map_or(0, |epoch| epoch.get()),
-    )?)?;
+    )?);
     let session_generation = SessionGeneration::new(advance(
         state
             .session_high_water
             .get(&lineage)
             .map_or(0, |generation| generation.get()),
-    )?)?;
+    )?);
     let fence_epoch = FenceEpoch::new(advance(
         state
             .fence_high_water
             .get(&lineage)
             .map_or(0, |epoch| epoch.get()),
-    )?)?;
+    )?);
     let replaced_session = state
         .claims
         .get(&lineage)
@@ -1030,7 +1030,7 @@ fn human_takeover(
             .fence_high_water
             .get(&request.binding.authority_scope.target_lineage_id)
             .map_or(0, |epoch| epoch.get()),
-    )?)?;
+    )?);
     let fence_epoch = fence_session(
         state,
         &request.binding.session_id,
@@ -1062,7 +1062,7 @@ fn release(
         return Err(rejected(ErrorCode::StaleSession));
     }
     let current = session.claim.fence_epoch;
-    let next = FenceEpoch::new(advance(current.get())?)?;
+    let next = FenceEpoch::new(advance(current.get())?);
     let fence_epoch = fence_session(
         state,
         &binding.session_id,
@@ -1121,7 +1121,7 @@ fn recover(
             .ok_or(rejected(ErrorCode::StaleSession))?
             .claim
             .fence_epoch;
-        let next = FenceEpoch::new(advance(current.get())?)?;
+        let next = FenceEpoch::new(advance(current.get())?);
         fence_session(
             state,
             &session_id,
