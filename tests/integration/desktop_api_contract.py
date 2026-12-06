@@ -19,16 +19,32 @@ over a real socket, so a route is proven *served*, not merely compiled:
   twelve ``mgo_desktop_*`` tools, and the CLI ``mgo desktop <command>`` surface
   reaches it for every one of the twelve commands.
 
-Known route defect (item 156 finding, asserted below rather than hidden): the
-``heartbeat`` route is served -- a call reaches the desktop authority and gets
-the daemon's own refusal -- but it can never succeed in Phase 1. The mock store
-extends ``expires_at`` to ``now + config.claim_ttl_ms`` while leaving
-``issued_at`` unchanged, so the post-heartbeat snapshot's claim lifetime always
-exceeds ``config.claim_ttl_ms`` once time has advanced, and
-``DesktopAuthoritySnapshot::validate()`` rejects it as ``invalid_request``
-(``desktop_runtime_invalid_request``). The contract asserts that exact refusal
-on all three surfaces so the defect is visible, and so fixing it will make this
-contract fail until the assertion is updated to require success.
+The ``heartbeat`` route is asserted as a working authority transition on each
+of the three surfaces (raw wire, MCP and CLI). Each surface independently
+asserts the same three things: a heartbeat after a NONZERO elapsed interval is
+accepted; a subsequent real submit proves the renewed claim is still usable;
+and a heartbeat carrying a stale claim epoch is refused, so the route is not
+unconditionally accepted. Renewal slides the whole claim window, so the claim
+lifetime stays ``config.claim_ttl_ms``. This is deterministic mock-backend lane
+evidence only: no real desktop session was observed and no device is contacted,
+so it does not prove that a real desktop session heartbeats correctly.
+
+Documented route semantics for Phase 1: a heartbeat is accepted only after a
+NONZERO elapsed interval (the old defect hid behind a zero-elapsed heartbeat);
+a successful renewal leaves the claim usable for real work and keeps its
+lifetime exactly ``config.claim_ttl_ms``; and a duplicate heartbeat in the same
+millisecond is refused as ``invalid_request`` because the new expiry must
+strictly exceed the old one, while a retry in the next millisecond succeeds.
+That same-instant refusal is fail-closed and consistent with the nonzero-elapsed
+requirement; idempotent same-instant retries are not a Phase 1 goal.
+
+The snapshot lifetime ceiling is deliberately NOT relaxed to make this pass.
+The wire API cannot fabricate a snapshot whose claim lifetime exceeds
+``config.claim_ttl_ms`` (``connect`` caps the requested TTL at the ceiling and
+the daemon owns its clock), so that boundary is asserted at the snapshot it
+protects by the runtime regression
+``snapshot_with_claim_lifetime_above_the_ceiling_is_still_refused``; this
+contract still refuses a heartbeat against a claim that is not current.
 
 Human takeover is asserted as the EXPECTED LANE BEHAVIOUR, not as a working
 feature. Phase 1 has no desktop human credential provider, so the
@@ -65,6 +81,7 @@ ACTOR = "actor-desktop-1"
 OPERATION_ONE = "00000000-0000-4000-8000-000000000101"
 OPERATION_TWO = "00000000-0000-4000-8000-000000000102"
 OPERATION_STALE = "00000000-0000-4000-8000-000000000103"
+OPERATION_HEARTBEAT = "00000000-0000-4000-8000-000000000104"
 
 
 def epoch_ms() -> int:
@@ -329,26 +346,17 @@ def assert_capabilities_are_honest(reply: dict) -> None:
     assert isinstance(host["capabilities"], list) and host["capabilities"], host
 
 
-KNOWN_ROUTE_DEFECTS = (
-    "heartbeat is served but can never succeed: the mock store sets "
-    "expires_at = now + config.claim_ttl_ms without moving issued_at, so the "
-    "snapshot claim lifetime exceeds config.claim_ttl_ms and snapshot "
-    "validation refuses it with invalid_request/desktop_runtime_invalid_request",
-)
+def assert_heartbeat_accepted(reply: dict, *, surface: str) -> None:
+    """The heartbeat route works in the deterministic mock-backend lane.
 
-
-def assert_heartbeat_defect(reply: dict) -> None:
-    """The route is served, but Phase 1 cannot grant a heartbeat.
-
-    This is a defect, not the intended contract: see KNOWN_ROUTE_DEFECTS. The
-    assertion is deliberately exact so it fails when the defect is fixed and the
-    route starts succeeding, which is the moment this contract must be updated.
+    This is lane evidence, not device evidence: no real desktop session was
+    observed. It asserts that the daemon's own authority accepted the renewal
+    (a served route that always refuses is the defect this contract caught
+    before the fix), and that the reply carries a positive expiry.
     """
-    error = reply["error"]
-    code = error["code"]
-    reason = error.get("reason", error.get("detail"))
-    assert code == "invalid_request", reply
-    assert reason == "desktop_runtime_invalid_request", reply
+    assert outcome_tag(reply) == "heartbeat", (surface, reply)
+    expires_at = reply["outcome"]["expires_at"]
+    assert isinstance(expires_at, int) and expires_at > 0, (surface, reply)
 
 
 def assert_takeover_is_refused(reply: dict) -> None:
@@ -480,16 +488,50 @@ def raw_wire_contract() -> None:
         assert status["outcome"]["host"]["store_durable"] is False, status
         assert status["outcome"]["host"]["human_takeover_over_api"] is False, status
 
-        # DEFECT (item 156 finding): the route is served, but the daemon refuses
-        # every heartbeat. A transport failure would instead be a closed socket
-        # or no reply line, so this is the authority's own refusal.
+        # The heartbeat route must succeed. Sleep first so the elapsed interval
+        # is provably nonzero: a zero-elapsed heartbeat is exactly the case that
+        # hid the old defect, because the broken arithmetic only moved
+        # `expires_at` and the lifetime grew by the elapsed interval.
+        time.sleep(0.05)
         heartbeat = daemon.rpc(
             heartbeat_request("raw", "claim-raw-1", claim_epoch)
         )
-        assert_heartbeat_defect(heartbeat)
-        # The refused heartbeat changed no authority: the session is still usable.
-        still_available = daemon.rpc(envelope("status", {}, "raw-heartbeat"))
-        assert still_available["outcome"]["authority_status"] == "available"
+        assert_heartbeat_accepted(heartbeat, surface="raw wire")
+        # The renewed claim is still valid: this submit needs a live claim (and
+        # the lease issued above), so it fails if renewal revoked or broke it.
+        after_heartbeat = daemon.rpc(
+            submit_request(
+                "raw",
+                "claim-raw-1",
+                claim_epoch,
+                fence_epoch,
+                session_generation,
+                OPERATION_HEARTBEAT,
+                "idempotency-raw-heartbeat",
+            )
+        )
+        assert outcome_tag(after_heartbeat) == "submitted", after_heartbeat
+        assert (
+            after_heartbeat["outcome"]["disposition"] == "dispatched"
+        ), after_heartbeat
+
+        # Negative: the route is not unconditionally accepted. A heartbeat with
+        # a claim epoch the authority never granted is still refused. (The
+        # tighter lifetime ceiling is a snapshot invariant the wire cannot
+        # fabricate; it is asserted by the runtime regression named in the
+        # module docstring, so this is not the whole boundary proof.)
+        stale_epoch = daemon.rpc(
+            envelope(
+                "heartbeat",
+                {
+                    "binding": binding("raw"),
+                    "claim_id": "claim-raw-1",
+                    "claim_epoch": claim_epoch + 1,
+                },
+                "raw-stale-epoch",
+            )
+        )
+        assert error_code(stale_epoch) == "stale_claim", stale_epoch
 
         summary = daemon.rpc(audit_request("raw", ACTOR))
         assert outcome_tag(summary) == "audit_summary", summary
@@ -742,8 +784,10 @@ def mcp_reaches_the_daemon() -> None:
             == "desktop-session-mcp"
         ), submitted
 
-        # DEFECT: the tool reaches the live daemon (delivery response_received,
-        # not backend_disconnected) but the daemon refuses every heartbeat.
+        # The tool reaches the live daemon AND the heartbeat succeeds. The sleep
+        # guarantees a nonzero elapsed interval, the case the old arithmetic
+        # could never satisfy.
+        time.sleep(0.05)
         heartbeat = reached(
             "mgo_desktop_heartbeat",
             {
@@ -753,7 +797,41 @@ def mcp_reaches_the_daemon() -> None:
                 "claim_epoch": claim_epoch,
             },
         )
-        assert_heartbeat_defect(heartbeat)
+        assert_heartbeat_accepted(heartbeat, surface="MCP mgo_desktop_heartbeat")
+        # The renewed claim is still valid for real work through the same tool.
+        after_heartbeat = reached(
+            "mgo_desktop_submit",
+            {
+                "api_version": DESKTOP_API_VERSION,
+                "binding": binding(suffix),
+                "session_generation": session_generation,
+                "claim_id": claim_id,
+                "claim_epoch": claim_epoch,
+                "fence_epoch": fence_epoch,
+                "actor": {"actor_id": ACTOR},
+                "action": {"action": "tap", "x": 11, "y": 12},
+                "operation_id": OPERATION_HEARTBEAT,
+                "idempotency_key": "idempotency-mcp-heartbeat",
+            },
+        )
+        assert after_heartbeat["outcome"]["outcome"] == "submitted", after_heartbeat
+        assert after_heartbeat["outcome"]["disposition"] == "dispatched", after_heartbeat
+        # Negative: the MCP projection is faithful, not just the happy path. A
+        # stale claim epoch is refused through the tool as well. `reached`
+        # still holds: the refusal reaches the daemon and comes back as a
+        # response, not a backend_disconnected transport failure.
+        stale_epoch = reached(
+            "mgo_desktop_heartbeat",
+            {
+                "api_version": DESKTOP_API_VERSION,
+                "binding": binding(suffix),
+                "claim_id": claim_id,
+                "claim_epoch": claim_epoch + 1,
+            },
+        )
+        assert (
+            (stale_epoch.get("error") or {}).get("code") == "stale_claim"
+        ), stale_epoch
 
         summary = reached(
             "mgo_desktop_audit_summary",
@@ -897,10 +975,9 @@ def cli_reaches_the_daemon() -> None:
         assert submitted["outcome"]["outcome"] == "submitted", submitted
         assert submitted["outcome"]["disposition"] == "dispatched", submitted
 
-        # DEFECT: the command reaches the live listener (delivery
-        # response_received) but the daemon refuses every heartbeat.
-        heartbeat_code, heartbeat = cli_call(
-            addr,
+        # The command reaches the live listener AND the heartbeat succeeds.
+        time.sleep(0.05)
+        heartbeat = reached(
             "heartbeat",
             {
                 "api_version": DESKTOP_API_VERSION,
@@ -909,9 +986,43 @@ def cli_reaches_the_daemon() -> None:
                 "claim_epoch": claim_epoch,
             },
         )
-        assert heartbeat_code != 0, heartbeat
-        assert heartbeat["delivery"] == "response_received", heartbeat
-        assert_heartbeat_defect(heartbeat)
+        assert_heartbeat_accepted(heartbeat, surface="CLI mgo desktop heartbeat")
+        # The renewed claim is still valid for real work through the CLI.
+        after_heartbeat = reached(
+            "submit",
+            {
+                "api_version": DESKTOP_API_VERSION,
+                "binding": binding(suffix),
+                "session_generation": session_generation,
+                "claim_id": claim_id,
+                "claim_epoch": claim_epoch,
+                "fence_epoch": fence_epoch,
+                "actor": {"actor_id": ACTOR},
+                "action": {"action": "tap", "x": 13, "y": 14},
+                "operation_id": OPERATION_HEARTBEAT,
+                "idempotency_key": "idempotency-cli-heartbeat",
+            },
+        )
+        assert after_heartbeat["outcome"]["outcome"] == "submitted", after_heartbeat
+        assert after_heartbeat["outcome"]["disposition"] == "dispatched", after_heartbeat
+        # Negative: the CLI projection is faithful too. A stale claim epoch
+        # exits nonzero with the daemon's stale_claim refusal. The CLI
+        # `reached` helper asserts exit code 0 and no error, which a refusal
+        # cannot satisfy, so this uses the raw call and mirrors the nonzero
+        # exit assertion this patch replaced.
+        stale_epoch_code, stale_epoch = cli_call(
+            addr,
+            "heartbeat",
+            {
+                "api_version": DESKTOP_API_VERSION,
+                "binding": binding(suffix),
+                "claim_id": claim_id,
+                "claim_epoch": claim_epoch + 1,
+            },
+        )
+        assert stale_epoch_code != 0, stale_epoch
+        assert stale_epoch["delivery"] == "response_received", stale_epoch
+        assert stale_epoch["error"]["code"] == "stale_claim", stale_epoch
 
         summary = reached(
             "audit-summary",
@@ -960,9 +1071,10 @@ def main() -> None:
         "refused; human_takeover returns the expected distinct policy refusal "
         "(Phase 1 has no desktop human credential; takeover is NOT available); "
         "all twelve mgo_desktop_* MCP tools and all twelve mgo desktop CLI "
-        "commands reach the live listener; KNOWN DEFECT: every heartbeat is "
-        "refused with invalid_request/desktop_runtime_invalid_request (route "
-        "served, success impossible in Phase 1 -- see KNOWN_ROUTE_DEFECTS)"
+        "commands reach the live listener; a heartbeat after a nonzero elapsed "
+        "interval is accepted on all three surfaces and leaves the claim valid "
+        "(deterministic mock-backend lane evidence, not real-desktop evidence); "
+        "the snapshot lifetime ceiling is not relaxed"
     )
 
 

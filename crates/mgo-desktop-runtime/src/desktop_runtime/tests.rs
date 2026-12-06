@@ -8,7 +8,7 @@ use mgo_core::phase1::{
     claim::ClaimState,
     delivery::{DeliveryDisposition, EffectConfirmation},
     domain::{AuthorityScope, ControlDirection, DeploymentMode},
-    error::ErrorCode,
+    error::{ContractError, ErrorCode},
     human::{ActorClass, ActorIdentity},
     idempotency::{CanonicalRequestHash, OriginalOperationScope},
     identity::{
@@ -1004,6 +1004,106 @@ fn stale_session_and_absent_fence_report_the_session_dimension_first() {
         }),
         ErrorCode::StaleSession,
     );
+}
+
+/// Regression for the heartbeat renewal defect.
+///
+/// The store used to advance only `expires_at` on a heartbeat, leaving
+/// `issued_at` at connect time. After any nonzero elapsed interval the
+/// snapshot's claim lifetime was `claim_ttl_ms + elapsed`, so
+/// `DesktopAuthoritySnapshot::validate` refused the transition and the route
+/// could never succeed. Renewal must slide the whole window.
+#[test]
+fn heartbeat_after_nonzero_elapsed_interval_is_accepted_and_keeps_the_claim_valid() {
+    let fixture = Fixture::new();
+    // The claim is issued at 10_000 with a 30_000 TTL and a 2_000 safety
+    // margin, so 5_000 ms later it is still comfortably inside the safe window.
+    fixture.clock.advance(5_000).unwrap();
+    let monotonic_at = fixture.clock.monotonic_at();
+    assert_eq!(monotonic_at, MonotonicMillis(15_000));
+
+    let DesktopAuthorityOutcome::Heartbeat { expires_at } = fixture
+        .runtime
+        .heartbeat(DesktopHeartbeatCommand {
+            binding: fixture.binding.clone(),
+            claim_id: ClaimId::new("claim-1").unwrap(),
+            claim_epoch: fixture.claim_epoch,
+            wall_at: fixture.clock.wall_at(),
+            monotonic_at,
+            context: context("heartbeat-after-elapsed"),
+        })
+        .expect("a heartbeat after a nonzero interval must succeed")
+    else {
+        panic!("heartbeat must return the heartbeat outcome");
+    };
+    assert_eq!(
+        expires_at,
+        MonotonicMillis(monotonic_at.0 + DesktopAuthorityConfig::DEFAULT.claim_ttl_ms)
+    );
+
+    // The renewed claim is still usable. `observe` re-checks the Granted state,
+    // the expiry and the safety margin, so this fails if renewal revoked it.
+    fixture
+        .runtime
+        .observe(
+            &fixture.binding,
+            &fixture.observation(),
+            fixture.clock.wall_at(),
+            fixture.clock.monotonic_at(),
+        )
+        .expect("the renewed claim must remain valid");
+
+    let snapshot = fixture.runtime.snapshot().unwrap().unwrap();
+    let claim = &snapshot.claims[&fixture.binding.authority_scope.target_lineage_id];
+    assert_eq!(claim.state, ClaimState::Granted);
+    assert_eq!(claim.issued_at, monotonic_at);
+    assert_eq!(claim.expires_at, expires_at);
+}
+
+/// The renewal must keep the claim lifetime at or below the configured
+/// ceiling. Under the old arithmetic the lifetime after this heartbeat would
+/// have been `claim_ttl_ms + 7_000`, and the snapshot would have been rejected
+/// before this assertion could run.
+#[test]
+fn renewed_claim_lifetime_stays_within_the_configured_ceiling() {
+    let fixture = Fixture::new();
+    fixture.clock.advance(7_000).unwrap();
+    fixture
+        .runtime
+        .heartbeat(DesktopHeartbeatCommand {
+            binding: fixture.binding.clone(),
+            claim_id: ClaimId::new("claim-1").unwrap(),
+            claim_epoch: fixture.claim_epoch,
+            wall_at: fixture.clock.wall_at(),
+            monotonic_at: fixture.clock.monotonic_at(),
+            context: context("heartbeat-lifetime"),
+        })
+        .expect("a heartbeat inside the safe window must succeed");
+
+    let snapshot = fixture.runtime.snapshot().unwrap().unwrap();
+    let claim = &snapshot.claims[&fixture.binding.authority_scope.target_lineage_id];
+    let lifetime = claim.expires_at.0 - claim.issued_at.0;
+    assert_eq!(lifetime, snapshot.config.claim_ttl_ms);
+    assert!(lifetime <= snapshot.config.claim_ttl_ms);
+}
+
+/// Boundary guard, not a regression for the defect: this passes before and
+/// after the fix, and fails only if someone "fixes" the heartbeat by relaxing
+/// the snapshot's lifetime ceiling. A snapshot whose claim lifetime genuinely
+/// exceeds `config.claim_ttl_ms` must still be refused.
+///
+/// The wire API cannot fabricate such a snapshot -- `connect` caps the
+/// requested TTL at the config ceiling and the daemon owns its clock -- so the
+/// boundary is asserted where it is enforced.
+#[test]
+fn snapshot_with_claim_lifetime_above_the_ceiling_is_still_refused() {
+    let fixture = Fixture::new();
+    let mut snapshot = fixture.runtime.snapshot().unwrap().unwrap();
+    let lineage = fixture.binding.authority_scope.target_lineage_id.clone();
+    let ceiling = snapshot.config.claim_ttl_ms;
+    let claim = snapshot.claims.get_mut(&lineage).unwrap();
+    claim.expires_at = MonotonicMillis(claim.issued_at.0 + ceiling + 1);
+    assert_eq!(snapshot.validate(), Err(ContractError::InvalidScope));
 }
 
 #[test]
