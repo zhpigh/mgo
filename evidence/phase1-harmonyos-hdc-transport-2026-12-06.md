@@ -115,15 +115,62 @@ table. No third-party source was copied, translated or adapted.
 ## Commands and hosted verification
 
 Local resource preflight refused a local Cargo build (`scripts/check_resources.py`
-exit 2: `MGO_TASK_BUDGET_MIB` not measured), so compilation and tests are proved
-by the GitHub-hosted lane, as the task requires.
+exit 2: `MGO_TASK_BUDGET_MIB` not measured), so compilation and tests were
+proved by the GitHub-hosted lanes, as the task requires.
 
-Hosted verification record: see the pull request checks for
-`zhpigh/phase1-harmonyos-transport`; the exact tested head SHA, run IDs,
-conclusions and summed `test result:` totals are appended below once the lane
-completes.
+Toolchain observed on the hosted runner:
 
-- Tested head SHA: pending hosted lane
-- Hosted run IDs / conclusions: pending hosted lane
-- Summed `test result: ok. N passed`: pending hosted lane
-- `grep -c "test result: FAILED"`: pending hosted lane
+- `rustc 1.100.1 (20ddd0171 2026-11-25)`
+- `cargo 1.100.1 (3acc79c0c 2026-11-05)`
+- `CARGO_BUILD_JOBS=2`, `RUST_TEST_THREADS=2`, `CMAKE_BUILD_PARALLEL_LEVEL=2`,
+  `MAKEFLAGS=-j2`, `MGO_RESOURCE_MODE=ci`, `MGO_TASK_BUDGET_MIB=2048`
+
+Tested code head SHA: `d7aa7233a96f76124ff169ed68f269c9f6521f29`
+
+Hosted runs for that SHA (all green):
+
+| Workflow | Run ID | Event | Conclusion |
+|---|---|---|---|
+| phase1-evidence | `47663154989` | push | success |
+| exact-head-and-merge-candidate (head-check) | `47663154982` | push | success |
+| exact-head-and-merge-candidate (head-check + merge-candidate) | `47663159920` | pull_request | success |
+
+Outcomes from the phase1-evidence log:
+
+- Summed `test result: ok. N passed` across the `test` step: **510** (the
+  `ignored-tests` step contributed 0).
+- `grep -c "test result: FAILED"`: **0**.
+- The new `tests/hdc_transport.rs` target: **18 passed, 0 failed**.
+- `cargo fmt --all -- --check`: pass.
+- `cargo clippy --workspace --all-targets -- -D warnings`: pass.
+- `cargo build -p mgo-daemon -p mgo-cli -p mgo-mcp`: pass.
+- Policy: `check_docs.py`, `check_skill_package.py`, `check_source_drop.py`,
+  `check_privacy.sh` all PASS.
+
+Integration contract scripts, each reported PASS in run `47663154989`:
+
+```
+integration-result: PASS harness.py
+integration-result: PASS daemon_smoke.py
+integration-result: PASS stdio_contract.py
+integration-result: PASS mock_contract.py
+integration-result: PASS cli_contract.py
+integration-result: PASS mcp_contract.py
+integration-result: PASS failure_injection.py
+integration-result: PASS disk_preflight_test.py
+integration-result: PASS resource_preflight_test.py
+integration-result: PASS skill_package_contract.py
+integration-result: PASS source_drop_contract.py
+```
+
+The only commit after `d7aa723` is this evidence file, which changes no source
+or test. The same two workflows are re-run on that final PR head; the pull
+request records their run IDs.
+
+## Limitations restated
+
+Compile-proved and deterministically tested against a fake connector is not
+host verification. No HarmonyOS hardware exists for this project, so the
+capability matrix intentionally stops at
+`TransportImplementedNotRealDeviceVerified`. It must not be raised to
+`HostVerified` without a named device and a recorded observation.
