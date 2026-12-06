@@ -849,10 +849,10 @@ pub fn check_submit_ai_identity(
         ("request_id", request_id.as_str()),
         ("correlation_id", correlation_id.as_str()),
     ] {
-        if let Some(actual) = object.get(key).and_then(Value::as_str) {
-            if actual != expected {
-                return Err(invalid_not_sent());
-            }
+        if let Some(actual) = object.get(key).and_then(Value::as_str)
+            && actual != expected
+        {
+            return Err(invalid_not_sent());
         }
     }
     Ok(())
@@ -864,10 +864,10 @@ fn validate_outcome_tag(route: PhoneApiRoute, outcome: &Value) -> Result<(), Ada
     if object.get("outcome").and_then(Value::as_str) != Some(tag) {
         return Err(internal_response_error());
     }
-    if let Some(key) = payload_key {
-        if !object.contains_key(key) {
-            return Err(internal_response_error());
-        }
+    if let Some(key) = payload_key
+        && !object.contains_key(key)
+    {
+        return Err(internal_response_error());
     }
     Ok(())
 }
