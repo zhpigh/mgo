@@ -98,6 +98,7 @@ JUSTFILE_REQUIRED = (
     "cargo test --workspace -- --ignored --test-threads=2",
     "python3 scripts/check_cross_target.py",
     "python3 scripts/check_docs.py",
+    "python3 scripts/check_integration_scripts.py",
     "python3 scripts/check_skill_package.py",
     "python3 scripts/check_source_drop.py",
     "bash scripts/check_privacy.sh",
@@ -166,6 +167,7 @@ INTEGRATION_SCRIPTS = (
     "tests/integration/stdio_contract.py",
     "tests/integration/mock_contract.py",
     "tests/integration/phone_api_contract.py",
+    "tests/integration/desktop_api_contract.py",
     "tests/integration/cli_contract.py",
     "tests/integration/mcp_contract.py",
     "tests/integration/failure_injection.py",
@@ -173,11 +175,13 @@ INTEGRATION_SCRIPTS = (
     "tests/integration/resource_preflight_test.py",
     "tests/integration/skill_package_contract.py",
     "tests/integration/sdk_contract.py",
+    "tests/integration/sdk_phone_socket_contract.py",
 )
 
-# The source-drop gate is a separate light gate, not one of the eleven
-# behavioural contract scripts above. Its declaration and its own contract must
-# be present, and the justfile must run the gate (checked through
+# The source-drop gate is a separate light gate, not one of the behavioural
+# contract scripts above; that count is derived and checked by
+# scripts/check_integration_scripts.py. Its declaration and its own contract
+# must be present, and the justfile must run the gate (checked through
 # JUSTFILE_REQUIRED).
 SOURCE_DROP_FILES = (
     "scripts/check_source_drop.py",

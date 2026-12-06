@@ -31,6 +31,7 @@ preflight:
 # declarations, and privacy scan.
 policy:
     python3 scripts/check_docs.py
+    python3 scripts/check_integration_scripts.py
     python3 scripts/check_skill_package.py
     python3 scripts/check_source_drop.py
     bash scripts/check_privacy.sh
@@ -66,6 +67,7 @@ integration:
     python3 tests/integration/stdio_contract.py
     python3 tests/integration/mock_contract.py
     python3 tests/integration/phone_api_contract.py
+    python3 tests/integration/desktop_api_contract.py
     python3 tests/integration/cli_contract.py
     python3 tests/integration/mcp_contract.py
     python3 tests/integration/failure_injection.py
@@ -73,6 +75,7 @@ integration:
     python3 tests/integration/resource_preflight_test.py
     python3 tests/integration/skill_package_contract.py
     python3 tests/integration/sdk_contract.py
+    python3 tests/integration/sdk_phone_socket_contract.py
 
 # Full gate. The order below is the Phase 0 order and is preserved exactly:
 #   disk -> resources -> fmt -> clippy -> test -> ignored test -> docs ->
