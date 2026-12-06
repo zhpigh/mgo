@@ -6,13 +6,17 @@ leaves every `cfg(target_os = "windows")` and `cfg(target_os = "macos")` module
 uncompiled, so a broken import, a renamed FFI symbol or a signature that does
 not exist on another target passes the lane green and reaches a merge.
 
-This script closes that gap. It compiles the target-gated crates for a target
-the lane never builds and reports one honest result per target.
+This script closes that gap. It compiles *and lints* the target-gated crates
+for a target the lane never builds and reports one honest result per target.
+Both stages are needed: a `cfg`-gated module whose code is unreachable on the
+foreign target leaves dead code behind, which `cargo check` tolerates and
+`cargo clippy -- -D warnings` rejects.
 
 What it proves and what it does not:
 
-* It proves the crate **compiles** for that target: the code is type-correct
-  against that target's standard library and its target-gated modules.
+* It proves the crate **compiles and lints clean** for that target: the code
+  is type-correct against that target's standard library and its target-gated
+  modules, and it carries no dead code there.
 * It does **not** prove anything about behaviour on that platform. A green
   result here is "compiles for this target", never "verified on this host".
   Only a real observation on a named machine can make that claim, and that
@@ -65,27 +69,63 @@ def target_installed(target: str, rustlib: Path) -> bool:
     return (rustlib / target).is_dir()
 
 
-def check_target(target: str, crate: str) -> tuple[bool, str]:
+def run_cargo(arguments: list[str]) -> subprocess.CompletedProcess[str]:
     environment = dict(os.environ)
     environment.setdefault("CARGO_BUILD_JOBS", "2")
     environment.setdefault("RUST_TEST_THREADS", "2")
-    result = subprocess.run(
-        ["cargo", "check", "-p", crate, "--target", target],
+    return subprocess.run(
+        ["cargo", *arguments],
         cwd=str(ROOT),
         env=environment,
         capture_output=True,
         text=True,
         check=False,
     )
-    if result.returncode == 0:
-        return True, "compiles"
-    errors = [
+
+
+def error_lines(output: str) -> list[str]:
+    return [
         line
-        for line in (result.stderr or "").splitlines()
+        for line in (output or "").splitlines()
         if line.startswith("error") or line.startswith("error[")
     ]
-    detail = "; ".join(errors[:6]) if errors else f"exit {result.returncode}"
-    return False, detail
+
+
+def check_target(target: str, crate: str) -> tuple[bool, str]:
+    """Compile and lint the crate for `target`.
+
+    Both stages matter. `cargo check` proves the crate type-checks for the
+    foreign target. `cargo clippy -- -D warnings` additionally proves it is
+    lint clean there, and that is a separate property: a `cfg`-gated module
+    whose code is unreachable on the foreign target leaves dead code behind,
+    which `cargo check` tolerates and clippy does not. A gate that only ran
+    `cargo check` would let exactly that defect through.
+    """
+    compiled = run_cargo(["check", "-p", crate, "--target", target])
+    if compiled.returncode != 0:
+        errors = error_lines(compiled.stderr)
+        detail = "; ".join(errors[:6]) if errors else f"exit {compiled.returncode}"
+        return False, f"does not compile: {detail}"
+
+    linted = run_cargo(
+        [
+            "clippy",
+            "-p",
+            crate,
+            "--all-targets",
+            "--target",
+            target,
+            "--",
+            "-D",
+            "warnings",
+        ]
+    )
+    if linted.returncode != 0:
+        errors = error_lines(linted.stderr)
+        detail = "; ".join(errors[:6]) if errors else f"exit {linted.returncode}"
+        return False, f"compiles but is not lint clean: {detail}"
+
+    return True, "compiles and is lint clean"
 
 
 def main() -> None:

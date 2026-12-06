@@ -77,15 +77,27 @@ merged with `use std::ffi::{c_void, os::raw::c_int}`, and `std::ffi::os` does
 not exist, so `cargo check --target x86_64-pc-windows-msvc` failed with
 `error[E0433]: cannot find os in ffi` while every lane was green.
 
-`scripts/check_cross_target.py` closes that gap. It runs `cargo check` for the
-target-gated crates against a target the lane never builds, and reports one
-result per target. A target whose toolchain is not installed is reported as a
-**skip**, not as a pass, so the evidence names what was and was not covered.
+`scripts/check_cross_target.py` closes that gap. It runs `cargo check` **and**
+`cargo clippy -- -D warnings` for the target-gated crates against a target the
+lane never builds, and reports one result per target. A target whose toolchain
+is not installed is reported as a **skip**, not as a pass, so the evidence
+names what was and was not covered.
 
-What this stage proves is **compilation for another target**. It is not a
-behaviour observation on that platform and cannot raise a capability status to
-`VerifiedOnNamedHost`; only a recorded observation on a named machine can do
-that, and that claim belongs in `evidence/`.
+Both stages are needed, and the second one was added because running the first
+one by hand exposed a class it cannot see. `cargo check` tolerates dead code;
+clippy does not. A `cfg`-gated module whose code is unreachable on the foreign
+target leaves that code behind as dead code, so a crate can compile for the
+foreign target and still be unusable there under `-D warnings`. That was the
+real state of the workspace: 15 clippy errors on
+`x86_64-pc-windows-msvc`, none of them in the Windows backend, all of them in
+the Unix-only paths of the iOS and HarmonyOS crates.
+
+What this stage proves is **compilation and lint cleanliness for another
+target**. It is not a behaviour observation on that platform and cannot raise a
+capability status to `VerifiedOnNamedHost`; only a recorded observation on a
+named machine can do that, and that claim belongs in `evidence/`. No foreign
+binary is produced or run: `cargo check` and `cargo clippy` need only that
+target's standard library, never a linker or a host of that platform.
 
 ## Free-space guard
 
