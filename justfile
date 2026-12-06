@@ -43,6 +43,14 @@ lint:
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
 
+# Heavy stage 1b: compile the target-gated crates for the platforms this host
+# does not build. The lint and test stages above compile only the host's own
+# target, so a `cfg(target_os = "windows")` or `cfg(target_os = "macos")`
+# module is never compiled by them. This stage closes that gap. It proves
+# compilation for another target; it proves nothing about behaviour there.
+cross-target:
+    python3 scripts/check_cross_target.py
+
 # Heavy stage 2: Rust unit tests, then the ignored suite.
 test:
     cargo test --workspace --no-fail-fast -- --test-threads=2
@@ -71,6 +79,7 @@ check:
     @just preflight
     @just lint
     @just test
+    @just cross-target
     @just policy
     @just build-daemon
     @just integration

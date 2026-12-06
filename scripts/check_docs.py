@@ -96,6 +96,7 @@ JUSTFILE_REQUIRED = (
     "cargo clippy --workspace --all-targets -- -D warnings",
     "cargo test --workspace --no-fail-fast -- --test-threads=2",
     "cargo test --workspace -- --ignored --test-threads=2",
+    "python3 scripts/check_cross_target.py",
     "python3 scripts/check_docs.py",
     "python3 scripts/check_skill_package.py",
     "python3 scripts/check_source_drop.py",

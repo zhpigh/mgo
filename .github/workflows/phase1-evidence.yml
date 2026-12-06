@@ -104,6 +104,19 @@ jobs:
         continue-on-error: true
         run: cargo test --workspace --no-fail-fast -- --ignored --test-threads=2
 
+      # The lane runs on ubuntu-latest, so every `cfg(target_os = "windows")`
+      # and `cfg(target_os = "macos")` module is left uncompiled by the stages
+      # above. A broken import or a renamed FFI symbol in a target-gated
+      # module therefore passes this lane green. This step compiles those
+      # crates for a target the lane never builds. It proves compilation only,
+      # never behaviour on that platform.
+      - name: cross-target
+        id: cross-target
+        continue-on-error: true
+        run: |
+          rustup target add x86_64-pc-windows-msvc x86_64-apple-darwin
+          python3 scripts/check_cross_target.py
+
       # Light policy gate. The `justfile` runs these four in sequence; this lane
       # runs all of them and reports each one so one failure cannot hide another.
       - name: policy
@@ -250,6 +263,7 @@ jobs:
           OUTCOME_CLIPPY: ${{ steps.clippy.outcome }}
           OUTCOME_TEST: ${{ steps.test.outcome }}
           OUTCOME_IGNORED: ${{ steps.ignored.outcome }}
+          OUTCOME_CROSS_TARGET: ${{ steps.cross-target.outcome }}
           OUTCOME_POLICY: ${{ steps.policy.outcome }}
           OUTCOME_BUILD: ${{ steps.build.outcome }}
           OUTCOME_INTEGRATION: ${{ steps.integration.outcome }}
@@ -266,6 +280,7 @@ jobs:
             "clippy:$OUTCOME_CLIPPY" \
             "test:$OUTCOME_TEST" \
             "ignored-tests:$OUTCOME_IGNORED" \
+            "cross-target:$OUTCOME_CROSS_TARGET" \
             "policy:$OUTCOME_POLICY" \
             "build:$OUTCOME_BUILD" \
             "integration:$OUTCOME_INTEGRATION"; do

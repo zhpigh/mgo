@@ -40,6 +40,7 @@ just policy          # light: docs + privacy
 just check-fast      # light: preflight + policy, no Rust toolchain
 just lint            # heavy: cargo fmt + clippy
 just test            # heavy: cargo test + ignored tests
+just cross-target    # heavy: compile the target-gated crates for other targets
 just build-daemon    # heavy: build mgo-daemon, mgo-cli, mgo-mcp
 just integration     # heavy: mock-only contract scripts
 just check           # full gate, in the Phase 0 order
@@ -53,15 +54,38 @@ just check           # full gate, in the Phase 0 order
 4. `cargo clippy --workspace --all-targets -- -D warnings`
 5. `cargo test --workspace -- --test-threads=2`
 6. `cargo test --workspace -- --ignored --test-threads=2`
-7. `scripts/check_docs.py`
-8. `scripts/check_privacy.sh`
-9. `cargo build -p mgo-daemon -p mgo-cli -p mgo-mcp`
-10. the mock-only integration contracts, in their Phase 0 order.
+7. `scripts/check_cross_target.py`
+8. `scripts/check_docs.py`
+9. `scripts/check_privacy.sh`
+10. `cargo build -p mgo-daemon -p mgo-cli -p mgo-mcp`
+11. the mock-only integration contracts, in their Phase 0 order.
 
 The binary build stage selects only Phase 1 workspace crates that exist:
 `mgo-daemon`, `mgo-cli` and `mgo-mcp`. Workspace-wide lint and test stages use
 Cargo's workspace selection, so newly added workspace members are covered
 without editing the gate.
+
+## Cross-target compile check
+
+The lint and test stages compile only the host's own target. On the
+GitHub-hosted lane that host is `ubuntu-latest`, so every
+`cfg(target_os = "windows")` and `cfg(target_os = "macos")` module is left
+uncompiled by the whole gate. A broken import, a renamed FFI symbol or a
+signature that does not exist on another target therefore passes the lane
+green and reaches a merge. That is not hypothetical: the Windows FFI module
+merged with `use std::ffi::{c_void, os::raw::c_int}`, and `std::ffi::os` does
+not exist, so `cargo check --target x86_64-pc-windows-msvc` failed with
+`error[E0433]: cannot find os in ffi` while every lane was green.
+
+`scripts/check_cross_target.py` closes that gap. It runs `cargo check` for the
+target-gated crates against a target the lane never builds, and reports one
+result per target. A target whose toolchain is not installed is reported as a
+**skip**, not as a pass, so the evidence names what was and was not covered.
+
+What this stage proves is **compilation for another target**. It is not a
+behaviour observation on that platform and cannot raise a capability status to
+`VerifiedOnNamedHost`; only a recorded observation on a named machine can do
+that, and that claim belongs in `evidence/`.
 
 ## Free-space guard
 
