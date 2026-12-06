@@ -4,8 +4,8 @@
 
 - Repository: <https://github.com/zhpigh/mgo>
 - Branch: `zhpigh/desktop-direction-phase1`
-- Base: `origin/master` at `42bcfd0` (Phase 1 integration line)
-- Code revision: `142399b8ae88c6feb271573ac45396c3888612a4`
+- Base: `origin/master` at `801d1f6` (rebased onto the current master)
+- Code revision: `3ed1851` (desktop harness change), on top of `801d1f6`
 - Worktree: the assigned Orca worktree (absolute home path omitted)
 - Toolchain: `rustc 1.98.0 (88d9e12ae 2026-08-18)`, `cargo 1.98.0
   (797e8a9bc 2026-08-05)`, `just 1.59.0`
@@ -125,9 +125,17 @@ The machine-wide heavy-slot guard passed before the local heavy commands:
 | `python3 tests/integration/skill_package_contract.py` | pass: real tree verified; phone and desktop tool/command/flag/version drift and unparseable source all rejected |
 
 The hosted `exact-head-and-merge-candidate` workflow remains the compile/test
-channel of record; the lane totals for the exact head are reported on the
-draft PR and in the task report. `grep -c "test result: FAILED"` over the
-hosted lane log is required to be 0.
+channel of record. On head `5bf5c62` (the rebased code line plus its evidence
+and integration fixes, before this file was updated), push run
+<https://github.com/zhpigh/mgo/actions/runs/47673741859> passed:
+
+- 116 per-target `test result:` lines, **662 passed / 0 failed / 2 ignored**;
+- `grep -c "test result: FAILED"` = **0**;
+- four `cross-target-result: PASS` lines (windows, macos, ios, android).
+
+The final head adds only this evidence update, so its lane is expected to match.
+The lane numbers for the final head are reported on the draft PR and in the task
+report.
 
 ## Honesty boundary and limitations
 
