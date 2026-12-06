@@ -1172,10 +1172,7 @@ fn audit_event(
                     .error,
             },
         },
-        DesktopAuthorityOutcome::Fenced {
-            previous_fence_epoch,
-            fence_epoch,
-        }
+        DesktopAuthorityOutcome::Fenced { fence_epoch, .. }
         | DesktopAuthorityOutcome::HumanTakeover { fence_epoch, .. }
         | DesktopAuthorityOutcome::Released { fence_epoch, .. } => AuditEvent::FenceChanged {
             transition: FenceAuditTransition {
