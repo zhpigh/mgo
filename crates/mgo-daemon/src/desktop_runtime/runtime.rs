@@ -167,7 +167,7 @@ impl DesktopAuthorityRuntime {
         })
     }
 
-    pub fn with_adapter(mut self, adapter: Arc<dyn DesktopInputAdapter>) -> Self {
+    pub fn with_adapter(self, adapter: Arc<dyn DesktopInputAdapter>) -> Self {
         *self
             .adapter
             .lock()
