@@ -22,7 +22,7 @@ Covered here:
 4. the daemon phone API bridge (``crates/mgo-daemon/src/phone_api``), which
    installs no transport of its own;
 5. the shared desktop authority runtime
-   (``crates/mgo-daemon/src/desktop_runtime``).
+   (``crates/mgo-desktop-runtime/src/desktop_runtime``).
 
 Surfaces 4 and 5 are library-only: they deliberately install no transport, so
 there is no endpoint to call. They are exercised in two ways:
@@ -65,7 +65,7 @@ from harness import (
 
 FIXTURE_DIR = ROOT / "crates/mgo-conformance/fixtures"
 PHONE_API_DIR = ROOT / "crates/mgo-daemon/src/phone_api"
-DESKTOP_RUNTIME_DIR = ROOT / "crates/mgo-daemon/src/desktop_runtime"
+DESKTOP_RUNTIME_DIR = ROOT / "crates/mgo-desktop-runtime/src/desktop_runtime"
 
 FIXTURE_SETS = (
     "connected-phone.json",
@@ -621,7 +621,7 @@ def check_desktop_runtime() -> list[str]:
     """The shared desktop authority runtime is versioned and TTL-bounded."""
     require(
         DESKTOP_RUNTIME_DIR.is_dir(),
-        "the shared desktop authority runtime crates/mgo-daemon/src/desktop_runtime "
+        "the shared desktop authority runtime crates/mgo-desktop-runtime/src/desktop_runtime "
         "is absent from this tree",
     )
     model = read(DESKTOP_RUNTIME_DIR / "model.rs")
@@ -641,7 +641,7 @@ def check_desktop_runtime() -> list[str]:
         (DESKTOP_RUNTIME_DIR / "mock_store.rs").exists(),
         "the desktop authority mock store is missing; the runtime must stay mock-testable",
     )
-    return run_crate_tests("mgo-daemon", "desktop_runtime")
+    return run_crate_tests("mgo-desktop-runtime", "desktop_runtime")
 
 
 def main():

@@ -38,6 +38,7 @@ REQUIRED_FILES = (
     "skills/mgo-device-control/SKILL.md",
     "skills/mgo-device-control/README.md",
     "skills/mgo-device-control/examples/ai-action.md",
+    "skills/mgo-device-control/examples/desktop-direction.md",
     "skills/mgo-device-control/examples/discover-and-observe.md",
     "skills/mgo-device-control/examples/human-takeover-and-fence.md",
     "skills/mgo-device-control/examples/recover.md",
@@ -53,6 +54,11 @@ SOURCE_FILES = (
     "crates/mgo-mcp/src/main.rs",
     "crates/mgo-cli/src/phase1.rs",
     "crates/mgo-harness/src/phase1.rs",
+    "crates/mgo-harness/src/desktop.rs",
+    "crates/mgo-mcp/src/desktop.rs",
+    "crates/mgo-cli/src/desktop.rs",
+    "crates/mgo-desktop-runtime/src/api/mod.rs",
+    "crates/mgo-daemon/src/main.rs",
     "crates/mgo-core/src/phase1/version.rs",
 )
 
@@ -378,6 +384,153 @@ def extract_versions(root: Path) -> tuple[str, str]:
     return protocol, phone
 
 
+def extract_desktop(
+    root: Path,
+) -> tuple[set[str], dict[str, set[str]], set[str], set[str], set[str], str]:
+    """Derive the desktop-direction surface from the shipped code.
+
+    Returns ``(tools, command_flags, commands, cli_global_flags,
+    daemon_flags, api_version)``.
+    """
+    harness = read_text(root, "crates/mgo-harness/src/desktop.rs")
+    harness_masked = mask_rust(harness)
+    surface = set(
+        re.findall(
+            r'"(mgo_desktop_[a-z0-9_]+)"',
+            const_array(harness, harness_masked, "SURFACE_DESKTOP_TOOLS"),
+        )
+    )
+    if not surface:
+        raise CannotVerify("SURFACE_DESKTOP_TOOLS has no desktop tool names")
+
+    surface_body = body_of(
+        harness, harness_masked, "pub const fn surface_name(", "surface_name"
+    )
+    by_variant_tool = dict(
+        re.findall(
+            r'Self::(\w+)\s*=>\s*"(mgo_desktop_[a-z0-9_]+)"', surface_body
+        )
+    )
+    command_body = body_of(
+        harness, harness_masked, "pub const fn command_name(", "command_name"
+    )
+    by_variant_command = dict(
+        re.findall(r'Self::(\w+)\s*=>\s*"([a-z][a-z0-9-]*)"', command_body)
+    )
+    if set(by_variant_tool) != set(by_variant_command):
+        raise CannotVerify(
+            "DesktopApiRoute::surface_name() and command_name() cover different "
+            f"variants: {sorted_names(set(by_variant_tool) ^ set(by_variant_command))}"
+        )
+    if set(by_variant_tool.values()) != surface:
+        raise CannotVerify(
+            "SURFACE_DESKTOP_TOOLS and surface_name() disagree; only in the "
+            f"array: {sorted_names(surface - set(by_variant_tool.values()))}; "
+            "only in surface_name(): "
+            f"{sorted_names(set(by_variant_tool.values()) - surface)}"
+        )
+
+    mcp = read_text(root, "crates/mgo-mcp/src/desktop.rs")
+    tools = set(
+        re.findall(
+            r'tool\(\s*"(mgo_desktop_[a-z0-9_]+)"',
+            body_of(mcp, mask_rust(mcp), "pub fn desktop_tools(", "desktop_tools"),
+        )
+    )
+    if tools != surface:
+        raise CannotVerify(
+            "desktop_tools() and SURFACE_DESKTOP_TOOLS disagree; only in "
+            f"tools(): {sorted_names(tools - surface)}; only in SURFACE_TOOLS: "
+            f"{sorted_names(surface - tools)}"
+        )
+
+    cli = read_text(root, "crates/mgo-cli/src/desktop.rs")
+    cli_masked = mask_rust(cli)
+    declared_commands = set(
+        re.findall(
+            r'"([a-z][a-z0-9-]*)"',
+            const_array(cli, cli_masked, "DESKTOP_COMMANDS"),
+        )
+    )
+    if declared_commands != set(by_variant_command.values()):
+        raise CannotVerify(
+            "DESKTOP_COMMANDS and DesktopApiRoute::command_name() disagree; only "
+            f"in DESKTOP_COMMANDS: "
+            f"{sorted_names(declared_commands - set(by_variant_command.values()))}; "
+            "only in command_name(): "
+            f"{sorted_names(set(by_variant_command.values()) - declared_commands)}"
+        )
+
+    usage_start = cli.find('pub const USAGE: &str = "')
+    if usage_start < 0:
+        raise CannotVerify("cannot locate the desktop CLI USAGE text")
+    usage_start += len('pub const USAGE: &str = "')
+    usage_end = cli.find('";', usage_start)
+    if usage_end < 0:
+        raise CannotVerify("cannot locate the end of the desktop CLI USAGE text")
+    usage = cli[usage_start:usage_end]
+    if "Commands:" not in usage or "Options:" not in usage:
+        raise CannotVerify("desktop CLI USAGE does not carry a Commands/Options section")
+    commands_section = usage.split("Commands:", 1)[1].split("Options:", 1)[0]
+    usage_commands = set(
+        re.findall(r"^\s{2}([a-z][a-z0-9-]*)\s+", commands_section, re.MULTILINE)
+    )
+    if usage_commands != declared_commands:
+        raise CannotVerify(
+            "desktop CLI USAGE command list and DESKTOP_COMMANDS disagree; only in "
+            f"USAGE: {sorted_names(usage_commands - declared_commands)}; only in "
+            f"DESKTOP_COMMANDS: {sorted_names(declared_commands - usage_commands)}"
+        )
+
+    accepted = body_of(cli, cli_masked, "fn accepted_fields(", "accepted_fields")
+    fields_by_variant: dict[str, set[str]] = {}
+    for match in re.finditer(
+        r"((?:DesktopApiRoute::\w+\s*\|?\s*)+)=>\s*\{?\s*&\[(.*?)\]",
+        accepted,
+        re.DOTALL,
+    ):
+        variants = re.findall(r"DesktopApiRoute::(\w+)", match.group(1))
+        fields = set(re.findall(r'"([a-z][a-z0-9_]*)"', match.group(2)))
+        for variant in variants:
+            fields_by_variant[variant] = fields
+    if set(fields_by_variant) != set(by_variant_command):
+        raise CannotVerify(
+            "desktop accepted_fields() arms do not cover the route list; missing "
+            f"arms: {sorted_names(set(by_variant_command) - set(fields_by_variant))}; "
+            f"unknown arms: {sorted_names(set(fields_by_variant) - set(by_variant_command))}"
+        )
+    command_flags = {
+        by_variant_command[variant]: {
+            "--" + field.replace("_", "-") for field in fields
+        }
+        for variant, fields in fields_by_variant.items()
+    }
+
+    cli_global_flags = set(re.findall(r'"(--[a-z][a-z0-9-]*)"', cli))
+    if not cli_global_flags:
+        raise CannotVerify("no desktop CLI flags could be read from the parser")
+
+    daemon = read_text(root, "crates/mgo-daemon/src/main.rs")
+    daemon_flags = set(re.findall(r'"(--[a-z][a-z0-9-]*)"', daemon))
+    if "--backend" not in daemon_flags or "--desktop-api" not in daemon_flags:
+        raise CannotVerify("cannot read the daemon backend/desktop flags")
+
+    version_source = read_text(root, "crates/mgo-desktop-runtime/src/api/mod.rs")
+    version_match = re.search(
+        r'DESKTOP_API_VERSION:\s*&str\s*=\s*"([^"]+)"', version_source
+    )
+    if not version_match:
+        raise CannotVerify("cannot read DESKTOP_API_VERSION")
+    return (
+        tools,
+        command_flags,
+        declared_commands,
+        cli_global_flags,
+        daemon_flags,
+        version_match.group(1),
+    )
+
+
 def markdown_files(root: Path) -> list[Path]:
     files: list[Path] = []
     for base in (SKILL_ROOT, SCRIPT_ROOT):
@@ -407,7 +560,7 @@ def fenced_sh_blocks(text: str) -> list[list[str]]:
     return blocks
 
 
-def version_pins(text: str) -> tuple[list[str], list[str]]:
+def version_pins(text: str) -> tuple[list[str], list[str], list[str]]:
     protocol = []
     protocol += re.findall(r"--version\s+([0-9]+\.[0-9]+)", text)
     protocol += re.findall(r"--client-version\s+([0-9]+\.[0-9]+)", text)
@@ -421,7 +574,13 @@ def version_pins(text: str) -> tuple[list[str], list[str]]:
     phone += re.findall(
         r"phone\s+API[^\n]{0,40}?\*\*(?:version\s+)?([0-9]+)\*\*", text, re.IGNORECASE
     )
-    return protocol, phone
+    desktop = []
+    desktop += re.findall(
+        r"desktop\s+API[^\n]{0,40}?\*\*(?:version\s+)?([0-9]+)\*\*",
+        text,
+        re.IGNORECASE,
+    )
+    return protocol, phone, desktop
 
 
 def check(root: Path) -> int:
@@ -438,6 +597,14 @@ def check(root: Path) -> int:
     legacy_tools = extract_legacy_mcp(root)
     cli_commands, command_flags, cli_global_flags = extract_cli(root)
     protocol_version, phone_version = extract_versions(root)
+    (
+        desktop_tools,
+        desktop_command_flags,
+        desktop_commands,
+        desktop_global_flags,
+        daemon_flags,
+        desktop_version,
+    ) = extract_desktop(root)
 
     mcp_main = read_text(root, "crates/mgo-mcp/src/main.rs")
     mcp_flags = set(re.findall(r'"(--[a-z][a-z0-9-]*)"', mcp_main))
@@ -445,7 +612,12 @@ def check(root: Path) -> int:
     all_command_flags: set[str] = set(cli_global_flags)
     for flags in command_flags.values():
         all_command_flags |= flags
-    mentionable_flags = all_command_flags | mcp_flags
+    all_desktop_flags: set[str] = set(desktop_global_flags)
+    for flags in desktop_command_flags.values():
+        all_desktop_flags |= flags
+    mentionable_flags = (
+        all_command_flags | all_desktop_flags | mcp_flags | daemon_flags
+    )
 
     documents = markdown_files(root)
     if not documents:
@@ -466,8 +638,14 @@ def check(root: Path) -> int:
                     f"{relative}: MCP tool {name!r} is not in the --phase1 server; "
                     f"phase1_tools() has: {sorted_names(phase1_tools)}"
                 )
+        for name in sorted(set(re.findall(r"\bmgo_desktop_[a-z0-9_]+", text))):
+            if name not in desktop_tools:
+                fail(
+                    f"{relative}: MCP tool {name!r} is not in the --desktop "
+                    f"server; desktop_tools() has: {sorted_names(desktop_tools)}"
+                )
         for name in sorted(
-            set(re.findall(r"\bmgo_(?!phase1_)[a-z][a-z0-9_]*\b", text))
+            set(re.findall(r"\bmgo_(?!phase1_|desktop_)[a-z][a-z0-9_]*\b", text))
         ):
             if name in legacy_tools:
                 fail(
@@ -488,6 +666,14 @@ def check(root: Path) -> int:
                     f"{relative}: CLI command {command!r} is not in from_name(); "
                     f"commands: {sorted_names(cli_commands)}"
                 )
+        for command in sorted(
+            set(re.findall(r"\bmgo\s+desktop\s+([a-z][a-z0-9-]*)", text))
+        ):
+            if command not in desktop_commands:
+                fail(
+                    f"{relative}: desktop CLI command {command!r} is not in "
+                    f"DESKTOP_COMMANDS; commands: {sorted_names(desktop_commands)}"
+                )
         for flag in sorted(set(re.findall(r"--([a-z][a-z0-9-]*)", text))):
             flag = "--" + flag
             if flag not in mentionable_flags:
@@ -497,27 +683,44 @@ def check(root: Path) -> int:
                 )
 
         for block in fenced_sh_blocks(text):
+            family: str | None = None
             current: str | None = None
             for line in block:
-                match = re.search(r"\bmgo\s+phase1\s+([a-z][a-z0-9-]*)", line)
-                if match:
-                    current = match.group(1)
-                elif current is not None:
-                    stripped = line.strip()
+                stripped = line.strip()
+                phone = re.search(r"\bmgo\s+phase1\s+([a-z][a-z0-9-]*)", line)
+                desktop = re.search(r"\bmgo\s+desktop\s+([a-z][a-z0-9-]*)", line)
+                if phone:
+                    family, current = "phase1", phone.group(1)
+                elif desktop:
+                    family, current = "desktop", desktop.group(1)
+                elif "mgo-daemon" in line:
+                    family, current = "daemon", None
+                elif family is not None:
                     if not stripped or stripped.startswith("#") or not stripped.startswith("--"):
-                        current = None
+                        family, current = None, None
                         continue
                 else:
                     continue
-                if current not in command_flags:
-                    continue
-                allowed = command_flags[current] | cli_global_flags
+
+                if family == "daemon":
+                    allowed = daemon_flags | mcp_flags
+                    label = "mgo-daemon"
+                elif family == "desktop":
+                    if current not in desktop_command_flags:
+                        continue
+                    allowed = desktop_command_flags[current] | desktop_global_flags
+                    label = f"mgo desktop {current}"
+                else:
+                    if current not in command_flags:
+                        continue
+                    allowed = command_flags[current] | cli_global_flags
+                    label = f"mgo phase1 {current}"
                 for flag in re.findall(r"--([a-z][a-z0-9-]*)", line):
                     flag = "--" + flag
                     if flag not in allowed:
                         fail(
-                            f"{relative}: 'mgo phase1 {current}' does not accept "
-                            f"{flag!r}; accepted flags: {sorted_names(allowed)}"
+                            f"{relative}: '{label}' does not accept {flag!r}; "
+                            f"accepted flags: {sorted_names(allowed)}"
                         )
 
     if not skill_text:
@@ -532,16 +735,18 @@ def check(root: Path) -> int:
         if not re.search(r"^description:\s*\S", frontmatter, re.MULTILINE):
             fail("skills/mgo-device-control/SKILL.md: frontmatter has no description")
 
-    skill_protocol, skill_phone = version_pins(skill_text)
+    skill_protocol, skill_phone, skill_desktop = version_pins(skill_text)
     if not skill_protocol:
         fail("skills/mgo-device-control/SKILL.md: no WP1 protocol version pin found")
     if not skill_phone:
         fail("skills/mgo-device-control/SKILL.md: no phone API version pin found")
+    if not skill_desktop:
+        fail("skills/mgo-device-control/SKILL.md: no desktop API version pin found")
 
     for path in documents:
         relative = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8")
-        found_protocol, found_phone = version_pins(text)
+        found_protocol, found_phone, found_desktop = version_pins(text)
         for value in found_protocol:
             if value != protocol_version:
                 fail(
@@ -554,22 +759,33 @@ def check(root: Path) -> int:
                     f"{relative}: phone API pin {value!r} does not match "
                     f"PHONE_API_VERSION {phone_version!r}"
                 )
+        for value in found_desktop:
+            if value != desktop_version:
+                fail(
+                    f"{relative}: desktop API pin {value!r} does not match "
+                    f"DESKTOP_API_VERSION {desktop_version!r}"
+                )
 
-    count_match = re.search(
-        r"\b([a-z]+)\s+`mgo_phase1_\*`\s+tools", skill_text
-    )
-    if count_match:
-        word = count_match.group(1).lower()
-        if word not in NUMBER_WORDS:
-            raise CannotVerify(
-                f"SKILL.md states {word!r} phase1 tools; cannot map that word to a count"
-            )
-        stated = NUMBER_WORDS[word]
-        if stated != len(phase1_tools):
-            fail(
-                f"skills/mgo-device-control/SKILL.md: states {stated} phase1 tools, "
-                f"but phase1_tools() has {len(phase1_tools)}"
-            )
+    for surface, expected in (
+        ("phase1", len(phase1_tools)),
+        ("desktop", len(desktop_tools)),
+    ):
+        count_match = re.search(
+            rf"\b([a-z]+)\s+`mgo_{surface}_\*`\s+tools", skill_text
+        )
+        if count_match:
+            word = count_match.group(1).lower()
+            if word not in NUMBER_WORDS:
+                raise CannotVerify(
+                    f"SKILL.md states {word!r} {surface} tools; cannot map that "
+                    "word to a count"
+                )
+            stated = NUMBER_WORDS[word]
+            if stated != expected:
+                fail(
+                    f"skills/mgo-device-control/SKILL.md: states {stated} "
+                    f"{surface} tools, but the code has {expected}"
+                )
 
     if failures:
         for failure in failures:
@@ -580,9 +796,11 @@ def check(root: Path) -> int:
     flags = len(all_command_flags)
     print(
         "skill package gate: verified against the code — "
-        f"{len(phase1_tools)} --phase1 MCP tools, {len(legacy_tools)} default MCP "
-        f"tools, {commands} CLI commands, {flags} CLI flags, WP1 protocol "
-        f"{protocol_version}, phone API {phone_version}"
+        f"{len(phase1_tools)} --phase1 MCP tools, {len(desktop_tools)} --desktop "
+        f"MCP tools, {len(legacy_tools)} default MCP tools, {commands} CLI "
+        f"commands, {len(desktop_commands)} desktop CLI commands, {flags} CLI "
+        f"flags, WP1 protocol {protocol_version}, phone API {phone_version}, "
+        f"desktop API {desktop_version}"
     )
     return 0
 

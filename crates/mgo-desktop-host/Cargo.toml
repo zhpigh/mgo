@@ -8,7 +8,10 @@ description = "Single desktop authority host that binds the macOS, Windows and L
 
 [dependencies]
 mgo-core.workspace = true
-mgo-daemon.workspace = true
+mgo-desktop-runtime = { path = "../mgo-desktop-runtime" }
 mgo-backend-macos.workspace = true
 mgo-backend-windows.workspace = true
 mgo-backend-linux.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -175,7 +175,7 @@ name = "mgo-backend-linux"
 version = "0.1.0"
 dependencies = [
  "mgo-core",
- "mgo-daemon",
+ "mgo-desktop-runtime",
 ]
 
 [[package]]
@@ -183,7 +183,7 @@ name = "mgo-backend-macos"
 version = "0.1.0"
 dependencies = [
  "mgo-core",
- "mgo-daemon",
+ "mgo-desktop-runtime",
 ]
 
 [[package]]
@@ -191,7 +191,7 @@ name = "mgo-backend-windows"
 version = "0.1.0"
 dependencies = [
  "mgo-core",
- "mgo-daemon",
+ "mgo-desktop-runtime",
 ]
 
 [[package]]
@@ -240,6 +240,8 @@ dependencies = [
  "mgo-backend-harmonyos",
  "mgo-backend-ios",
  "mgo-core",
+ "mgo-desktop-host",
+ "mgo-desktop-runtime",
  "mgo-protocol",
  "serde",
  "serde_json",
@@ -253,7 +255,19 @@ dependencies = [
  "mgo-backend-macos",
  "mgo-backend-windows",
  "mgo-core",
- "mgo-daemon",
+ "mgo-desktop-runtime",
+ "serde_json",
+]
+
+[[package]]
+name = "mgo-desktop-runtime"
+version = "0.1.0"
+dependencies = [
+ "mgo-core",
+ "mgo-protocol",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -262,6 +276,7 @@ version = "0.1.0"
 dependencies = [
  "mgo-core",
  "mgo-daemon",
+ "mgo-desktop-runtime",
  "mgo-protocol",
  "serde",
  "serde_json",

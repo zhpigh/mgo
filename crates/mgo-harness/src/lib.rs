@@ -5,6 +5,7 @@
 //! never create claims, leases, grants, or fence epochs. The runtime remains the
 //! authority for capability, direction, and interface support.
 
+pub mod desktop;
 pub mod phase1;
 
 use std::{fmt, time::Duration};
@@ -145,6 +146,25 @@ pub trait CommonClient: Send + Sync {
     fn invoke_phone_route(
         &self,
         route: crate::phase1::PhoneApiRoute,
+        request: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, AdapterError> {
+        let _ = (route, request, timeout);
+        Err(AdapterError {
+            code: ErrorCode::UnsupportedCapability,
+            retryable: false,
+            delivery: DeliveryDisposition::NotSent,
+        })
+    }
+
+    /// Additive Phase 1 extension for the daemon-local **desktop** API routes.
+    ///
+    /// This is a separate namespace from [`Self::invoke_phone_route`]. The
+    /// default is fail-closed so no existing client can accidentally serve a
+    /// desktop route, and no desktop client can serve a phone route.
+    fn invoke_desktop_route(
+        &self,
+        route: crate::desktop::DesktopApiRoute,
         request: &[u8],
         timeout: Duration,
     ) -> Result<Vec<u8>, AdapterError> {
@@ -299,6 +319,15 @@ impl<C: CommonClient> CommonClient for McpAdapter<C> {
     ) -> Result<Vec<u8>, AdapterError> {
         self.0.invoke_phone_route(route, request, timeout)
     }
+
+    fn invoke_desktop_route(
+        &self,
+        route: crate::desktop::DesktopApiRoute,
+        request: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, AdapterError> {
+        self.0.invoke_desktop_route(route, request, timeout)
+    }
 }
 
 #[derive(Clone)]
@@ -375,6 +404,15 @@ impl<C: CommonClient> CommonClient for CliAdapter<C> {
         timeout: Duration,
     ) -> Result<Vec<u8>, AdapterError> {
         self.0.invoke_phone_route(route, request, timeout)
+    }
+
+    fn invoke_desktop_route(
+        &self,
+        route: crate::desktop::DesktopApiRoute,
+        request: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, AdapterError> {
+        self.0.invoke_desktop_route(route, request, timeout)
     }
 }
 fn error_exit(code: ErrorCode) -> u8 {

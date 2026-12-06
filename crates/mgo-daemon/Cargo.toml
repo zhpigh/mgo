@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 mgo-core.workspace = true
 mgo-protocol.workspace = true
+mgo-desktop-runtime = { path = "../mgo-desktop-runtime" }
+mgo-desktop-host.workspace = true
 mgo-backend-android.workspace = true
 mgo-backend-ios.workspace = true
 mgo-backend-harmonyos.workspace = true

@@ -10,7 +10,9 @@ name. This script exercises it without cargo, a build, or a device:
 * a fixture whose script recipe uses a CLI flag that the parser does not accept
   must be rejected;
 * a fixture whose MCP source cannot be parsed must report "cannot verify"
-  (exit 2), never a silent pass.
+  (exit 2), never a silent pass;
+* the same drift checks apply to the desktop-direction tools, commands and
+  daemon flags.
 
 Fixtures are temporary copies; the real checkout is never modified.
 """
@@ -128,6 +130,50 @@ def main() -> None:
         assert rejected.returncode == 1, (rejected.returncode, rejected.stderr)
         assert "ProtocolVersion::CURRENT" in rejected.stderr, rejected.stderr
 
+    with tempfile.TemporaryDirectory(prefix="skill-package-wrong-desktop-tool-") as tmp:
+        fixture = Path(tmp)
+        build_fixture(fixture)
+        skill = fixture / "skills/mgo-device-control/SKILL.md"
+        text = skill.read_text(encoding="utf-8")
+        bad_tool = "mgo_desktop_human_takeover_never"
+        assert "mgo_desktop_human_takeover" in text
+        skill.write_text(
+            text.replace("mgo_desktop_human_takeover", bad_tool, 1), encoding="utf-8"
+        )
+        rejected = run_checker(fixture)
+        assert rejected.returncode == 1, (rejected.returncode, rejected.stderr)
+        assert bad_tool in rejected.stderr, rejected.stderr
+        assert "not in the --desktop server" in rejected.stderr, rejected.stderr
+
+    with tempfile.TemporaryDirectory(prefix="skill-package-wrong-desktop-command-") as tmp:
+        fixture = Path(tmp)
+        build_fixture(fixture)
+        example = fixture / "skills/mgo-device-control/examples/desktop-direction.md"
+        text = example.read_text(encoding="utf-8")
+        assert "mgo desktop connect" in text
+        example.write_text(
+            text.replace("mgo desktop connect", "mgo desktop connekt", 1),
+            encoding="utf-8",
+        )
+        rejected = run_checker(fixture)
+        assert rejected.returncode == 1, (rejected.returncode, rejected.stderr)
+        assert "connekt" in rejected.stderr, rejected.stderr
+        assert "is not in DESKTOP_COMMANDS" in rejected.stderr, rejected.stderr
+
+    with tempfile.TemporaryDirectory(prefix="skill-package-wrong-desktop-flag-") as tmp:
+        fixture = Path(tmp)
+        build_fixture(fixture)
+        example = fixture / "skills/mgo-device-control/examples/desktop-direction.md"
+        text = example.read_text(encoding="utf-8")
+        bad_flag = "--desktop-stor"
+        assert "--desktop-store" in text
+        example.write_text(
+            text.replace("--desktop-store", bad_flag, 1), encoding="utf-8"
+        )
+        rejected = run_checker(fixture)
+        assert rejected.returncode == 1, (rejected.returncode, rejected.stderr)
+        assert bad_flag in rejected.stderr, rejected.stderr
+
     with tempfile.TemporaryDirectory(prefix="skill-package-unparseable-") as tmp:
         fixture = Path(tmp)
         build_fixture(fixture)
@@ -140,7 +186,8 @@ def main() -> None:
 
     print(
         "skill package contract: real tree verified; wrong tool name, default-mode "
-        "tool name, wrong CLI command, wrong CLI flag, wrong version pin and "
+        "tool name, wrong CLI command, wrong CLI flag, wrong version pin, wrong "
+        "desktop tool, wrong desktop command, wrong desktop daemon flag and "
         "unparseable source all rejected"
     )
 

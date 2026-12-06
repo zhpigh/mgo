@@ -1,3 +1,4 @@
+mod desktop;
 mod phase1;
 
 use mgo_client::DaemonClient;
@@ -17,6 +18,7 @@ const USAGE: &str = "mgo — mock-only shared phone-control client
 
 Usage:
   mgo phase1 <command> [options]   Additive Phase 1 phone-control surface
+  mgo desktop <command> [options]  Additive desktop-direction surface
   mgo [--addr 127.0.0.1:8787] list-devices|status|backend
   mgo [--addr ADDR] acquire [ttl_ms] [actor_id]
   mgo [--addr ADDR] release <lease_id> <fence> <session_id>
@@ -227,6 +229,9 @@ fn main() {
     // legacy address/command parser so legacy behaviour stays unchanged.
     if args.first().map(String::as_str) == Some("phase1") {
         process::exit(phase1::run(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("desktop") {
+        process::exit(desktop::run(&args[1..]));
     }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!("{USAGE}");

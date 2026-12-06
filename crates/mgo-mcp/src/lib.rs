@@ -1,3 +1,4 @@
+pub mod desktop;
 pub mod phase1;
 
 use mgo_client::{ClientError, DaemonClient};

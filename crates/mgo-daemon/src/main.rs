@@ -3,6 +3,15 @@ use mgo_backend_android::{
     resolve_adb_path,
 };
 use mgo_core::{Backend, Controller};
+use mgo_desktop_host::{DesktopBackendMode, DesktopHost, DesktopPlatform};
+use mgo_desktop_runtime::{
+    api::{DesktopApiDispatcher, DesktopApiServer},
+    desktop_runtime::{
+        mock_store::MockDesktopAuthorityStore,
+        model::{DesktopAuthorityConfig, DesktopAuthorityStore, UnavailableDesktopAuthorityStore},
+        system::{MemoryDesktopAuditSink, SystemDesktopClock},
+    },
+};
 use mgo_protocol::{Request, Response, handle, redact_action};
 use std::{
     io::{self, BufRead, BufReader, Write},
@@ -13,6 +22,7 @@ use std::{
 };
 
 const MAX_REQUEST_BYTES: usize = 65_536;
+const DEFAULT_DESKTOP_API_ADDR: &str = "127.0.0.1:8790";
 
 /// The backend a daemon invocation routes every action to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +31,10 @@ enum BackendKind {
     Mock,
     /// Compiled ADB adapter over `AdbTransport`, unverified against real hardware.
     Android,
+    /// Desktop direction (Direction A): the shared desktop authority runtime
+    /// behind the daemon-local desktop API. It never falls back to a phone or
+    /// mock phone target.
+    Desktop,
 }
 
 impl BackendKind {
@@ -28,8 +42,9 @@ impl BackendKind {
         match value {
             "mock" => Ok(Self::Mock),
             "android" => Ok(Self::Android),
+            "desktop" => Ok(Self::Desktop),
             _ => Err(format!(
-                "unsupported backend {value:?}; supported backends are: mock, android"
+                "unsupported backend {value:?}; supported backends are: mock, android, desktop"
             )),
         }
     }
@@ -38,10 +53,118 @@ impl BackendKind {
         match self {
             Self::Mock => "mock",
             Self::Android => "android-adb",
+            Self::Desktop => "desktop",
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopPlatformArg {
+    MacOs,
+    Windows,
+    Linux,
+}
+
+impl DesktopPlatformArg {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "macos" => Ok(Self::MacOs),
+            "windows" => Ok(Self::Windows),
+            "linux" => Ok(Self::Linux),
+            _ => Err(format!(
+                "unsupported desktop platform {value:?}; supported platforms are: macos, windows, linux"
+            )),
+        }
+    }
+
+    fn host_default() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
+        } else {
+            Self::Linux
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::MacOs => "macos",
+            Self::Windows => "windows",
+            Self::Linux => "linux",
+        }
+    }
+
+    fn platform(self) -> DesktopPlatform {
+        match self {
+            Self::MacOs => DesktopPlatform::MacOs,
+            Self::Windows => DesktopPlatform::Windows,
+            Self::Linux => DesktopPlatform::Linux,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopModeArg {
+    Mock,
+    Native,
+}
+
+impl DesktopModeArg {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "mock" => Ok(Self::Mock),
+            "native" => Ok(Self::Native),
+            _ => Err(format!(
+                "unsupported desktop mode {value:?}; supported modes are: mock, native"
+            )),
+        }
+    }
+
+    fn mode(self) -> DesktopBackendMode {
+        match self {
+            Self::Mock => DesktopBackendMode::Mock,
+            Self::Native => DesktopBackendMode::Native,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopStoreArg {
+    Memory,
+    Unavailable,
+}
+
+impl DesktopStoreArg {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "memory" => Ok(Self::Memory),
+            "unavailable" => Ok(Self::Unavailable),
+            _ => Err(format!(
+                "unsupported desktop store {value:?}; supported stores are: memory, unavailable"
+            )),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    fn build(self) -> Result<Arc<dyn DesktopAuthorityStore>, String> {
+        match self {
+            Self::Memory => Ok(Arc::new(
+                MockDesktopAuthorityStore::new(DesktopAuthorityConfig::DEFAULT)
+                    .map_err(|error| format!("desktop store init failed: {error:?}"))?,
+            )),
+            Self::Unavailable => Ok(Arc::new(UnavailableDesktopAuthorityStore)),
+        }
+    }
+}
+
+#[derive(Debug)]
 struct Config {
     tcp: Option<String>,
     http: Option<String>,
@@ -51,6 +174,11 @@ struct Config {
     failure: MockFailure,
     delay: Duration,
     read_timeout: Duration,
+    desktop_platform: DesktopPlatformArg,
+    desktop_mode: DesktopModeArg,
+    desktop_store: DesktopStoreArg,
+    desktop_api: Option<String>,
+    desktop_flags_used: bool,
 }
 
 impl Default for Config {
@@ -64,6 +192,11 @@ impl Default for Config {
             failure: MockFailure::None,
             delay: Duration::ZERO,
             read_timeout: Duration::from_secs(30),
+            desktop_platform: DesktopPlatformArg::host_default(),
+            desktop_mode: DesktopModeArg::Mock,
+            desktop_store: DesktopStoreArg::Memory,
+            desktop_api: None,
+            desktop_flags_used: false,
         }
     }
 }
@@ -86,16 +219,26 @@ fn parse_args() -> Result<Option<Config>, String> {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "mgo-daemon [127.0.0.1:8787] [--stdio] [--http 127.0.0.1:8788] [--backend mock|android] [--adb-path PATH] [--mock-failure none|timeout|disconnect|error] [--mock-delay-ms N] [--read-timeout-ms N]\n\n\
+                    "mgo-daemon [127.0.0.1:8787] [--stdio] [--http 127.0.0.1:8788] [--backend mock|android|desktop] [--adb-path PATH] [--mock-failure none|timeout|disconnect|error] [--mock-delay-ms N] [--read-timeout-ms N]\n\
+                     \x20 [--desktop-platform macos|windows|linux] [--desktop-mode mock|native] [--desktop-store memory|unavailable] [--desktop-api 127.0.0.1:8790]\n\n\
                      Backend selection:\n\
                      \x20 --backend mock (default): deterministic mock contract. No ADB, scrcpy,\n\
                      \x20   real-device input, frame stream, or host pointer/keyboard path.\n\
                      \x20 --backend android: the compiled ADB backend over the real AdbTransport.\n\
                      \x20   Implemented against public ADB behavior but unverified against any real\n\
                      \x20   device. It fails closed when adb is unavailable or no authorized device\n\
-                     \x20   is attached, and it never falls back to the mock backend.\n\n\
+                     \x20   is attached, and it never falls back to the mock backend.\n\
+                     \x20 --backend desktop: the desktop direction. It binds one platform backend to\n\
+                     \x20   the single DesktopAuthorityRuntime and serves the daemon-local desktop API\n\
+                     \x20   on a loopback listener. It starts no phone controller and never falls back\n\
+                     \x20   to a phone or mock-phone target. Defaults: --desktop-platform is the host\n\
+                     \x20   OS, --desktop-mode mock, --desktop-store memory, --desktop-api 127.0.0.1:8790.\n\
+                     \x20   The memory store is non-durable. Native mode is unverified and fails closed\n\
+                     \x20   when the platform gate is missing.\n\n\
                      The mock options (--mock-failure, --mock-delay-ms) apply only to\n\
-                     --backend mock. --adb-path overrides adb discovery for --backend android."
+                     --backend mock. --adb-path overrides adb discovery for --backend android.\n\
+                     The --desktop-* options apply only to --backend desktop; --stdio, --http and\n\
+                     a positional TCP address are rejected there."
                 );
                 return Ok(None);
             }
@@ -136,6 +279,26 @@ fn parse_args() -> Result<Option<Config>, String> {
                 }
                 config.read_timeout = Duration::from_millis(millis);
             }
+            "--desktop-platform" => {
+                let value = args.next().ok_or("--desktop-platform needs a value")?;
+                config.desktop_platform = DesktopPlatformArg::parse(&value)?;
+                config.desktop_flags_used = true;
+            }
+            "--desktop-mode" => {
+                let value = args.next().ok_or("--desktop-mode needs a value")?;
+                config.desktop_mode = DesktopModeArg::parse(&value)?;
+                config.desktop_flags_used = true;
+            }
+            "--desktop-store" => {
+                let value = args.next().ok_or("--desktop-store needs a value")?;
+                config.desktop_store = DesktopStoreArg::parse(&value)?;
+                config.desktop_flags_used = true;
+            }
+            "--desktop-api" => {
+                let value = args.next().ok_or("--desktop-api needs an address")?;
+                config.desktop_api = Some(value);
+                config.desktop_flags_used = true;
+            }
             _ if arg.starts_with('-') => return Err(format!("unknown option: {arg}")),
             _ => {
                 if positional.replace(arg).is_some() {
@@ -144,11 +307,30 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
         }
     }
-    if !config.stdio
+    finalize_config(config, positional).map(Some)
+}
+
+fn finalize_config(mut config: Config, positional: Option<String>) -> Result<Config, String> {
+    if config.backend == BackendKind::Desktop {
+        if positional.is_some() {
+            return Err(
+                "--backend desktop does not take a positional TCP address; use --desktop-api"
+                    .into(),
+            );
+        }
+        // The desktop direction starts no phone controller and no legacy TCP
+        // listener. Keep the default address out of the phone path.
+        config.tcp = None;
+    } else if !config.stdio
         && let Some(bind) = positional
     {
         config.tcp = Some(bind);
     }
+    validate_config(&config)?;
+    Ok(config)
+}
+
+fn validate_config(config: &Config) -> Result<(), String> {
     if config.stdio && config.http.is_some() {
         return Err("--stdio cannot be combined with --http".into());
     }
@@ -160,13 +342,32 @@ fn parse_args() -> Result<Option<Config>, String> {
     {
         return Err("--mock-failure and --mock-delay-ms require --backend mock".into());
     }
+    if config.backend != BackendKind::Desktop && config.desktop_flags_used {
+        return Err("--desktop-* options require --backend desktop".into());
+    }
+    if config.backend == BackendKind::Desktop {
+        if config.stdio {
+            return Err("--backend desktop cannot be combined with --stdio".into());
+        }
+        if config.http.is_some() {
+            return Err("--backend desktop cannot be combined with --http".into());
+        }
+        if config.adb_path.is_some() {
+            return Err("--backend desktop does not use --adb-path".into());
+        }
+        let desktop_api = config
+            .desktop_api
+            .as_deref()
+            .unwrap_or(DEFAULT_DESKTOP_API_ADDR);
+        loopback_addr(desktop_api)?;
+    }
     if let Some(bind) = &config.tcp {
         loopback_addr(bind)?;
     }
     if let Some(bind) = &config.http {
         loopback_addr(bind)?;
     }
-    Ok(Some(config))
+    Ok(())
 }
 
 pub(crate) fn respond(line: &str, core: &Controller) -> Response {
@@ -356,6 +557,61 @@ fn android_startup_report(backend: &AdbAndroidBackend, adb_path: &str, discovere
     }
 }
 
+/// Start the desktop direction. This path never constructs the phone
+/// `Controller`, never binds the phone TCP/HTTP listeners, and never selects a
+/// phone or mock-phone target.
+fn run_desktop(config: &Config) {
+    let store_label = config.desktop_store.label();
+    let store = match config.desktop_store.build() {
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
+    let audit = Arc::new(MemoryDesktopAuditSink::new());
+    let clock = Arc::new(SystemDesktopClock::new());
+    let host = match DesktopHost::new(
+        store,
+        audit.clone(),
+        clock.clone(),
+        config.desktop_platform.platform(),
+        config.desktop_mode.mode(),
+    ) {
+        Ok(host) => host,
+        Err(error) => {
+            eprintln!("desktop host init failed: {error:?}");
+            std::process::exit(2);
+        }
+    };
+    let dispatcher = DesktopApiDispatcher::new(host.runtime_arc(), clock, audit);
+    let server = Arc::new(DesktopApiServer::new(
+        dispatcher,
+        host.description(store_label, false),
+    ));
+    let addr = config
+        .desktop_api
+        .as_deref()
+        .unwrap_or(DEFAULT_DESKTOP_API_ADDR);
+    let listener = match TcpListener::bind(addr) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("desktop api bind {addr} failed: {error}");
+            std::process::exit(2);
+        }
+    };
+    eprintln!(
+        "mgo-daemon backend=desktop platform={} mode={} store={}(durable=false) desktop_api={addr} authority=desktop-runtime-v1",
+        config.desktop_platform.label(),
+        config.desktop_mode.mode().as_str(),
+        store_label,
+    );
+    if let Err(error) = mgo_desktop_host::desktop_api::serve(listener, server) {
+        eprintln!("desktop api error: {error}");
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     let config = match parse_args() {
         Ok(Some(config)) => config,
@@ -365,6 +621,10 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if config.backend == BackendKind::Desktop {
+        run_desktop(&config);
+        return;
+    }
     // Construct and probe the backend before binding listeners so a slow or
     // missing adb cannot delay the first accepted request past a client read
     // deadline.
@@ -382,6 +642,7 @@ fn main() {
             backend = concrete;
             backend_label = format!("backend={} {report}", config.backend.label());
         }
+        BackendKind::Desktop => unreachable!("desktop handled above"),
     }
     let tcp_listener = config
         .tcp
@@ -501,9 +762,142 @@ mod tests {
     fn backend_selection_refuses_unknown_names_and_names_the_choices() {
         assert_eq!(BackendKind::parse("mock"), Ok(BackendKind::Mock));
         assert_eq!(BackendKind::parse("android"), Ok(BackendKind::Android));
+        assert_eq!(BackendKind::parse("desktop"), Ok(BackendKind::Desktop));
         let error = BackendKind::parse("adb").unwrap_err();
         assert!(error.contains("unsupported backend"), "{error}");
         assert!(error.contains("mock"), "{error}");
         assert!(error.contains("android"), "{error}");
+        assert!(error.contains("desktop"), "{error}");
+        assert_eq!(BackendKind::Desktop.label(), "desktop");
+    }
+
+    #[test]
+    fn desktop_arguments_have_documented_defaults_and_parse_their_choices() {
+        let config = Config::default();
+        assert_eq!(config.desktop_platform, DesktopPlatformArg::host_default());
+        assert_eq!(config.desktop_mode, DesktopModeArg::Mock);
+        assert_eq!(config.desktop_store, DesktopStoreArg::Memory);
+        assert!(config.desktop_api.is_none());
+        assert!(!config.desktop_flags_used);
+        assert_eq!(
+            DesktopPlatformArg::parse("macos"),
+            Ok(DesktopPlatformArg::MacOs)
+        );
+        assert_eq!(
+            DesktopPlatformArg::parse("windows"),
+            Ok(DesktopPlatformArg::Windows)
+        );
+        assert_eq!(
+            DesktopPlatformArg::parse("linux"),
+            Ok(DesktopPlatformArg::Linux)
+        );
+        assert_eq!(DesktopModeArg::parse("native"), Ok(DesktopModeArg::Native));
+        assert_eq!(
+            DesktopStoreArg::parse("unavailable"),
+            Ok(DesktopStoreArg::Unavailable)
+        );
+        assert!(DesktopPlatformArg::parse("ios").is_err());
+        assert!(DesktopModeArg::parse("auto").is_err());
+        assert!(DesktopStoreArg::parse("sqlite").is_err());
+    }
+
+    #[test]
+    fn desktop_backend_rejects_every_phone_and_mock_option() {
+        let desktop = Config {
+            backend: BackendKind::Desktop,
+            ..Config::default()
+        };
+        assert!(finalize_config(desktop, None).is_ok());
+
+        let with_stdio = Config {
+            backend: BackendKind::Desktop,
+            stdio: true,
+            tcp: None,
+            ..Config::default()
+        };
+        assert!(finalize_config(with_stdio, None).is_err());
+
+        let with_http = Config {
+            backend: BackendKind::Desktop,
+            http: Some("127.0.0.1:8788".into()),
+            ..Config::default()
+        };
+        assert!(finalize_config(with_http, None).is_err());
+
+        let with_positional = Config {
+            backend: BackendKind::Desktop,
+            ..Config::default()
+        };
+        let error = finalize_config(with_positional, Some("127.0.0.1:8787".into())).unwrap_err();
+        assert!(error.contains("positional"), "{error}");
+
+        let with_adb = Config {
+            backend: BackendKind::Desktop,
+            adb_path: Some("adb".into()),
+            ..Config::default()
+        };
+        assert!(finalize_config(with_adb, None).is_err());
+
+        let with_mock_flags = Config {
+            backend: BackendKind::Desktop,
+            delay: Duration::from_millis(5),
+            ..Config::default()
+        };
+        assert!(finalize_config(with_mock_flags, None).is_err());
+
+        let desktop_flags_on_mock = Config {
+            desktop_flags_used: true,
+            ..Config::default()
+        };
+        let error = finalize_config(desktop_flags_on_mock, None).unwrap_err();
+        assert!(error.contains("--backend desktop"), "{error}");
+    }
+
+    #[test]
+    fn desktop_backend_never_keeps_the_phone_tcp_listener() {
+        let config = finalize_config(
+            Config {
+                backend: BackendKind::Desktop,
+                ..Config::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert!(
+            config.tcp.is_none(),
+            "desktop must not bind the phone listener"
+        );
+        assert!(config.http.is_none());
+        assert!(!config.stdio);
+    }
+
+    #[test]
+    fn desktop_api_address_must_be_numeric_loopback() {
+        for accepted in ["127.0.0.1:8790", "[::1]:8790"] {
+            let config = Config {
+                backend: BackendKind::Desktop,
+                desktop_api: Some(accepted.into()),
+                desktop_flags_used: true,
+                ..Config::default()
+            };
+            assert!(finalize_config(config, None).is_ok(), "{accepted}");
+        }
+        for rejected in ["0.0.0.0:8790", "192.168.1.2:8790", "localhost:8790"] {
+            let config = Config {
+                backend: BackendKind::Desktop,
+                desktop_api: Some(rejected.into()),
+                desktop_flags_used: true,
+                ..Config::default()
+            };
+            assert!(finalize_config(config, None).is_err(), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn desktop_store_variants_build_without_a_phone_backend() {
+        assert_eq!(DesktopStoreArg::Memory.label(), "memory");
+        assert_eq!(DesktopStoreArg::Unavailable.label(), "unavailable");
+        assert!(DesktopStoreArg::Memory.build().is_ok());
+        assert!(DesktopStoreArg::Unavailable.build().is_ok());
     }
 }
