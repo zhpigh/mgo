@@ -63,6 +63,7 @@ integration:
     python3 tests/integration/disk_preflight_test.py
     python3 tests/integration/resource_preflight_test.py
     python3 tests/integration/skill_package_contract.py
+    python3 tests/integration/sdk_contract.py
 
 # Full gate. The order below is the Phase 0 order and is preserved exactly:
 #   disk -> resources -> fmt -> clippy -> test -> ignored test -> docs ->

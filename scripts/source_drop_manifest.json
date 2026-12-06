@@ -128,6 +128,18 @@
       "paths": [
         "tests/integration/"
       ]
+    },
+    {
+      "feature": "Mobile native bridge and external SDK",
+      "documented_at": [
+        "docs/reports/phase1-mobile-native-and-sdk-2026-12-06.md:1",
+        "sdk/mgo-sdk/README.md:1"
+      ],
+      "paths": [
+        "crates/mgo-phone-runtime/src/android_accessibility.rs",
+        "crates/mgo-phone-runtime/src/peer_cred.rs",
+        "sdk/mgo-sdk/"
+      ]
     }
   ]
 }

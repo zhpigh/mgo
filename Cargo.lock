@@ -250,6 +250,8 @@ name = "mgo-phone-runtime"
 version = "0.1.0"
 dependencies = [
  "mgo-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -259,6 +261,16 @@ dependencies = [
  "mgo-backend-android",
  "mgo-core",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "mgo-sdk"
+version = "0.1.0"
+dependencies = [
+ "mgo-core",
+ "mgo-harness",
+ "mgo-protocol",
  "serde_json",
 ]
 

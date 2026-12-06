@@ -1,0 +1,20 @@
+[package]
+name = "mgo-sdk"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Versioned external SDK/API for mgo Phase 1"
+repository = "https://github.com/zhpigh/mgo"
+readme = "README.md"
+publish = false
+
+[package.metadata.mgo]
+sdk_api_version = "1.0"
+versioning = "semver"
+stability = "stable-within-major"
+
+[dependencies]
+mgo-core = { path = "../../crates/mgo-core" }
+mgo-protocol = { path = "../../crates/mgo-protocol" }
+mgo-harness = { path = "../../crates/mgo-harness" }
+serde_json = "1"
