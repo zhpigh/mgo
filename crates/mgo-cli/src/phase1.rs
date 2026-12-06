@@ -165,7 +165,14 @@ pub fn run(args: &[String]) -> i32 {
         match phase1::tcp_transport_from_env(timeout) {
             Ok(transport) => {
                 let client = CliAdapter(transport);
-                phase1::execute_surface(&client, command, &parsed.named, parsed.metadata, timeout, "cli")
+                phase1::execute_surface(
+                    &client,
+                    command,
+                    &parsed.named,
+                    parsed.metadata,
+                    timeout,
+                    "cli",
+                )
             }
             Err(error) => phase1::standalone_failure(
                 command,
@@ -282,9 +289,9 @@ fn parse_args(command: Phase1Command, args: &[String]) -> Result<ParsedArgs, Str
                             .map_err(|_| format!("{flag} needs an integer value"))?
                             .into(),
                     ),
-                    _ if BOOLEAN_FIELDS.contains(&key.as_str()) => Value::Bool(
-                        value == "true" || value == "1" || value == "yes",
-                    ),
+                    _ if BOOLEAN_FIELDS.contains(&key.as_str()) => {
+                        Value::Bool(value == "true" || value == "1" || value == "yes")
+                    }
                     _ => Value::String(value),
                 };
                 named.insert(key, value);
@@ -386,7 +393,14 @@ mod tests {
     fn named_flags_map_to_frozen_dto_field_names() {
         let parsed = parse_args(
             Phase1Command::Phone(phase1::PhoneApiRoute::ClaimOpen),
-            &args(&["--device-id", "dev-1", "--fence-epoch", "7", "--api-version", "1"]),
+            &args(&[
+                "--device-id",
+                "dev-1",
+                "--fence-epoch",
+                "7",
+                "--api-version",
+                "1",
+            ]),
         )
         .unwrap();
         assert_eq!(parsed.named["device_id"], json!("dev-1"));

@@ -373,11 +373,7 @@ pub struct SurfaceMetadata {
 }
 
 /// Argument keys reserved for surface metadata by the MCP surface.
-pub const METADATA_KEYS: [&str; 3] = [
-    "mgo_request_id",
-    "mgo_correlation_id",
-    "mgo_timeout_ms",
-];
+pub const METADATA_KEYS: [&str; 3] = ["mgo_request_id", "mgo_correlation_id", "mgo_timeout_ms"];
 
 /// Remove and validate the prefixed transport metadata keys from a caller
 /// argument object. Unknown keys are left in place and are rejected later by
@@ -418,10 +414,7 @@ fn take_optional_string(
 ///
 /// The mapping is closed: `get_session` accepts exactly one DTO field, and
 /// every other WP1 command carries its DTO under the frozen `request` key.
-pub fn normalize_named_input(
-    command: Phase1Command,
-    named: &Value,
-) -> Result<Value, AdapterError> {
+pub fn normalize_named_input(command: Phase1Command, named: &Value) -> Result<Value, AdapterError> {
     let object = named.as_object().ok_or_else(invalid_not_sent)?;
     if command == Phase1Command::Capabilities {
         if !object.is_empty() {
@@ -438,7 +431,10 @@ pub fn normalize_named_input(
         request.remove("api_version");
         return Ok(json!({"api_version": api_version, "request": request}));
     }
-    let version = object.get("version").cloned().ok_or_else(invalid_not_sent)?;
+    let version = object
+        .get("version")
+        .cloned()
+        .ok_or_else(invalid_not_sent)?;
     let mut fields = object.clone();
     fields.remove("version");
     let params = match command {
@@ -493,10 +489,7 @@ pub fn prepare_with_metadata(
 
 /// Adopt the DTO's own identity when the caller did not supply one, and reject
 /// a disagreement between the caller's identity and the DTO's identity.
-fn merge_identity(
-    slot: &mut Option<String>,
-    dto_value: Option<&str>,
-) -> Result<(), AdapterError> {
+fn merge_identity(slot: &mut Option<String>, dto_value: Option<&str>) -> Result<(), AdapterError> {
     let Some(dto_value) = dto_value else {
         return Ok(());
     };
@@ -525,8 +518,8 @@ pub fn standalone_failure(
     detail: Option<&str>,
     surface: &str,
 ) -> Phase1Result {
-    let (request_id, correlation_id) = resolve_identity(request_id, correlation_id)
-        .unwrap_or_else(|_| {
+    let (request_id, correlation_id) =
+        resolve_identity(request_id, correlation_id).unwrap_or_else(|_| {
             let request_id = new_request_id();
             let correlation_id =
                 CorrelationId::new(request_id.as_str()).expect("generated correlation id");
@@ -667,16 +660,18 @@ pub fn execute<C: CommonClient>(
         },
         Phase1Command::Capabilities => unreachable!("capabilities handled above"),
         _ => match build_wp1_envelope(command, input, request_id, correlation_id) {
-            Ok(envelope) => invoke_checked(client, &envelope).and_then(|response| match response.body {
-                ResponseBody::Ok { data } => {
-                    serde_json::to_value(data).map_err(|_| internal_response_error())
-                }
-                ResponseBody::Err { error } => Err(AdapterError {
-                    code: error.code,
-                    retryable: error.retryable,
-                    delivery: DeliveryDisposition::ResponseReceived,
-                }),
-            }),
+            Ok(envelope) => {
+                invoke_checked(client, &envelope).and_then(|response| match response.body {
+                    ResponseBody::Ok { data } => {
+                        serde_json::to_value(data).map_err(|_| internal_response_error())
+                    }
+                    ResponseBody::Err { error } => Err(AdapterError {
+                        code: error.code,
+                        retryable: error.retryable,
+                        delivery: DeliveryDisposition::ResponseReceived,
+                    }),
+                })
+            }
             Err(error) => Err(error),
         },
     };
@@ -813,7 +808,8 @@ pub fn invoke_phone_checked<C: CommonClient>(
             delivery: DeliveryDisposition::ResponseReceived,
         });
     }
-    let reply: PhoneApiReply = serde_json::from_slice(&bytes).map_err(|_| internal_response_error())?;
+    let reply: PhoneApiReply =
+        serde_json::from_slice(&bytes).map_err(|_| internal_response_error())?;
     if reply.api_version != PHONE_API_VERSION {
         return Err(AdapterError {
             code: ErrorCode::ProtocolVersionMismatch,
@@ -963,11 +959,12 @@ impl TcpTransport {
     }
 
     fn exchange(&self, request: &[u8], timeout: Duration) -> Result<Vec<u8>, AdapterError> {
-        let mut stream = TcpStream::connect_timeout(&self.addr, timeout).map_err(|_| AdapterError {
-            code: ErrorCode::BackendDisconnected,
-            retryable: true,
-            delivery: DeliveryDisposition::NotSent,
-        })?;
+        let mut stream =
+            TcpStream::connect_timeout(&self.addr, timeout).map_err(|_| AdapterError {
+                code: ErrorCode::BackendDisconnected,
+                retryable: true,
+                delivery: DeliveryDisposition::NotSent,
+            })?;
         if stream.set_read_timeout(Some(timeout)).is_err()
             || stream.set_write_timeout(Some(timeout)).is_err()
         {

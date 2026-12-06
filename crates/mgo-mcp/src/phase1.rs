@@ -12,8 +12,8 @@ use mgo_core::phase1::error::ErrorCode;
 use mgo_harness::{
     AdapterError, CommonClient, DeliveryDisposition, McpAdapter,
     phase1::{
-        self, DEFAULT_PHONE_API_TIMEOUT_MS, Phase1Command, Phase1Error, Phase1Result,
-        TcpTransport, UnavailableClient,
+        self, DEFAULT_PHONE_API_TIMEOUT_MS, Phase1Command, Phase1Error, Phase1Result, TcpTransport,
+        UnavailableClient,
     },
 };
 use serde_json::{Map, Value, json};
@@ -426,7 +426,12 @@ fn credential_property() -> Value {
     })
 }
 
-fn tool(name: &str, description: &str, mut properties: Map<String, Value>, required: Value) -> Value {
+fn tool(
+    name: &str,
+    description: &str,
+    mut properties: Map<String, Value>,
+    required: Value,
+) -> Value {
     for (key, value) in metadata_properties() {
         properties.insert(key.to_string(), value);
     }
@@ -472,7 +477,10 @@ pub fn phase1_tools() -> Vec<Value> {
             "Discover targets the caller is authorized to observe.",
             map_of(vec![
                 ("version", version_property()),
-                ("actor", json!({"type":"object","properties":{"actor_id":string_property("Opaque actor id."),"actor_class":{"type":"string","enum":["human_broker_verified","ai_or_untrusted_same_user"]},"os_user_id":{"type":"string"},"os_session_id":{"type":"string"},"harness":{"type":"object"}},"required":["actor_id","actor_class"],"additionalProperties":false})),
+                (
+                    "actor",
+                    json!({"type":"object","properties":{"actor_id":string_property("Opaque actor id."),"actor_class":{"type":"string","enum":["human_broker_verified","ai_or_untrusted_same_user"]},"os_user_id":{"type":"string"},"os_session_id":{"type":"string"},"harness":{"type":"object"}},"required":["actor_id","actor_class"],"additionalProperties":false}),
+                ),
                 ("include_unavailable", json!({"type":"boolean"})),
                 ("limit", integer_property(1)),
             ]),
@@ -483,7 +491,10 @@ pub fn phase1_tools() -> Vec<Value> {
             "Read a session by opaque device id.",
             map_of(vec![
                 ("version", version_property()),
-                ("device_id", string_property("Opaque device id; local is rejected.")),
+                (
+                    "device_id",
+                    string_property("Opaque device id; local is rejected."),
+                ),
             ]),
             json!(["version", "device_id"]),
         ),
@@ -492,9 +503,15 @@ pub fn phase1_tools() -> Vec<Value> {
             "Read a bounded UI-tree snapshot. Observation never grants authority.",
             map_of(vec![
                 ("version", version_property()),
-                ("device_id", string_property("Opaque device id; local is rejected.")),
+                (
+                    "device_id",
+                    string_property("Opaque device id; local is rejected."),
+                ),
                 ("session_id", string_property("Opaque session id.")),
-                ("cache_policy", json!({"type":"object","properties":{"maximum_ttl_ms":integer_property(1),"maximum_snapshots":integer_property(1),"persist_node_text":{"type":"boolean","const":false}},"required":["maximum_ttl_ms","maximum_snapshots","persist_node_text"],"additionalProperties":false})),
+                (
+                    "cache_policy",
+                    json!({"type":"object","properties":{"maximum_ttl_ms":integer_property(1),"maximum_snapshots":integer_property(1),"persist_node_text":{"type":"boolean","const":false}},"required":["maximum_ttl_ms","maximum_snapshots","persist_node_text"],"additionalProperties":false}),
+                ),
             ]),
             json!(["version", "device_id", "session_id", "cache_policy"]),
         ),
@@ -503,7 +520,10 @@ pub fn phase1_tools() -> Vec<Value> {
             "Read the daemon-owned audit summary for an actor and optional operation.",
             map_of(vec![
                 ("version", version_property()),
-                ("actor", json!({"type":"object","properties":{"actor_id":string_property("Opaque actor id."),"actor_class":{"type":"string","enum":["human_broker_verified","ai_or_untrusted_same_user"]},"os_user_id":{"type":"string"},"os_session_id":{"type":"string"},"harness":{"type":"object"}},"required":["actor_id","actor_class"],"additionalProperties":false})),
+                (
+                    "actor",
+                    json!({"type":"object","properties":{"actor_id":string_property("Opaque actor id."),"actor_class":{"type":"string","enum":["human_broker_verified","ai_or_untrusted_same_user"]},"os_user_id":{"type":"string"},"os_session_id":{"type":"string"},"harness":{"type":"object"}},"required":["actor_id","actor_class"],"additionalProperties":false}),
+                ),
                 ("operation_id", string_property("Optional operation id.")),
                 ("limit", integer_property(1)),
             ]),
@@ -514,7 +534,10 @@ pub fn phase1_tools() -> Vec<Value> {
             "Open a device claim through the daemon phone API. The surface owns no claim state.",
             map_of(vec![
                 ("api_version", api_version_property()),
-                ("device_id", string_property("Opaque device id; local is rejected.")),
+                (
+                    "device_id",
+                    string_property("Opaque device id; local is rejected."),
+                ),
                 ("session_id", string_property("Opaque session id.")),
                 ("claim_id", string_property("Opaque claim id.")),
                 ("actor_id", string_property("Opaque actor id.")),
@@ -525,23 +548,40 @@ pub fn phase1_tools() -> Vec<Value> {
                 ("fence_epoch", integer_property(1)),
                 ("session_generation", integer_property(1)),
                 ("capability_revision", integer_property(1)),
-                ("backend_exclusivity", json!({
-                    "type":"object",
-                    "description":"EvidenceReferenceWire. The daemon validates the hash and rejects an observation timestamp ahead of its own clock.",
-                    "properties":{
-                        "evidence_id":string_property("Evidence id."),
-                        "kind":{"type":"string","enum":["official_source","mock_contract","named_device","recurring_regression","host_integration","release"]},
-                        "source":string_property("Evidence source."),
-                        "source_version":string_property("Evidence source version."),
-                        "observed_at_ms":integer_property(1),
-                        "hash":string_property("Lowercase SHA-256 hex digest of the evidence."),
-                        "interpretation":string_property("Evidence interpretation.")
-                    },
-                    "required":["evidence_id","kind","source","source_version","observed_at_ms","hash","interpretation"],
-                    "additionalProperties":false
-                })),
+                (
+                    "backend_exclusivity",
+                    json!({
+                        "type":"object",
+                        "description":"EvidenceReferenceWire. The daemon validates the hash and rejects an observation timestamp ahead of its own clock.",
+                        "properties":{
+                            "evidence_id":string_property("Evidence id."),
+                            "kind":{"type":"string","enum":["official_source","mock_contract","named_device","recurring_regression","host_integration","release"]},
+                            "source":string_property("Evidence source."),
+                            "source_version":string_property("Evidence source version."),
+                            "observed_at_ms":integer_property(1),
+                            "hash":string_property("Lowercase SHA-256 hex digest of the evidence."),
+                            "interpretation":string_property("Evidence interpretation.")
+                        },
+                        "required":["evidence_id","kind","source","source_version","observed_at_ms","hash","interpretation"],
+                        "additionalProperties":false
+                    }),
+                ),
             ]),
-            json!(["api_version", "device_id", "session_id", "claim_id", "actor_id", "daemon_instance_id", "os_user_id", "os_session_id", "transport_generation", "fence_epoch", "session_generation", "capability_revision", "backend_exclusivity"]),
+            json!([
+                "api_version",
+                "device_id",
+                "session_id",
+                "claim_id",
+                "actor_id",
+                "daemon_instance_id",
+                "os_user_id",
+                "os_session_id",
+                "transport_generation",
+                "fence_epoch",
+                "session_generation",
+                "capability_revision",
+                "backend_exclusivity"
+            ]),
         ),
         tool(
             "mgo_phase1_submit_ai",
@@ -549,7 +589,10 @@ pub fn phase1_tools() -> Vec<Value> {
             map_of(vec![
                 ("api_version", api_version_property()),
                 ("operation_id", string_property("Opaque operation id.")),
-                ("device_id", string_property("Opaque device id; local is rejected.")),
+                (
+                    "device_id",
+                    string_property("Opaque device id; local is rejected."),
+                ),
                 ("authority_scope", authority_scope_property()),
                 ("target_id", string_property("Target id.")),
                 ("surface_id", string_property("Optional surface id.")),
@@ -560,17 +603,67 @@ pub fn phase1_tools() -> Vec<Value> {
                 ("actor", actor_property()),
                 ("action", action_property()),
                 ("preconditions", predicate_array_property()),
-                ("wait_predicate", json!({"type":"object","properties":{"predicate":{"type":"object"},"timeout_ms":integer_property(1),"poll_interval_ms":integer_property(1),"on_timeout":{"type":"string","enum":["fail","cancel_queued","preserve_unknown_if_dispatched"]}},"required":["predicate","timeout_ms","poll_interval_ms","on_timeout"],"additionalProperties":false})),
+                (
+                    "wait_predicate",
+                    json!({"type":"object","properties":{"predicate":{"type":"object"},"timeout_ms":integer_property(1),"poll_interval_ms":integer_property(1),"on_timeout":{"type":"string","enum":["fail","cancel_queued","preserve_unknown_if_dispatched"]}},"required":["predicate","timeout_ms","poll_interval_ms","on_timeout"],"additionalProperties":false}),
+                ),
                 ("postconditions", predicate_array_property()),
-                ("held_inputs", json!({"type":"array","items":{"type":"object","properties":{"kind":{"type":"string","enum":["key","button","pointer_button","gesture","temporary_modal","temporary_session"]},"cleanup_timeout_ms":integer_property(1)},"required":["kind","cleanup_timeout_ms"],"additionalProperties":false}})),
-                ("deadline", json!({"type":"object","properties":{"clock_id":string_property("Daemon monotonic clock id."),"millis":integer_property(1)},"required":["clock_id","millis"],"additionalProperties":false})),
-                ("timeout_ms", json!({"type":"integer","minimum":1,"maximum":10000})),
-                ("idempotency_key", string_property("Stable idempotency key owned by the caller and enforced by the daemon.")),
-                ("request_id", string_property("Operation request id; adopted as the surface request id when mgo_request_id is omitted.")),
-                ("correlation_id", string_property("Operation correlation id; adopted when mgo_correlation_id is omitted.")),
-                ("cancellation_token", string_property("Optional cancellation token.")),
+                (
+                    "held_inputs",
+                    json!({"type":"array","items":{"type":"object","properties":{"kind":{"type":"string","enum":["key","button","pointer_button","gesture","temporary_modal","temporary_session"]},"cleanup_timeout_ms":integer_property(1)},"required":["kind","cleanup_timeout_ms"],"additionalProperties":false}}),
+                ),
+                (
+                    "deadline",
+                    json!({"type":"object","properties":{"clock_id":string_property("Daemon monotonic clock id."),"millis":integer_property(1)},"required":["clock_id","millis"],"additionalProperties":false}),
+                ),
+                (
+                    "timeout_ms",
+                    json!({"type":"integer","minimum":1,"maximum":10000}),
+                ),
+                (
+                    "idempotency_key",
+                    string_property(
+                        "Stable idempotency key owned by the caller and enforced by the daemon.",
+                    ),
+                ),
+                (
+                    "request_id",
+                    string_property(
+                        "Operation request id; adopted as the surface request id when mgo_request_id is omitted.",
+                    ),
+                ),
+                (
+                    "correlation_id",
+                    string_property(
+                        "Operation correlation id; adopted when mgo_correlation_id is omitted.",
+                    ),
+                ),
+                (
+                    "cancellation_token",
+                    string_property("Optional cancellation token."),
+                ),
             ]),
-            json!(["api_version", "operation_id", "device_id", "authority_scope", "target_id", "session_id", "claim_id", "claim_epoch", "fence_epoch", "actor", "action", "preconditions", "postconditions", "held_inputs", "deadline", "timeout_ms", "idempotency_key", "request_id", "correlation_id"]),
+            json!([
+                "api_version",
+                "operation_id",
+                "device_id",
+                "authority_scope",
+                "target_id",
+                "session_id",
+                "claim_id",
+                "claim_epoch",
+                "fence_epoch",
+                "actor",
+                "action",
+                "preconditions",
+                "postconditions",
+                "held_inputs",
+                "deadline",
+                "timeout_ms",
+                "idempotency_key",
+                "request_id",
+                "correlation_id"
+            ]),
         ),
         tool(
             "mgo_phase1_dispatch_next",
@@ -594,16 +687,36 @@ pub fn phase1_tools() -> Vec<Value> {
             map_of(vec![
                 ("api_version", api_version_property()),
                 ("operation_id", string_property("Operation id.")),
-                ("idempotency_key", string_property("Stable idempotency key.")),
-                ("grant_id", string_property("Runtime-issued human grant id.")),
-                ("device_id", string_property("Device id; local is rejected.")),
+                (
+                    "idempotency_key",
+                    string_property("Stable idempotency key."),
+                ),
+                (
+                    "grant_id",
+                    string_property("Runtime-issued human grant id."),
+                ),
+                (
+                    "device_id",
+                    string_property("Device id; local is rejected."),
+                ),
                 ("session_id", string_property("Session id.")),
                 ("claim_id", string_property("Claim id.")),
                 ("claim_epoch", integer_property(1)),
                 ("expected_fence_epoch", integer_property(1)),
                 ("action", action_property()),
             ]),
-            json!(["api_version", "operation_id", "idempotency_key", "grant_id", "device_id", "session_id", "claim_id", "claim_epoch", "expected_fence_epoch", "action"]),
+            json!([
+                "api_version",
+                "operation_id",
+                "idempotency_key",
+                "grant_id",
+                "device_id",
+                "session_id",
+                "claim_id",
+                "claim_epoch",
+                "expected_fence_epoch",
+                "action"
+            ]),
         ),
         tool(
             "mgo_phase1_release_human_grant",
@@ -620,12 +733,22 @@ pub fn phase1_tools() -> Vec<Value> {
             map_of(vec![
                 ("api_version", api_version_property()),
                 ("actor", actor_property()),
-                ("device_id", string_property("Device id; local is rejected.")),
+                (
+                    "device_id",
+                    string_property("Device id; local is rejected."),
+                ),
                 ("session_id", string_property("Session id.")),
                 ("claim_id", string_property("Claim id.")),
                 ("claim_epoch", integer_property(1)),
             ]),
-            json!(["api_version", "actor", "device_id", "session_id", "claim_id", "claim_epoch"]),
+            json!([
+                "api_version",
+                "actor",
+                "device_id",
+                "session_id",
+                "claim_id",
+                "claim_epoch"
+            ]),
         ),
         tool(
             "mgo_phase1_recover",
