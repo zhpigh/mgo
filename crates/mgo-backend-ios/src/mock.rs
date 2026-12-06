@@ -10,6 +10,7 @@ use std::{
 #[cfg(test)]
 use std::collections::HashSet;
 
+use mgo_core::Action;
 use mgo_peer::pairing::{
     Capability as PeerCapability, Direction, Grants, MockKey, PairState, PairingAuthority,
     PeerIdentity, ProtocolVersion, VersionWindow,
