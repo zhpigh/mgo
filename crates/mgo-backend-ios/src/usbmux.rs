@@ -22,20 +22,34 @@
 
 use std::{
     collections::BTreeMap,
-    io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{
-        Mutex,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::Mutex,
     time::Duration,
+};
+
+// The usbmux wire protocol runs over a Unix-domain socket. Its codec, its
+// socket-tag counter and the plist encoding they carry are only reachable
+// from the `cfg(unix)` request path, so on a non-Unix target they are dead
+// code. They are gated with that path rather than left to fail a
+// `-D warnings` clippy run.
+#[cfg(unix)]
+use std::{
+    io::{Read, Write},
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 use crate::{
     IosError,
-    plist::{self, Plist},
-    transport::{PortForward, map_io_error},
+    plist::Plist,
+    transport::PortForward,
 };
+
+#[cfg(unix)]
+use crate::{
+    plist,
+    transport::map_io_error,
+};
+
 
 /// The documented default usbmuxd socket on macOS and Linux.
 pub const DEFAULT_USBMUX_SOCKET: &str = "/var/run/usbmuxd";
@@ -44,10 +58,19 @@ pub const LOCKDOWN_PORT: u16 = 62078;
 /// The conventional WDA HTTP port on the device.
 pub const WDA_PORT: u16 = 8100;
 
+// The usbmux wire protocol runs over a Unix-domain socket, so these
+// constants are only reachable from the `cfg(unix)` request path. On a
+// non-Unix target they are dead code, so they are gated with it rather than
+// left to fail a `-D warnings` clippy run.
+#[cfg(unix)]
 const HEADER_BYTES: usize = 16;
+#[cfg(unix)]
 const PROTOCOL_VERSION: u32 = 1;
+#[cfg(unix)]
 const MESSAGE_RESULT: u32 = 0;
+#[cfg(unix)]
 const MESSAGE_PLIST: u32 = 8;
+#[cfg(unix)]
 const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 const CLIENT_VERSION: &str = "mgo-ios/0.1";
 const PROGRAM_NAME: &str = "mgo-ios";
@@ -100,6 +123,7 @@ pub trait DeviceDiscovery: Send + Sync + 'static {
 /// A client for the local usbmuxd socket.
 pub struct UsbmuxClient {
     socket_path: PathBuf,
+    #[cfg(unix)]
     tag: AtomicU32,
     device_numbers: Mutex<BTreeMap<String, u32>>,
 }
@@ -114,6 +138,7 @@ impl UsbmuxClient {
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             socket_path: socket_path.into(),
+            #[cfg(unix)]
             tag: AtomicU32::new(1),
             device_numbers: Mutex::new(BTreeMap::new()),
         }
@@ -123,6 +148,7 @@ impl UsbmuxClient {
         &self.socket_path
     }
 
+    #[cfg(unix)]
     fn next_tag(&self) -> u32 {
         // Tags are opaque to usbmuxd; keep them non-zero and bounded.
         let tag = self.tag.fetch_add(1, Ordering::SeqCst);
@@ -201,6 +227,7 @@ impl UsbmuxClient {
     }
 
     /// Resolve a stable device id to the numeric usbmux id.
+    #[cfg(unix)]
     fn resolve_device(&self, device_id: &str, timeout: Duration) -> Result<u32, IosError> {
         {
             let cache = self
@@ -349,6 +376,7 @@ impl PortForward for UsbmuxClient {
     }
 }
 
+#[cfg(unix)]
 fn write_frame(
     stream: &mut impl Write,
     message: u32,
@@ -369,6 +397,7 @@ fn write_frame(
     stream.flush().map_err(map_io_error)
 }
 
+#[cfg(unix)]
 fn read_frame(stream: &mut impl Read) -> Result<(u32, u32, Vec<u8>), IosError> {
     let mut header = [0u8; HEADER_BYTES];
     stream.read_exact(&mut header).map_err(map_io_error)?;
@@ -389,6 +418,7 @@ fn read_frame(stream: &mut impl Read) -> Result<(u32, u32, Vec<u8>), IosError> {
 }
 
 /// Map the documented usbmux result numbers to honest errors.
+#[cfg(unix)]
 pub(crate) fn map_result_code(number: i64) -> IosError {
     match number {
         0 => IosError::BackendFailed, // callers only map non-zero results

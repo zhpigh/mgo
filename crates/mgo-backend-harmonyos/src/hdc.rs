@@ -884,7 +884,14 @@ impl PrivateTempDir {
             } else {
                 root.join(format!("{name}-{attempt}"))
             };
+            // The `mut` is only needed by the Unix-only `mode` call below. On
+            // a non-Unix target the binding would be an unused `mut` and fail
+            // a `-D warnings` clippy run, so the mutability is declared per
+            // target rather than unconditionally.
+            #[cfg(unix)]
             let mut builder = fs::DirBuilder::new();
+            #[cfg(not(unix))]
+            let builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;

@@ -49,6 +49,11 @@ impl Plist {
         Self::String(value.into())
     }
 
+    // The integer constructor is only used to build the usbmux request and
+    // response payloads, which live on the `cfg(unix)` path. On a non-Unix
+    // target it is dead code, so it is gated with them rather than left to
+    // fail a `-D warnings` clippy run.
+    #[cfg(any(unix, test))]
     pub(crate) fn integer(value: i64) -> Self {
         Self::Integer(value)
     }

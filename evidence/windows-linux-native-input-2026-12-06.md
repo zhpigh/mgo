@@ -114,10 +114,36 @@ The Windows and Linux modules are compiled only on their own targets, so a host
 `cargo check` on macOS proves only the fallback set. The real modules are
 proved by cross-target checks.
 
-Pending: the local cross-target commands are queued behind the machine-wide
-resource guard (`scripts/check_resources.py` allows one heavy build at a time).
-This section is updated with the exact commands and results only after they
-actually run. It is not written ahead of the evidence.
+The exact commands and their results, run on this host against the merged
+integration head:
+
+```sh
+cargo check -p mgo-backend-windows --target x86_64-pc-windows-msvc
+cargo check -p mgo-backend-linux  --target x86_64-unknown-linux-gnu
+cargo clippy -p mgo-backend-windows --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+cargo clippy -p mgo-backend-windows -p mgo-backend-linux --all-targets -- -D warnings
+```
+
+| Command | Result |
+|---|---|
+| `cargo check -p mgo-backend-windows --target x86_64-pc-windows-msvc` | pass, exit 0 |
+| `cargo check -p mgo-backend-linux --target x86_64-unknown-linux-gnu` | pass, exit 0 |
+| `cargo clippy -p mgo-backend-windows --all-targets --target x86_64-pc-windows-msvc -- -D warnings` | pass, 0 errors |
+| `cargo clippy -p mgo-backend-windows -p mgo-backend-linux --all-targets -- -D warnings` (host) | pass, 0 errors |
+
+**These are compiles and lints, not runs.** No Windows binary was produced and
+no Windows or Linux program was executed. `cargo check` for a foreign target
+needs only that target's standard library, never a linker or a Windows host, so
+these commands are available to any macOS or Linux developer. They prove the
+target-gated modules type-check and lint clean for their own platforms. They
+prove nothing about behaviour on a running Windows or Linux machine, and they
+are not the reason no row here says `VerifiedOnNamedHost`.
+
+**These commands are now part of the gate.** `scripts/check_cross_target.py`
+runs the cross-target compile for the target-gated crates on every hosted lane,
+and both strict-gate workflows install the foreign targets first so the check
+covers them instead of reporting a skip. A target whose toolchain is absent is
+reported as a **skip, not a pass**.
 
 ## Capability honesty
 
