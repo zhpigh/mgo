@@ -2,7 +2,7 @@
 
 Date: 2026-12-07
 Branch: `zhpigh/phone-api-listener`
-Base: current `master` (`c4d0726`, "Phase 1: desktop-direction harness surface")
+Base: based on `c4d0726` ("Phase 1: desktop-direction harness surface"); merged as `2a1c758` ("feat(phone): serve the eight closed phone routes from a loopback listener")
 Item: 154
 
 ## Summary
@@ -62,12 +62,15 @@ is the compiled `AndroidInputAdapter` over `MockAndroidTransport`.
 | Tool | Served? |
 |---|---|
 | `mgo_phase1_capabilities` | Yes, local inventory (no I/O) |
-| `mgo_phase1_claim_open`, `submit_ai`, `dispatch_next`, `human_takeover`, `submit_human`, `release_human_grant`, `emergency_fence`, `recover` | Yes, over `--backend phone` on a loopback address |
+| `mgo_phase1_claim_open`, `submit_ai`, `dispatch_next`, `emergency_fence`, `recover` | Yes, over `--backend phone` on a loopback address |
+| `mgo_phase1_human_takeover`, `submit_human`, `release_human_grant` | Served, but cannot succeed in this lane: there is no phone human credential provider, so a takeover that reaches credential verification is refused with `broker_unavailable` (earlier prerequisite failures are refused with their own codes), no grant is issued, and submit/release are refused with `human_action_not_authorized` once a session is present (with no session the code is `stale_session`) |
 | `mgo_phase1_negotiate`, `discover`, `session`, `observe_ui_tree`, `audit_summary` | **No.** No WP1 endpoint exists; each fails with `unsupported_capability` and `no WP1 endpoint is served` |
 
 The skill package (`skills/mgo-device-control/SKILL.md`, `README.md`, examples)
 and `docs/` now state this split. No tool is advertised as usable when it cannot
-work.
+work: the five WP1 tools are marked **not served**, and the three human routes
+are marked served-but-unreachable until a phone human credential provider
+exists.
 
 ## Contract coverage
 
@@ -76,11 +79,13 @@ free loopback port:
 
 1. **All eight routes over a real socket.** `recover` (empty runtime),
    `claim_open`, `submit_ai`, `dispatch_next` (the mock tap completes),
-   `human_takeover` (served, refused with `broker_unavailable` because Phase 1
-   has no human credential provider), `submit_human` and `release_human_grant`
-   (daemon authority refusal `human_action_not_authorized` for an unknown
-   grant, proving the request reached the authority), and `emergency_fence`
-   (fenced, journaled).
+   `human_takeover` (served; a takeover that reaches credential verification is
+   refused with `broker_unavailable` because Phase 1 has no human credential
+   provider, while earlier prerequisite failures are refused with their own
+   codes), `submit_human` and `release_human_grant` (daemon authority refusal
+   `human_action_not_authorized` for an unknown grant once a session is present
+   — with no session the code is `stale_session` — proving the request reached
+   the authority), and `emergency_fence` (fenced, journaled).
 2. **Closed DTO on the wire.** An unknown field, `api_version: "2"`, and a body
    over 65,536 bytes are each rejected; a rejected surface creates no claim (the
    same session/claim pair then opens successfully).
@@ -106,11 +111,33 @@ invariant.
 - The lane is device-free: no ADB process, device, emulator, account, real
   credential, network service, frame, or message body. No content is persisted
   or logged.
-- `human_takeover` is served but refused: every credential returns
-  `broker_unavailable`. This is a daemon authority decision, not a transport
-  failure, and no grant is created.
+- `human_takeover` is served but refused on the intended path: a credential
+  that reaches credential verification returns `broker_unavailable`. The
+  runtime checks prerequisites first and refuses an earlier failure with its own
+  code. The complete set of codes it can return before the verifier is reached
+  is:
+  - `fence_journal_unavailable` — the fence journal refuses admission;
+  - `audit_unavailable` — audit admission is denied, or an earlier audit
+    failure is still sticky;
+  - `invalid_request` — the request's monotonic clock regresses;
+  - `stale_session` — the runtime holds no session or lease at all;
+  - `human_credential_wrong_scope` — the actor class, or the credential's scope
+    or validity window, does not match the session and lease;
+  - `ownership_uncertain` — the claim authority is not `Available`, an earlier
+    fence is still pending, or the claim has entered its safety margin or lacks
+    backend exclusivity;
+  - `stale_claim` — a claim is registered but no longer usable: it is absent
+    for the device, it no longer matches the session's lease or is not
+    cleanup-confirmed, it is not currently granted (reserved, revoked, or
+    expired), or the fixed 15 s claim lease has expired.
+
+  So `stale_session` means there is no session or lease to check, while
+  `stale_claim` means the session and lease are present but the claim they name
+  is stale. This is a daemon authority decision, not a transport failure, and no
+  grant is created.
 - `submit_human` and `release_human_grant` are served but refuse an unknown
-  grant with `human_action_not_authorized`.
+  grant with `human_action_not_authorized` once a session is present; with no
+  session present the code is `stale_session`.
 - The listener is not a production transport: no caller authentication, no TLS,
   no pairing, no reconnect, no persistent authority store.
 
@@ -140,9 +167,27 @@ capability matrix row or `verified_on_named_host` row was added or changed.
 - `cargo test -p mgo-harness -p mgo-mcp -p mgo-cli` — all unit suites passed.
 - `python3 tests/integration/phone_api_contract.py` — passed against locally
   built binaries.
-- Hosted-lane evidence: the draft pull request records the head SHA, the hosted
+- Hosted-lane evidence: the pull request records the head SHA, the hosted
   workflow run IDs, and the summed per-target `test result:` totals, including a
   zero count of `test result: FAILED`.
+
+### Test-count accounting
+
+The default and `--ignored` runs are two separate invocations of the same
+workspace suite, not one suite total:
+
+- One `test` step run of the default suite: **666 passed / 0 failed / 2
+  ignored**.
+- The separate `--ignored` run: **2 passed / 0 failed / 0 ignored**.
+- Do not add these into a single "668 passed" suite total: 668 would count the
+  same two tests twice, once as ignored in the default run and once as passed in
+  the `--ignored` run.
+
+A phase1-evidence run triggered by `pull_request` checks out
+`refs/pull/N/merge` (the merge candidate), not the pull-request head. Any such
+run is labelled the **merge candidate**. The exact head is covered by the
+`push` run and by `check.yml`'s `head-check`, which checks out the pull
+request's head SHA.
 
 No real device was used and no named-device claim is made. iPhone and HarmonyOS
 remain unverified.

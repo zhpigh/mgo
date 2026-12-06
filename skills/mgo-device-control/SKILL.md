@@ -29,8 +29,23 @@ this source drop. Read this before using a tool.
 | Tool | Status |
 |---|---|
 | `mgo_phase1_capabilities` | Live. Local inventory; no I/O. |
-| `mgo_phase1_claim_open`, `mgo_phase1_submit_ai`, `mgo_phase1_dispatch_next`, `mgo_phase1_human_takeover`, `mgo_phase1_submit_human`, `mgo_phase1_release_human_grant`, `mgo_phase1_emergency_fence`, `mgo_phase1_recover` | Live over `mgo-daemon --backend phone` on a loopback address (`MGO_PHONE_API_ADDR`). |
+| `mgo_phase1_claim_open`, `mgo_phase1_submit_ai`, `mgo_phase1_dispatch_next`, `mgo_phase1_human_takeover`, `mgo_phase1_submit_human`, `mgo_phase1_release_human_grant`, `mgo_phase1_emergency_fence`, `mgo_phase1_recover` | Served over `mgo-daemon --backend phone` on a loopback address (`MGO_PHONE_API_ADDR`). The three human routes are reachable but cannot succeed in this lane; see the note below. |
 | `mgo_phase1_negotiate`, `mgo_phase1_discover`, `mgo_phase1_session`, `mgo_phase1_observe_ui_tree`, `mgo_phase1_audit_summary` | **Not served.** No WP1 endpoint exists. They fail closed with `unsupported_capability` and the reason `no WP1 endpoint is served`. Do not retry them or present them as usable. |
+
+**The three human routes are served but cannot succeed in this lane.** Phase 1
+ships no phone human credential provider. Every `mgo_phase1_human_takeover`
+that reaches credential verification is refused by the daemon with
+`broker_unavailable` (the reply carries `outcome: "human_takeover"` with
+`decision: "rejected"`); earlier prerequisite failures—a stale session or
+lease, an expired or mismatched claim (`stale_claim`), wrong credential scope,
+or audit or fence unavailability—are refused with their own codes. **No grant
+is ever issued**. Because no grant can exist,
+`mgo_phase1_submit_human` and `mgo_phase1_release_human_grant` are refused with
+`human_action_not_authorized` once a session is present (with no session the
+code is `stale_session`). They stay listed as served because the routes
+are reachable and the refusal is a daemon authority decision, not a transport
+failure; a human workflow cannot succeed here until a phone human credential
+provider exists. Use `mgo_phase1_emergency_fence` to stop AI action.
 
 `mgo_phase1_capabilities` reports the same split at runtime
 (`transport.listener_shipped: true`, `transport.wp1_endpoint_served: false`).
@@ -48,8 +63,9 @@ this source drop. Read this before using a tool.
   `api_version: "1"` for phone API commands.
 - Never send a caller wall-clock timestamp for runtime decisions. Monotonic
   deadlines and credential time windows are validated by the daemon's clock.
-- Human identity can come only from a runtime-issued grant/credential. Never
-  fabricate, persist, echo, or log a pairing secret or human credential.
+- Human identity can come only from a runtime-issued grant/credential; this
+  lane issues none (see [Takeover, fence, and release](#takeover-fence-and-release)).
+  Never fabricate, persist, echo, or log a pairing secret or human credential.
 
 ## Phone workflow (served routes)
 
@@ -88,18 +104,28 @@ workflow because this source drop serves no WP1 endpoint (see
 
 ## Takeover, fence, and release
 
+**Human takeover cannot succeed in this lane.** Phase 1 ships no phone human
+credential provider, so `mgo_phase1_human_takeover` / `mgo phase1 human-takeover`
+is refused with `broker_unavailable` once it reaches credential verification.
+Do not call it expecting a credential or a grant: no grant is ever issued, and
+`mgo_phase1_submit_human` / `mgo_phase1_release_human_grant` can only be
+refused. To stop AI action, use `mgo_phase1_emergency_fence`.
+
 - On human takeover request, **stop all AI action immediately**. Do not queue
   another AI action behind the takeover.
-- Call `mgo_phase1_human_takeover` / `mgo phase1 human-takeover` with a
-  runtime-issued credential. A credential is not a capability: it must still
-  be accepted by the daemon.
-- Human actions use `mgo_phase1_submit_human` / `mgo phase1 submit-human` with
-  the runtime-issued grant. The surface does not create grants or counters.
+- Human takeover needs a runtime-issued credential that the daemon accepts.
+  This lane issues none, so the call is refused. A credential is not a
+  capability: even where a provider exists, the daemon must still accept it.
+- Human actions need the runtime-issued grant that a successful takeover would
+  return. No takeover succeeds here, so `mgo_phase1_submit_human` /
+  `mgo phase1 submit-human` has no grant to use and cannot succeed. The surface
+  does not create grants or counters.
 - Use `mgo_phase1_emergency_fence` / `mgo phase1 emergency-fence` when AI action
   must be stopped urgently. Fencing is a daemon authority transition, not a
   local boolean.
 - Release with `mgo_phase1_release_human_grant` /
-  `mgo phase1 release-human-grant`; never "release" by forgetting local state.
+  `mgo phase1 release-human-grant` only after a daemon-issued grant exists;
+  there is none in this lane. Never "release" by forgetting local state.
 - Held input is **cleaned up, not rolled back**. Follow the daemon result and
   cleanup timeout; do not assume a reverse gesture undoes a held key, pointer,
   gesture, modal, or temporary session.

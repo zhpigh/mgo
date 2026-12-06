@@ -14,7 +14,10 @@ transport before invoking any command that performs I/O.
 - `submit-ai-operation.md` — one admitted AI action, dispatch, confirmation,
   and audit.
 - `submit-human-operation.md` — one action under a runtime-issued human grant,
-  then release of that grant.
+  then release of that grant. In this lane there is no phone human credential
+  provider, so a takeover that reaches credential verification is refused with
+  `broker_unavailable` (earlier prerequisite failures are refused with their
+  own codes), no grant is issued, and the pattern's success path is unreachable.
 - `unknown-outcome-reconciliation.md` — preserve an idempotency key and
   reconcile an uncertain outcome instead of retrying blindly.
 

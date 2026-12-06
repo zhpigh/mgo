@@ -21,15 +21,21 @@ name: phase1-evidence
 #
 #   build-daemon:  cargo build -p mgo-daemon -p mgo-cli -p mgo-mcp
 #   integration:   daemon_smoke -> stdio_contract -> mock_contract ->
-#                  cli_contract -> mcp_contract -> failure_injection ->
-#                  disk_preflight_test -> resource_preflight_test ->
-#                  skill_package_contract -> source_drop_contract (gate contract)
+#                  phone_api_contract -> cli_contract -> mcp_contract ->
+#                  failure_injection -> disk_preflight_test ->
+#                  resource_preflight_test -> skill_package_contract ->
+#                  sdk_contract -> source_drop_contract (gate contract)
+#
+# The integration array therefore has twelve entries: the eleven behavioural
+# scripts above, plus `harness.py`, which this lane runs only as an import
+# check. `source_drop_contract.py` is a separate gate contract, outside both.
 #
 # `just integration` stops at the first failing script. This lane keeps that
 # order and environment but runs every script, names each one's result, and
-# fails the step only after all eleven behavioural scripts have been attempted.
-# The source-drop gate's own contract runs afterwards as a separate gate
-# contract; it is not a behavioural binary contract, so the eleven above stay
+# fails the step only after all eleven behavioural scripts (plus the
+# `harness.py` import check) have been attempted. The source-drop gate's own
+# contract runs afterwards as a separate gate contract; it is not a
+# behavioural binary contract, so the eleven behavioural scripts above stay
 # exactly as they are.
 #
 # On every push so a pushed Phase 1 branch produces evidence for its exact
@@ -197,7 +203,7 @@ jobs:
       # Runs the binary-contract scripts the `justfile` sequences in
       # `integration`, in that exact order. Every script runs even after an
       # earlier one fails; each result is named individually. `harness.py` is
-      # the shared helper the nine scripts import, so its result is an import
+      # the shared helper the seven scripts import, so its result is an import
       # check rather than a standalone run.
       - name: integration
         id: integration
@@ -245,7 +251,7 @@ jobs:
             fi
           done
 
-          # The source-drop gate's own contract. It is not one of the ten
+          # The source-drop gate's own contract. It is not one of the eleven
           # behavioural contract scripts above (it needs no built binary), so
           # it runs here as a separate gate contract and still reports its own
           # integration-result line. It proves the gate rejects a dropped file

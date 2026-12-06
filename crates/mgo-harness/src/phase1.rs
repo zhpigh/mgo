@@ -228,12 +228,12 @@ impl Phase1Command {
     }
 }
 
-/// Closed reply envelope for the not-yet-shipped daemon phone API listener.
+/// Closed reply envelope returned by the daemon phone API listener.
 ///
-/// The daemon currently returns [`mgo_daemon::phone_api::PhoneApiResponse`]
-/// values in-process and has no wire encoder. This type defines the matching
-/// source-only success/error encoding used by the transport seam; producing it
-/// remains a missing daemon-side production piece.
+/// The daemon ships the loopback listener (`mgo_daemon::phone_api_server::serve`)
+/// and encodes each [`mgo_daemon::phone_api::PhoneApiResponse`] as one
+/// JSON-lines line via its `success_reply`/`error_reply` encoders. This type
+/// mirrors that wire encoding for harness-side decoding.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PhoneApiReply {
