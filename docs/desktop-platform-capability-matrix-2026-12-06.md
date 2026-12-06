@@ -45,6 +45,32 @@ no `DeviceId`, claim, epoch, lease, idempotency key, audit record or peer identi
 
 ## macOS
 
+> **Update: Phase 1 macOS native transport (branch `zhpigh/phase1-macos-native-transport`).**
+> The table below is the item-116 source-evidence snapshot and was accurate when
+> it landed: at that time `native.rs` was a fail-closed scaffold. It has since
+> been replaced by a real native port, so the historical `Native status` column
+> and the line references below are superseded. Current native status:
+>
+> | Capability | Current native status | Recorded evidence |
+> |---|---|---|
+> | `app_discovery` | `NotRealDeviceVerified` | No native enumeration implemented. |
+> | `window_discovery` | `NotRealDeviceVerified` | No native `CGWindowList` path. |
+> | `screen_observation` | `NotRealDeviceVerified` | No native capture path. |
+> | `ui_accessibility` | `NotRealDeviceVerified` | No native `AXUIElement` inspection. |
+> | `pointer_input` | `VerifiedOnNamedHost` | Real `CGEvent` tap observed on a scratch AppKit surface the project owns; drag path compile-proved and deterministically tested, not independently observed. |
+> | `keyboard_input` | `VerifiedOnNamedHost` | Real Return key press (keycode 36) observed on the same scratch surface; unknown names refused. |
+> | `text_input` | `VerifiedOnNamedHost` | Unicode payload observed in the scratch text field; empty/oversized refused. |
+> | `clipboard_read` | `Blocked` | Still always refused and never emulated through input. |
+> | `human_takeover` | `NativeImplemented` | Native `cancel_and_confirm` releases a held button/key; deterministic regressions pass. Not behaviour-verified with a held input. |
+> | `permission_probe` | `VerifiedOnNamedHost` | Read-only `AXIsProcessTrusted` / `IOHIDCheckAccess` / `CGPreflightScreenCaptureAccess` observed; never prompts. |
+> | `display_geometry` | `VerifiedOnNamedHost` | Live `CGMainDisplayID` / `CGDisplayBounds` / pixel-size geometry observed. |
+>
+> "Named host" is the owner's macOS 15.8.1 / Darwin 24.6.0 / aarch64 Mac. This is
+> host-scoped evidence, not recurring device CI, released support or a claim that
+> arbitrary third-party applications are controlled reliably. Current truth:
+> `docs/architecture.md`, `docs/product.md`, `docs/device-capabilities.md` and
+> `evidence/phase1-macos-native-transport.md`.
+
 Permission vocabulary and exact TCC service names:
 `crates/mgo-backend-macos/src/capability.rs:15-48`.
 

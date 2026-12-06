@@ -6,10 +6,15 @@
 //! so that the macOS desktop is driven by exactly the same shared desktop
 //! authority as the Windows and Linux desktops.
 //!
-//! The deterministic mock (`MockMacOsBackend`) is the only surface that is
-//! exercised by the regressions in this crate. The native scaffold
-//! (`NativeMacOsBackend`) refuses every operation: no native macOS call is
-//! implemented here and no TCC permission is ever simulated.
+//! The deterministic mock (`MockMacOsBackend`) is exercised by the
+//! deterministic regressions. The native port (`NativeMacOsBackend`) has a
+//! real implementation behind it on macOS: public CoreGraphics /
+//! ApplicationServices / IOHID calls for event injection, read-only TCC
+//! probing and live main-display geometry. Every native capability is gated by
+//! the declared TCC permissions and fails closed when a gate is missing. Off
+//! macOS the same public shape compiles and fails closed with `Unsupported`
+//! because the API family does not exist there. No TCC permission is ever
+//! requested, prompted for or simulated.
 
 pub mod adapter;
 pub mod capability;
@@ -26,5 +31,8 @@ pub use capability::{
     capability_matrix,
 };
 pub use mock::{MAX_COORDINATE, MAX_TEXT_BYTES, MacOsRecordedAction, MockMacOsBackend};
-pub use native::NativeMacOsBackend;
+pub use native::{
+    DisplayGeometry, DisplayPoint, EventInjector, NativeMacOsBackend, PermissionProber, VirtualKey,
+    key_for,
+};
 pub use port::{MacOsAction, MacOsBackendError, MacOsDesktopPort};

@@ -100,12 +100,20 @@ pub enum HostCapabilityStatus {
     /// The capability is implemented in source and exercised on the
     /// deterministic mock surface.
     Implemented,
+    /// The native implementation exists in source and compiles, and its
+    /// fail-closed logic is exercised deterministically, but it has **not**
+    /// been behaviour-verified against a running platform. It must not be
+    /// reported as a working capability.
+    NativeImplemented,
+    /// The native implementation was executed against a named host and the
+    /// observed result is recorded in `evidence/`. This is host evidence, not
+    /// recurring device CI and not released support.
+    VerifiedOnNamedHost,
     /// The capability cannot be implemented honestly at this boundary. The
     /// backend fails closed and never emulates the missing platform behavior.
     Blocked,
-    /// The capability is specified and gated in source, but it has never
-    /// been executed against a real device: this tree contains no native
-    /// implementation and no device evidence.
+    /// The capability is specified and gated in source, but this tree contains
+    /// no native implementation for it and no device evidence.
     NotRealDeviceVerified,
 }
 
@@ -310,9 +318,12 @@ impl DesktopHost {
 /// Bridge from the three platform capability vocabularies to the unified
 /// host vocabulary.
 ///
-/// The three platform crates declare their own status enum with the same
+/// Each platform crate declares its own status enum. The macOS vocabulary now
+/// distinguishes "native code exists but is unverified" from "verified on a
+/// named host"; the Windows and Linux vocabularies still carry the original
 /// three cases. This local trait keeps the conversion explicit instead of
-/// relying on a string round trip.
+/// relying on a string round trip, and preserves that distinction rather than
+/// collapsing it.
 trait HostStatus {
     /// The unified status of this platform status.
     fn host_status(self) -> HostCapabilityStatus;
@@ -322,6 +333,8 @@ impl HostStatus for mgo_backend_macos::CapabilityStatus {
     fn host_status(self) -> HostCapabilityStatus {
         match self {
             Self::Implemented => HostCapabilityStatus::Implemented,
+            Self::NativeImplemented => HostCapabilityStatus::NativeImplemented,
+            Self::VerifiedOnNamedHost => HostCapabilityStatus::VerifiedOnNamedHost,
             Self::Blocked => HostCapabilityStatus::Blocked,
             Self::NotRealDeviceVerified => HostCapabilityStatus::NotRealDeviceVerified,
         }
