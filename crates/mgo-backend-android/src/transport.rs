@@ -527,7 +527,8 @@ mod tests {
 
     #[test]
     fn ui_parser_is_bounded_and_decodes_text() {
-        let xml = r#"<hierarchy><node class="android.widget.TextView" text="a &amp; b" clickable="true" enabled="true" bounds="[1][2][3][4]" /></hierarchy>"#;
+        // The uiautomator dump writes node bounds as `[left,top][right,bottom]`.
+        let xml = r#"<hierarchy><node class="android.widget.TextView" text="a &amp; b" clickable="true" enabled="true" bounds="[1,2][3,4]" /></hierarchy>"#;
         let nodes = parse_ui_xml(xml).unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].text.as_deref(), Some("a & b"));

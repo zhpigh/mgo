@@ -725,6 +725,8 @@ impl crate::adapter::HumanTakeoverVerifier for DenyAllHumanVerifier {
 
 #[cfg(test)]
 mod tests {
+    use mgo_core::Action;
+
     use super::*;
 
     fn pair(adapter: &MockIosAdapter) -> (String, IosSession) {
@@ -786,6 +788,11 @@ mod tests {
                 Duration::from_millis(1000),
             )
             .unwrap();
+        assert_eq!(
+            adapter.human_grant_for_test(),
+            Some(("old-grant".to_owned(), 1)),
+            "the mock must hold the human grant before the reconnect"
+        );
         adapter
             .reconnect(
                 &session.device_id,
@@ -795,6 +802,11 @@ mod tests {
                 Duration::from_millis(1000),
             )
             .unwrap();
+        assert_eq!(
+            adapter.human_grant_for_test(),
+            None,
+            "a reconnect must clear the previous human grant"
+        );
         let request = DeviceInputRequest {
             authority: InputAuthority::HumanGrant {
                 device_id: session.device_id.clone(),

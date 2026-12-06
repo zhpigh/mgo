@@ -76,7 +76,6 @@ fn evidence(seed: u8) -> EvidenceReference {
 
 struct Fixture {
     runtime: DesktopAuthorityRuntime,
-    store: Arc<MockDesktopAuthorityStore>,
     backend: Arc<MockLinuxBackend>,
     clock: Arc<ManualDesktopClock>,
     binding: DesktopBackendBinding,
@@ -99,13 +98,10 @@ impl Fixture {
             TimestampMs(1_000),
             MonotonicMillis(10_000),
         ));
-        let runtime = DesktopAuthorityRuntime::new(
-            store.clone(),
-            Arc::new(NoopDesktopAuditSink),
-            clock.clone(),
-        )
-        .unwrap()
-        .with_adapter(adapter);
+        let runtime =
+            DesktopAuthorityRuntime::new(store, Arc::new(NoopDesktopAuditSink), clock.clone())
+                .unwrap()
+                .with_adapter(adapter);
         let binding = DesktopBackendBinding {
             authority_scope: scope(),
             session_id: SessionId::new("desktop-linux-session-1").unwrap(),
@@ -158,7 +154,6 @@ impl Fixture {
         };
         Self {
             runtime,
-            store,
             backend,
             clock,
             binding,
