@@ -128,7 +128,7 @@ pub fn run(args: &[String]) -> i32 {
         return result.exit_code() as i32;
     };
 
-    let parsed = match parse_args(command, rest) {
+    let parsed = match parse_args(rest) {
         Ok(parsed) => parsed,
         Err(message) => {
             let result = failure_result(
@@ -195,7 +195,7 @@ struct ParsedArgs {
 }
 
 /// Parse the command-line arguments into named parameters and surface metadata.
-fn parse_args(command: Phase1Command, args: &[String]) -> Result<ParsedArgs, String> {
+fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
     let mut named = Map::new();
     let mut metadata = SurfaceMetadata::default();
 
@@ -239,9 +239,7 @@ fn parse_args(command: Phase1Command, args: &[String]) -> Result<ParsedArgs, Str
                     Some(value) => value,
                     None => {
                         index += 1;
-                        args.get(index)
-                            .cloned()
-                            .ok_or_else(|| "--json needs a value")?
+                        args.get(index).cloned().ok_or("--json needs a value")?
                     }
                 };
                 if value.len() > MAX_INPUT_BYTES {
@@ -254,9 +252,7 @@ fn parse_args(command: Phase1Command, args: &[String]) -> Result<ParsedArgs, Str
                     Some(value) => value,
                     None => {
                         index += 1;
-                        args.get(index)
-                            .cloned()
-                            .ok_or_else(|| "--input needs a value")?
+                        args.get(index).cloned().ok_or("--input needs a value")?
                     }
                 };
                 let text = read_input(&value)?;
@@ -391,17 +387,14 @@ mod tests {
 
     #[test]
     fn named_flags_map_to_frozen_dto_field_names() {
-        let parsed = parse_args(
-            Phase1Command::Phone(phase1::PhoneApiRoute::ClaimOpen),
-            &args(&[
-                "--device-id",
-                "dev-1",
-                "--fence-epoch",
-                "7",
-                "--api-version",
-                "1",
-            ]),
-        )
+        let parsed = parse_args(&args(&[
+            "--device-id",
+            "dev-1",
+            "--fence-epoch",
+            "7",
+            "--api-version",
+            "1",
+        ]))
         .unwrap();
         assert_eq!(parsed.named["device_id"], json!("dev-1"));
         assert_eq!(parsed.named["fence_epoch"], json!(7));
@@ -410,17 +403,14 @@ mod tests {
 
     #[test]
     fn surface_metadata_never_collides_with_dto_fields() {
-        let parsed = parse_args(
-            Phase1Command::Phone(phase1::PhoneApiRoute::SubmitAi),
-            &args(&[
-                "--request-id",
-                "op-1",
-                "--mgo-request-id",
-                "surface-1",
-                "--mgo-timeout-ms",
-                "2500",
-            ]),
-        )
+        let parsed = parse_args(&args(&[
+            "--request-id",
+            "op-1",
+            "--mgo-request-id",
+            "surface-1",
+            "--mgo-timeout-ms",
+            "2500",
+        ]))
         .unwrap();
         assert_eq!(parsed.named["request_id"], json!("op-1"));
         assert_eq!(parsed.metadata.request_id.as_deref(), Some("surface-1"));
@@ -429,13 +419,13 @@ mod tests {
 
     #[test]
     fn version_flag_becomes_the_frozen_version_object() {
-        let parsed = parse_args(Phase1Command::Negotiate, &args(&["--version", "1.0"])).unwrap();
+        let parsed = parse_args(&args(&["--version", "1.0"])).unwrap();
         assert_eq!(parsed.named["version"], json!({"major": 1, "minor": 0}));
     }
 
     #[test]
     fn unknown_flags_are_rejected_before_any_transport() {
-        let parsed = parse_args(Phase1Command::Negotiate, &args(&["--nope", "1"]));
+        let parsed = parse_args(&args(&["--nope", "1"]));
         assert!(parsed.is_err());
     }
 }
