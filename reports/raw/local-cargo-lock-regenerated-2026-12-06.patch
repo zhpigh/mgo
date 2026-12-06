@@ -1,0 +1,101 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 069833e..72938a2 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -82,12 +82,56 @@ dependencies = [
+  "serde",
+ ]
+ 
++[[package]]
++name = "mgo-backend-harmonyos"
++version = "0.1.0"
++dependencies = [
++ "mgo-core",
++ "serde",
++]
++
++[[package]]
++name = "mgo-backend-ios"
++version = "0.1.0"
++dependencies = [
++ "mgo-core",
++ "mgo-peer",
++ "serde",
++ "serde_json",
++ "sha2",
++]
++
++[[package]]
++name = "mgo-backend-linux"
++version = "0.1.0"
++dependencies = [
++ "mgo-core",
++ "mgo-daemon",
++]
++
++[[package]]
++name = "mgo-backend-macos"
++version = "0.1.0"
++dependencies = [
++ "mgo-core",
++ "mgo-daemon",
++]
++
++[[package]]
++name = "mgo-backend-windows"
++version = "0.1.0"
++dependencies = [
++ "mgo-core",
++ "mgo-daemon",
++]
++
+ [[package]]
+ name = "mgo-cli"
+ version = "0.1.0"
+ dependencies = [
+  "mgo-client",
+  "mgo-core",
++ "mgo-harness",
+  "mgo-protocol",
+  "serde_json",
+ ]
+@@ -124,17 +168,31 @@ name = "mgo-daemon"
+ version = "0.1.0"
+ dependencies = [
+  "mgo-backend-android",
++ "mgo-backend-harmonyos",
++ "mgo-backend-ios",
+  "mgo-core",
+  "mgo-protocol",
+  "serde",
+  "serde_json",
+ ]
+ 
++[[package]]
++name = "mgo-desktop-host"
++version = "0.1.0"
++dependencies = [
++ "mgo-backend-linux",
++ "mgo-backend-macos",
++ "mgo-backend-windows",
++ "mgo-core",
++ "mgo-daemon",
++]
++
+ [[package]]
+ name = "mgo-harness"
+ version = "0.1.0"
+ dependencies = [
+  "mgo-core",
++ "mgo-daemon",
+  "mgo-protocol",
+  "serde",
+  "serde_json",
+@@ -161,6 +219,7 @@ version = "0.1.0"
+ dependencies = [
+  "mgo-client",
+  "mgo-core",
++ "mgo-harness",
+  "mgo-protocol",
+  "serde",
+  "serde_json",

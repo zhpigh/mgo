@@ -1,0 +1,26 @@
+# mgo Phase 1 local validation - PRE-FLIGHT heavy-slot state
+captured_at: 2026-12-06 20:19:06 CST
+epoch: 1796559546
+branch: zhpigh/phase1-local-validation
+commit: 63f322c5dbc8af45a062c8d35e43d3a585b5a12f
+
+## heavy process check (cargo/rustc/clippy)
+none: no cargo/rustc/clippy/rustdoc process is running
+
+## load average
+20:19  up  1:33, 1 user, load averages: 4.88 4.38 3.99
+
+## swap
+total = 4096.00M  used = 2387.25M  free = 1708.75M  (encrypted)
+
+## memory_pressure
+The system has 17179869184 (1048576 pages with a page size of 16384).
+System-wide memory free percentage: 46%
+
+$ MGO_TASK_BUDGET_MIB=6144 python3 scripts/check_disk.py
+disk preflight: 169795 MiB free; 12288 MiB required (2x measured task budget of 6144 MiB, rounded-up watermarks) at /Users/zhanping/orca/workspaces/mgo/phase1-local-validation
+check_disk_exit=0
+
+$ MGO_TASK_BUDGET_MIB=6144 python3 scripts/check_resources.py
+{"artifact_budget_mib": 6144.0, "configured_caps": {"cargo_build_jobs": 2, "cmake_parallel_level": 2, "make_jobs": null, "ninja_jobs": null, "rust_test_threads": 2}, "errors": [], "load_consecutive_high": false, "metrics": {"active_heavy_count": 0, "active_heavy_processes": [], "data_free_mib": 169795.01171875, "load1": 4.8828125, "load15": 3.9931640625, "load5": 4.38134765625, "memory_free_percent": 46.0, "orca_renderer_percent": null, "platform": "Darwin", "swap_free_mib": 1708.75, "swap_total_mib": 4096.0, "swap_used_mib": 2387.25, "timestamp": 1796559546.85231}, "mode": "local", "ok": true, "pause_reasons": [], "swap_delta_5m_mib": null, "swap_free_mib": 1708.75, "swap_used_percent": 58.282470703125, "swap_used_percent_is_informational_only": true, "warnings": []}
+check_resources_exit=0

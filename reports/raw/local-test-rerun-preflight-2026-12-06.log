@@ -1,0 +1,10 @@
+# mgo Phase 1 local validation - pre-re-run slot check (stage 3 re-run)
+captured_at: 2026-12-06 20:35:55 CST
+$ MGO_TASK_BUDGET_MIB=6144 python3 scripts/check_resources.py
+{"artifact_budget_mib": 6144.0, "configured_caps": {"cargo_build_jobs": 2, "cmake_parallel_level": 2, "make_jobs": null, "ninja_jobs": null, "rust_test_threads": 2}, "errors": [], "load_consecutive_high": false, "metrics": {"active_heavy_count": 0, "active_heavy_processes": [], "data_free_mib": 167869.3671875, "load1": 4.943359375, "load15": 5.470703125, "load5": 5.7099609375, "memory_free_percent": 48.0, "orca_renderer_percent": null, "platform": "Darwin", "swap_free_mib": 1269.31, "swap_total_mib": 3072.0, "swap_used_mib": 1802.69, "timestamp": 1796560555.845815}, "mode": "local", "ok": true, "pause_reasons": [], "swap_delta_5m_mib": 0.0, "swap_free_mib": 1269.31, "swap_used_percent": 58.681315104166664, "swap_used_percent_is_informational_only": true, "warnings": []}
+exit=0
+$ MGO_TASK_BUDGET_MIB=6144 python3 scripts/check_disk.py
+disk preflight: 167869 MiB free; 12288 MiB required (2x measured task budget of 6144 MiB, rounded-up watermarks) at /Users/zhanping/orca/workspaces/mgo/phase1-local-validation
+exit=0
+heavy snapshot:
+(none)

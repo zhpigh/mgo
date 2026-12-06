@@ -1,0 +1,56 @@
+# mgo Phase 1 local validation - STOP record: competing heavy process
+captured_at: 2026-12-06 20:28:04 CST
+stage: test
+stage_command: cargo test --workspace -- --test-threads=2
+stage_pid: 52804
+
+## stop condition hit
+A competing heavy process appeared while the stage was running:
+  pid 56062  ppid 56058  cargo build --release -j 2 --bin emo   (cwd /Users/zhanping/orca/workspaces/emo/build-master)
+  pid 56906  ppid 56062  rustc ... --crate-name tokio ...
+  launched by pid 56058 (/bin/zsh -c ... from an unrelated Claude session), not by this stage
+
+## triggering in-stage sample (from local-test-2026-12-06-resources.log)
+===== sample 2026-12-06 20:27:20 CST (epoch 1796560040) =====
+stage_pid=52804
+$ MGO_TASK_BUDGET_MIB=6144 python3 scripts/check_resources.py
+{"artifact_budget_mib": 6144.0, "configured_caps": {"cargo_build_jobs": 2, "cmake_parallel_level": 2, "make_jobs": 2, "ninja_jobs": null, "rust_test_threads": 2}, "errors": [], "load_consecutive_high": false, "metrics": {"active_heavy_count": 5, "active_heavy_processes": ["52804:cargo", "56062:cargo", "56652:rustc", "56735:rustc", "56906:rustc"], "data_free_mib": 167796.16015625, "load1": 9.92138671875, "load15": 4.90673828125, "load5": 6.18896484375, "memory_free_percent": 37.0, "orca_renderer_percent": null, "platform": "Darwin", "swap_free_mib": 1724.75, "swap_total_mib": 4096.0, "swap_used_mib": 2371.25, "timestamp": 1796560040.449749}, "mode": "local", "ok": false, "pause_reasons": ["another heavy build/test is active (52804:cargo, 56062:cargo, 56652:rustc, 56735:rustc, 56906:rustc); the machine-wide heavy cap is 1"], "swap_delta_5m_mib": -8.0, "swap_free_mib": 1724.75, "swap_used_percent": 57.891845703125, "swap_used_percent_is_informational_only": true, "warnings": []}
+check_resources_exit=1
+$ MGO_TASK_BUDGET_MIB=6144 python3 scripts/check_disk.py
+disk preflight: 167796 MiB free; 12288 MiB required (2x measured task budget of 6144 MiB, rounded-up watermarks) at /Users/zhanping/orca/workspaces/mgo/phase1-local-validation
+check_disk_exit=0
+$ heavy process snapshot (pid ppid comm)
+52804 52774 /Users/zhanping/.rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo
+56062 56058 /Users/zhanping/.rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo
+56652 52804 /Users/zhanping/.rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc
+56735 52804 /Users/zhanping/.rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc
+56906 56062 /Users/zhanping/.rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc
+57236 56937 /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang
+$ heavy-process ancestry vs stage_pid
+heavy pid=52804 ppid=52774 comm=cargo in_stage_tree=true
+heavy pid=56062 ppid=56058 comm=cargo in_stage_tree=false
+heavy pid=56652 ppid=52804 comm=rustc in_stage_tree=true
+heavy pid=56735 ppid=52804 comm=rustc in_stage_tree=true
+heavy pid=56906 ppid=56062 comm=rustc in_stage_tree=false
+GUARD_OK
+
+## competing process command lines at stop time
+56058 85849 01:02 /bin/zsh -c source /Users/zhanping/.claude/shell-snapshots/snapshot-zsh-1796557156889-xdolud.sh 2>/dev/null || true && \builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST NO_RC_QUOTES NO_EQUALS 2>/dev/null || true && { \builtin unalias -- 'which'; \builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && { \builtin unalias -- 'unsetenv'; \builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'cd /Users/zhanping/orca/workspaces/emo/build-master && cargo build --release -j 2 --bin emo 2>&1 | tail -20' < /dev/null && pwd -P >| /tmp/claude-979e-cwd
+56062 56058 01:02 /Users/zhanping/.rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo build --release -j 2 --bin emo
+
+## resource state at stop time
+20:28  up  1:42, 1 user, load averages: 14.48 7.93 5.61
+total = 3072.00M  used = 1810.69M  free = 1261.31M  (encrypted)
+System-wide memory free percentage: 40%
+/dev/disk3s1   460Gi   275Gi   164Gi    63%    3.1M  1.7G    0%   /System/Volumes/Data
+
+## guard evaluation and stage-tree termination
+GUARD_OK
+
+## helper limitation note
+The inline guard's live heavy-process scan used `ps -axo ... comm=,pcpu=`, which on this
+host truncates `comm` to 16 characters, so it did not itself flag pid 56062 and printed
+GUARD_OK while the competing build was live. The 3-field `ps -axo pid=,ppid=,comm=` snapshot
+in the triggering sample is not truncated and is the authoritative detection. The stage was
+not killed by the guard; it completed on its own at 20:27:54 CST with exit 101. The stop
+condition was still met and is recorded here because the heavy slot was no longer exclusive.

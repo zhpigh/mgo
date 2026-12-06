@@ -1,0 +1,12 @@
+===== sample 2026-12-06 20:19:10 CST (epoch 1796559550) =====
+stage_pid=14482
+$ MGO_TASK_BUDGET_MIB=6144 python3 scripts/check_resources.py
+{"artifact_budget_mib": 6144.0, "configured_caps": {"cargo_build_jobs": 2, "cmake_parallel_level": 2, "make_jobs": 2, "ninja_jobs": null, "rust_test_threads": 2}, "errors": [], "load_consecutive_high": false, "metrics": {"active_heavy_count": 1, "active_heavy_processes": ["14482:cargo"], "data_free_mib": 169793.796875, "load1": 4.89208984375, "load15": 3.9990234375, "load5": 4.3916015625, "memory_free_percent": 46.0, "orca_renderer_percent": null, "platform": "Darwin", "swap_free_mib": 1708.75, "swap_total_mib": 4096.0, "swap_used_mib": 2387.25, "timestamp": 1796559550.988951}, "mode": "local", "ok": false, "pause_reasons": ["another heavy build/test is active (14482:cargo); the machine-wide heavy cap is 1"], "swap_delta_5m_mib": null, "swap_free_mib": 1708.75, "swap_used_percent": 58.282470703125, "swap_used_percent_is_informational_only": true, "warnings": []}
+check_resources_exit=1
+$ MGO_TASK_BUDGET_MIB=6144 python3 scripts/check_disk.py
+disk preflight: 169794 MiB free; 12288 MiB required (2x measured task budget of 6144 MiB, rounded-up watermarks) at /Users/zhanping/orca/workspaces/mgo/phase1-local-validation
+check_disk_exit=0
+$ heavy process snapshot (pid ppid comm)
+14482 14452 /Users/zhanping/.rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo
+$ heavy-process ancestry vs stage_pid
+heavy pid=14482 ppid=14452 comm=cargo in_stage_tree=true

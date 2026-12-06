@@ -1,0 +1,467 @@
+# mgo Phase 1 local validation - stage: test
+date_tag: 2026-12-06
+exact_command: cargo test --workspace -- --test-threads=2
+cwd: /Users/zhanping/orca/workspaces/mgo/phase1-local-validation
+branch: zhpigh/phase1-local-validation
+commit: 63f322c5dbc8af45a062c8d35e43d3a585b5a12f
+started_at: 2026-12-06 20:26:34 CST
+start_epoch: 1796559994
+env: CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 CMAKE_BUILD_PARALLEL_LEVEL=2 MAKEFLAGS=-j2 MGO_TASK_BUDGET_MIB=6144
+
+## resource sample BEFORE stage (heavy slot held by this run only)
+$ MGO_TASK_BUDGET_MIB=6144 python3 scripts/check_resources.py
+{"artifact_budget_mib": 6144.0, "configured_caps": {"cargo_build_jobs": 2, "cmake_parallel_level": 2, "make_jobs": 2, "ninja_jobs": null, "rust_test_threads": 2}, "errors": [], "load_consecutive_high": false, "metrics": {"active_heavy_count": 0, "active_heavy_processes": [], "data_free_mib": 168931.6640625, "load1": 4.2197265625, "load15": 4.32080078125, "load5": 4.65771484375, "memory_free_percent": 45.0, "orca_renderer_percent": null, "platform": "Darwin", "swap_free_mib": 1724.75, "swap_total_mib": 4096.0, "swap_used_mib": 2371.25, "timestamp": 1796559994.70309}, "mode": "local", "ok": true, "pause_reasons": [], "swap_delta_5m_mib": -8.0, "swap_free_mib": 1724.75, "swap_used_percent": 57.891845703125, "swap_used_percent_is_informational_only": true, "warnings": []}
+check_resources_exit=0
+$ MGO_TASK_BUDGET_MIB=6144 python3 scripts/check_disk.py
+disk preflight: 168932 MiB free; 12288 MiB required (2x measured task budget of 6144 MiB, rounded-up watermarks) at /Users/zhanping/orca/workspaces/mgo/phase1-local-validation
+check_disk_exit=0
+
+## stage output (verbatim)
+   Compiling serde_core v1.0.229
+   Compiling zmij v1.0.23
+   Compiling memchr v2.8.3
+   Compiling itoa v1.0.19
+   Compiling typenum v1.20.1
+   Compiling generic-array v0.14.7
+   Compiling serde_json v1.0.154
+   Compiling serde v1.0.229
+   Compiling libc v0.2.191
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling digest v0.10.7
+   Compiling cfg-if v1.0.5
+   Compiling thiserror v2.0.21
+   Compiling cpufeatures v0.2.17
+   Compiling mgo-conformance v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-conformance)
+   Compiling sha2 v0.10.9
+   Compiling mgo-core v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-core)
+   Compiling mgo-protocol v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-protocol)
+   Compiling mgo-backend-android v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-backend-android)
+   Compiling mgo-peer v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-peer)
+   Compiling mgo-backend-ios v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-backend-ios)
+   Compiling mgo-backend-harmonyos v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-backend-harmonyos)
+   Compiling mgo-daemon v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-daemon)
+   Compiling mgo-client v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-client)
+   Compiling mgo-observation v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-observation)
+   Compiling mgo-harness v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-harness)
+   Compiling mgo-backend-macos v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-backend-macos)
+   Compiling mgo-backend-windows v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-backend-windows)
+   Compiling mgo-backend-linux v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-backend-linux)
+   Compiling mgo-phone-runtime v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-phone-runtime)
+   Compiling mgo-mcp v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-mcp)
+   Compiling mgo-integration v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-integration)
+   Compiling mgo-desktop-host v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-desktop-host)
+   Compiling mgo-cli v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-cli)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 12s
+     Running unittests src/lib.rs (target/debug/deps/mgo_backend_android-611531aa03c8129b)
+
+running 10 tests
+test tests::backend_error_is_classified ... ok
+test tests::adb_probe_backend_never_claims_input ... ok
+test tests::device_level_actions_are_deterministic_and_text_is_not_retained ... ok
+test tests::disconnect_and_reconnect_are_classified_without_real_transport ... ok
+test tests::mock_capabilities_are_explicit_and_not_real_device ... ok
+test transport::tests::lan_endpoints_are_strict ... ok
+test transport::tests::png_parser_rejects_truncated_or_non_png_data ... ok
+test transport::tests::shell_quoting_does_not_allow_command_breakout ... ok
+test transport::tests::ui_parser_is_bounded_and_decodes_text ... ok
+test tests::timeout_is_classified_deterministically ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/debug/deps/mgo_backend_harmonyos-b1b37f4783b59221)
+
+running 3 tests
+test tests::permission_and_version_failures_fail_closed ... ok
+test tests::fence_is_adopted_from_runtime_and_cannot_skip_epochs ... ok
+test tests::recovery_fence_can_be_followed_by_exactly_one_new_claim_fence ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/mgo_backend_ios-8ef1737559facf5d)
+
+running 2 tests
+test mock::tests::reconnect_clears_the_previous_human_grant ... ok
+test mock::tests::confirmation_rejects_an_unvalidated_device_identity ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/mgo_backend_linux-c9e901c0474ff306)
+
+running 6 tests
+test tests::capability_matrix_distinguishes_implemented_blocked_and_unverified ... ok
+test tests::denied_x11_authorization_fails_closed_without_a_host_event ... ok
+test tests::ambiguous_transport_failure_recovers_without_a_second_dispatch ... ok
+test tests::native_scaffold_fails_closed_for_every_action ... ok
+test tests::mock_end_to_end_control_dispatch_uses_the_shared_authority ... ok
+test tests::wayland_session_fails_closed_for_every_input ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/mgo_backend_macos-84e977074044ebf6)
+
+running 5 tests
+test tests::capability_matrix_distinguishes_implemented_blocked_and_unverified ... ok
+test tests::ambiguous_transport_failure_recovers_without_a_second_dispatch ... ok
+test tests::denied_tcc_permission_fails_closed_without_a_host_event ... ok
+test tests::native_scaffold_fails_closed_for_every_action ... ok
+test tests::mock_end_to_end_control_dispatch_uses_the_shared_authority ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/mgo_backend_windows-2d96b676770ab4c4)
+
+running 6 tests
+test tests::capability_matrix_distinguishes_implemented_blocked_and_unverified ... ok
+test tests::ambiguous_transport_failure_recovers_without_a_second_dispatch ... ok
+test tests::denied_windows_gate_fails_closed_without_a_host_event ... ok
+test tests::native_scaffold_fails_closed_for_every_action ... ok
+test tests::secure_desktop_input_fails_closed_without_elevation ... ok
+test tests::mock_end_to_end_control_dispatch_uses_the_shared_authority ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/mgo_cli-997963039018f9fb)
+
+running 6 tests
+test phase1::tests::named_flags_map_to_frozen_dto_field_names ... ok
+test phase1::tests::surface_metadata_never_collides_with_dto_fields ... ok
+test phase1::tests::unknown_flags_are_rejected_before_any_transport ... ok
+test tests::cli_builds_session_aware_requests ... ok
+test phase1::tests::version_flag_becomes_the_frozen_version_object ... ok
+test tests::cli_rejects_malformed_numbers ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/mgo_client-1008f496bc4b2687)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/mgo_conformance-12b6465a92cd43ba)
+
+running 47 tests
+test adapters::tests::mock_marker_is_mandatory ... ok
+test audit::tests::emergency_fence_can_use_reserved_journal_only ... ok
+test audit::tests::normal_mutation_requires_main_sink ... ok
+test authority::tests::completion_cannot_fabricate_a_dispatch ... ok
+test authority::tests::direct_recovery_rejects_unreconciled_queue ... ok
+test authority::tests::duplicate_key_never_dispatches_twice ... ok
+test authority::tests::emergency_fence_survives_ledger_outage_and_reconciles_from_journal ... ok
+test authority::tests::emergency_fence_uses_reserved_journal_when_main_sink_is_down ... ok
+test authority::tests::fencing_queued_work_retains_not_dispatched_result ... ok
+test authority::tests::ledger_outage_blocks_dispatch_and_completion ... ok
+test authority::tests::recovery_fails_closed_when_ledger_is_unavailable ... ok
+test authority::tests::recovery_never_revives_a_revoked_pairing ... ok
+test authority::tests::remote_phone_cannot_dispatch_directly ... ok
+test authority::tests::restart_is_audited_and_fails_closed_without_audit ... ok
+test authority::tests::restart_terminalizes_work_that_never_dispatched ... ok
+test fixtures::tests::fixtures_are_mock_and_isolated ... ok
+test adapters::tests::all_fake_interfaces_have_semantic_parity ... ok
+test observation::tests::credit_policy_also_enforces_queue_bound_without_consuming_credit ... ok
+test observation::tests::delivery_observation_does_not_erase_confirmed_effect ... ok
+test observation::tests::newest_frame_policy_drops_oldest ... ok
+test observation::tests::stale_credit_generation_is_rejected ... ok
+test observation::tests::token_expiry_overflow_is_rejected_before_queue_mutation ... ok
+test observation::tests::tree_snapshot_cannot_cross_session_or_tree_scope ... ok
+test policy::tests::credential_replay_is_rejected_atomically ... ok
+test policy::tests::emergency_fence_never_grants_human_authority ... ok
+test result_table::tests::completed_effect_anchor_requires_positive_dispatch ... ok
+test result_table::tests::confirmed_requires_verified_delivery_and_evidence ... ok
+test result_table::tests::dispatched_work_cannot_be_fenced_not_dispatched ... ok
+test result_table::tests::final_retry_partitions_are_exact ... ok
+test result_table::tests::mutation_and_incomplete_import_precede_payload_resolution ... ok
+test result_table::tests::only_proven_absent_new_keys_redispatch ... ok
+test result_table::tests::same_key_after_transfer_observes_unless_delivery_is_proven_absent ... ok
+test result_table::tests::tables_are_exhaustive ... ok
+test transfer::tests::abort_recovery_requires_proof_and_never_replays ... ok
+test transfer::tests::both_transfer_directions_have_every_crash_boundary ... ok
+test transfer::tests::destination_restart_requires_fresh_authority_before_new_dispatch ... ok
+test transfer::tests::dispatch_alias_is_durable_and_retained_same_key_never_redispatches ... ok
+test transfer::tests::dispatch_record_must_precede_effect ... ok
+test transfer::tests::incomplete_transfer_never_dispatches ... ok
+test transfer::tests::lost_activation_ack_never_revives_source_dispatch ... ok
+test transfer::tests::record_tampering_is_rejected ... ok
+test transfer::tests::retained_lookup_rejects_tampering ... ok
+test transfer::tests::source_restart_preserves_sealed_phase_and_retained_records ... ok
+test transfer::tests::unauthenticated_import_is_rejected_not_incomplete ... ok
+test version::tests::capability_disagreement_fails_closed ... ok
+test version::tests::negotiation_uses_highest_common_minor_inclusive ... ok
+test harness::tests::full_deterministic_suite_passes ... ok
+
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/main.rs (target/debug/deps/mgo_conformance-efd0207697986bab)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/conformance.rs (target/debug/deps/conformance-e6bc25d97bd00182)
+
+running 4 tests
+test deterministic_mock_suite_passes ... ok
+test unknown_dispatch_fact_is_json_null ... ok
+test vector_manifest_lists_every_vector ... ok
+test every_vector_is_mock_marked_and_schema_versioned ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src/lib.rs (target/debug/deps/mgo_core-13ebe138f61c1c49)
+
+running 11 tests
+test tests::disconnect_and_reconnect_invalidate_leases ... ok
+test tests::actor_identity_is_carried_and_reuse_is_actor_scoped ... ok
+test tests::expired_lease_is_rejected ... ok
+test tests::human_input_uses_backend_and_invalidates_ai ... ok
+test tests::lease_ttl_bounds_are_enforced_without_state_change ... ok
+test tests::pause_invalidates_queued_actions_and_blocks_ai ... ok
+test tests::restart_invalidates_old_session_and_accepts_new_backend ... ok
+test tests::serialize_release_and_late_fencing ... ok
+test tests::takeover_fences_and_clears_queued_actions ... ok
+test tests::takeover_race_invalidates_active_result ... ok
+test tests::expiry_during_execution_reports_side_effect_and_invalid_lease_separately ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests/phase1_audit_attribution.rs (target/debug/deps/phase1_audit_attribution-55753744f2ce4cb9)
+
+running 2 tests
+test abort_transfer_audit_requires_phone_app_and_computer_independently ... ok
+test audit_phone_app_identity_comes_from_phone_runtime_evidence_not_desktop_authority ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/phase1_bounds.rs (target/debug/deps/phase1_bounds-6dd3f0063a03872d)
+
+running 6 tests
+test domain_text_proof_and_evidence_limits_are_exact ... ok
+test event_byte_bounds_are_exact ... ok
+test capability_and_observation_collection_limits_are_exact ... ok
+test peer_proof_and_visibility_collection_limits_are_exact ... ok
+test request_and_transfer_canonical_byte_limits_are_exact ... ok
+test typed_harness_and_peer_requests_enforce_overall_byte_limits ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+     Running tests/phase1_contract.rs (target/debug/deps/phase1_contract-2ae325f65b21c898)
+
+running 21 tests
+test authority_trait_fails_closed_for_missing_or_corrupt_original_scope ... ok
+test authority_trait_enforces_receipt_result_consistency_atomically_in_both_orders ... ok
+test cancellation_claims_require_evidence_and_never_claim_rollback ... ok
+test duplicate_idempotency_survives_generation_change_and_hash_conflict_is_rejected ... ok
+test durable_key_survives_remote_reconnect_but_separates_target_and_pairing ... ok
+test emergency_fence_is_fence_only_and_audit_policy_is_fail_closed ... ok
+test failed_unknown_dispatch_tristate_matches_the_architecture_table ... ok
+test frame_credit_and_ui_tree_invalidation_contracts_are_bounded ... ok
+test human_credential_replay_and_wrong_scope_fail_closed ... ok
+test idempotency_authority_rejects_every_noncurrent_claim_scope_before_ledger_access ... ok
+test intent_only_crash_recovery_keeps_dispatch_unknown_without_timestamp ... ok
+test outcome_unknown_dispatch_tristate_matches_the_architecture_table ... ok
+test privacy_redaction_never_exposes_text_keys_or_default_coordinates ... ok
+test protocol_negotiation_requires_same_major_and_overlapping_window ... ok
+test receipt_and_terminal_result_are_consistent_in_either_mutation_order ... ok
+test receipt_backed_recovery_uses_receipt_dispatch_time_and_evidence ... ok
+test stale_claim_session_and_fence_are_rejected_independently ... ok
+test reconciliation_preserves_original_authenticated_operation_scope ... ok
+test successor_authorization_rejects_namespace_changes_and_nonadvancing_generations ... ok
+test takeover_decision_is_scope_bound_and_human_action_uses_active_grant ... ok
+test unknown_outcome_is_explicit_and_dispatched_work_cannot_become_not_dispatched ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/phase1_interface.rs (target/debug/deps/phase1_interface-a344a0edd5ed40be)
+
+running 3 tests
+test every_interface_preserves_the_closed_error_taxonomy ... ok
+test capability_disclosure_filters_native_policy_without_granting_authority ... ok
+test negotiation_is_harness_neutral_and_policy_intersection_is_deterministic ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/phase1_rescope.rs (target/debug/deps/phase1_rescope-cc1f98ce11e79a6e)
+
+running 20 tests
+test activation_recovery_validates_complete_cleanup_and_rejects_malformed_records ... ok
+test activation_status_replies_have_a_closed_status_recovery_table ... ok
+test activation_peer_boundaries_recover_lost_ack_without_second_commit ... ok
+test delivery_uncertain_keeps_adapter_dispatch_and_backend_delivery_independent ... ok
+test destination_alias_projection_requires_explicit_authority_for_every_bound_identity ... ok
+test destination_aliases_resolve_payload_across_target_ids_in_both_orientations ... ok
+test destination_generations_must_be_nonzero_and_proven_at_every_boundary ... ok
+test direction_d_remote_lease_lifecycle_is_subordinate_and_audit_keeps_four_identities ... ok
+test direction_d_requires_a_current_lease_for_every_authorization_boundary ... ok
+test domain_scope_vectors_cover_both_modes_all_directions_and_remote_context ... ok
+test harness_peer_requests_cross_bind_scope_and_enforce_operation_actor_rules ... ok
+test historical_result_table_and_delivery_effect_deltas_are_exhaustive ... ok
+test interface_and_peer_vectors_are_closed_and_secret_debug_is_redacted ... ok
+test authenticated_transfer_rejects_tamper_duplicates_orientation_pairing_and_grant_faults ... ok
+test retry_decision_table_is_exhaustive_and_never_redispatches_same_key ... ok
+test target_contracts_validate_without_phone_identity_and_bind_every_live_operation ... ok
+test target_results_enforce_full_observation_delivery_and_time_semantics ... ok
+test transfer_duplicates_use_normalized_remote_session_generation ... ok
+test public_transfer_apis_drive_every_phase_and_reject_backward_time ... ok
+test transfer_vectors_cover_both_orientations_single_owner_and_fail_closed_recovery ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+
+     Running tests/phase1_target_idempotency.rs (target/debug/deps/phase1_target_idempotency-e364a45b1d36ce81)
+
+running 3 tests
+test phone_surface_transfer_retains_the_original_scope_and_key_without_a_source_device ... ok
+test remote_generation_is_normalized_only_in_lookup_identity ... ok
+test desktop_and_phone_surface_keep_same_key_across_restart_without_device_identity ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/mgo_daemon-b9e3b50a8559b2b3)
+
+running 90 tests
+test desktop_runtime::tests::activation_actor_mapping_mismatch_is_rejected_before_preparation ... ok
+test desktop_runtime::tests::audit_failure_disables_mutation_but_retains_committed_result ... ok
+test desktop_runtime::tests::backend_failure_is_retained_and_recovery_does_not_redispatch ... ok
+test desktop_runtime::tests::confirmed_remote_lease_duplicate_does_not_reissue ... ok
+test desktop_runtime::tests::desktop_lifecycle_preserves_none_device_identity_and_no_double_dispatch ... ok
+test desktop_runtime::tests::duplicate_key_conflict_is_rejected_without_second_dispatch ... ok
+test desktop_runtime::tests::durable_claim_and_audit_remain_target_attributed ... ok
+test desktop_runtime::tests::expired_lease_fails_closed_and_recovery_fences_owner ... ok
+test desktop_runtime::tests::expired_lease_can_be_released_without_renewing_authority ... ok
+test desktop_runtime::tests::lost_activation_ack_is_recoverable_from_durable_receipt ... ok
+test desktop_runtime::tests::restored_runtime_is_fail_closed_until_recovery_fences_prior_owner ... ok
+test desktop_runtime::tests::new_remote_activation_requires_fresh_generations ... ok
+test desktop_runtime::tests::stale_fence_is_rejected_without_advancing_authority ... ok
+test desktop_runtime::tests::second_active_local_lease_is_rejected_without_replacement ... ok
+test desktop_runtime::tests::stale_session_and_absent_fence_report_the_session_dimension_first ... ok
+test desktop_runtime::tests::stale_session_and_stale_fence_report_the_session_dimension_first ... ok
+test desktop_runtime::tests::unavailable_production_store_fails_closed ... ok
+test host_runtime::claim::tests::sha256_source_vectors ... ok
+test host_runtime::tests::activation_status_reply_table_and_request_correlation_are_enforced ... ok
+test host_runtime::tests::adapter_failure_audits_dispatch_and_unknown_result ... ok
+test host_runtime::tests::audit_cursor_resumes_monotonic_sequences_and_event_ids ... ok
+test host_runtime::tests::audit_and_ledger_fail_closed ... ok
+test host_runtime::tests::canonical_secret_proof_api_is_consumed_without_leaking_debug ... ok
+test host_runtime::tests::audit_failure_after_reservation_terminalizes_without_dispatch ... ok
+test host_runtime::tests::canonical_source_snapshots_are_pinned ... ok
+test host_runtime::tests::claim_is_exclusive_and_epoch_survives_recovery ... ok
+test host_runtime::tests::cleaned_revoked_claim_allows_explicit_cross_session_replacement ... ok
+test host_runtime::tests::canonical_sha256_vectors_are_stable ... ok
+test host_runtime::tests::durable_handoff_blocks_claims_until_successor_accepts ... ok
+test host_runtime::tests::cleanup_must_be_confirmed_before_new_dispatch ... ok
+test host_runtime::tests::endpoint_policy_denial_blocks_peer_open_and_clears_pending_guard ... ok
+test host_runtime::tests::fence_audits_active_human_grant_revocation ... ok
+test host_runtime::tests::durable_retry_returns_terminal_and_unknown_is_reconciled_not_redispatched ... ok
+test host_runtime::tests::fence_grant_audit_retry_retires_durable_obligation_in_same_process ... ok
+test host_runtime::tests::fence_journal_failure_is_fail_closed_and_audit_is_truthful ... ok
+test host_runtime::tests::fence_staging_failure_skips_journal_and_main_audit_but_attempts_cleanup ... ok
+test host_runtime::tests::fence_journal_mark_failure_keeps_evidence_until_restart_reconciliation ... ok
+test host_runtime::tests::fresh_runtime_recovery_preserves_fence_high_water ... ok
+test host_runtime::tests::fence_terminalizes_queued_undispatched_actions ... ok
+test host_runtime::tests::fresh_runtime_recovery_resolves_durable_partial_fence_evidence ... ok
+test host_runtime::tests::frozen_wp1_activation_and_fence_rules_are_consumed_without_reimplementation ... ok
+test host_runtime::tests::human_adapter_failure_is_unknown_and_never_replayed ... ok
+test host_runtime::tests::human_credential_rejection_audit_failure_blocks_normal_peer_operations ... ok
+test host_runtime::tests::human_audit_failure_after_reservation_terminalizes_without_dispatch ... ok
+test host_runtime::tests::human_dispatch_retry_is_durable_and_audit_is_correlated ... ok
+test host_runtime::tests::human_duplicate_in_progress_uses_retained_operation_identity ... ok
+test host_runtime::tests::human_grant_release_fails_closed_when_audit_append_fails ... ok
+test host_runtime::tests::human_takeover_cannot_grant_while_fence_evidence_is_pending ... ok
+test host_runtime::tests::human_takeover_fences_before_grant_and_consumes_credential_once ... ok
+test host_runtime::tests::human_takeover_cannot_bypass_sticky_audit_failure ... ok
+test host_runtime::tests::human_takeover_rejects_known_main_audit_outage_before_consuming_credential ... ok
+test host_runtime::tests::idempotency_retention_uses_authority_observation_time ... ok
+test host_runtime::tests::idempotency_retry_and_reconciliation_survive_claim_generation_change ... ok
+test host_runtime::tests::invalid_adapter_result_is_reconciled_as_unknown ... ok
+test host_runtime::tests::ledger_failure_after_dispatch_still_audits_dispatch_and_result ... ok
+test host_runtime::tests::invalid_human_adapter_result_is_reconciled_as_unknown ... ok
+test host_runtime::tests::peer_credential_hook_rejects_invalid_proof_before_port_entry ... ok
+test host_runtime::tests::peer_lease_renewal_rejects_evidence_before_issuance ... ok
+test host_runtime::tests::monotonic_rollback_is_rejected_before_mutation ... ok
+test host_runtime::tests::peer_open_without_attestation_is_rejected_and_guard_is_cleared ... ok
+test host_runtime::tests::pending_peer_open_requires_one_use_attestation_and_nonce_scoped_cancel ... ok
+test host_runtime::tests::recovery_waits_for_fence_journal_and_correlated_main_audit ... ok
+test host_runtime::tests::remote_reconciliation_rejects_stale_host_state_before_ledger_mutation ... ok
+test host_runtime::tests::peer_port_is_delegated_and_stale_remote_authority_fails_after_host_fence ... ok
+test host_runtime::tests::restart_recovery_waits_for_main_audit_even_without_pending_fence ... ok
+test host_runtime::tests::restart_recovery_terminalizes_retained_in_progress_work ... ok
+test host_runtime::tests::runtime_restart_recovery_reconciles_unknown_at_actual_observation_time ... ok
+test host_runtime::tests::target_results_retain_full_shared_delivery_and_timestamp_semantics ... ok
+test host_runtime::tests::zero_initial_fence_epoch_is_rejected_before_claim_mutation ... ok
+test phone_api::platform_tests::android_dispatcher_uses_transport_without_a_second_authority ... ok
+test phone_api::platform_tests::android_fresh_process_recovery_binds_cleanup_only_identity ... ok
+test phone_api::platform_tests::harmonyos_dispatcher_composes_claim_open_with_fence_binding ... ok
+test phone_api::platform_tests::harmonyos_fresh_process_recovery_uses_durable_binding_and_requires_new_claim ... ok
+test host_runtime::tests::static_contract_keeps_peer_state_machine_out_of_production_wp3 ... ok
+test phone_api::platform_tests::iphone_fresh_process_recovery_binds_cleanup_only_identity ... ok
+test phone_api::platform_tests::iphone_dispatcher_uses_platform_port_without_ios_runtime ... ok
+test phone_api::tests::audit_failure_is_sticky_until_explicit_recovery ... ok
+test phone_api::tests::credential_failure_is_audited_fail_closed_and_replay_is_rejected ... ok
+test phone_api::tests::claim_open_and_ai_observation_action_dispatch_use_typed_binding ... ok
+test phone_api::tests::emergency_fence_advances_authority_without_granting_human_input ... ok
+test phone_api::tests::duplicate_idempotency_never_causes_a_second_dispatch ... ok
+test phone_api::tests::legacy_protocol_routes_remain_compatible_and_separate ... ok
+test phone_api::tests::human_takeover_fences_before_grant_and_human_actor_comes_from_runtime ... ok
+test phone_api::tests::overlong_human_credential_ttl_is_rejected_before_authority_transition ... ok
+test phone_api::tests::malformed_oversized_unknown_version_and_unbounded_times_are_rejected ... ok
+test phone_api::tests::stale_session_and_fence_are_rejected_without_dispatch ... ok
+test phone_api::tests::recovery_clears_old_authority_and_requires_a_fresh_typed_session ... ok
+test phone_api::tests::ui_references_require_typed_session_binding_and_reject_legacy_local ... ok
+test phone_api::tests::wire_cannot_substitute_authority_scope_or_daemon_clock ... ok
+test phone_api::tests::wire_input_cannot_assert_verified_human_authority ... ok
+
+test result: ok. 90 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src/main.rs (target/debug/deps/mgo_daemon-d5b7a43c40420493)
+
+running 4 tests
+test tests::line_reader_handles_eof_and_enforces_limit ... ok
+test tests::action_logging_is_redacted ... ok
+test tests::non_loopback_bind_is_rejected ... ok
+test tests::malformed_and_large_requests_are_rejected ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/mgo_desktop_host-1a5059da747b9b1d)
+
+running 3 tests
+test tests::every_platform_reports_the_same_capability_vocabulary ... ok
+test tests::native_host_fails_closed_for_every_input ... FAILED
+test tests::one_desktop_authority_per_lineage_is_shared_by_every_platform ... FAILED
+
+failures:
+
+---- tests::native_host_fails_closed_for_every_input stdout ----
+
+thread 'tests::native_host_fails_closed_for_every_input' (2984777) panicked at crates/mgo-desktop-host/src/tests.rs:416:80:
+called `Result::unwrap()` on an `Err` value: Authority(OwnershipUncertain)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::one_desktop_authority_per_lineage_is_shared_by_every_platform stdout ----
+
+thread 'tests::one_desktop_authority_per_lineage_is_shared_by_every_platform' (2984778) panicked at crates/mgo-desktop-host/src/tests.rs:348:5:
+assertion `left == right` failed
+  left: LedgerUnavailable
+ right: StaleSession
+
+
+failures:
+    tests::native_host_fails_closed_for_every_input
+    tests::one_desktop_authority_per_lineage_is_shared_by_every_platform
+
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p mgo-desktop-host --lib`
+
+## resource sample AFTER stage
+$ MGO_TASK_BUDGET_MIB=6144 python3 scripts/check_resources.py
+{"artifact_budget_mib": 6144.0, "configured_caps": {"cargo_build_jobs": 2, "cmake_parallel_level": 2, "make_jobs": 2, "ninja_jobs": null, "rust_test_threads": 2}, "errors": [], "load_consecutive_high": true, "metrics": {"active_heavy_count": 4, "active_heavy_processes": ["56062:cargo", "58673:clang", "58675:clang", "58956:rustc"], "data_free_mib": 168375.98046875, "load1": 14.71142578125, "load15": 5.52099609375, "load5": 7.74365234375, "memory_free_percent": 40.0, "orca_renderer_percent": null, "platform": "Darwin", "swap_free_mib": 1261.31, "swap_total_mib": 3072.0, "swap_used_mib": 1810.69, "timestamp": 1796560074.392543}, "mode": "local", "ok": false, "pause_reasons": ["another heavy build/test is active (56062:cargo, 58673:clang, 58675:clang, 58956:rustc); the machine-wide heavy cap is 1"], "swap_delta_5m_mib": -568.56, "swap_free_mib": 1261.31, "swap_used_percent": 58.941731770833336, "swap_used_percent_is_informational_only": true, "warnings": ["1-minute load 14.71 exceeded 8 on two consecutive checks (reported, not blocking)"]}
+check_resources_exit=1
+$ MGO_TASK_BUDGET_MIB=6144 python3 scripts/check_disk.py
+disk preflight: 168374 MiB free; 12288 MiB required (2x measured task budget of 6144 MiB, rounded-up watermarks) at /Users/zhanping/orca/workspaces/mgo/phase1-local-validation
+check_disk_exit=0
+
+finished_at: 2026-12-06 20:27:54 CST
+end_epoch: 1796560074
+duration_seconds: 80
+exit_code: 101

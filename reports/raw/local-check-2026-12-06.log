@@ -1,0 +1,75 @@
+# mgo Phase 1 local validation - stage: check
+date_tag: 2026-12-06
+exact_command: cargo check --workspace
+cwd: /Users/zhanping/orca/workspaces/mgo/phase1-local-validation
+branch: zhpigh/phase1-local-validation
+commit: 63f322c5dbc8af45a062c8d35e43d3a585b5a12f
+started_at: 2026-12-06 20:19:10 CST
+start_epoch: 1796559550
+env: CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 CMAKE_BUILD_PARALLEL_LEVEL=2 MAKEFLAGS=-j2 MGO_TASK_BUDGET_MIB=6144
+
+## resource sample BEFORE stage (heavy slot held by this run only)
+$ MGO_TASK_BUDGET_MIB=6144 python3 scripts/check_resources.py
+{"artifact_budget_mib": 6144.0, "configured_caps": {"cargo_build_jobs": 2, "cmake_parallel_level": 2, "make_jobs": 2, "ninja_jobs": null, "rust_test_threads": 2}, "errors": [], "load_consecutive_high": false, "metrics": {"active_heavy_count": 0, "active_heavy_processes": [], "data_free_mib": 169793.8046875, "load1": 4.89208984375, "load15": 3.9990234375, "load5": 4.3916015625, "memory_free_percent": 46.0, "orca_renderer_percent": null, "platform": "Darwin", "swap_free_mib": 1708.75, "swap_total_mib": 4096.0, "swap_used_mib": 2387.25, "timestamp": 1796559550.835386}, "mode": "local", "ok": true, "pause_reasons": [], "swap_delta_5m_mib": null, "swap_free_mib": 1708.75, "swap_used_percent": 58.282470703125, "swap_used_percent_is_informational_only": true, "warnings": []}
+check_resources_exit=0
+$ MGO_TASK_BUDGET_MIB=6144 python3 scripts/check_disk.py
+disk preflight: 169794 MiB free; 12288 MiB required (2x measured task budget of 6144 MiB, rounded-up watermarks) at /Users/zhanping/orca/workspaces/mgo/phase1-local-validation
+check_disk_exit=0
+
+## stage output (verbatim)
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling version_check v0.9.5
+   Compiling generic-array v0.14.7
+   Compiling serde_core v1.0.229
+   Compiling syn v3.0.10
+    Checking typenum v1.20.1
+   Compiling zmij v1.0.23
+   Compiling serde_json v1.0.154
+   Compiling libc v0.2.191
+   Compiling serde v1.0.229
+   Compiling serde_derive v1.0.229
+    Checking memchr v2.8.3
+    Checking itoa v1.0.19
+    Checking crypto-common v0.1.7
+    Checking block-buffer v0.10.4
+   Compiling thiserror v2.0.21
+    Checking digest v0.10.7
+    Checking cpufeatures v0.2.17
+   Compiling thiserror-impl v2.0.21
+    Checking cfg-if v1.0.5
+    Checking sha2 v0.10.9
+    Checking mgo-conformance v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-conformance)
+    Checking mgo-core v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-core)
+    Checking mgo-protocol v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-protocol)
+    Checking mgo-peer v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-peer)
+    Checking mgo-backend-ios v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-backend-ios)
+    Checking mgo-backend-harmonyos v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-backend-harmonyos)
+    Checking mgo-backend-android v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-backend-android)
+    Checking mgo-client v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-client)
+    Checking mgo-observation v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-observation)
+    Checking mgo-daemon v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-daemon)
+    Checking mgo-phone-runtime v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-phone-runtime)
+    Checking mgo-harness v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-harness)
+    Checking mgo-backend-macos v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-backend-macos)
+    Checking mgo-backend-windows v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-backend-windows)
+    Checking mgo-backend-linux v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-backend-linux)
+    Checking mgo-desktop-host v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-desktop-host)
+    Checking mgo-mcp v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-mcp)
+    Checking mgo-integration v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-integration)
+    Checking mgo-cli v0.1.0 (/Users/zhanping/orca/workspaces/mgo/phase1-local-validation/crates/mgo-cli)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 15.58s
+
+## resource sample AFTER stage
+$ MGO_TASK_BUDGET_MIB=6144 python3 scripts/check_resources.py
+{"artifact_budget_mib": 6144.0, "configured_caps": {"cargo_build_jobs": 2, "cmake_parallel_level": 2, "make_jobs": 2, "ninja_jobs": null, "rust_test_threads": 2}, "errors": [], "load_consecutive_high": false, "metrics": {"active_heavy_count": 0, "active_heavy_processes": [], "data_free_mib": 169571.75, "load1": 5.73974609375, "load15": 4.080078125, "load5": 4.60107421875, "memory_free_percent": 44.0, "orca_renderer_percent": null, "platform": "Darwin", "swap_free_mib": 1716.75, "swap_total_mib": 4096.0, "swap_used_mib": 2379.25, "timestamp": 1796559566.612492}, "mode": "local", "ok": true, "pause_reasons": [], "swap_delta_5m_mib": null, "swap_free_mib": 1716.75, "swap_used_percent": 58.087158203125, "swap_used_percent_is_informational_only": true, "warnings": []}
+check_resources_exit=0
+$ MGO_TASK_BUDGET_MIB=6144 python3 scripts/check_disk.py
+disk preflight: 169571 MiB free; 12288 MiB required (2x measured task budget of 6144 MiB, rounded-up watermarks) at /Users/zhanping/orca/workspaces/mgo/phase1-local-validation
+check_disk_exit=0
+
+finished_at: 2026-12-06 20:19:26 CST
+end_epoch: 1796559566
+duration_seconds: 16
+exit_code: 0

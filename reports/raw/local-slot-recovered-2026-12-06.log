@@ -1,0 +1,26 @@
+# mgo Phase 1 local validation - slot recovery after competing emo builds
+captured_at: 2026-12-06 20:30:47 CST
+
+## competing builds exited
+emo cargo build pids 56062 and 60355 both exited (verified by pgrep/ps polling); watcher reported clearance at 20:30:38 CST
+
+## heavy process snapshot (3-field comm, authoritative)
+(none: no cargo/rustc/clippy or build process)
+
+## resource state
+20:30  up  1:44, 1 user, load averages: 6.62 7.47 5.84
+total = 3072.00M  used = 1802.69M  free = 1269.31M  (encrypted)
+System-wide memory free percentage: 43%
+/dev/disk3s1   460Gi   276Gi   164Gi    63%    3.1M  1.7G    0%   /System/Volumes/Data
+
+$ MGO_TASK_BUDGET_MIB=6144 python3 scripts/check_disk.py
+disk preflight: 167969 MiB free; 12288 MiB required (2x measured task budget of 6144 MiB, rounded-up watermarks) at /Users/zhanping/orca/workspaces/mgo/phase1-local-validation
+check_disk_exit=0
+
+$ MGO_TASK_BUDGET_MIB=6144 python3 scripts/check_resources.py
+{"artifact_budget_mib": 6144.0, "configured_caps": {"cargo_build_jobs": 2, "cmake_parallel_level": 2, "make_jobs": null, "ninja_jobs": null, "rust_test_threads": 2}, "errors": [], "load_consecutive_high": false, "metrics": {"active_heavy_count": 0, "active_heavy_processes": [], "data_free_mib": 167969.0703125, "load1": 6.49169921875, "load15": 5.83251953125, "load5": 7.4287109375, "memory_free_percent": 43.0, "orca_renderer_percent": null, "platform": "Darwin", "swap_free_mib": 1269.31, "swap_total_mib": 3072.0, "swap_used_mib": 1802.69, "timestamp": 1796560247.7870002}, "mode": "local", "ok": true, "pause_reasons": [], "swap_delta_5m_mib": -568.56, "swap_free_mib": 1269.31, "swap_used_percent": 58.681315104166664, "swap_used_percent_is_informational_only": true, "warnings": []}
+check_resources_exit=0
+
+## guard dry-run (must be GUARD_OK)
+GUARD_OK
+guard_exit=0

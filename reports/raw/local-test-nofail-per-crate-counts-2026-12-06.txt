@@ -1,0 +1,30 @@
+# Per-crate test counts - final no-fail-fast local run
+commit: 0bb376d7eb6dbe24552563ef532cbe9d863b9dd8
+command: cargo test --workspace --no-fail-fast -- --test-threads=2
+source log: reports/raw/local-test-nofail-2026-12-06.log
+note: doc-test targets are merged into their hyphenated crate package
+note: local cargo test binaries live in target/debug/deps; hosted cargo 1.100.1 puts them in target/debug/build/<crate>/<hash>/out (known item 132 finding)
+
+mgo-backend-android              passed= 13 failed=0 ignored=0 targets=3
+mgo-backend-harmonyos            passed=  7 failed=0 ignored=0 targets=3
+mgo-backend-ios                  passed=  6 failed=0 ignored=0 targets=3
+mgo-backend-linux                passed=  6 failed=0 ignored=0 targets=2
+mgo-backend-macos                passed=  5 failed=0 ignored=0 targets=2
+mgo-backend-windows              passed=  6 failed=0 ignored=0 targets=2
+mgo-cli                          passed=  6 failed=0 ignored=0 targets=1
+mgo-client                       passed=  1 failed=0 ignored=0 targets=2
+mgo-conformance                  passed= 51 failed=0 ignored=0 targets=4
+mgo-core                         passed= 66 failed=0 ignored=0 targets=8
+mgo-daemon                       passed= 94 failed=0 ignored=0 targets=3
+mgo-desktop-host                 passed=  1 failed=2 ignored=0 targets=2
+mgo-harness                      passed=  3 failed=0 ignored=0 targets=2
+mgo-integration                  passed=  7 failed=0 ignored=0 targets=2
+mgo-mcp                          passed=  7 failed=0 ignored=0 targets=3
+mgo-observation                  passed= 14 failed=0 ignored=0 targets=3
+mgo-peer                         passed= 34 failed=0 ignored=0 targets=2
+mgo-phone-runtime                passed= 25 failed=0 ignored=0 targets=2
+mgo-protocol                     passed= 34 failed=0 ignored=0 targets=3
+
+TOTALS: passed=386 failed=2 ignored=0 binaries=34 doc_targets=18
+
+The two failures are item 126's expected mgo-desktop-host defects at crates/mgo-desktop-host/src/tests.rs:416 and :348.
