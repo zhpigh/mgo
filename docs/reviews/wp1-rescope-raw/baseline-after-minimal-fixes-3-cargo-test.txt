@@ -1,8 +1,8 @@
-   Compiling mgo-core v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
-   Compiling mgo-daemon v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-daemon)
-   Compiling mgo-protocol v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol)
-   Compiling mgo-mcp v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-mcp)
-   Compiling mgo-cli v0.1.0 (/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-cli)
+   Compiling mgo-core v0.1.0 (~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
+   Compiling mgo-daemon v0.1.0 (~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-daemon)
+   Compiling mgo-protocol v0.1.0 (~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol)
+   Compiling mgo-mcp v0.1.0 (~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-mcp)
+   Compiling mgo-cli v0.1.0 (~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-cli)
 warning: unused imports: `ErrorCode` and `OperationOutcome`
   --> crates/mgo-protocol/tests/phase1_wire.rs:8:28
    |

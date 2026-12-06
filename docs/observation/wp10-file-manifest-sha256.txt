@@ -2,7 +2,7 @@
 # Branch: zhpigh/feat-wp10-shared-observation
 # Base: 1b10bbe5661cf3290ed180b661acf9483dd52b1a
 # Frozen WP1 manifest SHA-256: 3a0a0871fdeaccb96c780c75a5f943b0575af9e543016abe61580977bd848482
-# Paths are relative to /Users/zhanping/orca/workspaces/mgo/anthias.
+# Paths are relative to ~/orca/workspaces/mgo/anthias.
 # This manifest excludes its own hash to avoid a self-referential digest.
 # Exact SHA-256 for this manifest is returned in the handoff report.
 

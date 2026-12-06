@@ -6,7 +6,7 @@ WP2 works only in the existing WP2 workspace and did not edit the WP1 candidate 
 
 The active input is an exact copy of:
 
-`/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/docs/reviews/wp1-final-file-set-sha256.txt`
+`~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/docs/reviews/wp1-final-file-set-sha256.txt`
 
 - Manifest SHA-256: `3a0a0871fdeaccb96c780c75a5f943b0575af9e543016abe61580977bd848482`
 - Unique manifest files: 174; verification: 174/174 matched, zero mismatches

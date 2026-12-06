@@ -2,7 +2,7 @@
 
 Status: item 87 remains **In progress**.
 
-Scope: the two Important findings from the independent WP1 post-fix re-review, fixed only in `/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl`. Evidence baseline: architecture SHA-256 `57de65cbfd8f09b05b31116b9f74664c03f2c7ed7cf1d25aef42043c2ab7e0c0`; prior 15-file changed-manifest SHA-256 `0d0977be81341894a16aee1135430161bb895e57353af76549d4ce863644c3ea`; implementation HEAD `1b10bbe5661cf3290ed180b661acf9483dd52b1a`.
+Scope: the two Important findings from the independent WP1 post-fix re-review, fixed only in `~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl`. Evidence baseline: architecture SHA-256 `57de65cbfd8f09b05b31116b9f74664c03f2c7ed7cf1d25aef42043c2ab7e0c0`; prior 15-file changed-manifest SHA-256 `0d0977be81341894a16aee1135430161bb895e57353af76549d4ce863644c3ea`; implementation HEAD `1b10bbe5661cf3290ed180b661acf9483dd52b1a`.
 
 ## N2 — failed/unknown result validation
 

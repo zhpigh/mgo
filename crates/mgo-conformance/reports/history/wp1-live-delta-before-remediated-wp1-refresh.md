@@ -6,7 +6,7 @@ WP2 did not edit the WP1 candidate or any shared runtime/peer workspace. The his
 
 The active input is an exact copy of:
 
-`/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/docs/reviews/wp1-final-file-set-sha256.txt`
+`~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/docs/reviews/wp1-final-file-set-sha256.txt`
 
 - Manifest SHA-256: `3d30270728e7c674f682eea3b81aebfffe916378fe8cbfaf8c473426b838f935`
 - Manifest rows: 116

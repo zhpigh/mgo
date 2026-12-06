@@ -5,7 +5,7 @@ Scope: WP5 Harness adapter and consumed-snapshot evidence only. No WP1/WP10 edit
 
 ## Frozen source verification
 
-Authoritative workspace: `/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl`  
+Authoritative workspace: `~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl`  
 Commit: `1b10bbe5661cf3290ed180b661acf9483dd52b1a`  
 Manifest: `docs/reviews/wp1-final-file-set-sha256.txt`  
 Manifest SHA-256: `3a0a0871fdeaccb96c780c75a5f943b0575af9e543016abe61580977bd848482` (matches specified identity)  

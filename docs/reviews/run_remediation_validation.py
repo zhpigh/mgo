@@ -16,7 +16,9 @@ ROOT = Path(__file__).resolve().parents[2]
 RAW = ROOT / "reports" / "raw"
 VECTORS = ROOT / "crates" / "mgo-protocol" / "test-vectors" / "phase1"
 WP2_CHECKER = Path(
-    "/Users/zhanping/orca/workspaces/mgo/fireworm/crates/mgo-conformance/tools/check_vectors.py"
+    os.path.expanduser(
+        "~/orca/workspaces/mgo/fireworm/crates/mgo-conformance/tools/check_vectors.py"
+    )
 )
 STAMP = "20261206"
 PREFIX = "wp1-second-remediation-fixes"

@@ -1,7 +1,7 @@
 # WP4b frozen-seam integration handoff
 
 Date: 2026-12-06
-Workspace: `/Users/zhanping/orca/workspaces/mgo/penguin`
+Workspace: `~/orca/workspaces/mgo/penguin`
 Task: `task_9f0930b6f533`
 Dispatch: `ctx_5328ab7a1371`
 

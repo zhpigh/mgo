@@ -13,7 +13,7 @@ or capability claim.
 | Blocked second-remediation manifest | `57b95db576e247821f6398d331a69b41f0ec0603efdd56594dffca359d7bae3f` |
 | Blocked second-remediation changed list | `86d185df50a9175baf5c955b836b72e89576e71ff3d4cc2b5f31b2a269ed9551` |
 
-Implementation workspace: `/Users/zhanping/orca/workspaces/mgo/wp1-phase1-domain-wire-impl`.
+Implementation workspace: `~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl`.
 
 The blocked baseline snapshots are retained at
 `reports/raw/wp1-blocked-second-remediation-candidate-snapshot.sha256` and
