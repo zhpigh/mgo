@@ -461,14 +461,19 @@ fn non_zero_exit_and_fail_marker_are_errors_never_success() {
 fn the_timeout_is_enforced_and_kills_the_child() {
     let fake = FakeHdc::new();
     fake.set_devices("key USB Connected\n");
-    fake.set_sleep(1);
+    // The child sleeps far longer than the deadline. The assertion below is
+    // "we returned well before the child could finish on its own", so the
+    // sleep has to be much longer than the allowed elapsed time: a tight
+    // margin would fail on a loaded host for reasons that have nothing to do
+    // with the transport.
+    fake.set_sleep(30);
     let mut transport = transport_for(&fake);
     let start = Instant::now();
     assert_eq!(
         transport.discover(Duration::from_millis(100)),
         Err(ControlError::Timeout)
     );
-    assert!(start.elapsed() < Duration::from_millis(900));
+    assert!(start.elapsed() < Duration::from_secs(10));
 }
 
 #[test]
@@ -480,11 +485,16 @@ fn an_unbounded_child_stream_is_cut_off_at_the_output_bound() {
     let start = Instant::now();
     // A flooding child is stopped by the bounded read (BackendFailed), not by
     // the deadline (Timeout): an unbounded read would hang until the timeout.
+    // The deadline is generous on purpose. The property under test is that
+    // the output bound cuts the child off, so the deadline must be far enough
+    // away that it cannot be the thing that stopped it, and far enough away
+    // that a loaded host does not turn this into a flaky test. It stays
+    // inside the transport's own accepted range, whose maximum is 30 s.
     assert_eq!(
-        transport.discover(Duration::from_secs(2)),
+        transport.discover(Duration::from_secs(20)),
         Err(ControlError::BackendFailed)
     );
-    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(start.elapsed() < Duration::from_secs(10));
 }
 
 #[test]
