@@ -816,7 +816,7 @@ fn evidence(seed: u8) -> EvidenceReference {
     }
 }
 
-fn assert_error<T>(
+fn assert_error<T: std::fmt::Debug>(
     result: std::result::Result<T, super::model::DesktopRuntimeError>,
     code: ErrorCode,
 ) {
