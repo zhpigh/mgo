@@ -110,10 +110,14 @@ The coordinator extended this lane's scope to `crates/mgo-daemon/src/desktop_run
 
 ### Hosted runs for this exact SHA
 
-| Run | Workflow | Conclusion |
-| --- | --- | --- |
-| <https://github.com/zhpigh/mgo/actions/runs/47650844846> | `phase1-evidence` | `failure` (only the `verdict` step) |
-| <https://github.com/zhpigh/mgo/actions/runs/47650844913> | `exact-head-and-merge-candidate` | `failure` (only `Run just check`) |
+The code fix is `ab9a8e9990648d8fc205fb994d3e0bbd8d47edf8`; the branch tip is `4273327eb22c…`, which adds only the evidence document on top.
+
+| Run | SHA | Workflow | Conclusion |
+| --- | --- | --- | --- |
+| 47650844846 | `ab9a8e9` | `phase1-evidence` | `failure` (only the `verdict` step) |
+| 47650844913 | `ab9a8e9` | `exact-head-and-merge-candidate` | `failure` (only `Run just check`) |
+| 47651180056 | `4273327` | `phase1-evidence` | `failure` (only the `verdict` step) |
+| 47651180047 | `4273327` | `exact-head-and-merge-candidate` | `failure` (only `Run just check`) |
 
 The `phase1-evidence` run reports these stage outcomes:
 
@@ -127,7 +131,9 @@ build=success
 integration=failure
 ```
 
-**Every test target passes. The workspace test step is green.**
+**Every test target passes. The workspace test step is green.** The run on the branch tip `4273327` reports the identical stage outcomes and the identical inventory.
+
+The coordinator merged this fix into the integration line as `3da5076` ("merge(desktop-runtime): scope ownership admission per lineage and refresh the revision"). The integration head's own evidence run on that SHA, <https://github.com/zhpigh/mgo/actions/runs/47651176682>, reports the same stage outcomes with `test=success` and "no failing test target was recorded in the test log", and the same 390 passed / 0 failed inventory. The `crates/` content of the merge is byte-identical to `ab9a8e9`.
 
 ### The three `mgo-desktop-host` regressions
 
@@ -193,8 +199,10 @@ This failure is **not** introduced by this branch. It reproduces identically on 
 | 47650513585 | `0bb376d` | failure (2 desktop-host tests) | FAIL |
 | 47650518963 | `0bb376d` | failure (2 desktop-host tests) | FAIL |
 | 47650844846 | `ab9a8e9` (this branch) | **success** | FAIL |
+| 47651171409 | `3da5076` (integration head, fix merged) | **success** | FAIL |
+| 47651176682 | `3da5076` (integration head, fix merged) | **success** | FAIL |
 
-`cli_contract.py` fails on every integration-head SHA and on this branch, with the identical timeout and the identical command line. It is a pre-existing defect in the CLI queue path, outside `crates/mgo-daemon/src/desktop_runtime/**` and outside `crates/mgo-desktop-host/**`, and outside this lane's scope. It is reported here rather than fixed, per the instruction to report the first error outside the two defects.
+`cli_contract.py` fails on every SHA that has run it, with the identical timeout and the identical command line. The file is byte-identical between this branch and the integration head and has not been touched since `21b3006` ("fix: correlate actions and harden local protocol boundaries"). It is a pre-existing defect in the CLI queue path, outside `crates/mgo-daemon/src/desktop_runtime/**` and outside `crates/mgo-desktop-host/**`, and outside this lane's scope. It is reported here rather than fixed, per the instruction to report the first error outside the two defects. It needs an owner.
 
 The `mock_contract.py` and `mcp_contract.py` integration scripts failed on the older integration SHAs `58640b3` and `6d12f5f`, and pass on this branch.
 
