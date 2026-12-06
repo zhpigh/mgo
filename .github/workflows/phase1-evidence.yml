@@ -26,6 +26,7 @@ name: phase1-evidence
 #                  failure_injection -> disk_preflight_test ->
 #                  resource_preflight_test -> skill_package_contract ->
 #                  sdk_contract -> sdk_phone_socket_contract ->
+#                  sdk_desktop_socket_contract ->
 #                  source_drop_contract (gate contract)
 #
 # The counts in this header are not typed by hand. They are stated once, in the
@@ -35,9 +36,9 @@ name: phase1-evidence
 # names both values.
 #
 # integration-vocabulary:
-#   integration-array: 14
-#   behavioural-scripts: 13
-#   harness-importers: 9
+#   integration-array: 15
+#   behavioural-scripts: 14
+#   harness-importers: 10
 #   separate-gate: source_drop_contract.py
 #
 # The integration array therefore has the entries listed above. The behavioural
@@ -247,6 +248,7 @@ jobs:
             skill_package_contract.py
             sdk_contract.py
             sdk_phone_socket_contract.py
+            sdk_desktop_socket_contract.py
           )
           failures=0
           {

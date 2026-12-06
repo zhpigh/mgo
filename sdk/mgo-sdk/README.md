@@ -21,6 +21,35 @@ It owns no authority.
   result reports. It returns `None` when there is no result, so a transport
   success is never mistaken for a confirmed effect.
 
+## Phone and desktop surfaces
+
+The SDK exposes both mgo directions over their own daemon-local route sets and
+transports. The two namespaces are disjoint: there is no fallback between them,
+and a transport for one direction refuses the other.
+
+* **Phone.** `MgoSdk::phone` drives the eight closed `PhoneApiRoute` values
+  through the re-exported `TcpTransport`, configured from
+  `MGO_PHONE_API_ADDR`. `MgoSdk::phone_with_api_version` is the additive
+  explicit-version probe.
+* **Desktop.** `MgoSdk::desktop` drives the twelve closed `DesktopApiRoute`
+  values through the re-exported `DesktopTcpTransport`, configured from
+  `MGO_DESKTOP_API_ADDR`. `MgoSdk::desktop_with_api_version` is the additive
+  explicit-version probe. `DESKTOP_API_VERSION`,
+  `MAX_DESKTOP_API_TIMEOUT_MS` and `DEFAULT_DESKTOP_API_TIMEOUT_MS` are
+  re-exported/exported so a consumer can build the versioned request without
+  reaching into `mgo-harness`.
+
+`DesktopTcpTransport` is the documented non-production, unauthenticated,
+loopback-only JSON-lines framing adapter. It provides no authentication, TLS,
+pairing, credential storage, reconnect, or blind retry. A connect failure is
+`NotSent`; a failure after writing begins is `Unknown` and must be reconciled.
+An unsupported `api_version`, an unknown DTO field, or an oversized body is
+refused locally with `retryable == false` and `delivery == NotSent`; a daemon
+authority refusal is `delivery == ResponseReceived`. The SDK does not re-expose
+the daemon's stable `reason`; callers see the protocol code and delivery
+disposition, consistent with the rule below that stable errors carry no backend
+diagnostic.
+
 ## Versioning policy
 
 * The major version of `SDK_API_VERSION` tracks the frozen WP1 protocol major.
@@ -77,5 +106,19 @@ let response = sdk.session(
 ## Status
 
 Implemented, compile-proved and deterministically tested against a fake
-transport. No real daemon, device, credential, or account was contacted. See
+transport. The two socket contracts additionally drive the SDK against a live
+`mgo-daemon` loopback listener, with the daemon running a deterministic mock
+backend:
+
+* `tests/integration/sdk_phone_socket_contract.py` drives all eight phone
+  routes to `mgo-daemon --backend phone` (mock Android backend).
+* `tests/integration/sdk_desktop_socket_contract.py` drives all twelve desktop
+  routes to `mgo-daemon --backend desktop` (mock desktop backend, in-memory
+  store).
+
+No real device, real desktop session, credential, or account was contacted, and
+no external network service was used. The desktop transport is not a production
+transport, and the desktop API grants no human identity (takeover is a policy
+refusal) and has no durable store. Desktop human takeover and heartbeat
+success are not claimed. See
 `docs/reports/phase1-mobile-native-and-sdk-2026-12-06.md`.

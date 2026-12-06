@@ -76,6 +76,7 @@ integration:
     python3 tests/integration/skill_package_contract.py
     python3 tests/integration/sdk_contract.py
     python3 tests/integration/sdk_phone_socket_contract.py
+    python3 tests/integration/sdk_desktop_socket_contract.py
 
 # Full gate. The order below is the Phase 0 order and is preserved exactly:
 #   disk -> resources -> fmt -> clippy -> test -> ignored test -> docs ->
