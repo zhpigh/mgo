@@ -21,7 +21,7 @@
 # working tree. The Phase 1 surfaces named below are inside that scope and are
 # additionally reported per scope so a reviewer can confirm they were scanned:
 #   crates/mgo-daemon/src/phone_api
-#   crates/mgo-daemon/src/desktop_runtime
+#   crates/mgo-desktop-runtime (authority runtime, desktop API, audit sink)
 #   crates/mgo-backend-*   (platform backend crates)
 #   docs/
 #
@@ -37,7 +37,7 @@ SCANNED=0
 
 PHASE1_SCOPES=(
   "crates/mgo-daemon/src/phone_api"
-  "crates/mgo-daemon/src/desktop_runtime"
+  "crates/mgo-desktop-runtime"
   "crates/mgo-backend-android"
   "crates/mgo-backend-macos"
   "crates/mgo-backend-windows"

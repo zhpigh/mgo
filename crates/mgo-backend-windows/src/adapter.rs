@@ -15,7 +15,7 @@ use mgo_core::phase1::{
     target::{TargetActionEnvelope, TargetOperationResult},
     version::SchemaVersion,
 };
-use mgo_daemon::desktop_runtime::model::{
+use mgo_desktop_runtime::desktop_runtime::model::{
     DesktopAdapterDispatch, DesktopBackendBinding, DesktopInputAdapter,
 };
 

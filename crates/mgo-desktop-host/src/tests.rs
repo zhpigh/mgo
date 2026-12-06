@@ -28,7 +28,7 @@ use mgo_core::phase1::{
     target::{TargetAction, TargetActionEnvelope, TargetSessionState},
     version::{ProtocolVersion, SchemaVersion},
 };
-use mgo_daemon::desktop_runtime::{
+use mgo_desktop_runtime::desktop_runtime::{
     NoopDesktopAuditSink,
     mock_store::MockDesktopAuthorityStore,
     model::{
@@ -145,7 +145,8 @@ fn connect(
     binding: &DesktopBackendBinding,
     claim_id: &str,
     context_suffix: &str,
-) -> Result<DesktopAuthorityOutcome, mgo_daemon::desktop_runtime::model::DesktopRuntimeError> {
+) -> Result<DesktopAuthorityOutcome, mgo_desktop_runtime::desktop_runtime::model::DesktopRuntimeError>
+{
     host.runtime().connect(DesktopConnectRequest {
         binding: binding.clone(),
         claim_id: ClaimId::new(claim_id).unwrap(),
@@ -505,4 +506,165 @@ fn native_hosts_fail_closed_for_every_input() {
         );
         assert_eq!(terminal.was_dispatched, WasDispatched::False);
     }
+}
+
+#[test]
+fn desktop_api_description_is_honest_for_every_platform() {
+    let harness = Harness::new();
+    for platform in DesktopPlatform::ALL {
+        let host = harness.host(platform, DesktopBackendMode::Mock);
+        let description = host.description("memory", false);
+        assert_eq!(description.platform, platform.as_str());
+        assert_eq!(description.mode, "mock");
+        assert_eq!(description.control_direction, "local_desktop");
+        assert_eq!(description.api_version, "1");
+        assert_eq!(description.store, "memory");
+        assert!(!description.store_durable);
+        assert!(!description.human_takeover_over_api);
+        assert_eq!(
+            description.capabilities.len(),
+            host.capability_rows().len(),
+            "the API must not add or drop capability rows"
+        );
+        let limitations = description.limitations.join(" ");
+        assert!(limitations.contains("in-memory and non-durable"));
+        assert!(limitations.contains("No desktop human credential"));
+        assert!(limitations.contains("Accessibility-tree"));
+        assert!(limitations.contains("Screen capture"));
+        for row in &description.capabilities {
+            if row.status == "blocked" {
+                assert!(
+                    row.fails_closed,
+                    "a blocked capability must fail closed: {row:?}"
+                );
+            }
+            if platform != DesktopPlatform::MacOs {
+                assert_ne!(
+                    row.status, "verified_on_named_host",
+                    "only macOS may carry named-host evidence"
+                );
+            }
+        }
+        let api_verified = description
+            .capabilities
+            .iter()
+            .filter(|row| row.status == "verified_on_named_host")
+            .count();
+        let matrix_verified = host
+            .capability_rows()
+            .iter()
+            .filter(|row| row.status == HostCapabilityStatus::VerifiedOnNamedHost)
+            .count();
+        assert_eq!(api_verified, matrix_verified);
+    }
+}
+
+#[test]
+fn desktop_api_dispatches_through_the_host_runtime() {
+    use mgo_desktop_runtime::api::{DESKTOP_API_VERSION, DesktopApiDispatcher, DesktopApiServer};
+    use mgo_desktop_runtime::desktop_runtime::system::MemoryDesktopAuditSink;
+    use serde_json::{Value, json};
+
+    let store = Arc::new(MockDesktopAuthorityStore::new(DesktopAuthorityConfig::DEFAULT).unwrap());
+    let clock = Arc::new(ManualDesktopClock::new(
+        TimestampMs(1_000),
+        MonotonicMillis(10_000),
+    ));
+    let audit = Arc::new(MemoryDesktopAuditSink::new());
+    let host = DesktopHost::new(
+        store,
+        audit.clone(),
+        clock.clone(),
+        DesktopPlatform::MacOs,
+        DesktopBackendMode::Mock,
+    )
+    .unwrap();
+    let dispatcher = DesktopApiDispatcher::new(host.runtime_arc(), clock, audit);
+    let server = DesktopApiServer::new(dispatcher, host.description("memory", false));
+    assert!(
+        Arc::ptr_eq(&host.runtime_arc(), server.dispatcher().runtime()),
+        "the API dispatcher and the host must share one runtime"
+    );
+
+    let call = |request: Value| -> Value {
+        let reply = server.handle_line(&request.to_string());
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert!(reply.get("error").is_none(), "unexpected error: {reply}");
+        reply["outcome"].clone()
+    };
+    let binding = json!({
+        "authority_scope": {
+            "target_lineage_id": "lineage-api-1",
+            "target_id": "target-api-1",
+            "app_id": "app-api-1"
+        },
+        "session_id": "desktop-api-session-1",
+        "daemon_boot_id": "boot-api-1",
+        "daemon_instance_id": "daemon-api-1",
+        "backend_instance_id": "backend-api-1",
+        "transport_generation": 1
+    });
+    let connected = call(json!({
+        "op": "connect",
+        "api_version": DESKTOP_API_VERSION,
+        "request_id": "req-api-connect-1",
+        "correlation_id": "corr-api-connect-1",
+        "request": {
+            "binding": binding,
+            "claim_id": "claim-api-1",
+            "actor_id": "actor-api-1",
+            "allowed_actions": ["observe", "act", "human_takeover", "emergency_fence"],
+            "capability_evidence_hash": "22".repeat(32),
+            "backend_exclusivity": {
+                "evidence_id": "evidence-api-1",
+                "kind": "mock_contract",
+                "source": "deterministic-test",
+                "source_version": "1",
+                "observed_at_ms": 1_000,
+                "hash": "00".repeat(32),
+                "interpretation": "mock backend, not a real device"
+            },
+            "requested_claim_ttl_ms": 30_000
+        }
+    }));
+    assert_eq!(connected["outcome"], "connected");
+    let claim_epoch = connected["claim_epoch"].as_u64().unwrap();
+    let session_generation = connected["session_generation"].as_u64().unwrap();
+    let fence_epoch = connected["fence_epoch"].as_u64().unwrap();
+    let activated = call(json!({
+        "op": "activate",
+        "api_version": DESKTOP_API_VERSION,
+        "request_id": "req-api-activate-1",
+        "correlation_id": "corr-api-activate-1",
+        "request": {
+            "binding": binding,
+            "claim_id": "claim-api-1",
+            "claim_epoch": claim_epoch,
+            "fence_epoch": fence_epoch
+        }
+    }));
+    assert_eq!(activated["outcome"], "activated");
+    let submitted = call(json!({
+        "op": "submit",
+        "api_version": DESKTOP_API_VERSION,
+        "request_id": "req-api-submit-1",
+        "correlation_id": "corr-api-submit-1",
+        "request": {
+            "binding": binding,
+            "session_generation": session_generation,
+            "claim_id": "claim-api-1",
+            "claim_epoch": claim_epoch,
+            "fence_epoch": fence_epoch,
+            "actor": {"actor_id": "actor-api-1"},
+            "action": {"action": "tap", "x": 3, "y": 4},
+            "operation_id": "00000000-0000-4000-8000-000000000002",
+            "idempotency_key": "key-api-1"
+        }
+    }));
+    assert_eq!(submitted["outcome"], "submitted");
+    assert_eq!(submitted["disposition"], "dispatched");
+    assert_eq!(host.mock().unwrap().event_count(), 1);
+    let snapshot = host.runtime().snapshot().unwrap().unwrap();
+    assert_eq!(snapshot.claims.len(), 1);
+    assert_eq!(snapshot.idempotency.len(), 1);
 }

@@ -1,15 +1,21 @@
 ---
 name: mgo-device-control
-description: Control supported phone targets through the MGO Phase 1 MCP tools or CLI, using the daemon-owned phone API and fail-closed delivery, takeover, fence, and reconciliation rules.
+description: Control supported phone targets or the local desktop direction through the MGO Phase 1 MCP tools or CLI, using the daemon-owned phone and desktop APIs with fail-closed delivery, takeover, fence, and reconciliation rules.
 ---
 
 # MGO device control (Phase 1)
 
-This skill targets the frozen WP1 protocol **1.0** and the daemon-local phone
-API **version 1**. It is a **source-only** integration: no production phone API
-listener, caller authentication, persistent authority store, or real-device
-verification is shipped. Use it only where an authorized daemon transport has
-been explicitly configured.
+This skill targets the frozen WP1 protocol **1.0**, the daemon-local phone API
+**version 1**, and the daemon-local desktop API **version 1**. It is a
+**source-only** integration: no production API listener, caller
+authentication, persistent authority store, or real-device verification is
+shipped. Use it only where an authorized daemon transport has been explicitly
+configured.
+
+The phone direction and the desktop direction are **separate**: separate
+backends, listeners, request envelopes, tool namespaces, and CLI families.
+Never send a desktop request through the phone surface or a phone request
+through the desktop surface, and never fall back between them.
 
 ## Authority boundary
 
@@ -87,6 +93,41 @@ describes recovery.
   `mgo_phase1_recover` / `mgo phase1 recover` as in the [recovery example](examples/recover.md).
   Do not use recover in place of grant release or resume under the old claim.
 
+## Desktop direction (Direction A)
+
+The desktop direction is a **separate** surface from the phone workflow. Start
+the daemon with `--backend desktop`; it starts no phone controller. Use
+`mgo-mcp --desktop` or `mgo desktop <command>`, with the loopback-only
+transport address `MGO_DESKTOP_API_ADDR`. Without an explicitly configured
+transport, calls fail closed with `backend_disconnected` and `not_sent`.
+
+- **Twelve `mgo_desktop_*` tools** mirror the twelve `mgo desktop` commands:
+  `capabilities`, `status`, `audit-summary`, `connect`, `activate`, `lease`,
+  `submit`, `heartbeat`, `fence`, `human-takeover`, `release`, `recover`.
+- The daemon's single `DesktopAuthorityRuntime` owns claim, session, lease,
+  fence, idempotency, audit, and takeover. The surface keeps no authority
+  state and derives the target-action envelope and hashes.
+- Desktop screen coordinates are valid **only** on this direction. They are
+  never sent to the phone direction, and a `device_id` is rejected here.
+- **No desktop human takeover.** Phase 1 has no desktop human credential.
+  `mgo_desktop_human_takeover` / `mgo desktop human-takeover` always returns
+  `human_action_not_authorized` with the stable reason
+  `desktop_human_takeover_not_available` and `retryable: false`. Do not retry
+  it or send a credential.
+- **Fence only with `emergency_fence`.** Every other trigger is refused per
+  trigger with `permission_denied` and
+  `desktop_fence_trigger_<trigger>_not_available`; the refusal is recorded in
+  the API refusal log, not as an authority fence event.
+- **Read `capabilities` before acting.** It states at runtime that the
+  authority store is **in-memory and non-durable**, that there is no desktop
+  human credential, that accessibility-tree observation and `ui_reference` are
+  not implemented, that screen capture is not implemented, and that
+  connected-computer (Direction D) authority is not reachable.
+- A `submitted` disposition is not proof of the intended screen effect.
+
+See the [desktop direction example](examples/desktop-direction.md) for the full
+connect/activate/lease/submit/fence sequence.
+
 ## Unknown or uncertain outcome
 
 The result envelope reports `delivery` as one of:
@@ -114,11 +155,14 @@ Do not describe any platform as real-device capable based on this source tree.
 - MCP: start `mgo-mcp --phase1`, initialize JSON-RPC, list the fourteen
   `mgo_phase1_*` tools, and call them by name. The legacy mock server remains a
   separate default mode.
-- CLI: use `mgo phase1 <command>`. Stdout is one stable JSON object and always
-  includes `request_id`. Exit codes are `0` success, `2` invalid request, `4`
+- CLI: use `mgo phase1 <command>` or, for the desktop direction,
+  `mgo desktop <command>`. Stdout is one stable JSON object and always includes
+  `request_id`. Exit codes are `0` success, `2` invalid request, `4`
   permission/human authority, `5` protocol version, `6` backend/broker
   unavailable, and `1` any other failure.
 
-The opt-in transport address is `MGO_PHONE_API_ADDR`. There is no listener in
-this source tree; without an explicitly provided authorized transport, calls
-fail closed with `backend_disconnected` and `not_sent`.
+The opt-in phone transport address is `MGO_PHONE_API_ADDR`. There is no
+listener in this source tree; without an explicitly provided authorized
+transport, calls fail closed with `backend_disconnected` and `not_sent`. The
+desktop direction uses `MGO_DESKTOP_API_ADDR` instead and never reads the phone
+address.

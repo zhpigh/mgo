@@ -1050,7 +1050,10 @@ impl CommonClient for UnavailableClient {
     }
 }
 
-fn read_response_limited<R: BufRead>(reader: &mut R, max: usize) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_response_limited<R: BufRead>(
+    reader: &mut R,
+    max: usize,
+) -> io::Result<Option<Vec<u8>>> {
     let mut line = Vec::with_capacity(max.min(8 * 1024));
     loop {
         let available = reader.fill_buf()?;
@@ -1080,7 +1083,7 @@ fn read_response_limited<R: BufRead>(reader: &mut R, max: usize) -> io::Result<O
     }
 }
 
-fn map_read_error(error: io::Error) -> AdapterError {
+pub(crate) fn map_read_error(error: io::Error) -> AdapterError {
     match error.kind() {
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => AdapterError {
             code: ErrorCode::BackendTimeout,

@@ -20,10 +20,20 @@ use std::sync::Arc;
 use mgo_backend_linux::{LinuxDesktopInputAdapter, MockLinuxBackend, NativeLinuxBackend};
 use mgo_backend_macos::{MacOsDesktopInputAdapter, MockMacOsBackend, NativeMacOsBackend};
 use mgo_backend_windows::{MockWindowsBackend, NativeWindowsBackend, WindowsDesktopInputAdapter};
-use mgo_daemon::desktop_runtime::{
-    model::{DesktopAuditSink, DesktopAuthorityStore, DesktopInputAdapter, DesktopRuntimeError},
-    runtime::{DesktopAuthorityRuntime, DesktopClock},
+use mgo_desktop_runtime::{
+    api::{
+        DESKTOP_API_VERSION, DESKTOP_CONTROL_DIRECTION, DESKTOP_LIMITATIONS, DesktopCapabilityRow,
+        DesktopHostDescription,
+    },
+    desktop_runtime::{
+        model::{
+            DesktopAuditSink, DesktopAuthorityStore, DesktopInputAdapter, DesktopRuntimeError,
+        },
+        runtime::{DesktopAuthorityRuntime, DesktopClock},
+    },
 };
+
+pub mod desktop_api;
 
 #[cfg(test)]
 mod tests;
@@ -62,6 +72,16 @@ pub enum DesktopBackendMode {
     /// the public platform input path; off its platform it binds a fail-closed
     /// `Unsupported` dependency set.
     Native,
+}
+
+impl DesktopBackendMode {
+    /// Stable, machine-readable backend-mode name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mock => "mock",
+            Self::Native => "native",
+        }
+    }
 }
 
 /// A handle to the deterministic mock backend of a host.
@@ -118,6 +138,19 @@ pub enum HostCapabilityStatus {
     NotRealDeviceVerified,
 }
 
+impl HostCapabilityStatus {
+    /// Stable, machine-readable status name used by the desktop API.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Implemented => "implemented",
+            Self::NativeImplemented => "native_implemented",
+            Self::VerifiedOnNamedHost => "verified_on_named_host",
+            Self::Blocked => "blocked",
+            Self::NotRealDeviceVerified => "not_real_device_verified",
+        }
+    }
+}
+
 /// One row of the unified desktop capability matrix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostCapabilityRow {
@@ -142,7 +175,7 @@ pub struct HostCapabilityRow {
 pub struct DesktopHost {
     platform: DesktopPlatform,
     mode: DesktopBackendMode,
-    runtime: DesktopAuthorityRuntime,
+    runtime: Arc<DesktopAuthorityRuntime>,
     mock: Option<MockDesktopBackend>,
 }
 
@@ -203,7 +236,8 @@ impl DesktopHost {
                 None,
             ),
         };
-        let runtime = DesktopAuthorityRuntime::new(store, audit, clock)?.with_adapter(adapter);
+        let runtime =
+            Arc::new(DesktopAuthorityRuntime::new(store, audit, clock)?.with_adapter(adapter));
         Ok(Self {
             platform,
             mode,
@@ -225,6 +259,53 @@ impl DesktopHost {
     /// The single shared desktop authority runtime.
     pub fn runtime(&self) -> &DesktopAuthorityRuntime {
         &self.runtime
+    }
+
+    /// A shared handle to the single desktop authority runtime.
+    ///
+    /// The API dispatcher holds this same instance. It is not a second runtime.
+    pub fn runtime_arc(&self) -> Arc<DesktopAuthorityRuntime> {
+        self.runtime.clone()
+    }
+
+    /// The runtime-visible host description used by `capabilities` and
+    /// `status`. It is derived from the authoritative capability matrix and
+    /// states the Phase 1 limitations explicitly.
+    pub fn description(&self, store: &str, store_durable: bool) -> DesktopHostDescription {
+        DesktopHostDescription {
+            platform: self.platform.as_str().to_string(),
+            mode: self.mode.as_str().to_string(),
+            control_direction: DESKTOP_CONTROL_DIRECTION.to_string(),
+            api_version: DESKTOP_API_VERSION.to_string(),
+            store: store.to_string(),
+            store_durable,
+            human_takeover_over_api: false,
+            capabilities: self
+                .capability_rows()
+                .into_iter()
+                .map(|row| DesktopCapabilityRow {
+                    platform: row.platform.as_str().to_string(),
+                    capability: row.capability.to_string(),
+                    status: row.status.as_str().to_string(),
+                    required_permissions: row
+                        .required_permissions
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect(),
+                    display_servers: row
+                        .display_servers
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect(),
+                    fails_closed: row.fails_closed,
+                    note: row.note.to_string(),
+                })
+                .collect(),
+            limitations: DESKTOP_LIMITATIONS
+                .iter()
+                .map(|limitation| (*limitation).to_string())
+                .collect(),
+        }
     }
 
     /// The deterministic mock backend, when the host runs in mock mode.

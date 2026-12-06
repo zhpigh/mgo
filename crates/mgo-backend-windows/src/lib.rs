@@ -2,7 +2,7 @@
 //!
 //! Scope: platform I/O only. This crate contains no claim, session, lease,
 //! fence, idempotency, audit or peer state machine. It implements the shared
-//! `DesktopInputAdapter` contract (`mgo_daemon::desktop_runtime::model`)
+//! `DesktopInputAdapter` contract (`mgo_desktop_runtime::desktop_runtime::model`)
 //! so that the Windows desktop is driven by exactly the same shared desktop
 //! authority as the macOS and Linux desktops.
 //!

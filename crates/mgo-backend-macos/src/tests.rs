@@ -29,7 +29,7 @@ use mgo_core::phase1::{
     target::{TargetAction, TargetActionEnvelope},
     version::{ProtocolVersion, SchemaVersion},
 };
-use mgo_daemon::desktop_runtime::{
+use mgo_desktop_runtime::desktop_runtime::{
     NoopDesktopAuditSink,
     mock_store::MockDesktopAuthorityStore,
     model::{
@@ -114,23 +114,25 @@ impl Fixture {
             ActorIdentity::ai_or_untrusted_same_user(ActorId::new("actor-macos-1").unwrap());
         let request_context = context("1");
         assert!(matches!(
-            runtime.connect(mgo_daemon::desktop_runtime::model::DesktopConnectRequest {
-                binding: binding.clone(),
-                claim_id: ClaimId::new("claim-macos-1").unwrap(),
-                actor_id: actor.actor_id.clone(),
-                allowed_actions: BTreeSet::from([
-                    TargetAction::Observe,
-                    TargetAction::Act,
-                    TargetAction::HumanTakeover,
-                    TargetAction::EmergencyFence,
-                ]),
-                capability_evidence_hash: Sha256::from_bytes([1; 32]),
-                backend_exclusivity: evidence(1),
-                requested_claim_ttl_ms: DesktopAuthorityConfig::DEFAULT.claim_ttl_ms,
-                wall_at: clock.wall_at(),
-                monotonic_at: clock.monotonic_at(),
-                context: request_context.clone(),
-            }),
+            runtime.connect(
+                mgo_desktop_runtime::desktop_runtime::model::DesktopConnectRequest {
+                    binding: binding.clone(),
+                    claim_id: ClaimId::new("claim-macos-1").unwrap(),
+                    actor_id: actor.actor_id.clone(),
+                    allowed_actions: BTreeSet::from([
+                        TargetAction::Observe,
+                        TargetAction::Act,
+                        TargetAction::HumanTakeover,
+                        TargetAction::EmergencyFence,
+                    ]),
+                    capability_evidence_hash: Sha256::from_bytes([1; 32]),
+                    backend_exclusivity: evidence(1),
+                    requested_claim_ttl_ms: DesktopAuthorityConfig::DEFAULT.claim_ttl_ms,
+                    wall_at: clock.wall_at(),
+                    monotonic_at: clock.monotonic_at(),
+                    context: request_context.clone(),
+                }
+            ),
             Ok(DesktopAuthorityOutcome::Connected { .. })
         ));
         let DesktopAuthorityOutcome::Activated {
@@ -278,7 +280,7 @@ fn ambiguous_transport_failure_recovers_without_a_second_dispatch() {
     assert_eq!(error.error_code(), ErrorCode::OutcomeUnknown);
     assert_eq!(
         fixture.runtime.status(),
-        mgo_daemon::desktop_runtime::model::DesktopAuthorityStatus::BackendUncertain
+        mgo_desktop_runtime::desktop_runtime::model::DesktopAuthorityStatus::BackendUncertain
     );
     assert_eq!(fixture.backend.ambiguous_dispatch_count(), 1);
     assert_eq!(fixture.backend.events().len(), 1);
@@ -295,7 +297,7 @@ fn ambiguous_transport_failure_recovers_without_a_second_dispatch() {
     // and no further event reaches the host.
     assert_eq!(
         fixture.runtime.status(),
-        mgo_daemon::desktop_runtime::model::DesktopAuthorityStatus::BackendUncertain
+        mgo_desktop_runtime::desktop_runtime::model::DesktopAuthorityStatus::BackendUncertain
     );
     let error = fixture
         .runtime

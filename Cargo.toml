@@ -4,6 +4,7 @@ exclude = ["experiments/desktop-stack"]
 members = [
     "crates/mgo-core",
     "crates/mgo-daemon",
+    "crates/mgo-desktop-runtime",
     "crates/mgo-cli",
     "crates/mgo-backend-android",
     "crates/mgo-backend-macos",

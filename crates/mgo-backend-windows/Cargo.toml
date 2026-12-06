@@ -8,4 +8,4 @@ description = "Fail-closed Windows desktop input adapter bound to the shared ite
 
 [dependencies]
 mgo-core.workspace = true
-mgo-daemon.workspace = true
+mgo-desktop-runtime = { path = "../mgo-desktop-runtime" }
