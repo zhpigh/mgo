@@ -42,7 +42,7 @@ lint:
 
 # Heavy stage 2: Rust unit tests, then the ignored suite.
 test:
-    cargo test --workspace -- --test-threads=2
+    cargo test --workspace --no-fail-fast -- --test-threads=2
     cargo test --workspace -- --ignored --test-threads=2
 
 # Heavy stage 3: build the Phase 1 runnable surfaces used by the contract tests.
