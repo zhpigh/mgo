@@ -9,7 +9,7 @@ Browser console / daemon-backed CLI / MCP stdio server
                 Android mock contract / read-only probe
 ```
 
-The daemon owns one synthetic device, `local`. TCP and HTTP bind only to numeric loopback addresses. `--stdio` serves newline-delimited JSON on stdin/stdout without binding TCP; stdout contains protocol responses only and diagnostics go to stderr. The browser console is a local HTTP observation/RPC surface, **not MCP**.
+The daemon owns one synthetic device, `local`. The JSON-lines TCP transport, the browser-console HTTP surface and every other listener bind only to numeric loopback addresses. `--stdio` serves newline-delimited JSON on stdin/stdout without binding TCP; stdout contains protocol responses only and diagnostics go to stderr. The browser console is the human's local HTTP observation/input/RPC surface, **not MCP**, and the phone API bridge is a daemon-local library surface that installs no transport of its own.
 
 ## Protocol and ownership
 
@@ -25,9 +25,9 @@ Human input crosses the same backend trait as AI input. It fences AI work and cl
 
 ## Transport boundaries
 
-- Daemon TCP/stdio: JSON-lines, 65,536-byte request limit, explicit `invalid_request`, `request_too_large`, and `request_timeout` responses. EOF, timeout, and oversized input close the client stream; daemon termination closes the listener.
+- Daemon JSON-lines (TCP)/stdio: JSON-lines, 65,536-byte request limit, explicit `invalid_request`, `request_too_large`, and `request_timeout` responses. EOF, timeout, and oversized input close the client stream; daemon termination closes the listener.
 - CLI: every command uses `mgo-client` to connect to the running daemon. Its transport deadline is `max(3s, action_timeout) + 5s`, beyond the daemon's end-to-end action deadline. Text is read from stdin with a bounded line reader and is not echoed.
 - MCP: `mgo-mcp` implements MCP JSON-RPC 2.0 over stdio, protocol version `2024-11-05`, with `initialize`, `tools/list`, and `tools/call`. It is a client of the daemon, not an alternate control path.
-- HTTP: serves the browser console and loopback RPC/status endpoints. It has bounded headers/body and no frame stream.
+- HTTP: serves the browser console — the human's observation/input surface — and the loopback status/RPC endpoints. It binds only to a numeric loopback address, is mock-only, has bounded headers/body, enforces loopback `Host`/`Origin` checks, and serves no frame stream. The phone API bridge installs no transport of its own.
 
 The Android mock contract reports deterministic action counters and failure injection. It has no ADB, scrcpy, frame, UI-tree, host-pointer, or host-keyboard path. The separate Android probe is read-only and advertises no input capability. Real transport remains unimplemented and unverified.

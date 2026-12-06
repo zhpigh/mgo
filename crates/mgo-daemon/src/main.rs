@@ -243,7 +243,7 @@ fn main() {
     let http_listener = config
         .http
         .as_deref()
-        .map(|bind| mgo_daemon::bind_http_listener(bind).expect("bind http"));
+        .map(|bind| TcpListener::bind(bind).expect("bind http"));
     let backend: Arc<dyn Backend> = Arc::new(MockAndroidBackend::new(config.failure, config.delay));
     let core = Controller::new(Some(backend));
     if let Some(listener) = http_listener {

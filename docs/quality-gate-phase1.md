@@ -156,7 +156,7 @@ invocation would write a marker and fail the contract.
 | `harness.py` | loopback-only helpers, mock daemon process management and already-built test-binary discovery |
 | `daemon_smoke.py` | list devices, mock backend flags, lease acquisition, tap, takeover and late-action rejection |
 | `stdio_contract.py` | no TCP bind under `--stdio`, protocol-only stdout, bounded reads and EOF classification |
-| `mock_contract.py` | Phase 1 fixtures, no-HTTP transport surface, the daemon phone API bridge and the shared desktop authority runtime |
+| `mock_contract.py` | Phase 1 fixtures, loopback JSON-lines/stdio/browser-console transport surface, the transport-free daemon phone API bridge and the shared desktop authority runtime |
 | `cli_contract.py` | daemon-backed commands, session fencing, stdin privacy, concurrent deadlines and transport errors |
 | `mcp_contract.py` | MCP JSON-RPC initialize, tools/list, tools/call, fencing and error codes |
 | `failure_injection.py` | malformed/oversized/timeout/EOF input, lease expiry, mock failure modes, reconnect and restart fencing |
