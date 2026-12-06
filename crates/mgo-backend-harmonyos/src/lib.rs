@@ -1,13 +1,32 @@
 //! Non-authoritative HarmonyOS device port for the daemon-local `InputAdapter`.
 //!
-//! The imported WP1 facade, idempotency adapter, and observation-evidence module
-//! remain in the source tree as inactive reference material; none is compiled or
-//! exported here. This crate performs no HarmonyOS IPC, device discovery, network
-//! I/O, or host input capture. `SessionRuntime` remains the sole authority.
+//! The live surface is [`hdc::HdcTransport`], a real transport over the
+//! documented HarmonyOS Device Connector (`hdc`) command line, plus
+//! [`MockHarmonyTransport`] for deterministic contract regressions. Both
+//! implement [`HarmonyTransport`]. The imported WP1 facade, idempotency adapter,
+//! and observation-evidence module remain inactive reference material; none is
+//! compiled or exported here.
+//!
+//! This crate owns platform I/O only. `SessionRuntime` remains the sole claim,
+//! session, lease, fence, idempotency, audit and human authority.
+//!
+//! No HarmonyOS host was connected while this transport was written. It is
+//! implemented, compile-proved and deterministically tested against a fake
+//! connector binary; it is **not** behaviour-verified on real HarmonyOS
+//! hardware. The observation is recorded in
+//! `evidence/phase1-harmonyos-hdc-transport-2026-12-06.md`.
+
+pub mod hdc;
 
 use mgo_core::{Action, ControlError};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+
+pub use hdc::{
+    EnvironmentHdcPath, FixedHdcPath, HDC_PATH_ENV, HdcError, HdcPathResolver, HdcTransport,
+    MAX_COMMAND_OUTPUT_BYTES, MAX_OBSERVATION_BYTES, MAX_STDERR_BYTES, MAX_TARGET_LIST_BYTES,
+    MAX_TEXT_BYTES, MIN_HARMONY_API_LEVEL, SWIPE_SMOOTH_MS,
+};
 
 /// Stable names for the platform operations this adapter can report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,11 +43,21 @@ pub enum HarmonyCapability {
     HumanTakeover,
 }
 
-/// Evidence/status is explicit: mock support is not a platform capability.
+/// Evidence/status is explicit. Every level below `HostVerified` describes
+/// source and deterministic tests only; it never claims device behaviour.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "status")]
 pub enum CapabilityStatus {
+    /// Exercised only through the deterministic mock transport.
     MockImplementedNotRealDeviceVerified,
+    /// Implemented in the real `hdc` transport, compile-proved and exercised by
+    /// deterministic fake-connector tests, but never run against real hardware.
+    TransportImplementedNotRealDeviceVerified,
+    /// Behaviour verified on a named device host, with the evidence recorded in
+    /// the named repository path. No HarmonyOS row uses this status.
+    HostVerified { host: String, evidence: String },
+    /// The platform cannot support the capability honestly. The transport
+    /// fails closed rather than emulating it.
     PlatformBlocked { reason: String },
 }
 
@@ -39,54 +68,63 @@ pub struct CapabilityEntry {
     pub status: CapabilityStatus,
 }
 
-const PLATFORM_BLOCK_REASON: &str =
-    "No approved production HarmonyOS daemon interface is established; UiTest is test-HAP-only.";
+const PAIRING_BLOCK_REASON: &str = "hdc device authorization is a user-side USB-debugging handshake; the transport only reads the documented authorization state and never requests, grants, or modifies a device permission.";
+const ACCESSIBILITY_BLOCK_REASON: &str = "The UI-tree path is not implemented in this transport; uitest is a separate device-side test tool with its own HAP/permission boundary.";
+const CLIPBOARD_BLOCK_REASON: &str = "Clipboard access is not part of HarmonyTransport and must not be emulated through the input path.";
+const TAKEOVER_BLOCK_REASON: &str = "No documented device-side primitive cancels input already accepted by uinput; cancel_and_confirm refuses with BackendUnavailable instead of claiming a cancellation it did not perform.";
+
+const TRANSPORT_EVIDENCE: &str = "evidence/phase1-harmonyos-hdc-transport-2026-12-06.md";
 
 /// Capability inventory is descriptive and never grants authority.
 pub fn capability_matrix() -> Vec<CapabilityEntry> {
-    use CapabilityStatus::MockImplementedNotRealDeviceVerified as Mock;
+    use CapabilityStatus::TransportImplementedNotRealDeviceVerified as Transport;
     use HarmonyCapability::*;
-    let blocked = || CapabilityStatus::PlatformBlocked {
-        reason: PLATFORM_BLOCK_REASON.to_owned(),
+    let blocked = |reason: &str| CapabilityStatus::PlatformBlocked {
+        reason: reason.to_owned(),
     };
     vec![
         CapabilityEntry {
             capability: Discovery,
-            status: blocked(),
+            status: Transport,
         },
         CapabilityEntry {
             capability: TrustedPairing,
-            status: blocked(),
+            status: blocked(PAIRING_BLOCK_REASON),
         },
         CapabilityEntry {
             capability: ScreenObservation,
-            status: Mock,
+            status: Transport,
         },
         CapabilityEntry {
             capability: AccessibilityTree,
-            status: blocked(),
+            status: blocked(ACCESSIBILITY_BLOCK_REASON),
         },
         CapabilityEntry {
             capability: TouchInput,
-            status: Mock,
+            status: Transport,
         },
         CapabilityEntry {
             capability: KeyInput,
-            status: Mock,
+            status: Transport,
         },
         CapabilityEntry {
             capability: TextInput,
-            status: Mock,
+            status: Transport,
         },
         CapabilityEntry {
             capability: Clipboard,
-            status: blocked(),
+            status: blocked(CLIPBOARD_BLOCK_REASON),
         },
         CapabilityEntry {
             capability: HumanTakeover,
-            status: Mock,
+            status: blocked(TAKEOVER_BLOCK_REASON),
         },
     ]
+}
+
+/// Repository path that records the compile-proved transport observation.
+pub const fn transport_evidence_path() -> &'static str {
+    TRANSPORT_EVIDENCE
 }
 
 /// Device-domain lifecycle only. Human grant authority is never represented here.
@@ -118,8 +156,12 @@ pub enum MockEvent {
     },
 }
 
-/// Version carried by the mock handshake; a future public transport must negotiate
-/// this before the session can become permission-bearing.
+/// mgo's own transport-contract version.
+///
+/// The mock returns it directly. The `hdc` transport returns it only after the
+/// documented device authorization state is `Connected` and the device API
+/// level satisfies [`MIN_HARMONY_API_LEVEL`]; `hdc` itself has no versioned
+/// handshake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProtocolVersion {
@@ -140,8 +182,11 @@ pub struct DiscoveredDevice {
     pub transport: String,
 }
 
-/// A frame is an observation artifact from the device boundary. The mock uses
-/// fixed bytes; real capture/encoding remains blocked until a public API exists.
+/// A frame is an observation artifact from the device boundary.
+///
+/// The mock uses fixed bytes. The `hdc` transport fills it from the documented
+/// `snapshot_display -f` / `file recv` path with a bounded JPEG read; the bytes
+/// are never logged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObservationFrame {
@@ -199,9 +244,9 @@ pub trait HarmonyTransport: Send {
     fn close(&mut self, timeout: Duration);
 }
 
-const MAX_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const MAX_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn validate_timeout(timeout: Duration) -> Result<(), ControlError> {
+pub(crate) fn validate_timeout(timeout: Duration) -> Result<(), ControlError> {
     if timeout.is_zero() || timeout > MAX_TRANSPORT_TIMEOUT {
         Err(ControlError::InvalidAction)
     } else {
