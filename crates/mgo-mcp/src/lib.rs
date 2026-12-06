@@ -1,3 +1,5 @@
+pub mod phase1;
+
 use mgo_client::{ClientError, DaemonClient};
 use mgo_core::Action;
 use mgo_protocol::{Request, Response};

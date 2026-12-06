@@ -5,6 +5,8 @@
 //! never create claims, leases, grants, or fence epochs. The runtime remains the
 //! authority for capability, direction, and interface support.
 
+pub mod phase1;
+
 use std::{fmt, time::Duration};
 
 use mgo_core::phase1::{
@@ -133,6 +135,26 @@ pub trait CommonClient: Send + Sync {
         &self,
         request: &ProtocolEnvelope<ClientRequest>,
     ) -> Result<ServerResponse, AdapterError>;
+
+    /// Additive Phase 1 extension for the daemon-local phone API routes.
+    ///
+    /// The bytes are the closed `PhoneApiRequest` JSON body (including `op`,
+    /// `api_version`, and `request`). The default is fail-closed so every
+    /// pre-existing `CommonClient` implementation remains source compatible and
+    /// cannot accidentally serve a phone route it does not understand.
+    fn invoke_phone_route(
+        &self,
+        route: crate::phase1::PhoneApiRoute,
+        request: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, AdapterError> {
+        let _ = (route, request, timeout);
+        Err(AdapterError {
+            code: ErrorCode::UnsupportedCapability,
+            retryable: false,
+            delivery: DeliveryDisposition::NotSent,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,6 +281,26 @@ impl<C: CommonClient> McpAdapter<C> {
     }
 }
 
+/// Additive: an MCP adapter is itself a common client, so the Phase 1 surface
+/// can reuse the shared checked invocation path instead of forking it.
+impl<C: CommonClient> CommonClient for McpAdapter<C> {
+    fn invoke(
+        &self,
+        request: &ProtocolEnvelope<ClientRequest>,
+    ) -> Result<ServerResponse, AdapterError> {
+        invoke_checked(&self.0, request)
+    }
+
+    fn invoke_phone_route(
+        &self,
+        route: crate::phase1::PhoneApiRoute,
+        request: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, AdapterError> {
+        self.0.invoke_phone_route(route, request, timeout)
+    }
+}
+
 #[derive(Clone)]
 pub struct CliAdapter<C>(pub C);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,7 +357,36 @@ impl<C: CommonClient> CliAdapter<C> {
         }
     }
 }
+
+/// Additive: a CLI adapter is itself a common client, so the Phase 1 CLI
+/// surface reuses the shared checked invocation path and error map.
+impl<C: CommonClient> CommonClient for CliAdapter<C> {
+    fn invoke(
+        &self,
+        request: &ProtocolEnvelope<ClientRequest>,
+    ) -> Result<ServerResponse, AdapterError> {
+        invoke_checked(&self.0, request)
+    }
+
+    fn invoke_phone_route(
+        &self,
+        route: crate::phase1::PhoneApiRoute,
+        request: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, AdapterError> {
+        self.0.invoke_phone_route(route, request, timeout)
+    }
+}
 fn error_exit(code: ErrorCode) -> u8 {
+    exit_code_for(code)
+}
+
+/// Stable exit-code map shared by every CLI surface.
+///
+/// `2` invalid request, `4` permission or human authority, `5` protocol
+/// version, `6` backend or broker unavailable, `1` any other failure, `0`
+/// success. An uncertain delivery is never reported as a success.
+pub fn exit_code_for(code: ErrorCode) -> u8 {
     match code {
         ErrorCode::InvalidRequest => 2,
         ErrorCode::PermissionDenied | ErrorCode::HumanActionNotAuthorized => 4,
