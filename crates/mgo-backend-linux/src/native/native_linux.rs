@@ -589,10 +589,10 @@ impl EventInjector for LinuxEventInjector {
         if button && !session.button(false) {
             return Err(LinuxBackendError::TransportFailure);
         }
-        if let Some(keycode) = key {
-            if !session.key(keycode, false) {
-                return Err(LinuxBackendError::TransportFailure);
-            }
+        if let Some(keycode) = key
+            && !session.key(keycode, false)
+        {
+            return Err(LinuxBackendError::TransportFailure);
         }
         session.flush();
         let mut held = self.held();
