@@ -105,7 +105,7 @@ The result envelope reports `delivery` as one of:
 |---|---|---|
 | Android | An ADB transport implementation exists for discovery, observation, UI tree, touch/key/text, power/window, and human-takeover seams. | All ADB capabilities are **not real-device verified**. Clipboard read/write are blocked because shell clipboard behavior is version/permission dependent. |
 | iOS | The source models the adapter boundary and a mock. | Every real capability is **platform blocked**: user-mediated discovery only, no production host control transport, no arbitrary cross-app capture/accessibility, no public touch/key/text injection, no general host clipboard access, and no real takeover signaling. |
-| HarmonyOS | A deterministic mock lifecycle and input seam exist. | Discovery, trusted pairing, accessibility tree, and clipboard are **platform blocked**. Screen/touch/key/text/takeover are **mock-only, not real-device verified**; UiTest is test-HAP-only. |
+| HarmonyOS | A real `hdc` transport exists for discovery, screen observation, touch/key/text input and the device-authorization check. | Every capability is **not real-device verified**. Trusted pairing, accessibility tree, clipboard and takeover cancellation are **platform blocked**; no documented device-side cancellation primitive exists, so the transport refuses instead of claiming one. |
 
 Do not describe any platform as real-device capable based on this source tree.
 

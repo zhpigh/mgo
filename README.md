@@ -12,7 +12,7 @@ mgo aims to let humans and AI Harnesses share phone control through a local Phon
 | L3 | Recurrent device regression | Not reached |
 | L4 | Released supported product | Not reached |
 
-Android real input/mirror/UI tree: implemented code paths exist in the selectable ADB backend but are unverified against any real device; the default daemon is mock-only. iPhone and HarmonyOS: experimental/unverified. Latency values in the project plan are targets, not current claims. See [capability matrix](docs/device-capabilities.md), [security](docs/security.md), and [device evidence](evidence/device-probe.md).
+Android real input/mirror/UI tree: implemented code paths exist in the selectable ADB backend but are unverified against any real device; the default daemon is mock-only. HarmonyOS has an `hdc` transport that is implemented and deterministically tested but not behaviour-verified on hardware; iPhone remains experimental/unverified. Latency values in the project plan are targets, not current claims. See [capability matrix](docs/device-capabilities.md), [HarmonyOS transport evidence](evidence/phase1-harmonyos-hdc-transport-2026-12-06.md), [security](docs/security.md), and [device evidence](evidence/device-probe.md).
 
 ## Build and check
 
