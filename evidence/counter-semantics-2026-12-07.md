@@ -25,6 +25,15 @@ suite 680 passed / 0 failed / 2 ignored); that revision was reviewed
 NEEDS CHANGES, so its gate result is superseded and is **not** evidence for
 this head.
 
+**Which SHA the gate covers.** The gate above ran on `883a959`. The published
+head of PR #24 is `565d4e02e8e1026e11d144055743ec3fa373af0f`, whose only
+difference from `883a959` is this evidence file:
+`git diff --name-only 883a959 565d4e0` prints exactly
+`evidence/counter-semantics-2026-12-07.md`, and excluding that file the diff
+is empty. The code tree is byte-identical, so this gate result is evidence for
+the published head as well. The number is stated here because the two SHAs
+differ and a reader must not mistake that difference for an unverified head.
+
 Stages, each recorded separately and never summed:
 
 | Stage | Exit | Elapsed |
