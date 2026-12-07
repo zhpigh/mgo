@@ -70,7 +70,7 @@ thread already holds, and succeeds when uncontended. Those standalone checks cov
 
 ## Local negative controls — `998095d`
 
-Source: the actual negative-control command output retained in the original Orca session. The per-mutant temporary logs are no longer in `/tmp`; the persistent gate log cited above is a separate artifact. The first run was classified **INVALID** because the runner mistook Cargo’s `error: test failed, to rerun pass` footer for a compiler error. Only the **second run** is used as mutation evidence. Each isolated mutant compiled and then failed at the intended assertion:
+Source: the actual negative-control command output retained in the original Orca session. The per-mutant temporary logs are no longer in `/tmp`; the persistent gate log cited above is a separate artifact. The first run was **INVALID**. Mutants A and C compiled and failed at their intended assertions, but the runner misclassified Cargo’s `error: test failed, to rerun pass` footer as a compilation failure. Mutant B never ran: the round 4 comment edit had invalidated its patch context, so `git apply` rejected it with `patch does not apply`. No result from the first run is counted as mutation evidence. The table records only the **second run**, in which each isolated mutant compiled and failed at its intended assertion:
 
 | Mutant | Regression | Observed value | Expected by the assertion |
 |---|---|---|---|
