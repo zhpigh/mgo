@@ -9,15 +9,21 @@ prep `a6650df09f2efa3a32456ccbad7f3bde83394fee`, the interrupted candidate
 `65f7041b9c185914b8d2039d32299dbd1ca639eb` and published PR #24 head
 `49158b33ff9bc1fb5fcaf90bb7dceff92644d971` are preserved separately.
 
-### Completed local full gate (2026-12-07, 09:10 CST)
+### Completed local full gate (2026-12-07, 09:34 CST)
 
 The full gate **completed with exit 0** on candidate
-`bc64872c36835ef1e96d335655379f02679a67de`, run under the exclusive machine
+`883a95968a21b897ccc62dcbe3c32a9e8d389e5d`, run under the exclusive machine
 heavy-build window granted by the local assistant. Host: macOS Darwin 24.6.0,
 arm64, `rustc 1.98.0 (88d9e12ae 2026-08-18)`, `cargo 1.98.0`,
 `just 1.59.0`. Caps: `CARGO_BUILD_JOBS=2`, `RUST_TEST_THREADS=2`,
-`CARGO_NET_OFFLINE=true`, stages serial. Total elapsed 140 s; no slot wait
+`CARGO_NET_OFFLINE=true`, stages serial. Total elapsed 114 s; no slot wait
 before starting.
+
+This is the head that carries the review fixes below. An earlier complete gate
+ran on `bc64872c36835ef1e96d335655379f02679a67de` (140 s, exit 0, default
+suite 680 passed / 0 failed / 2 ignored); that revision was reviewed
+NEEDS CHANGES, so its gate result is superseded and is **not** evidence for
+this head.
 
 Stages, each recorded separately and never summed:
 
@@ -25,17 +31,17 @@ Stages, each recorded separately and never summed:
 |---|---|---|
 | preflight (disk + resources) | 0 | 0 s |
 | policy (docs, integration-script count, skill package, source drop, privacy) | 0 | 11 s |
-| lint (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -D warnings`) | 0 | 6 s |
-| cross-target | 0 | 18 s |
-| test (default suite) | 0 | 45 s |
+| lint (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -D warnings`) | 0 | 8 s |
+| cross-target | 0 | 17 s |
+| test (default suite) | 0 | 33 s |
 | test (separate `--ignored` suite) | 0 | 3 s |
 | build-daemon | 0 | 1 s |
-| integration (14 scripts) | 0 | 55 s |
+| integration (14 scripts) | 0 | 41 s |
 
 Suite numbers, reported separately:
 
 - Default suite `cargo test --workspace --no-fail-fast -- --test-threads=2`:
-  **680 passed, 0 failed, 2 ignored** across 58 `test result:` rows;
+  **681 passed, 0 failed, 2 ignored** across 58 `test result:` rows;
   **0** `test result: FAILED` lines.
 - Separate `cargo test --workspace -- --ignored --test-threads=2`:
   **2 passed, 0 failed, 0 ignored** across 58 `test result:` rows;
@@ -56,7 +62,9 @@ PR #24's own regressions are present and passing on this tree, by name:
 `adb::tests::adb_backend_read_only_discovery_is_not_an_executed_action`,
 `adb::tests::adb_backend_counts_a_successful_input_as_exactly_one_executed_action`,
 `adb::tests::executed_action_counter_has_the_same_meaning_for_mock_and_adb`,
-`tests::failed_mock_attempt_is_not_an_executed_action`.
+`tests::failed_mock_attempt_is_not_an_executed_action`,
+and the review-fix regression
+`adb::tests::adb_backend_reports_input_attempt_while_transport_is_in_flight`.
 
 The previously failing item-174 fixture test also passes on this tree:
 `android_accessibility::tests::cancel_and_release_succeed_only_when_the_service_confirms`.
@@ -66,6 +74,37 @@ The earlier interrupted run on `b86b1d2` (SIGTERM; exit 143) and the run on
 passes**; they are superseded by this completed run, and their incomplete
 results are not added to it.
 
+### Review fixes (commit 883a959)
+
+An independent review of the earlier head `c2e45e0` returned NEEDS CHANGES on
+five findings, all of which this commit fixes:
+
+1. `action_attempts` was counted *after* the transport returned, so an action
+   in flight reported zero attempts. `counted()` now takes a closure and a new
+   `execute_input()` increments `action_attempts` before dispatching, while
+   `executed_actions`, `input_reached_device` and `last_action` still change
+   only after the transport returns `Ok`. The seven non-action call sites
+   (discover, connect, pair, capture frame, snapshot UI tree, reconnect,
+   shutdown) still touch only `real_transport_calls`.
+2. `AdbProbeBackend` reported hard-coded zero attempts, so a refused execute
+   claimed the backend was never asked. It now carries an attempt counter and
+   reports one attempt and zero executed actions for a refused execute.
+3. The `CountingBackend` and `BlockingBackend` test doubles in `mgo-core` and
+   `mgo-protocol` filled both counters from one `calls` counter and reported
+   `last_action: None` unconditionally. They now count attempts at dispatch
+   and set executed actions and `last_action` only on success.
+4. Three rejection-path guards asserted only that no action was *executed* and
+   so no longer caught an attempt on a rejected request. They now also assert
+   that no attempt was made (`tests/integration/cli_contract.py`,
+   `tests/integration/daemon_smoke.py`, `crates/mgo-protocol/src/lib.rs`).
+
+One assertion's message text changed without its number changing: the queued
+case in `cli_contract.py` now reads "the expired queued action reached the
+backend" instead of "never reached the backend". Under dispatch-time attempt
+accounting that action did reach the backend and simply had not completed;
+the asserted value `action_attempts == 1` is unchanged, as are the concurrent
+case's 2 attempts / 1 execution.
+
 ### Rebase fidelity
 
 None of PR #24's nine functional/test files changed upstream from `cc34dc5`
@@ -74,6 +113,10 @@ the patch already reviewed and approved on the published head `49158b3`: for
 those nine paths, `git diff cc34dc5 49158b3` and
 `git diff ed8eaf0 bc64872` each produce a **33,930-byte** patch with SHA-256
 `c254a3a256914e1a88fde9a05fb35013121d6d77bf07363efcb31248f5b6f89f`.
+The review fixes of commit `883a959` are a separate change on top of that
+patch; they touch the same four crates plus the two integration scripts and
+were reviewed as their own diff.
+
 The only other changes from the base are this evidence record, the dated
 [freeze scope clarification](../docs/reviews/wp1-contract-freeze-2026-12-06.md)
 and the item-174 fixture fix, which touches one file in one crate's test
@@ -82,10 +125,10 @@ changed.
 
 ### Hosted evidence and review status on this head
 
-The independent review dispatched for `bc64872` had not returned a verdict when
-this record was written; a verdict anchored to a different SHA does not cover
-this head. Hosted lanes for this head are recorded in the PR when it is
-published.
+The independent review of `c2e45e0` returned NEEDS CHANGES on five findings;
+those fixes are commit `883a959` and this record. A verdict anchored to a
+different SHA does not cover this head. Hosted lanes and the review verdict for
+this head are recorded in the PR when it is published.
 
 The expanded integration gate includes the desktop API, phone SDK and desktop
 SDK socket contracts: 15 workflow entries, 14 behavioural scripts, 10 harness
@@ -278,7 +321,7 @@ manifest matching is not a pass criterion for merged master.
 
 - The pre-fix code counted transport calls as actions and set `last_action`
   before the transport call; PR #18 did not touch those files.
-- The full local gate on candidate `bc64872` completed with exit 0: 680 passed /
+- The full local gate on candidate `883a959` completed with exit 0: 681 passed /
   0 failed / 2 ignored on the default suite (58 result rows) and 2 passed /
   0 failed / 0 ignored on the separate `--ignored` suite (58 result rows);
   0 `test result: FAILED` lines in either; all four cross-targets PASS; all
