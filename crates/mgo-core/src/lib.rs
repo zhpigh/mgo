@@ -61,19 +61,20 @@ pub enum Owner {
 
 /// Backend-agnostic status of the device boundary.
 ///
-/// The counters deliberately separate three different facts: what the backend
-/// was asked to do, what it actually executed, and what crossed the real
-/// transport. Only `action_calls` (with `input_reached_device`) is evidence
-/// that an input action was executed, and only `input_reached_device` is
-/// evidence that it reached a real device. Transport traffic is never action
-/// evidence, and an attempt is never a success. Within one snapshot the
-/// execution count and last action describe the same set of successes:
+/// The counters distinguish input attempts, input calls that returned `Ok`,
+/// and calls that crossed the real transport boundary. Transport traffic and
+/// attempts do not establish success. `input_reached_device` records successful
+/// input at the transport boundary, not verified delivery to a physical device.
+/// Within one snapshot the execution count and last action describe the same
+/// set of successes:
 /// `action_calls == 0` if and only if `last_action` is `None`.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct BackendStatus {
     pub name: String,
     pub transport: String,
     pub mock: bool,
+    /// For the ADB backend, a connected target is present. This check does not
+    /// exclude emulator serials, unlike the read-only `mgo_backend_android::detect()` probe.
     pub real_device: bool,
     pub online: bool,
     /// Input actions the backend executed successfully (the device-boundary
@@ -90,17 +91,19 @@ pub struct BackendStatus {
     /// The most recent successfully executed action kind, or `None` when no
     /// action has executed. A refused or timed-out attempt does not set it.
     pub last_action: Option<String>,
-    /// `true` only once an input action was executed successfully against a
-    /// real device. Always `false` for a mock backend, so the payload alone
-    /// distinguishes mock execution from real-device delivery without the
-    /// reader knowing which backend is selected.
+    /// `true` once an input call at the transport boundary returns `Ok`.
+    /// Always `false` for a mock backend. This flag is cumulative over the
+    /// backend's lifetime: it does not describe a particular action or the
+    /// currently connected target after a device switch.
     ///
-    /// The success it records is the transport's success, not the UI's: an
-    /// ADB `execute_device_input` returning `Ok` means the transport accepted
-    /// the command and the device's shell reported success. It does not by
-    /// itself prove that the UI changed or that the intended effect occurred.
-    /// A device report must not cite this flag as proof that an action took
-    /// effect; only an observation of the device state can establish that.
+    /// ADB observes the local adb client's exit status. The transport does not
+    /// establish that a remote exit-status protocol is in use, so this flag
+    /// cannot distinguish a remote command failure from success. It also does
+    /// not distinguish a physical device from an emulator or other emulated
+    /// target.
+    ///
+    /// A device report must not cite this flag as proof of a UI effect. Only
+    /// an observation of device state can establish that the action took effect.
     pub input_reached_device: bool,
 }
 

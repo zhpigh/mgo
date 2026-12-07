@@ -76,11 +76,11 @@ impl Backend for AdbAndroidBackend {
     }
 
     fn status(&self) -> BackendStatus {
-        // The one place a mock or an unattached device must never look real:
-        // `real_device` is derived from the transport's actual connection
-        // state, never asserted. A discovered but unauthorized device has no
-        // connected serial, so it stays offline and not a real controllable
-        // device until the human approves pairing and the device is connected.
+        // `real_device` reflects the presence of a connected ADB target; it
+        // does not exclude emulator serials. A discovered but unauthorized
+        // device has no connected serial and stays offline until authorized
+        // and connected. `input_reached_device` is cumulative transport-boundary
+        // success, not confirmation of remote shell success or a UI effect.
         // Connection state is independent of the counters. Read it before
         // locking them so the transport lock, lookup and clone cannot delay
         // counter updates.

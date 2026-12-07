@@ -237,10 +237,10 @@
         <dl class="readout">
           <dt>Backend</dt><dd id="backendName">loading</dd>
           <dt>Transport</dt><dd id="backendTransport">loading</dd>
-          <dt>Real device</dt><dd id="realDevice">unknown</dd>
+          <dt>Connected non-mock target</dt><dd id="realDevice" title="May include an emulator; does not verify a physical device.">unknown</dd>
           <dt>Actions executed</dt><dd id="executedCalls">unknown</dd>
           <dt>Action attempts</dt><dd id="attemptedCalls">unknown</dd>
-          <dt>Input reached device</dt><dd id="inputReached">unknown</dd>
+          <dt>Input transport success (lifetime)</dt><dd id="inputReached" title="Does not confirm remote shell success or a UI effect.">unknown</dd>
           <dt>Real transport calls</dt><dd id="realCalls">unknown</dd>
           <dt>Queue</dt><dd id="queue">unknown</dd>
         </dl>
@@ -386,10 +386,10 @@
       $("backendTransport").textContent = backend.transport || "none";
       $("backendMode").textContent = backend.mock ? "MOCK CONTRACT" : "non-mock / unverified";
       $("backendOnline").textContent = String(Boolean(backend.online));
-      $("realDevice").textContent = backend.real_device ? "true" : "false";
+      $("realDevice").textContent = String(backend.real_device ?? "unknown");
       $("executedCalls").textContent = String(backend.action_calls ?? "unknown");
       $("attemptedCalls").textContent = String(backend.action_attempts ?? "unknown");
-      $("inputReached").textContent = backend.input_reached_device ? "true" : "false";
+      $("inputReached").textContent = String(backend.input_reached_device ?? "unknown");
       $("realCalls").textContent = String(backend.real_transport_calls ?? "unknown");
       $("lastAction").textContent = `last executed: ${backend.last_action || "none"}`;
       $("capabilities").textContent = (status.capabilities || []).join(", ") || "none";
@@ -410,6 +410,8 @@
         $("stateValue").textContent = "OFFLINE";
         $("stateCode").textContent = "daemon unreachable";
         $("deviceOnline").textContent = "offline";
+        $("realDevice").textContent = "unknown";
+        $("inputReached").textContent = "unknown";
       }
     }
 
