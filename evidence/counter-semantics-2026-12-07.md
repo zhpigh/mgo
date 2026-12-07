@@ -18,8 +18,8 @@ The two light stages do not compile or test anything and do not occupy the machi
 
 | Stage | Check | Measured result |
 |---|---|---|
-| preflight | `scripts/check_disk.py` | exit 0 — 162226 MiB free against the 8192 MiB required (2x the 4096 MiB task budget) |
-| preflight | `scripts/check_resources.py` | exit 0 — `ok=true`, load1 3.36, memory free 49.0%, swap used 5332.9 of 6144 MiB, 0 active heavy processes, no pause reasons |
+| preflight | `scripts/check_disk.py` | exit 0 — 162400 MiB free against the 8192 MiB required (2x the 4096 MiB task budget) |
+| preflight | `scripts/check_resources.py` | exit 0 — `ok=true`, load1 4.0, memory free 48.0%, swap used 5332.9 of 6144 MiB, 0 active heavy processes, no pause reasons |
 | policy | `scripts/check_docs.py` | exit 0 — gate document, resource policy, justfile stages, workflow evidence and Phase 1 fixtures present |
 | policy | `scripts/check_integration_scripts.py` | exit 0 — verified `integration-array=15`, `behavioural-scripts=14`, `harness-importers=10`, `separate-gate=source_drop_contract.py` |
 | policy | `scripts/check_skill_package.py` | exit 0 — 14 `--phase1` MCP tools, 12 `--desktop` MCP tools, 12 default MCP tools, 14 CLI commands, 12 desktop CLI commands, 46 CLI flags |
