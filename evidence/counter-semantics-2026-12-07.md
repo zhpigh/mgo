@@ -2,24 +2,90 @@
 
 ## Item 168: local candidate on merged master
 
-Base: `3e3a0fdf977b6bf40078651ee3916262d0c99aa1` (PR #28, after #25–#27).
+Base: `3e3a0fdf977b6bf40078651ee3916262d0c99aa1` (PR #28, after #25–#27),
+plus the item-174 fixture fix `ed8eaf003fc5077b88e4125fedceb4c8ab08963a`.
 Counter code: `7b65b006380700b9658aabcc2f4469a2bc2057d7`. The previous local
-prep `a6650df09f2efa3a32456ccbad7f3bde83394fee` and published PR #24 head
+prep `a6650df09f2efa3a32456ccbad7f3bde83394fee`, the interrupted candidate
+`65f7041b9c185914b8d2039d32299dbd1ca639eb` and published PR #24 head
 `49158b33ff9bc1fb5fcaf90bb7dceff92644d971` are preserved separately.
-The local `just check` started on `b86b1d2a22920efef65d25de4766bba49ef3ca72`
-(same base and functional patch). It was stopped during the default workspace
-test stage (SIGTERM; exit 143). **The run was incomplete and does not count as
-a pass.** No full gate has completed on this local candidate. Hosted CI and
-independent review cover only their named older revisions; the local candidate
-has neither hosted evidence nor a review verdict.
 
-None of PR #24’s nine functional/test files changed upstream from `cc34dc5`
-through `3e3a0fd`. Their contents at the published and local heads are identical.
-Their `git diff --full-index --binary` patches against the respective bases are
-byte-identical (34,524 bytes; SHA-256 `de159a74504dbe6a284de660cb1b3b5342326b665ed87036d40eb413262e798f`).
-The only other changes from this base are this evidence record and the dated
-[freeze scope clarification](../docs/reviews/wp1-contract-freeze-2026-12-06.md).
-No snapshot, manifest or gate implementation was changed.
+### Completed local full gate (2026-12-07, 09:10 CST)
+
+The full gate **completed with exit 0** on candidate
+`bc64872c36835ef1e96d335655379f02679a67de`, run under the exclusive machine
+heavy-build window granted by the local assistant. Host: macOS Darwin 24.6.0,
+arm64, `rustc 1.98.0 (88d9e12ae 2026-08-18)`, `cargo 1.98.0`,
+`just 1.59.0`. Caps: `CARGO_BUILD_JOBS=2`, `RUST_TEST_THREADS=2`,
+`CARGO_NET_OFFLINE=true`, stages serial. Total elapsed 140 s; no slot wait
+before starting.
+
+Stages, each recorded separately and never summed:
+
+| Stage | Exit | Elapsed |
+|---|---|---|
+| preflight (disk + resources) | 0 | 0 s |
+| policy (docs, integration-script count, skill package, source drop, privacy) | 0 | 11 s |
+| lint (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -D warnings`) | 0 | 6 s |
+| cross-target | 0 | 18 s |
+| test (default suite) | 0 | 45 s |
+| test (separate `--ignored` suite) | 0 | 3 s |
+| build-daemon | 0 | 1 s |
+| integration (14 scripts) | 0 | 55 s |
+
+Suite numbers, reported separately:
+
+- Default suite `cargo test --workspace --no-fail-fast -- --test-threads=2`:
+  **680 passed, 0 failed, 2 ignored** across 58 `test result:` rows;
+  **0** `test result: FAILED` lines.
+- Separate `cargo test --workspace -- --ignored --test-threads=2`:
+  **2 passed, 0 failed, 0 ignored** across 58 `test result:` rows;
+  **0** `test result: FAILED` lines.
+- Cross-target: all four targets **PASS**, none skipped —
+  `x86_64-pc-windows-msvc`, `x86_64-apple-darwin`, `aarch64-apple-ios`,
+  `aarch64-linux-android`.
+- Policy stage printed `integration-array=15 behavioural-scripts=14
+  harness-importers=10 separate-gate=source_drop_contract.py`; the integration
+  stage ran all 14 behavioural scripts (daemon_smoke, stdio_contract,
+  mock_contract, phone_api_contract, desktop_api_contract, cli_contract,
+  mcp_contract, failure_injection, disk_preflight_test,
+  resource_preflight_test, skill_package_contract, sdk_contract,
+  sdk_phone_socket_contract, sdk_desktop_socket_contract).
+
+PR #24's own regressions are present and passing on this tree, by name:
+`adb::tests::adb_backend_fails_closed_without_a_connected_device`,
+`adb::tests::adb_backend_read_only_discovery_is_not_an_executed_action`,
+`adb::tests::adb_backend_counts_a_successful_input_as_exactly_one_executed_action`,
+`adb::tests::executed_action_counter_has_the_same_meaning_for_mock_and_adb`,
+`tests::failed_mock_attempt_is_not_an_executed_action`.
+
+The previously failing item-174 fixture test also passes on this tree:
+`android_accessibility::tests::cancel_and_release_succeed_only_when_the_service_confirms`.
+
+The earlier interrupted run on `b86b1d2` (SIGTERM; exit 143) and the run on
+`65f7041` that stopped at the same default-suite stage **do not count as
+passes**; they are superseded by this completed run, and their incomplete
+results are not added to it.
+
+### Rebase fidelity
+
+None of PR #24's nine functional/test files changed upstream from `cc34dc5`
+through `3e3a0fd`. The counter patch on this candidate is byte-identical to
+the patch already reviewed and approved on the published head `49158b3`: for
+those nine paths, `git diff cc34dc5 49158b3` and
+`git diff ed8eaf0 bc64872` each produce a **33,930-byte** patch with SHA-256
+`c254a3a256914e1a88fde9a05fb35013121d6d77bf07363efcb31248f5b6f89f`.
+The only other changes from the base are this evidence record, the dated
+[freeze scope clarification](../docs/reviews/wp1-contract-freeze-2026-12-06.md)
+and the item-174 fixture fix, which touches one file in one crate's test
+module and no production code. No snapshot, manifest or gate implementation was
+changed.
+
+### Hosted evidence and review status on this head
+
+The independent review dispatched for `bc64872` had not returned a verdict when
+this record was written; a verdict anchored to a different SHA does not cover
+this head. Hosted lanes for this head are recorded in the PR when it is
+published.
 
 The expanded integration gate includes the desktop API, phone SDK and desktop
 SDK socket contracts: 15 workflow entries, 14 behavioural scripts, 10 harness
@@ -212,10 +278,11 @@ manifest matching is not a pass criterion for merged master.
 
 - The pre-fix code counted transport calls as actions and set `last_action`
   before the transport call; PR #18 did not touch those files.
-- The full local gate on the rebased tree described above exited 0 with 670 passed / 0 failed /
-  2 ignored on the default suite and 2 passed / 0 failed / 0 ignored on the
-  separate `--ignored` suite; 0 `test result: FAILED` lines; all four
-  cross-targets PASS.
+- The full local gate on candidate `bc64872` completed with exit 0: 680 passed /
+  0 failed / 2 ignored on the default suite (58 result rows) and 2 passed /
+  0 failed / 0 ignored on the separate `--ignored` suite (58 result rows);
+  0 `test result: FAILED` lines in either; all four cross-targets PASS; all
+  14 integration scripts and the policy stage passed.
 - The four required regressions fail when the old semantics are reintroduced
   and pass on the fixed tree.
 
