@@ -84,6 +84,11 @@ pub struct AdbTransport {
     frame_sequence: AtomicU64,
 }
 
+#[cfg(test)]
+thread_local! {
+    static CONNECTED_DEVICE_ID_PROBE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 impl AdbTransport {
     pub fn new(adb_path: impl Into<String>) -> Self {
         Self {
@@ -106,8 +111,17 @@ impl AdbTransport {
         self.state.lock().unwrap().connected_serial.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn on_next_connected_device_id(probe: impl FnOnce() + 'static) {
+        CONNECTED_DEVICE_ID_PROBE.set(Some(Box::new(probe)));
+    }
+
     pub fn connected_device_id(&self) -> Option<String> {
         let state = self.state.lock().unwrap();
+        #[cfg(test)]
+        if let Some(probe) = CONNECTED_DEVICE_ID_PROBE.take() {
+            probe();
+        }
         let serial = state.connected_serial.as_ref()?;
         state
             .serials

@@ -1,4 +1,13 @@
-//! Deterministic Android transport and adapter used by mock end-to-end tests.
+//! NEVER COMPILED REFERENCE MATERIAL — do not treat this file as authority.
+//!
+//! `lib.rs` does not declare `mod mock;`, so nothing here is built or tested.
+//! Its `BackendStatus` literal predates the `action_attempts` and
+//! `input_reached_device` fields and its `action_calls` is copied from a
+//! transport-call counter, which is exactly the defect the compiled backends
+//! no longer have. The compiled surfaces are `mock_transport` and
+//! `MockAndroidBackend` in `lib.rs`. This file is retained only as historical
+//! reference; it must not be revived as the mock contract without redoing the
+//! counter semantics.
 
 use crate::{
     AndroidError,

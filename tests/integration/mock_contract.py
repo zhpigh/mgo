@@ -309,6 +309,11 @@ def check_backend_selection() -> None:
             after = backend_status(daemon)
             require(after["mock"] is True, after)
             require(after["action_calls"] == 1, after)
+            require(after["action_attempts"] == 1, after)
+            require(
+                after["input_reached_device"] is False,
+                "a mock action must never claim input reached a device",
+            )
             require(after["real_transport_calls"] == 0, after)
         require(not marker.exists(), "the default mock backend invoked adb/scrcpy")
 
