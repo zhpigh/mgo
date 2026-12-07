@@ -673,7 +673,9 @@ mod tests {
     }
 
     /// `action_calls` and `action_attempts` mean the same thing on the ADB and
-    /// mock backends. Only `input_reached_device` distinguishes real delivery.
+    /// mock backends. A successful ADB input sets `input_reached_device`; a mock
+    /// leaves it false. The flag records transport-boundary success only: it does
+    /// not distinguish hardware from an emulator or establish remote shell success.
     #[cfg(unix)]
     #[test]
     fn executed_action_counter_has_the_same_meaning_for_mock_and_adb() {
