@@ -81,10 +81,11 @@ impl Backend for AdbAndroidBackend {
         // state, never asserted. A discovered but unauthorized device has no
         // connected serial, so it stays offline and not a real controllable
         // device until the human approves pairing and the device is connected.
-        let (counters, connected) = {
-            let counters = self.counters.lock().unwrap();
-            (*counters, self.transport.connected_device_id())
-        };
+        // Connection state is independent of the counters. Read it before
+        // locking them so the transport lock, lookup and clone cannot delay
+        // counter updates.
+        let connected = self.transport.connected_device_id();
+        let counters = *self.counters.lock().unwrap();
         let action_calls = counters.actions.executed;
         #[cfg(test)]
         crate::tests::after_success_count_sampled();
@@ -282,6 +283,28 @@ mod tests {
     use crate::device::{AndroidAdapter, TransportKind, TrustState};
     #[cfg(unix)]
     use crate::transport::ANDROID_PROTOCOL_VERSION;
+
+    #[test]
+    fn adb_status_leaves_counters_unlocked_during_transport_lookup() {
+        use std::{cell::Cell, rc::Rc};
+
+        let backend = Arc::new(AdbAndroidBackend::new("unused-adb", None));
+        let counters_available = Rc::new(Cell::new(None));
+        let probe_result = Rc::clone(&counters_available);
+        let probe_backend = Arc::clone(&backend);
+        AdbTransport::on_next_connected_device_id(move || {
+            // Observe the counter lock from inside the transport lookup. A
+            // single nonblocking attempt gives us the lock state at this point.
+            probe_result.set(Some(probe_backend.counters.try_lock().is_ok()));
+        });
+
+        backend.status();
+        assert_eq!(
+            counters_available.get(),
+            Some(true),
+            "status must leave the counters unlocked during the transport lookup"
+        );
+    }
 
     /// Write a deterministic fake `adb` under a test-owned temp directory.
     ///
