@@ -12,7 +12,27 @@ The PR `head-check` and `merge-candidate` jobs completed `just check` successful
 
 ## Local eight-stage gate
 
-**Pending a window.** No Cargo command or local gate ran in this round. There are no local stage exit codes, elapsed times, per-stage logs, suite totals, policy summary, cross-target results or measured integration-script count for the candidate.
+**Partially run. Two of the eight stages have measured results on the round 3 candidate; the six heavy stages have not run.**
+
+The two light stages do not compile or test anything and do not occupy the machine-wide heavy build slot, so they were run directly on the round 3 candidate:
+
+| Stage | Check | Measured result |
+|---|---|---|
+| preflight | `scripts/check_disk.py` | exit 0 — 162226 MiB free against the 8192 MiB required (2x the 4096 MiB task budget) |
+| preflight | `scripts/check_resources.py` | exit 0 — `ok=true`, load1 3.36, memory free 49.0%, swap used 5332.9 of 6144 MiB, 0 active heavy processes, no pause reasons |
+| policy | `scripts/check_docs.py` | exit 0 — gate document, resource policy, justfile stages, workflow evidence and Phase 1 fixtures present |
+| policy | `scripts/check_integration_scripts.py` | exit 0 — verified `integration-array=15`, `behavioural-scripts=14`, `harness-importers=10`, `separate-gate=source_drop_contract.py` |
+| policy | `scripts/check_skill_package.py` | exit 0 — 14 `--phase1` MCP tools, 12 `--desktop` MCP tools, 12 default MCP tools, 14 CLI commands, 12 desktop CLI commands, 46 CLI flags |
+| policy | `scripts/check_source_drop.py` | exit 0 — 15 features, 22 declared paths verified present |
+| policy | `bash scripts/check_privacy.sh` | exit 0 — 512 repository files scanned, no findings, redaction regression present in source, no tracked `.env` files |
+
+The six heavy stages — `lint`, `cross-target`, `test` (default suite), `test` (separate `--ignored`
+suite), `build-daemon` and `integration` — have **not run** on this candidate. There are no stage
+exit codes, elapsed times, per-stage logs, suite totals or cross-target results for them. The
+integration-script count quoted above is the count the policy gate *verifies against the declared
+block*; it is not the result of running the integration scripts themselves.
+
+No Cargo command of any kind was run on this candidate.
 
 ## What the changes establish in source
 
@@ -35,6 +55,14 @@ Added `adb::tests::adb_success_snapshot_is_atomic` (Unix, synthetic ADB executab
 Round 3 moves the connection lookup before the counters copy. The transport lookup takes its own mutex, scans the serial map and clones the device ID. Sampling connection state earlier is safe because it is independent of the action counters. The executed count, last action and device reach still come from one locked copy, taken before `after_success_count_sampled()`.
 
 The new `adb_status_leaves_counters_unlocked_during_transport_lookup` installs a one-shot, test-only probe on the calling thread. The probe runs inside the transport state lock and uses `try_lock()` on the backend counters. It records the result for an assertion after `status()` returns. A missing probe fails the same assertion. The test has no threads, sleeps or timing window.
+
+The guard was checked outside the repository, with a standalone `rustc --edition 2024 --test`
+build of the same probe mechanism and the same two lock orderings: the fixed order recorded
+`Some(true)` and the wide order recorded `Some(false)`, both as expected. A second standalone
+program confirmed that `std::sync::Mutex::try_lock` returns `WouldBlock` for a mutex the same
+thread already holds, and succeeds when uncontended. This establishes that the new regression
+distinguishes the two orderings and is not vacuous. It establishes nothing about the crate as a
+whole: the crate's own test target has not been compiled or run.
 
 ## Negative controls (unexecuted)
 
