@@ -1,21 +1,18 @@
 # Backend counter semantics — item 168, PR #24 (2026-12-07)
 
-## Which SHA the gate covers
+## Candidate and review status
 
-**Gate pending a window. No gate has run on the new code.** The code, tests and restored historical freeze record described here are commit `640092eab51d9febbb0a681cb459b8a27e27a168`, based on reviewed head `097f0a188e28e0d54d85093430d756a0213b2194`. The aligned candidate is `37e0f380a7595ed56b1f096a060ac08ae2732524`; its merge base is `57914ad9b993aa79d4c2ef279f2bfd8ec08de1de` (master after PR #29). The merge preserved the entire tree of pre-alignment evidence commit `c2417151053386bae74e159b25dc8d5cf6909a30` (tree `c60235f41603018953712543137d2b6ee0918d8e`). The latest independent verdict was **NEEDS CHANGES on `097f0a1`**. Earlier reviews and gates do not cover these changes. This is not an approval or a hosted result.
+The round 3 code and test commit is `6080e8915bf9770934557f30d8e4bb4bf8f41196`, based on `be92116b537087c1b3cbc8ac8d38a2d0b568588b`. The comparison base remains `57914ad9b993aa79d4c2ef279f2bfd8ec08de1de`. The trailing evidence commit has the same code as `6080e89`, as checked by `git diff --exit-code 6080e89 HEAD -- . ':!evidence/counter-semantics-2026-12-07.md'`.
 
-The trailing local commit updates only this evidence relative to the aligned candidate. Relative to the original code commit, the only changed file is also this evidence. With `HEAD` at that delivery commit, verify with:
+The independent review of `be92116` returned **NEEDS CHANGES**. It found that ADB's `status()` held its counters mutex across the transport lookup and that the off-tree invalid-timeout mutant passed `&Action` to an API that takes `Action`. No review covers the round 3 head. A fresh independent review will be requested on the exact new SHA. The earlier approval on `49158b3` and the verdict on `be92116` do not transfer.
 
-```sh
-git diff --name-only 37e0f380a7595ed56b1f096a060ac08ae2732524 HEAD
-# evidence/counter-semantics-2026-12-07.md
-git diff --name-only 640092eab51d9febbb0a681cb459b8a27e27a168 HEAD
-# evidence/counter-semantics-2026-12-07.md
-git diff --exit-code 640092eab51d9febbb0a681cb459b8a27e27a168 HEAD -- . ':!evidence/counter-semantics-2026-12-07.md'
-# empty; exit 0
-```
+## Hosted results for `be92116`
 
-There is no gated SHA or pushed SHA from this fix round. At 12:06 CST the machine-wide slot owner deferred the exact code candidate: memory pressure level 2, one-minute load 11.09, queue position four. No Cargo invocation, mutation test, gate stage, cooldown or slot release took place. Reconfirm the final revision with the slot owner after the master alignment; do not carry the old request forward as authorization. Stage times and exits, default and separate ignored suite totals/FAILED-line counts, four target results, policy string and number of integration scripts run are **not measured**. Do not carry forward old numbers.
+The PR `head-check` and `merge-candidate` jobs completed `just check` successfully in [run 47748248281](https://github.com/zhpigh/mgo/actions/runs/47748248281). The `head-check` covered `be92116` itself and `merge-candidate` tested the synthetic merge tree. The log shows successful compilation, lint, both workspace test suites (default and separate `--ignored`), integration scripts and all four target checks (`x86_64-pc-windows-msvc`, `x86_64-apple-darwin`, `aarch64-apple-ios`, `aarch64-linux-android`). The PR's [phase1-evidence run 47748248277](https://github.com/zhpigh/mgo/actions/runs/47748248277) and both push runs ([47748242904](https://github.com/zhpigh/mgo/actions/runs/47748242904), [47748242720](https://github.com/zhpigh/mgo/actions/runs/47748242720)) also concluded successfully. These runs predate round 3 and contain no negative controls.
+
+## Local eight-stage gate
+
+**Pending a window.** No Cargo command or local gate ran in this round. There are no local stage exit codes, elapsed times, per-stage logs, suite totals, policy summary, cross-target results or measured integration-script count for the candidate.
 
 ## What the changes establish in source
 
@@ -35,9 +32,23 @@ There is no gated SHA or pushed SHA from this fix round. At 12:06 CST the machin
 
 Added `adb::tests::adb_success_snapshot_is_atomic` (Unix, synthetic ADB executable) and `tests::mock_success_snapshot_is_atomic` (mock delay). A one-shot, reader-thread-local `#[cfg(test)]` hook pauses `status()` after sampling the success count. Channels order a successful tap before the reader finishes. On the fixed code all relevant fields are already copied before the hook; the overlapping read must return `(0, None, false)` and a later read `(1, Some("tap"), reached)` with `reached` true only for the ADB fixture. There is no hook in production. This is a deliberately forced interleaving, not a claim that an uninstrumented run observed the race.
 
-Strengthened the existing `tests::unknown_device_and_invalid_timeout_are_rejected` (protocol). For a negative control, retain the test and rejection response but dispatch an attempt on the invalid-timeout path. For the snapshot negative controls, retain the tests and scheduling point, restore the old split storage, and place the hook between the old count and kind reads. Neither these negative controls nor the fixed Rust tests were run in this round; there is **no observed failing or passing output** for them yet.
+Round 3 moves the connection lookup before the counters copy. The transport lookup takes its own mutex, scans the serial map and clones the device ID. Sampling connection state earlier is safe because it is independent of the action counters. The executed count, last action and device reach still come from one locked copy, taken before `after_success_count_sampled()`.
 
-Existing regressions present in source, not newly certified as passing:
+The new `adb_status_leaves_counters_unlocked_during_transport_lookup` installs a one-shot, test-only probe on the calling thread. The probe runs inside the transport state lock and uses `try_lock()` on the backend counters. It records the result for an assertion after `status()` returns. A missing probe fails the same assertion. The test has no threads, sleeps or timing window.
+
+## Negative controls (unexecuted)
+
+The off-tree `item-168-fix3-negative-controls.patch` contains three independent messages. Each passed `git apply --check` against the round 3 candidate. The invalid-timeout mutant now passes `Action` by value inside the returning error branch. Standalone `rustc 1.98.0` accepted that ownership pattern with exit 0 and no diagnostics. The crate test targets and their mutants were not compiled or run in round 3.
+
+| Mutant | Expected failure (reasoning only, no observed output) |
+|---|---|
+| A — ADB split success storage | `adb_success_snapshot_is_atomic` samples zero executions before the hook, then reads `Some("tap")` after the writer completes. The assertion expects the overlapping `last_action` to be `None`. |
+| B — wide ADB lock scope | `adb_status_leaves_counters_unlocked_during_transport_lookup` records `Some(false)` because `status()` holds the counters lock when the probe runs. The assertion expects `Some(true)`. |
+| C — dispatch on invalid timeout | `unknown_device_and_invalid_timeout_are_rejected` sees `rejected.action_attempts == 1` with a pre-request count of zero. The failing mock executes no successful action and the protocol still returns `invalid_action`. |
+
+## Existing regressions
+
+The following regressions predate round 3:
 
 - Android: `adb_backend_fails_closed_without_a_connected_device`, `adb_backend_read_only_discovery_is_not_an_executed_action`, `adb_backend_counts_a_successful_input_as_exactly_one_executed_action`, `executed_action_counter_has_the_same_meaning_for_mock_and_adb`, `adb_backend_reports_input_attempt_while_transport_is_in_flight`, `failed_mock_attempt_is_not_an_executed_action`, `adb_probe_backend_never_claims_input`.
 - Core: `serialize_release_and_late_fencing`, `queued_action_deadline_expires_without_execution`.
@@ -46,7 +57,7 @@ Existing regressions present in source, not newly certified as passing:
 
 ## Static checks and historical hash comparison
 
-`rustfmt --check --edition 2024 --config skip_children=true` on the four changed Rust files, Python `ast.parse` on `tests/integration/cli_contract.py`, and `git diff --check 097f0a1 640092e` passed. Tools: rustfmt 1.9.0-stable, rustc 1.98.0 (88d9e12ae), Python 3.11.9, just 1.59.0. Formatting and parsing are not compilation or test results.
+`rustfmt --check --edition 2024 --config skip_children=true` on `adb.rs` and `transport.rs` and `git diff --check` passed in round 3. The standalone ownership check concerns only the scratch example. The earlier patch's broken call cannot serve as evidence of an assertion failure.
 
 ```sh
 git diff --name-only 57914ad9b993aa79d4c2ef279f2bfd8ec08de1de HEAD -- \
@@ -63,4 +74,4 @@ Both outputs: **empty**. The first check concerns contract paths, not whole-file
 | `crates/mgo-core/src/lib.rs` | `f07da4ae6fe6b433fd81ef768c23cb711750ab98cda582335137ee1c67867b89` | `ec098ae03815bc2bf0e8e9f1e68b4b393280d693918898ca934b963daa81ee4b` | `714f42868bb3c3ac13371b96d23a5e537879a3387bc8f7c53dd03103f8e2cb88` |
 | `crates/mgo-protocol/src/lib.rs` | `436ac4418ba06019cd563a11c6cec0afda04cac2823db3e9777c665278b7f742` | `b1c83a5058aadc480aa0379848248a2f4e3c188f943a6da65bf043d57c57c8fe` | `67786467d1b340da4fefc1a4088e4891118f9d5cd9227796b29ae8136467cc44` |
 
-Evidence is limited to source inspection and the static checks above. The intended verification level is compile and deterministic synthetic tests only. No device, credential, account, UI effect, capability upgrade or named-host verification is claimed.
+Round 3 verification consists of source inspection and the static checks above. Hosted evidence for `be92116` covers compilation and deterministic synthetic tests. Neither record claims a device test, credential or account use, a UI effect, a capability upgrade, or named-host verification.
