@@ -1,7 +1,7 @@
 //! Real ADB adapter. It is implemented but deliberately not real-device verified.
 
 use crate::{
-    AndroidError,
+    ActionCounters, AndroidError,
     device::{
         AndroidAdapter, AndroidCapability, AndroidCapabilityRecord, AndroidConnectRequest,
         AndroidDeviceDescriptor, AndroidFrame, AndroidTransport, AndroidUiTree, CapabilityState,
@@ -15,28 +15,20 @@ use mgo_core::{
     phase1::{human::HumanTakeoverRequest, identity::GrantId},
 };
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
+
+#[derive(Default, Clone, Copy)]
+struct AdbCounters {
+    actions: ActionCounters,
+    real_transport_calls: u64,
+}
 
 pub struct AdbAndroidBackend {
     transport: Arc<AdbTransport>,
     human: Option<Arc<HumanGrantRegistry>>,
-    /// Input actions that were executed successfully against the device.
-    executed_actions: AtomicU64,
-    /// Input actions the caller asked this backend to execute, whatever the
-    /// outcome. Attempts are a different fact from executions.
-    action_attempts: AtomicU64,
-    /// Every call that crossed the real transport boundary, whatever its
-    /// purpose or outcome.
-    real_transport_calls: AtomicU64,
-    /// Set only after an input executed successfully, so it never implies
-    /// that a refused or timed-out attempt reached the device.
-    input_reached_device: AtomicBool,
-    last_action: std::sync::Mutex<Option<String>>,
+    counters: Mutex<AdbCounters>,
 }
 
 impl AdbAndroidBackend {
@@ -47,11 +39,7 @@ impl AdbAndroidBackend {
         Self {
             transport: Arc::new(AdbTransport::new(adb_path)),
             human: verifier.map(|verifier| Arc::new(HumanGrantRegistry::new(verifier))),
-            executed_actions: AtomicU64::new(0),
-            action_attempts: AtomicU64::new(0),
-            real_transport_calls: AtomicU64::new(0),
-            input_reached_device: AtomicBool::new(false),
-            last_action: std::sync::Mutex::new(None),
+            counters: Mutex::default(),
         }
     }
 
@@ -59,17 +47,19 @@ impl AdbAndroidBackend {
         &self,
         call: impl FnOnce() -> Result<T, AndroidError>,
     ) -> Result<T, AndroidError> {
-        self.real_transport_calls.fetch_add(1, Ordering::SeqCst);
+        self.counters.lock().unwrap().real_transport_calls += 1;
         call()
     }
 
     fn execute_input(&self, action: &Action, timeout: Duration) -> Result<(), AndroidError> {
         // An action in flight is already an attempt, but not yet a success.
-        self.action_attempts.fetch_add(1, Ordering::SeqCst);
-        self.counted(|| self.transport.execute_device_input(action, timeout))?;
-        self.executed_actions.fetch_add(1, Ordering::SeqCst);
-        self.input_reached_device.store(true, Ordering::SeqCst);
-        *self.last_action.lock().unwrap() = Some(action.kind().into());
+        {
+            let mut counters = self.counters.lock().unwrap();
+            counters.actions.attempts += 1;
+            counters.real_transport_calls += 1;
+        }
+        self.transport.execute_device_input(action, timeout)?;
+        self.counters.lock().unwrap().actions.record_success(action);
         Ok(())
     }
 }
@@ -91,18 +81,24 @@ impl Backend for AdbAndroidBackend {
         // state, never asserted. A discovered but unauthorized device has no
         // connected serial, so it stays offline and not a real controllable
         // device until the human approves pairing and the device is connected.
-        let connected = self.transport.connected_device_id();
+        let (counters, connected) = {
+            let counters = self.counters.lock().unwrap();
+            (*counters, self.transport.connected_device_id())
+        };
+        let action_calls = counters.actions.executed;
+        #[cfg(test)]
+        crate::tests::after_success_count_sampled();
         BackendStatus {
             name: "android-adb".into(),
             transport: "adb".into(),
             mock: false,
             real_device: connected.is_some(),
             online: connected.is_some(),
-            action_calls: self.executed_actions.load(Ordering::SeqCst),
-            action_attempts: self.action_attempts.load(Ordering::SeqCst),
-            real_transport_calls: self.real_transport_calls.load(Ordering::SeqCst),
-            last_action: self.last_action.lock().unwrap().clone(),
-            input_reached_device: self.input_reached_device.load(Ordering::SeqCst),
+            action_calls,
+            action_attempts: counters.actions.attempts,
+            real_transport_calls: counters.real_transport_calls,
+            last_action: counters.actions.last.map(str::to_owned),
+            input_reached_device: counters.actions.executed != 0,
         }
     }
 
@@ -633,6 +629,24 @@ mod tests {
         assert_eq!(finished.real_transport_calls, 2);
         assert_eq!(finished.last_action.as_deref(), Some("tap"));
         assert!(finished.input_reached_device);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adb_success_snapshot_is_atomic() {
+        let (script, _, directory) = fake_connected_adb();
+        let backend = AdbAndroidBackend::new(script.display().to_string(), None);
+        let request = AndroidConnectRequest {
+            device_id: "android-1".into(),
+            transport: TransportKind::UsbAdb,
+            endpoint: None,
+            expected_protocol_version: ANDROID_PROTOCOL_VERSION.into(),
+        };
+        backend
+            .connect_device(&request, Duration::from_secs(5))
+            .unwrap();
+        crate::tests::check_success_snapshot(&backend, true);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     /// `action_calls` and `action_attempts` mean the same thing on the ADB and

@@ -248,7 +248,7 @@ def main():
             assert second_response["executed"] is False
             assert 0.8 <= elapsed < 7, "queued request outlived its defined pre-client deadline"
             assert action_calls(queued) == 1, "expired queued action executed after the response"
-            assert action_attempts(queued) == 1, "the expired queued action reached the backend"
+            assert action_attempts(queued) == 1, "only the first action should reach the backend; the expired queued action must not"
             assert queued.rpc({"op": "get_status", "device_id": "local"})["data"]["queued"] == 0
             assert not marker.exists(), "queued CLI/mock daemon invoked adb/scrcpy"
 

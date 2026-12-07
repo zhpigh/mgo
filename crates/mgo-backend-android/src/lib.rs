@@ -39,7 +39,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -136,15 +136,31 @@ pub fn detect() -> AndroidProbe {
     }
 }
 
+/// Copy under a single short-lived lock; never hold it across backend I/O.
+#[derive(Default, Clone, Copy)]
+struct ActionCounters {
+    attempts: u64,
+    executed: u64,
+    last: Option<&'static str>,
+}
+
+impl ActionCounters {
+    fn record_success(&mut self, action: &Action) {
+        self.executed += 1;
+        self.last = Some(action.kind());
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MockState {
+    online: bool,
+    counters: ActionCounters,
+}
+
 /// Deterministic Android boundary contract. It performs device-level requests only.
 /// There is deliberately no ADB, scrcpy, host pointer, keyboard, frame, or UI-tree path.
 pub struct MockAndroidBackend {
-    online: AtomicBool,
-    /// Executed actions only: incremented when `execute` returns `Ok`.
-    calls: AtomicU64,
-    /// Every `execute` call, including refused and timed-out attempts.
-    attempts: AtomicU64,
-    last_action: Mutex<Option<String>>,
+    state: Mutex<MockState>,
     failure: MockFailure,
     delay: Duration,
 }
@@ -152,17 +168,17 @@ pub struct MockAndroidBackend {
 impl MockAndroidBackend {
     pub fn new(failure: MockFailure, delay: Duration) -> Self {
         Self {
-            online: AtomicBool::new(true),
-            calls: AtomicU64::new(0),
-            attempts: AtomicU64::new(0),
-            last_action: Mutex::new(None),
+            state: Mutex::new(MockState {
+                online: true,
+                counters: ActionCounters::default(),
+            }),
             failure,
             delay,
         }
     }
 
     pub fn calls(&self) -> u64 {
-        self.calls.load(Ordering::SeqCst)
+        self.state.lock().unwrap().counters.executed
     }
 }
 
@@ -177,25 +193,33 @@ impl Backend for MockAndroidBackend {
     }
 
     fn status(&self) -> BackendStatus {
+        let MockState { counters, online } = *self.state.lock().unwrap();
+        let action_calls = counters.executed;
+        #[cfg(test)]
+        tests::after_success_count_sampled();
         BackendStatus {
             name: "android-mock-contract".into(),
             transport: "mock-contract".into(),
             mock: true,
             real_device: false,
-            online: self.online.load(Ordering::SeqCst),
-            action_calls: self.calls.load(Ordering::SeqCst),
-            action_attempts: self.attempts.load(Ordering::SeqCst),
+            online,
+            action_calls,
+            action_attempts: counters.attempts,
             // MockAndroidBackend has no real transport field or process-spawn path.
             real_transport_calls: 0,
-            last_action: self.last_action.lock().unwrap().clone(),
+            last_action: counters.last.map(str::to_owned),
             // A mock never reaches a real device, even when it executes.
             input_reached_device: false,
         }
     }
 
     fn execute(&self, action: &Action, timeout: Duration) -> Result<(), ControlError> {
-        self.attempts.fetch_add(1, Ordering::SeqCst);
-        let result = if !self.online.load(Ordering::SeqCst) {
+        let online = {
+            let mut state = self.state.lock().unwrap();
+            state.counters.attempts += 1;
+            state.online
+        };
+        let result = if !online {
             Err(ControlError::Disconnected)
         } else {
             match self.failure {
@@ -213,7 +237,7 @@ impl Backend for MockAndroidBackend {
                     Err(ControlError::Timeout)
                 }
                 MockFailure::Disconnect => {
-                    self.online.store(false, Ordering::SeqCst);
+                    self.state.lock().unwrap().online = false;
                     Err(ControlError::Disconnected)
                 }
                 MockFailure::Error | MockFailure::Encoder => Err(ControlError::BackendFailed),
@@ -222,14 +246,13 @@ impl Backend for MockAndroidBackend {
         // Only a successful execution counts as an action and becomes the last
         // action. A refused or timed-out attempt is an attempt, not a success.
         if result.is_ok() {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            *self.last_action.lock().unwrap() = Some(action.kind().to_string());
+            self.state.lock().unwrap().counters.record_success(action);
         }
         result
     }
 
     fn reconnect(&self) -> Result<(), ControlError> {
-        self.online.store(true, Ordering::SeqCst);
+        self.state.lock().unwrap().online = true;
         Ok(())
     }
 }
@@ -273,7 +296,52 @@ impl Backend for AdbProbeBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+    use std::{cell::Cell, sync::mpsc, time::Instant};
+
+    // One-shot scheduling point on the reader thread only. Force a complete
+    // write between sampling action_calls and returning last_action, without
+    // depending on a lucky interleaving, sleeps, or scheduler priority.
+    type SampleGate = (mpsc::Sender<()>, mpsc::Receiver<()>);
+    thread_local! {
+        static SAMPLE_GATE: Cell<Option<SampleGate>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn after_success_count_sampled() {
+        if let Some((sampled, resume)) = SAMPLE_GATE.take() {
+            sampled.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+    }
+
+    pub(super) fn check_success_snapshot(backend: &impl Backend, reaches_device: bool) {
+        let (sampled, count_read) = mpsc::channel();
+        let (resume, finished) = mpsc::channel();
+        let overlapping = std::thread::scope(|scope| {
+            let reader = scope.spawn(move || {
+                SAMPLE_GATE.set(Some((sampled, finished)));
+                backend.status()
+            });
+            count_read.recv_timeout(Duration::from_secs(5)).unwrap();
+            let result = backend.execute(&Action::Tap { x: 1, y: 2 }, Duration::from_secs(5));
+            resume.send(()).unwrap();
+            result.unwrap();
+            reader.join().unwrap()
+        });
+        // The overlapping read sampled the count before the first success.
+        assert_eq!(overlapping.action_calls, 0);
+        assert_eq!(overlapping.last_action, None, "kind from a later success");
+        assert!(!overlapping.input_reached_device);
+        let after = backend.status();
+        assert_eq!(after.action_calls, 1);
+        assert_eq!(after.last_action.as_deref(), Some("tap"));
+        assert_eq!(after.input_reached_device, reaches_device);
+    }
+
+    #[test]
+    fn mock_success_snapshot_is_atomic() {
+        let backend = MockAndroidBackend::new(MockFailure::None, Duration::from_millis(1));
+        check_success_snapshot(&backend, false);
+    }
 
     #[test]
     fn mock_capabilities_are_explicit_and_not_real_device() {

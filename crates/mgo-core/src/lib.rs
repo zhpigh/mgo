@@ -66,7 +66,9 @@ pub enum Owner {
 /// transport. Only `action_calls` (with `input_reached_device`) is evidence
 /// that an input action was executed, and only `input_reached_device` is
 /// evidence that it reached a real device. Transport traffic is never action
-/// evidence, and an attempt is never a success.
+/// evidence, and an attempt is never a success. Within one snapshot the
+/// execution count and last action describe the same set of successes:
+/// `action_calls == 0` if and only if `last_action` is `None`.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct BackendStatus {
     pub name: String,

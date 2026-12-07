@@ -48,9 +48,3 @@ The WP2 checker was rerun against this candidate and failed on WP2's own `typed.
 - Mock/vector evidence is not device evidence. No real-device capability is claimed.
 
 Item 87 may be marked Done on the basis of this record. Downstream WP2 refresh and WP3/WP4b seam propagation remain separate work.
-
-## 2026-12-07 — scope on merged master (owner decision, item 169 / e3219)
-
-The rules and hashes above identify the exact WP1 candidate accepted on December 6. On merged `master`, the per-file manifest is a historical snapshot, **not a gate**. Do not refresh it or report matching its hashes as a passing check.
-
-Continue comparing each change with its actual base on the Phase 1 contract paths: `crates/mgo-core/src/phase1`, `crates/mgo-protocol/src/phase1`, `crates/mgo-core/src/peer_ports.rs`, `crates/mgo-protocol/test-vectors`, `crates/mgo-core/tests`, and `crates/mgo-protocol/tests`. This decision does not waive contract compatibility or independent review.

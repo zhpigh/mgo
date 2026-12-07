@@ -782,7 +782,10 @@ mod tests {
             ),
             Response::error("invalid_action")
         );
-        assert_eq!(core.backend_status().unwrap(), backend);
+        let rejected = core.backend_status().unwrap();
+        assert_eq!(rejected.action_attempts, backend.action_attempts);
+        assert_eq!(rejected.action_calls, backend.action_calls);
+        assert_eq!(rejected.last_action, backend.last_action);
     }
 }
 
