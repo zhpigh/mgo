@@ -2,7 +2,7 @@
 
 ## Candidate and review status
 
-Round 4 updates the status documentation and desktop presentation in `8e0e8fd138cf854b03c5df24c4405a5b43ac72a8`, based on `93c8e2a6396bd60836a0cb5efe1289fb854f8eaa`. The comparison base remains `57914ad9b993aa79d4c2ef279f2bfd8ec08de1de`. The trailing evidence commit has the same source as `8e0e8fd`, as checked by `git diff --exit-code 8e0e8fd HEAD -- . ':!evidence/counter-semantics-2026-12-07.md'`.
+Round 4 updates the status documentation and desktop presentation in `8e0e8fd138cf854b03c5df24c4405a5b43ac72a8`, based on `93c8e2a6396bd60836a0cb5efe1289fb854f8eaa`. The comparison base remains `57914ad9b993aa79d4c2ef279f2bfd8ec08de1de`. The published, tested commit `998095db9a970e8bc1d61210d7a81a2267766b7f` has the same source as `8e0e8fd`, as checked by `git diff --exit-code 8e0e8fd 998095d -- . ':!evidence/counter-semantics-2026-12-07.md'`.
 
 The independent review of `93c8e2a` returned **NEEDS CHANGES** on two claims in the `input_reached_device` documentation:
 
@@ -13,35 +13,32 @@ The flag records only that an input call returned `Ok` at the transport boundary
 
 The promise was narrowed, not extended: emulator exclusion and remote exit-status support would require separate capability work and device verification. In `8e0e8fd` the Rust diff is comments only (`git diff --exit-code -I '^[[:space:]]*//' 93c8e2a 8e0e8fd -- crates` prints nothing); no counter expressions or semantics changed. The desktop labels now read “Connected non-mock target” and “Input transport success (lifetime)”. Both show `unknown` for absent or null values and on refresh failure, while retaining explicit `true` and `false` from fresh status.
 
-No independent review covers the round 4 head. A fresh independent review is requested on its exact SHA; this record does not claim a completed review. The approval on `49158b3` and the verdicts on `097f0a1`, `be92116` and `93c8e2a` do not transfer.
+The fifth independent review (`ctx_ddea9872a351`) returned **APPROVE** on `998095d`. That verdict and the results below cover that exact SHA, not the subsequent local evidence and test-comment edits.
 
-## Hosted results for `be92116`
+## Hosted gate — `998095d`
 
-The PR `head-check` and `merge-candidate` jobs completed `just check` successfully in [run 47748248281](https://github.com/zhpigh/mgo/actions/runs/47748248281). The `head-check` covered `be92116` itself and `merge-candidate` tested the synthetic merge tree. The log shows successful compilation, lint, both workspace test suites (default and separate `--ignored`), integration scripts and all four target checks (`x86_64-pc-windows-msvc`, `x86_64-apple-darwin`, `aarch64-apple-ios`, `aarch64-linux-android`). The PR's [phase1-evidence run 47748248277](https://github.com/zhpigh/mgo/actions/runs/47748248277) and both push runs ([47748242904](https://github.com/zhpigh/mgo/actions/runs/47748242904), [47748242720](https://github.com/zhpigh/mgo/actions/runs/47748242720)) also concluded successfully. These runs predate round 3 and contain no negative controls.
+All four GitHub Actions runs concluded successfully: push [exact-head-and-merge-candidate](https://github.com/zhpigh/mgo/actions/runs/47795000030) and [phase1-evidence](https://github.com/zhpigh/mgo/actions/runs/47795000173); pull request [exact-head-and-merge-candidate](https://github.com/zhpigh/mgo/actions/runs/47795007439) and [phase1-evidence](https://github.com/zhpigh/mgo/actions/runs/47795007534). These are hosted results associated with `998095d`; a merge-candidate job tests the synthetic merge. None of these runs is the local gate or a negative-control run.
 
-## Local eight-stage gate
+## Local gate — `998095d`
 
-**Historical partial run on `93c8e2a`: two of eight stages have measured results. No stage has run on the round 4 candidate.**
+The persistent local log `item-168-gate-20261207T050537Z.log` in the coordinator’s Orca chat scratch directory (`5b38678a673899f18a40d091a8ffe77c`) records all six heavy stages and a policy rerun. The two light checks (preflight and policy) were also reported separately for the published candidate. The heavy-stage log does not contain a preflight measurement.
 
-The two light stages do not compile or test anything and do not occupy the machine-wide heavy build slot, so they were run directly on the round 3 candidate:
+| Logged stage, in run order | Exit | Elapsed |
+|---|---:|---:|
+| lint | 0 | 9 s |
+| default workspace tests | 0 | 42 s |
+| separate `--ignored` workspace tests | 0 | 3 s |
+| cross-target | 0 | 19 s |
+| policy (light stage rerun) | 0 | 11 s |
+| build-daemon | 0 | 1 s |
+| integration | 0 | 70 s |
 
-| Stage | Check | Measured result |
-|---|---|---|
-| preflight | `scripts/check_disk.py` | exit 0 — 162400 MiB free against the 8192 MiB required (2x the 4096 MiB task budget) |
-| preflight | `scripts/check_resources.py` | exit 0 — `ok=true`, load1 4.0, memory free 48.0%, swap used 5332.9 of 6144 MiB, 0 active heavy processes, no pause reasons |
-| policy | `scripts/check_docs.py` | exit 0 — gate document, resource policy, justfile stages, workflow evidence and Phase 1 fixtures present |
-| policy | `scripts/check_integration_scripts.py` | exit 0 — verified `integration-array=15`, `behavioural-scripts=14`, `harness-importers=10`, `separate-gate=source_drop_contract.py` |
-| policy | `scripts/check_skill_package.py` | exit 0 — 14 `--phase1` MCP tools, 12 `--desktop` MCP tools, 12 default MCP tools, 14 CLI commands, 12 desktop CLI commands, 46 CLI flags |
-| policy | `scripts/check_source_drop.py` | exit 0 — 15 features, 22 declared paths verified present |
-| policy | `bash scripts/check_privacy.sh` | exit 0 — 512 repository files scanned, no findings, redaction regression present in source, no tracked `.env` files |
+| Suite (counted separately from its own log section) | `test result:` rows | Passed | Failed | Ignored | `test result: FAILED` lines |
+|---|---:|---:|---:|---:|---:|
+| Default workspace suite | 58 | 684 | 0 | 2 | 0 |
+| Separate `--ignored` suite | 58 | 2 | 0 | 0 | 0 |
 
-The six heavy stages — `lint`, `cross-target`, `test` (default suite), `test` (separate `--ignored`
-suite), `build-daemon` and `integration` — did **not run** locally on `93c8e2a`. There are no stage
-exit codes, elapsed times, per-stage logs, suite totals or cross-target results for them. The
-integration-script count quoted above is the count the policy gate *verifies against the declared
-block*; it is not the result of running the integration scripts themselves.
-
-No Cargo command ran locally on `93c8e2a` or in round 4.
+The log records PASS for `x86_64-pc-windows-msvc`, `x86_64-apple-darwin`, `aarch64-apple-ios` and `aarch64-linux-android`, and 14 integration scripts with exit 0. The two suites are not summed. These checks use builds and synthetic tests; they do not verify device delivery.
 
 ## What the changes establish in source
 
@@ -69,19 +66,19 @@ The guard was checked outside the repository, with a standalone `rustc --edition
 build of the same probe mechanism and the same two lock orderings: the fixed order recorded
 `Some(true)` and the wide order recorded `Some(false)`, both as expected. A second standalone
 program confirmed that `std::sync::Mutex::try_lock` returns `WouldBlock` for a mutex the same
-thread already holds, and succeeds when uncontended. This establishes that the new regression
-distinguishes the two orderings and is not vacuous. It establishes nothing about the crate as a
-whole: the crate's own test target has not been compiled or run.
+thread already holds, and succeeds when uncontended. Those standalone checks cover the probe mechanism; the later crate-level result is recorded below.
 
-## Negative controls (unexecuted)
+## Local negative controls — `998095d`
 
-The off-tree `item-168-fix3-negative-controls.patch` contains three independent messages. Each passed `git apply --check` against the round 3 candidate. The invalid-timeout mutant now passes `Action` by value inside the returning error branch. Standalone `rustc 1.98.0` accepted that ownership pattern with exit 0 and no diagnostics. The crate test targets and their mutants were not compiled or run in round 3.
+Source: the actual negative-control command output retained in the original Orca session. The per-mutant temporary logs are no longer in `/tmp`; the persistent gate log cited above is a separate artifact. The first run was classified **INVALID** because the runner mistook Cargo’s `error: test failed, to rerun pass` footer for a compiler error. Only the **second run** is used as mutation evidence. Each isolated mutant compiled and then failed at the intended assertion:
 
-| Mutant | Expected failure (reasoning only, no observed output) |
-|---|---|
-| A — ADB split success storage | `adb_success_snapshot_is_atomic` samples zero executions before the hook, then reads `Some("tap")` after the writer completes. The assertion expects the overlapping `last_action` to be `None`. |
-| B — wide ADB lock scope | `adb_status_leaves_counters_unlocked_during_transport_lookup` records `Some(false)` because `status()` holds the counters lock when the probe runs. The assertion expects `Some(true)`. |
-| C — dispatch on invalid timeout | `unknown_device_and_invalid_timeout_are_rejected` sees `rejected.action_attempts == 1` with a pre-request count of zero. The failing mock executes no successful action and the protocol still returns `invalid_action`. |
+| Mutant | Regression | Observed value | Expected by the assertion |
+|---|---|---|---|
+| A — split ADB success storage | `adb_success_snapshot_is_atomic`: overlapping snapshot’s `last_action` | `Some("tap")` | `None` |
+| B — widen the ADB lock scope | `adb_status_leaves_counters_unlocked_during_transport_lookup`: counter-lock probe | `Some(false)` | `Some(true)` |
+| C — dispatch on invalid timeout | `unknown_device_and_invalid_timeout_are_rejected`: attempts after rejection | `1` | `0` |
+
+After the mutations were reverted the working tree matched `998095d` byte-for-byte. Those three expected assertion failures demonstrate what the regressions detect; they are not failures in the fixed default or ignored suite.
 
 ## Existing regressions
 
@@ -111,4 +108,4 @@ Both outputs: **empty**. The first check concerns contract paths, not whole-file
 | `crates/mgo-core/src/lib.rs` | `f07da4ae6fe6b433fd81ef768c23cb711750ab98cda582335137ee1c67867b89` | `ec098ae03815bc2bf0e8e9f1e68b4b393280d693918898ca934b963daa81ee4b` | `ad9c521dabc25b3879289e1bb554659d2511d3cb4fa934badea3d06aa11b62af` |
 | `crates/mgo-protocol/src/lib.rs` | `436ac4418ba06019cd563a11c6cec0afda04cac2823db3e9777c665278b7f742` | `b1c83a5058aadc480aa0379848248a2f4e3c188f943a6da65bf043d57c57c8fe` | `67786467d1b340da4fefc1a4088e4891118f9d5cd9227796b29ae8136467cc44` |
 
-Round 4 verification is limited to source inspection, standalone formatting and diff checks, and seven synthetic refresh cases against the desktop script in Node. No Cargo command, local gate stage, negative control, browser session or device test ran in round 4. Hosted evidence for `be92116` remains separate; neither record claims a UI effect, a capability upgrade or named-host verification.
+The later local follow-up changes only the evidence and one test doc comment. No assertion or executable code changed; the hosted runs, local gate and negative controls were not rerun for these edits. No physical-device delivery, remote shell success, UI effect, capability upgrade or named-host verification is claimed.
