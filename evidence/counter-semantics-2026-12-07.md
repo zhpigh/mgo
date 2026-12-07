@@ -1,34 +1,33 @@
 # Backend counter-semantics fix — evidence (2026-12-07)
 
-## Item 168: local preparation on PR #25 (not gate or review evidence)
+## Item 168: local candidate on merged master
 
-Local prep base: `38a2dfa5ad5d3a2b543d83be1c586caca294045d`; rebased code commit:
-`47cda6b4282ecfe3e31212356daa4e15ff98b61e`. The published PR #24 head remains
-`49158b33ff9bc1fb5fcaf90bb7dceff92644d971` on `cc34dc5`. **All test counts,
-CI runs and review references below are historical.** No device, Cargo test,
-full gate or hosted lane was run for this local candidate; it has no review verdict.
+Base: `3e3a0fdf977b6bf40078651ee3916262d0c99aa1` (PR #28, after #25–#27).
+Counter code: `7b65b006380700b9658aabcc2f4469a2bc2057d7`. The previous local
+prep `a6650df09f2efa3a32456ccbad7f3bde83394fee` and published PR #24 head
+`49158b33ff9bc1fb5fcaf90bb7dceff92644d971` are preserved separately.
+Local gate results are recorded **outside this commit**, keyed to the final
+clean candidate. Earlier CI and review cover only their named older SHAs;
+neither a local test pass nor an old approval is a verdict on a new PR head.
 
-`git diff --name-status` gives the same ten status/path entries on each base.
-Before this note, the two `git diff --full-index --binary` patches were identical
-on all ten paths (49,445 bytes). Excluding this evidence file, they remain
+None of PR #24’s nine functional/test files changed upstream from `cc34dc5`
+through `3e3a0fd`. Their contents at the published and local heads are identical.
+Their `git diff --full-index --binary` patches against the respective bases are
 byte-identical (34,524 bytes; SHA-256 `de159a74504dbe6a284de660cb1b3b5342326b665ed87036d40eb413262e798f`).
-The six contract path groups listed below still have an empty diff. For both
-frozen files, the `cc34dc5` base hashes below also hold at `38a2dfa`, and the
-historical code hashes also hold at the prep head. No freeze policy or manifest
-was changed; accepting the drift is still an owner decision.
+The only other changes from this base are this evidence record and the dated
+[freeze scope clarification](../docs/reviews/wp1-contract-freeze-2026-12-06.md).
+No snapshot, manifest or gate implementation was changed.
 
-PR #25 expands the gate, not the meaning of backend counters. The desktop
-contract asserts a dispatched operation, its claim/fence scope, audit and
-refusals. The phone SDK contract uses `AndroidInputAdapter` over
-`MockAndroidTransport` and checks completion/operation ID, `was_dispatched`,
-local `not_sent` versus daemon `response_received`, and fence journaling.
-Neither reads `BackendStatus` or treats dispatch as proof of device delivery.
-These contracts complement, rather than replace, the counter regressions below.
-The count policy checks registration, order and `from harness import` lines:
-13 behavioural scripts, a 14-entry workflow array including the harness import
-check, nine harness importers, and a separate source-drop contract. PR #24
-changes assertions in three registered scripts, not their registration or imports.
-This is source inspection, not a pass on the expanded gate.
+The expanded integration gate includes the desktop API, phone SDK and desktop
+SDK socket contracts: 15 workflow entries, 14 behavioural scripts, 10 harness
+importers, plus the separate source-drop contract. PR #24 changes assertions
+in three registered scripts, not their imports or registration. The phone SDK
+checks `was_dispatched` and distinguishes local refusal from a daemon response.
+The desktop API and SDK check successful claim renewal and a subsequent submit;
+PR #28 rejects a connect TTL equal to heartbeat interval plus safety margin.
+These assertions concern authority, dispatch and transport, not `BackendStatus`
+or device delivery. They complement the refusal, discovery, successful-input,
+mock parity and timeout counter regressions listed below.
 
 ## Historical PR #24 revisions and evidence
 
@@ -144,7 +143,7 @@ is unchanged by the rebase and by the comment clarification.
 Under the reintroduced old semantics the same run reported 7 failing tests in
 total; with the fix, all 22 `mgo-backend-android` unit tests pass.
 
-## Local full gate (requirement 2)
+## Historical local full gate (requirement 2)
 
 Command, with HEAD at `9d8ce8e5ba720f5a4e1ddc887895b931e2d532b8` (only the evidence file modified):
 
@@ -166,7 +165,7 @@ MGO_TASK_BUDGET_MIB=2048 just check
 - Resource preflight initially paused for another build. The successful run
   passed preflight with `CARGO_BUILD_JOBS=2` / `RUST_TEST_THREADS=2`.
 
-## Hosted lanes (requirement 3)
+## Historical hosted lanes (requirement 3)
 
 [Draft PR #24](https://github.com/zhpigh/mgo/pull/24) records the exact pushed head,
 local rerun, and hosted results. Push runs test the head. On `pull_request`,
@@ -176,7 +175,7 @@ synthetic merge commit. Pre-rebase run IDs do not verify this revision.
 ## Frozen Phase 1 contract path check (requirement 6)
 
 ```sh
-git diff --name-only origin/master HEAD -- \
+git diff --name-only 3e3a0fdf977b6bf40078651ee3916262d0c99aa1 HEAD -- \
   crates/mgo-core/src/phase1 crates/mgo-protocol/src/phase1 \
   crates/mgo-protocol/test-vectors crates/mgo-core/tests \
   crates/mgo-protocol/tests crates/mgo-core/src/peer_ports.rs
@@ -185,14 +184,14 @@ git diff --name-only origin/master HEAD -- \
 Output: **empty**. This is the frozen Phase 1 *contract path* diff only. It
 does not cover the frozen WP1 *file* entries, two of which did drift (below).
 
-## Frozen WP1 manifest drift (disclosed)
+## Historical WP1 file hashes (comparison only, not a gate)
 
 The freeze manifest (`docs/reviews/wp1-final-file-set-sha256.txt`, in
 `~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl`) lists two files this
 change touches. Both had already drifted on `master` before this task, and this
 correctness change adds further drift. Stated plainly:
 
-| File | Frozen manifest | Base `cc34dc5` (already different) | Code revision `51d2bbd` |
+| File | Historical manifest | Base `3e3a0fd` (same bytes as `cc34dc5`) | Local counter code `7b65b00` (same bytes as published `49158b3`) |
 |---|---|---|---|
 | `crates/mgo-core/src/lib.rs` | `f07da4ae6fe6b433fd81ef768c23cb711750ab98cda582335137ee1c67867b89` | `ec098ae03815bc2bf0e8e9f1e68b4b393280d693918898ca934b963daa81ee4b` | `3be281556816c331eb2b5ccab46cf4dd1690775ffdffa9d9309b822febd4eaaa` |
 | `crates/mgo-protocol/src/lib.rs` | `436ac4418ba06019cd563a11c6cec0afda04cac2823db3e9777c665278b7f742` | `b1c83a5058aadc480aa0379848248a2f4e3c188f943a6da65bf043d57c57c8fe` | `92e7079e9e4c76ac650a96a4bba93da48acf46587c44f75ad67646554a794412` |
@@ -201,7 +200,8 @@ So the frozen Phase 1 *contract path* diff is empty, while the frozen *file*
 hashes for these two entries differ further from the manifest. The core file
 changes `BackendStatus` and its in-crate test fixtures; the protocol file
 extends the `BlockingBackend` test fixture. The freeze manifest is unchanged.
-Whether to accept this drift remains an open owner decision.
+Item 169 / e3219 resolved the policy: these hashes describe historical drift;
+manifest matching is not a pass criterion for merged master.
 
 ## Facts, targets and hypotheses
 
