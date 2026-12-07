@@ -346,9 +346,15 @@ mod tests {
     use super::*;
     use mgo_backend_android::{MockAndroidBackend, MockFailure};
     use mgo_core::{Backend, BackendStatus, Owner};
-    use std::sync::{Arc, Barrier, Condvar, Mutex, mpsc};
+    use std::sync::{
+        Arc, Barrier, Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    };
 
     struct BlockingBackend {
+        attempts: AtomicU64,
+        executed: Mutex<(u64, Option<String>)>,
         started: mpsc::Sender<()>,
         gate: Arc<(Mutex<bool>, Condvar)>,
     }
@@ -359,27 +365,32 @@ mod tests {
         }
 
         fn status(&self) -> BackendStatus {
+            let executed = self.executed.lock().unwrap();
             BackendStatus {
                 name: "protocol-blocking-mock".into(),
                 transport: "mock-contract".into(),
                 mock: true,
                 real_device: false,
                 online: true,
-                action_calls: 0,
-                action_attempts: 0,
+                action_calls: executed.0,
+                action_attempts: self.attempts.load(Ordering::SeqCst),
                 real_transport_calls: 0,
-                last_action: None,
+                last_action: executed.1.clone(),
                 input_reached_device: false,
             }
         }
 
-        fn execute(&self, _: &Action, _: Duration) -> Result<(), ControlError> {
+        fn execute(&self, action: &Action, _: Duration) -> Result<(), ControlError> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
             self.started.send(()).unwrap();
             let (lock, cv) = &*self.gate;
             let mut released = lock.lock().unwrap();
             while !*released {
                 released = cv.wait(released).unwrap();
             }
+            let mut executed = self.executed.lock().unwrap();
+            executed.0 += 1;
+            executed.1 = Some(action.kind().into());
             Ok(())
         }
     }
@@ -537,6 +548,8 @@ mod tests {
         let (started_tx, started_rx) = mpsc::channel();
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let core = Controller::new(Some(Arc::new(BlockingBackend {
+            attempts: AtomicU64::new(0),
+            executed: Mutex::default(),
             started: started_tx,
             gate: gate.clone(),
         })));
@@ -558,6 +571,12 @@ mod tests {
             )
         });
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let in_flight = handle(
+            Request::GetBackend {
+                device_id: "local".into(),
+            },
+            &core,
+        );
         core.take_over();
         let (lock, cv) = &*gate;
         *lock.lock().unwrap() = true;
@@ -570,6 +589,17 @@ mod tests {
                 "outcome":"executed_but_lease_invalidated"
             }))
         );
+        assert!(in_flight.ok);
+        let pending = &in_flight.data["backend"];
+        assert_eq!(pending["action_attempts"], json!(1));
+        assert_eq!(pending["action_calls"], json!(0));
+        assert_eq!(pending["last_action"], Value::Null);
+        assert_eq!(pending["input_reached_device"], json!(false));
+        let completed = core.backend_status().unwrap();
+        assert_eq!(completed.action_attempts, 1);
+        assert_eq!(completed.action_calls, 1);
+        assert_eq!(completed.last_action.as_deref(), Some("tap"));
+        assert!(!completed.input_reached_device);
     }
 
     #[test]
@@ -622,6 +652,9 @@ mod tests {
             &core,
         );
         assert_eq!(response, Response::error("invalid_lease"));
+        let backend = core.backend_status().unwrap();
+        assert_eq!(backend.action_calls, 0);
+        assert_eq!(backend.action_attempts, 0);
     }
 
     #[test]
@@ -642,6 +675,9 @@ mod tests {
             &core,
         );
         assert_eq!(response, Response::error("invalid_lease"));
+        let backend = core.backend_status().unwrap();
+        assert_eq!(backend.action_calls, 0);
+        assert_eq!(backend.action_attempts, 0);
     }
 
     #[test]
@@ -732,7 +768,9 @@ mod tests {
             Response::error("unknown_device")
         );
         assert_eq!(core.status().owner, Owner::Ai);
-        assert_eq!(core.backend_status().unwrap().action_calls, 0);
+        let backend = core.backend_status().unwrap();
+        assert_eq!(backend.action_calls, 0);
+        assert_eq!(backend.action_attempts, 0);
         assert_eq!(
             handle(
                 Request::HumanInput {
@@ -744,6 +782,7 @@ mod tests {
             ),
             Response::error("invalid_action")
         );
+        assert_eq!(core.backend_status().unwrap(), backend);
     }
 }
 

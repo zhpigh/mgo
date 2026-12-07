@@ -49,8 +49,9 @@ def main():
             )
             assert error_code(late) == "invalid_lease", late
             after_late = daemon.rpc({"op": "get_backend", "device_id": "local"})
-            assert after_late["data"]["backend"]["action_calls"] == before_late["data"]["backend"]["action_calls"]
-            assert after_late["data"]["backend"]["last_action"] == before_late["data"]["backend"]["last_action"]
+            assert after_late["ok"], after_late
+            for field in ("action_calls", "action_attempts", "last_action"):
+                assert after_late["data"]["backend"][field] == before_late["data"]["backend"][field], field
         assert not marker.exists(), "mock daemon invoked adb/scrcpy"
     print(
         "integration smoke: loopback, mock backend, lease, takeover and late-action rejection passed"

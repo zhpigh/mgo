@@ -55,26 +55,22 @@ impl AdbAndroidBackend {
         }
     }
 
-    fn counted<T>(&self, result: Result<T, AndroidError>) -> Result<T, AndroidError> {
+    fn counted<T>(
+        &self,
+        call: impl FnOnce() -> Result<T, AndroidError>,
+    ) -> Result<T, AndroidError> {
         self.real_transport_calls.fetch_add(1, Ordering::SeqCst);
-        result
+        call()
     }
 
-    /// Record one device-input attempt and, only when it returned `Ok`, one
-    /// executed action. `last_action` and `input_reached_device` are set only
-    /// on success; a refused attempt must never look executed.
-    fn record_input<T>(
-        &self,
-        action_kind: &str,
-        result: Result<T, AndroidError>,
-    ) -> Result<T, AndroidError> {
+    fn execute_input(&self, action: &Action, timeout: Duration) -> Result<(), AndroidError> {
+        // An action in flight is already an attempt, but not yet a success.
         self.action_attempts.fetch_add(1, Ordering::SeqCst);
-        if result.is_ok() {
-            self.executed_actions.fetch_add(1, Ordering::SeqCst);
-            self.input_reached_device.store(true, Ordering::SeqCst);
-            *self.last_action.lock().unwrap() = Some(action_kind.into());
-        }
-        result
+        self.counted(|| self.transport.execute_device_input(action, timeout))?;
+        self.executed_actions.fetch_add(1, Ordering::SeqCst);
+        self.input_reached_device.store(true, Ordering::SeqCst);
+        *self.last_action.lock().unwrap() = Some(action.kind().into());
+        Ok(())
     }
 }
 
@@ -111,11 +107,8 @@ impl Backend for AdbAndroidBackend {
     }
 
     fn execute(&self, action: &Action, timeout: Duration) -> Result<(), ControlError> {
-        self.record_input(
-            action.kind(),
-            self.counted(self.transport.execute_device_input(action, timeout)),
-        )
-        .map_err(ControlError::from)
+        self.execute_input(action, timeout)
+            .map_err(ControlError::from)
     }
 
     fn cancel(&self) {
@@ -124,7 +117,7 @@ impl Backend for AdbAndroidBackend {
     }
 
     fn reconnect(&self) -> Result<(), ControlError> {
-        self.counted(self.transport.reconnect(Duration::from_secs(5)))
+        self.counted(|| self.transport.reconnect(Duration::from_secs(5)))
             .map(|_| ())
             .map_err(ControlError::from)
     }
@@ -171,7 +164,7 @@ impl AndroidAdapter for AdbAndroidBackend {
     }
 
     fn discover_devices(&self) -> Result<Vec<AndroidDeviceDescriptor>, AndroidError> {
-        self.counted(self.transport.discover(Duration::from_secs(5)))
+        self.counted(|| self.transport.discover(Duration::from_secs(5)))
     }
 
     fn connect_device(
@@ -179,7 +172,7 @@ impl AndroidAdapter for AdbAndroidBackend {
         request: &AndroidConnectRequest,
         timeout: Duration,
     ) -> Result<AndroidDeviceDescriptor, AndroidError> {
-        self.counted(self.transport.connect(request, timeout))
+        self.counted(|| self.transport.connect(request, timeout))
     }
 
     fn pair_device(
@@ -188,15 +181,15 @@ impl AndroidAdapter for AdbAndroidBackend {
         pairing_code: &str,
         timeout: Duration,
     ) -> Result<(), AndroidError> {
-        self.counted(self.transport.pair(endpoint, pairing_code, timeout))
+        self.counted(|| self.transport.pair(endpoint, pairing_code, timeout))
     }
 
     fn observe_frame(&self, timeout: Duration) -> Result<AndroidFrame, AndroidError> {
-        self.counted(self.transport.capture_frame(timeout))
+        self.counted(|| self.transport.capture_frame(timeout))
     }
 
     fn snapshot_ui_tree(&self, timeout: Duration) -> Result<AndroidUiTree, AndroidError> {
-        self.counted(self.transport.snapshot_ui_tree(timeout))
+        self.counted(|| self.transport.snapshot_ui_tree(timeout))
     }
 
     fn clipboard_get(&self, _: Duration) -> Result<Option<String>, AndroidError> {
@@ -214,10 +207,7 @@ impl AndroidAdapter for AdbAndroidBackend {
             PowerCommand::ScreenOff => "223",
         };
         let action = Action::PressKey { key: key.into() };
-        self.record_input(
-            action.kind(),
-            self.counted(self.transport.execute_device_input(&action, timeout)),
-        )
+        self.execute_input(&action, timeout)
     }
 
     fn window(&self, command: WindowCommand, timeout: Duration) -> Result<(), AndroidError> {
@@ -227,14 +217,11 @@ impl AndroidAdapter for AdbAndroidBackend {
             WindowCommand::Recents => "187",
         };
         let action = Action::PressKey { key: key.into() };
-        self.record_input(
-            action.kind(),
-            self.counted(self.transport.execute_device_input(&action, timeout)),
-        )
+        self.execute_input(&action, timeout)
     }
 
     fn shutdown(&self) -> Result<(), AndroidError> {
-        self.counted(self.transport.shutdown())
+        self.counted(|| self.transport.shutdown())
     }
 }
 
@@ -369,7 +356,14 @@ mod tests {
             "  *\"getprop ro.build.version.sdk\"*) printf '34\\n' ;;"
         )
         .unwrap();
-        writeln!(file, "  *\"shell input \"*) printf 'ok\\n' ;;").unwrap();
+        writeln!(file, "  *\"shell input \"*)").unwrap();
+        writeln!(file, "    : > \"${{0%/*}}/input-started\"").unwrap();
+        writeln!(
+            file,
+            "    while [ -e \"${{0%/*}}/hold-input\" ]; do sleep 0.01; done"
+        )
+        .unwrap();
+        writeln!(file, "    printf 'ok\\n' ;;").unwrap();
         writeln!(file, "  *) : ;;").unwrap();
         writeln!(file, "esac").unwrap();
         drop(file);
@@ -588,6 +582,57 @@ mod tests {
         );
         assert!(marker.exists(), "the input must run through adb");
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adb_backend_reports_input_attempt_while_transport_is_in_flight() {
+        use std::{fs, thread, time::Instant};
+
+        let (script, _marker, directory) = fake_connected_adb();
+        let backend = AdbAndroidBackend::new(script.display().to_string(), None);
+        let request = AndroidConnectRequest {
+            device_id: "android-1".into(),
+            transport: TransportKind::UsbAdb,
+            endpoint: None,
+            expected_protocol_version: ANDROID_PROTOCOL_VERSION.into(),
+        };
+        backend
+            .connect_device(&request, Duration::from_secs(5))
+            .unwrap();
+
+        let hold = directory.join("hold-input");
+        let started = directory.join("input-started");
+        fs::write(&hold, []).unwrap();
+        let (waiting, pending, result) = thread::scope(|scope| {
+            let worker = scope
+                .spawn(|| backend.execute(&Action::Tap { x: 1, y: 2 }, Duration::from_secs(10)));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !started.exists() && !worker.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            // Only the fake input command writes the marker, and it cannot
+            // return successfully until we release it. Poll before releasing.
+            let waiting = started.exists() && !worker.is_finished();
+            let pending = backend.status();
+            fs::remove_file(&hold).unwrap();
+            (waiting, pending, worker.join().unwrap())
+        });
+        let finished = backend.status();
+        fs::remove_dir_all(directory).unwrap();
+
+        assert!(waiting, "fake input command never reached its gate");
+        assert_eq!(pending.action_attempts, 1);
+        assert_eq!(pending.action_calls, 0);
+        assert_eq!(pending.real_transport_calls, 2);
+        assert_eq!(pending.last_action, None);
+        assert!(!pending.input_reached_device);
+        assert_eq!(result, Ok(()));
+        assert_eq!(finished.action_attempts, 1);
+        assert_eq!(finished.action_calls, 1);
+        assert_eq!(finished.real_transport_calls, 2);
+        assert_eq!(finished.last_action.as_deref(), Some("tap"));
+        assert!(finished.input_reached_device);
     }
 
     /// `action_calls` and `action_attempts` mean the same thing on the ADB and

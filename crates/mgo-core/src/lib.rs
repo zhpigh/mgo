@@ -79,9 +79,8 @@ pub struct BackendStatus {
     /// discovery, connection, pairing, reconnect, frame capture, UI-tree
     /// snapshots, shutdown, or an action that was refused or timed out.
     pub action_calls: u64,
-    /// Every input action the backend was asked to execute, including refused
-    /// and timed-out attempts. This is the attempt counter `action_calls`
-    /// deliberately is not; it proves an attempt happened, never a success.
+    /// Every input action dispatched to the backend, including still-in-flight,
+    /// refused, and timed-out attempts. An attempt never proves success.
     pub action_attempts: u64,
     /// Calls that crossed the real transport boundary, whatever their purpose
     /// or outcome. Always `0` on a backend with no real transport.
@@ -605,14 +604,10 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        Condvar,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc,
-    };
+    use std::sync::{Condvar, atomic::AtomicBool, mpsc};
 
     struct CountingBackend {
-        calls: AtomicUsize,
+        attempts: AtomicU64,
         online: AtomicBool,
         actions: Mutex<Vec<Action>>,
     }
@@ -620,7 +615,7 @@ mod tests {
     impl CountingBackend {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                calls: AtomicUsize::new(0),
+                attempts: AtomicU64::new(0),
                 online: AtomicBool::new(true),
                 actions: Mutex::new(Vec::new()),
             })
@@ -632,21 +627,22 @@ mod tests {
             vec![Capability::Touch, Capability::MockObservation]
         }
         fn status(&self) -> BackendStatus {
+            let actions = self.actions.lock().unwrap();
             BackendStatus {
                 name: "counting-mock".into(),
                 transport: "mock-contract".into(),
                 mock: true,
                 real_device: false,
                 online: self.online.load(Ordering::SeqCst),
-                action_calls: self.calls.load(Ordering::SeqCst) as u64,
-                action_attempts: self.calls.load(Ordering::SeqCst) as u64,
+                action_calls: actions.len() as u64,
+                action_attempts: self.attempts.load(Ordering::SeqCst),
                 real_transport_calls: 0,
-                last_action: None,
+                last_action: actions.last().map(|action| action.kind().into()),
                 input_reached_device: false,
             }
         }
         fn execute(&self, action: &Action, _: Duration) -> Result<(), ControlError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.attempts.fetch_add(1, Ordering::SeqCst);
             self.actions.lock().unwrap().push(action.clone());
             Ok(())
         }
@@ -657,7 +653,8 @@ mod tests {
     }
 
     struct BlockingBackend {
-        calls: AtomicUsize,
+        attempts: AtomicU64,
+        executed: Mutex<(u64, Option<String>)>,
         started: mpsc::Sender<()>,
         gate: Arc<(Mutex<bool>, Condvar)>,
     }
@@ -667,27 +664,31 @@ mod tests {
             vec![Capability::Touch]
         }
         fn status(&self) -> BackendStatus {
+            let executed = self.executed.lock().unwrap();
             BackendStatus {
                 name: "blocking-mock".into(),
                 transport: "mock-contract".into(),
                 mock: true,
                 real_device: false,
                 online: true,
-                action_calls: self.calls.load(Ordering::SeqCst) as u64,
-                action_attempts: self.calls.load(Ordering::SeqCst) as u64,
+                action_calls: executed.0,
+                action_attempts: self.attempts.load(Ordering::SeqCst),
                 real_transport_calls: 0,
-                last_action: None,
+                last_action: executed.1.clone(),
                 input_reached_device: false,
             }
         }
-        fn execute(&self, _: &Action, _: Duration) -> Result<(), ControlError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
+        fn execute(&self, action: &Action, _: Duration) -> Result<(), ControlError> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
             self.started.send(()).unwrap();
             let (lock, cv) = &*self.gate;
             let mut released = lock.lock().unwrap();
             while !*released {
                 released = cv.wait(released).unwrap();
             }
+            let mut executed = self.executed.lock().unwrap();
+            executed.0 += 1;
+            executed.1 = Some(action.kind().into());
             Ok(())
         }
         fn cancel(&self) {
@@ -721,7 +722,9 @@ mod tests {
             Ok(DrainOutcome::NotQueued)
         );
         assert_eq!(core.submit(&lease, tap(2)), Err(ControlError::InvalidLease));
-        assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+        let status = backend.status();
+        assert_eq!(status.action_calls, 0);
+        assert_eq!(status.action_attempts, 0);
         assert_eq!(
             core.acquire_ai(Duration::from_secs(1), "test-actor"),
             Err(ControlError::HumanOwnsControl)
@@ -744,7 +747,10 @@ mod tests {
             core.drain_one(Duration::from_secs(1)).unwrap(),
             DrainOutcome::Executed { lease_valid: true }
         );
-        assert_eq!(backend.calls.load(Ordering::SeqCst), 2);
+        let status = backend.status();
+        assert_eq!(status.action_calls, 2);
+        assert_eq!(status.action_attempts, 2);
+        assert_eq!(status.last_action.as_deref(), Some("tap"));
         core.release_ai(&old).unwrap();
         let new = core
             .acquire_ai(Duration::from_secs(5), "test-actor")
@@ -806,7 +812,8 @@ mod tests {
     fn queued_action_deadline_expires_without_execution() {
         let (started_tx, started_rx) = mpsc::channel();
         let backend = Arc::new(BlockingBackend {
-            calls: AtomicUsize::new(0),
+            attempts: AtomicU64::new(0),
+            executed: Mutex::default(),
             started: started_tx,
             gate: Arc::new((Mutex::new(false), Condvar::new())),
         });
@@ -830,7 +837,7 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(40));
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(core.queued(), 0);
-        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+        let in_flight = backend.status();
 
         {
             let (lock, cv) = &*backend.gate;
@@ -842,7 +849,14 @@ mod tests {
             worker.join().unwrap(),
             Ok(DrainOutcome::Executed { lease_valid: true })
         );
-        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(in_flight.action_attempts, 1); // Only the first action dispatched.
+        assert_eq!(in_flight.action_calls, 0); // It has not completed yet.
+        assert_eq!(in_flight.last_action, None);
+        let completed = backend.status();
+        assert_eq!(completed.action_attempts, 1);
+        assert_eq!(completed.action_calls, 1);
+        assert_eq!(completed.last_action.as_deref(), Some("tap"));
+        assert!(!completed.input_reached_device);
         assert_eq!(
             core.drain_correlated(second_id, Duration::from_secs(1)),
             Ok(DrainOutcome::NotQueued)
@@ -913,7 +927,8 @@ mod tests {
     fn expiry_during_execution_reports_side_effect_and_invalid_lease_separately() {
         let (started_tx, started_rx) = mpsc::channel();
         let backend = Arc::new(BlockingBackend {
-            calls: AtomicUsize::new(0),
+            attempts: AtomicU64::new(0),
+            executed: Mutex::default(),
             started: started_tx,
             gate: Arc::new((Mutex::new(false), Condvar::new())),
         });
@@ -939,7 +954,9 @@ mod tests {
             worker.join().unwrap(),
             Ok(DrainOutcome::Executed { lease_valid: false })
         );
-        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+        let status = backend.status();
+        assert_eq!(status.action_calls, 1);
+        assert_eq!(status.action_attempts, 1);
     }
 
     #[test]
@@ -956,7 +973,9 @@ mod tests {
             core.acquire_ai(Duration::from_secs(1), "test-actor"),
             Err(ControlError::Paused)
         );
-        assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+        let status = backend.status();
+        assert_eq!(status.action_calls, 0);
+        assert_eq!(status.action_attempts, 0);
         core.resume();
         assert!(!core.status().paused);
     }
@@ -965,7 +984,8 @@ mod tests {
     fn takeover_race_invalidates_active_result() {
         let (started_tx, started_rx) = mpsc::channel();
         let backend = Arc::new(BlockingBackend {
-            calls: AtomicUsize::new(0),
+            attempts: AtomicU64::new(0),
+            executed: Mutex::default(),
             started: started_tx,
             gate: Arc::new((Mutex::new(false), Condvar::new())),
         });
@@ -985,7 +1005,9 @@ mod tests {
             Ok(DrainOutcome::Executed { lease_valid: false }),
             "the backend call finished, but lease invalidation must be reported separately"
         );
-        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+        let status = backend.status();
+        assert_eq!(status.action_calls, 1);
+        assert_eq!(status.action_attempts, 1);
     }
 
     #[test]
@@ -1028,7 +1050,9 @@ mod tests {
             core.drain_one(Duration::from_secs(1)).unwrap(),
             DrainOutcome::Executed { lease_valid: true }
         );
-        assert_eq!(replacement.calls.load(Ordering::SeqCst), 1);
+        let status = replacement.status();
+        assert_eq!(status.action_calls, 1);
+        assert_eq!(status.action_attempts, 1);
     }
 
     #[test]
@@ -1042,7 +1066,9 @@ mod tests {
         assert_eq!(core.status().owner, Owner::Human);
         assert_eq!(core.queued(), 0);
         assert_eq!(core.submit(&lease, tap(2)), Err(ControlError::InvalidLease));
-        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+        let status = backend.status();
+        assert_eq!(status.action_calls, 1);
+        assert_eq!(status.action_attempts, 1);
     }
 }
 

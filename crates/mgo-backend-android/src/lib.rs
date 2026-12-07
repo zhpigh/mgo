@@ -235,7 +235,10 @@ impl Backend for MockAndroidBackend {
 }
 
 /// Read-only probe backend. It never injects input and reports no usable capability.
-pub struct AdbProbeBackend;
+#[derive(Default)]
+pub struct AdbProbeBackend {
+    action_attempts: AtomicU64,
+}
 
 impl Backend for AdbProbeBackend {
     fn capabilities(&self) -> Vec<Capability> {
@@ -250,7 +253,7 @@ impl Backend for AdbProbeBackend {
             real_device: false,
             online: true,
             action_calls: 0,
-            action_attempts: 0,
+            action_attempts: self.action_attempts.load(Ordering::SeqCst),
             real_transport_calls: 0,
             last_action: None,
             input_reached_device: false,
@@ -258,6 +261,7 @@ impl Backend for AdbProbeBackend {
     }
 
     fn execute(&self, _: &Action, _: Duration) -> Result<(), ControlError> {
+        self.action_attempts.fetch_add(1, Ordering::SeqCst);
         Err(ControlError::BackendUnavailable)
     }
 
@@ -373,11 +377,19 @@ mod tests {
 
     #[test]
     fn adb_probe_backend_never_claims_input() {
-        let backend = AdbProbeBackend;
+        let backend = AdbProbeBackend::default();
         assert!(backend.capabilities().is_empty());
+        assert_eq!(backend.status().action_attempts, 0);
         assert_eq!(
             backend.execute(&Action::Tap { x: 0, y: 0 }, Duration::ZERO),
             Err(ControlError::BackendUnavailable)
         );
+        let status = backend.status();
+        assert_eq!(status.action_attempts, 1);
+        assert_eq!(status.action_calls, 0);
+        assert_eq!(status.real_transport_calls, 0);
+        assert_eq!(status.last_action, None);
+        assert!(!status.input_reached_device);
+        assert!(!status.real_device);
     }
 }

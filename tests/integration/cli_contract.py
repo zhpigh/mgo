@@ -42,20 +42,20 @@ def tap_args(addr, lease, x, y, timeout_ms):
     )
 
 
-def backend_field(daemon, field):
+def backend_status(daemon):
     response = daemon.rpc({"op": "get_backend", "device_id": "local"})
     assert response["ok"], response
-    return response["data"]["backend"][field]
+    return response["data"]["backend"]
 
 
 def action_calls(daemon):
     """Successfully executed actions, not attempts or transport calls."""
-    return backend_field(daemon, "action_calls")
+    return backend_status(daemon)["action_calls"]
 
 
 def action_attempts(daemon):
-    """Every execute() attempt, including refused and timed-out ones."""
-    return backend_field(daemon, "action_attempts")
+    """Every dispatched execute(), including in-flight, refused and timed-out ones."""
+    return backend_status(daemon)["action_attempts"]
 
 
 def wait_for_action_attempts(daemon, expected, timeout=2):
@@ -114,6 +114,7 @@ def main():
             takeover = run_cli(addr, "takeover", env=env)
             assert takeover.returncode == 0
             assert json.loads(takeover.stdout)["data"]["owner"] == "human"
+            before_late = backend_status(daemon)
 
             late = run_cli(
                 addr,
@@ -127,6 +128,9 @@ def main():
             )
             assert late.returncode == 1
             assert json.loads(late.stdout)["data"]["error"]["code"] == "invalid_lease"
+            after_late = backend_status(daemon)
+            assert after_late["action_calls"] == before_late["action_calls"]
+            assert after_late["action_attempts"] == before_late["action_attempts"]
 
             human = run_cli(addr, "human-tap", "30", "40", env=env)
             assert human.returncode == 0, human.stderr
@@ -152,8 +156,7 @@ def main():
             status = run_cli(addr, "status", env=env)
             assert status.returncode == 0
             assert json.loads(status.stdout)["data"]["owner"] == "ai"
-            before_release = daemon.rpc({"op": "get_backend", "device_id": "local"})
-            calls_before_release = before_release["data"]["backend"]["action_calls"]
+            before_release = backend_status(daemon)
 
             wrong_release = run_cli(
                 addr,
@@ -192,8 +195,9 @@ def main():
             )
             assert stale.returncode == 1
             assert json.loads(stale.stdout)["data"]["error"]["code"] == "invalid_lease"
-            after_release = daemon.rpc({"op": "get_backend", "device_id": "local"})
-            assert after_release["data"]["backend"]["action_calls"] == calls_before_release
+            after_release = backend_status(daemon)
+            assert after_release["action_calls"] == before_release["action_calls"]
+            assert after_release["action_attempts"] == before_release["action_attempts"]
             assert not marker.exists(), "CLI/mock daemon invoked adb/scrcpy"
 
         with Daemon(extra_args=["--mock-delay-ms", "3500"], env=env) as delayed:
@@ -244,7 +248,7 @@ def main():
             assert second_response["executed"] is False
             assert 0.8 <= elapsed < 7, "queued request outlived its defined pre-client deadline"
             assert action_calls(queued) == 1, "expired queued action executed after the response"
-            assert action_attempts(queued) == 1, "the expired queued action never reached the backend"
+            assert action_attempts(queued) == 1, "the expired queued action reached the backend"
             assert queued.rpc({"op": "get_status", "device_id": "local"})["data"]["queued"] == 0
             assert not marker.exists(), "queued CLI/mock daemon invoked adb/scrcpy"
 
