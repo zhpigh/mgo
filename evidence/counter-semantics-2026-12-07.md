@@ -6,9 +6,12 @@ Base: `3e3a0fdf977b6bf40078651ee3916262d0c99aa1` (PR #28, after #25–#27).
 Counter code: `7b65b006380700b9658aabcc2f4469a2bc2057d7`. The previous local
 prep `a6650df09f2efa3a32456ccbad7f3bde83394fee` and published PR #24 head
 `49158b33ff9bc1fb5fcaf90bb7dceff92644d971` are preserved separately.
-Local gate results are recorded **outside this commit**, keyed to the final
-clean candidate. Earlier CI and review cover only their named older SHAs;
-neither a local test pass nor an old approval is a verdict on a new PR head.
+The local `just check` started on `b86b1d2a22920efef65d25de4766bba49ef3ca72`
+(same base and functional patch). It was stopped during the default workspace
+test stage (SIGTERM; exit 143). **The run was incomplete and does not count as
+a pass.** No full gate has completed on this local candidate. Hosted CI and
+independent review cover only their named older revisions; the local candidate
+has neither hosted evidence nor a review verdict.
 
 None of PR #24’s nine functional/test files changed upstream from `cc34dc5`
 through `3e3a0fd`. Their contents at the published and local heads are identical.
