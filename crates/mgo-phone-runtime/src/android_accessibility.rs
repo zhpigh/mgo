@@ -465,7 +465,11 @@ mod tests {
                 while !thread_stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            // Darwin can inherit the listener's nonblocking mode on accept.
+                            stream.set_nonblocking(false).expect("blocking test stream");
+                            stream
+                                .set_read_timeout(Some(Duration::from_secs(2)))
+                                .expect("set test stream read timeout");
                             let clone = match stream.try_clone() {
                                 Ok(clone) => clone,
                                 Err(_) => continue,
