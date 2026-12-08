@@ -6,7 +6,7 @@
 > `unsupported_capability` and the reason `no WP1 endpoint is served`; keep an
 > uncertain action unknown rather than substituting another tool.
 
-WP1 protocol **1.0**, daemon-local phone API **version 1**. Suppose a mock
+WP1 protocol **1.0**, daemon-local phone API **version 2**. Suppose a mock
 session was fenced, the daemon restarted, and the operator has authorized
 recovery on the configured transport. Keep AI submissions and dispatch stopped.
 
@@ -23,10 +23,10 @@ a new key, replay the action, or dispatch it.
 ## 2 — Request daemon recovery once
 
 For the restarted runtime, choose **one** surface. Call `mgo_phase1_recover`
-with `{"api_version":"1"}`, or use the CLI:
+with `{"api_version":"2"}`, or use the CLI:
 
 ```sh
-mgo phase1 recover --api-version 1
+mgo phase1 recover --api-version 2
 ```
 
 The request has no device selector or action idempotency key. It asks the
@@ -37,7 +37,7 @@ expected CLI success envelope (synthetic ids, exit `0`) is:
 {
   "surface": "cli",
   "command": "recover",
-  "api_version": "1",
+  "api_version": "2",
   "request_id": "req-example-1",
   "correlation_id": "req-example-1",
   "delivery": "response_received",

@@ -310,6 +310,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mgo-mirror"
+version = "0.1.0"
+dependencies = [
+ "mgo-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "mgo-observation"
 version = "0.1.0"
 dependencies = [

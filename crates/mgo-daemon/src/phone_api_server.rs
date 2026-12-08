@@ -246,14 +246,20 @@ impl RemotePrincipalAuthenticator for NoRemotePrincipals {
 /// same millisecond scale as the wall clock so a same-host caller can derive a
 /// bounded deadline without a caller-supplied clock. The daemon still owns and
 /// validates every comparison.
-struct PhoneApiClock {
+pub struct PhoneApiClock {
     start: Instant,
     anchor_ms: u64,
     last: Mutex<u64>,
 }
 
+impl Default for PhoneApiClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PhoneApiClock {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let anchor_ms = epoch_millis();
         Self {
             start: Instant::now(),
@@ -262,7 +268,7 @@ impl PhoneApiClock {
         }
     }
 
-    fn context(&self) -> PhoneApiContext {
+    pub fn context(&self) -> PhoneApiContext {
         let elapsed = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let candidate = self.anchor_ms.saturating_add(elapsed);
         let mut last = self.last.lock().unwrap();
@@ -319,6 +325,13 @@ pub struct PhoneApiServer {
     dispatcher: PhoneApiDispatcher<PhoneLedger, PhoneAudit, PhoneJournal>,
     clock: PhoneApiClock,
     audit: Arc<PhoneAudit>,
+    /// The one hosted-lane authority runtime.
+    ///
+    /// The dispatcher holds the same `Arc`. The server keeps its own handle
+    /// only so the lease-renewal ticker can reach the same runtime; it owns no
+    /// claim, session, lease, fence, idempotency, audit, or grant state, and
+    /// it never decides anything the dispatcher does not already decide.
+    runtime: Arc<HostedLaneRuntime>,
 }
 
 impl PhoneApiServer {
@@ -360,15 +373,41 @@ impl PhoneApiServer {
             .map_err(|error| format!("phone API runtime init failed: {error:?}"))?,
         );
         Ok(Self {
-            dispatcher: PhoneApiDispatcher::new(runtime),
+            dispatcher: PhoneApiDispatcher::new(runtime.clone()),
             clock: PhoneApiClock::new(),
             audit,
+            runtime,
         })
     }
 
     /// Number of daemon-owned audit records appended so far.
     pub fn audit_record_count(&self) -> usize {
         self.audit.record_count()
+    }
+
+    /// The one hosted-lane runtime this server serves.
+    ///
+    /// The dispatcher holds the same `Arc`. The accessor exists so the lease
+    /// renewal ticker reaches the same runtime the routes do; it grants no
+    /// authority of its own.
+    pub fn runtime(&self) -> &Arc<HostedLaneRuntime> {
+        &self.runtime
+    }
+
+    /// Renew the active claim lease once, if this server holds a session.
+    ///
+    /// The lease declares its own heartbeat interval; this renews the **same**
+    /// lease only. It creates no claim, fence or grant, and never changes
+    /// `claim_epoch` or `fence_epoch`. A refused renewal leaves the lease
+    /// untouched and keeps the original stale/uncertain error semantics, so a
+    /// refused renewal is not an error the caller has to handle.
+    pub fn renew_claim_lease(&self) -> Result<(), ProtocolError> {
+        let Some(session) = self.runtime.session() else {
+            return Err(ProtocolError::new(ErrorCode::StaleSession));
+        };
+        let context = self.clock.context();
+        self.runtime
+            .renew_claim_lease(&session.device_id, context.now)
     }
 
     /// Handle one request line and return exactly one JSON reply line.
@@ -380,9 +419,21 @@ impl PhoneApiServer {
                 actual: payload.len(),
             });
         }
-        match self.dispatcher.dispatch_json(payload, self.clock.context()) {
+        let context = self.clock.context();
+        let request = match serde_json::from_slice::<crate::phone_api::PhoneApiRequest>(payload) {
+            Ok(request) => request,
+            Err(_) => return error_reply(&PhoneApiError::Malformed),
+        };
+        let version = if request.api_version() == "1" {
+            "1"
+        } else {
+            PHONE_API_VERSION
+        };
+        match self.dispatcher.dispatch(request, context) {
             Ok(response) => success_reply(&response),
-            Err(error) => error_reply(&error),
+            Err(error) => {
+                json!({"api_version":version, "error":{"code":error.code().as_str()}}).to_string()
+            }
         }
     }
 }
@@ -416,6 +467,13 @@ fn strip_line_ending(bytes: &[u8]) -> &[u8] {
 
 /// Serve the phone API until the listener errors. One thread per connection.
 pub fn serve(listener: TcpListener, server: Arc<PhoneApiServer>) -> std::io::Result<()> {
+    // The claim lease declares a heartbeat interval; the lane renews the same
+    // lease while it runs, so a long-lived session keeps its ownership. The
+    // renewal reuses the runtime's own public renewal path: it extends the
+    // same lease only, never changes `claim_epoch` or `fence_epoch`, and
+    // creates no claim, fence or grant. A refused renewal leaves the lease
+    // untouched and the existing stale/uncertain error semantics apply.
+    spawn_lease_renewal(server.clone());
     for stream in listener.incoming() {
         let stream = stream?;
         let server = server.clone();
@@ -424,6 +482,36 @@ pub fn serve(listener: TcpListener, server: Arc<PhoneApiServer>) -> std::io::Res
         });
     }
     Ok(())
+}
+
+/// Claim lease renewal interval for the hosted lane.
+///
+/// The lease itself declares a 5 s heartbeat, so the lane renews at the same
+/// cadence. This is the same interval the local USB launch service uses.
+fn renewal_interval() -> Duration {
+    Duration::from_secs(5)
+}
+
+/// Start the hosted lane's lease-renewal ticker.
+///
+/// The ticker only renews an existing lease. It never opens one, so a lane
+/// with no session renews nothing.
+fn spawn_lease_renewal(server: Arc<PhoneApiServer>) {
+    thread::spawn(move || {
+        loop {
+            // The lease declares its own heartbeat interval. Before the first
+            // claim there is no lease and therefore nothing to renew, so the lane
+            // waits on the configured interval until one exists.
+            let interval = server
+                .runtime()
+                .claim_heartbeat_interval()
+                .unwrap_or_else(renewal_interval);
+            thread::sleep(interval);
+            // A refused renewal is not fatal: the lease is left untouched and the
+            // next routes report the original stale/uncertain semantics.
+            let _ = server.renew_claim_lease();
+        }
+    });
 }
 
 /// Handle one connection until the peer closes or sends an oversized line.
@@ -460,6 +548,8 @@ mod tests {
     use super::*;
     use serde_json::Value;
 
+    use crate::host_runtime::claim::AuthorityHealth;
+
     fn claim_json(session_id: &str, claim_id: &str, fence_epoch: u64) -> Value {
         json!({
             "api_version": PHONE_API_VERSION,
@@ -491,6 +581,195 @@ mod tests {
 
     fn dispatch(server: &PhoneApiServer, value: &Value) -> Value {
         serde_json::from_str(&server.handle_bytes(&serde_json::to_vec(value).unwrap())).unwrap()
+    }
+
+    /// Open a claim and return the session it produced.
+    fn open(server: &PhoneApiServer, session_id: &str, claim_id: &str) -> Value {
+        let reply = dispatch(server, &claim_json(session_id, claim_id, 1));
+        assert_eq!(reply["outcome"]["outcome"], "claim_opened");
+        reply["outcome"]["session"].clone()
+    }
+
+    /// A renewal that extends the same lease must not change the claim or
+    /// fence epoch, and must not grow the lease's total lifetime.
+    ///
+    /// The hosted lane renews the lease the routes already use, so a renewal
+    /// is only ever visible as a longer expiry on the same claim.
+    #[test]
+    fn a_renewal_extends_the_same_lease_without_changing_any_epoch() {
+        let server = PhoneApiServer::new().unwrap();
+        let session = open(&server, "session-1", "claim-1");
+        let device = DeviceId::new(PHONE_DEVICE_ID).unwrap();
+        let before = server
+            .runtime()
+            .lease_for(&device)
+            .expect("the lane holds the active lease");
+        // The window is exactly `expiry_ms` long, measured from the issue time.
+        assert_eq!(
+            before.expires_at.0 - before.issued_at.0,
+            15_000,
+            "the hosted lane lease lives for the configured expiry"
+        );
+        assert_eq!(before.heartbeat_interval_ms, 5_000);
+
+        server.renew_claim_lease().expect("the renewal is accepted");
+
+        let after = server
+            .runtime()
+            .lease_for(&device)
+            .expect("the lane still holds the active lease");
+        // The same claim, the same identity, the same epochs.
+        assert_eq!(after.scope.claim_id, before.scope.claim_id);
+        assert_eq!(after.scope.claim_epoch, before.scope.claim_epoch);
+        assert_eq!(
+            after.scope.daemon_instance_id,
+            before.scope.daemon_instance_id
+        );
+        assert_eq!(after.scope.os_user_id, before.scope.os_user_id);
+        assert_eq!(after.scope.os_session_id, before.scope.os_session_id);
+        // The window slides as a whole, so the lifetime never grows.
+        assert_eq!(
+            after.expires_at.0 - after.issued_at.0,
+            before.expires_at.0 - before.issued_at.0
+        );
+        assert_eq!(after.expires_at.0 - after.issued_at.0, 15_000);
+        // The window slid forward from the renewal time, so the expiry moved
+        // forward by at least the time the renewal took. The lease was issued
+        // at the same clock reading, so the expiry cannot have moved back.
+        assert!(
+            after.expires_at >= before.expires_at,
+            "the renewal shortened the lease: {before:?} -> {after:?}"
+        );
+        assert_eq!(
+            after.expires_at.0 - after.issued_at.0,
+            before.expires_at.0 - before.issued_at.0
+        );
+        assert_eq!(
+            server.runtime().session().unwrap().fence_epoch.get(),
+            session["fence_epoch"].as_u64().unwrap()
+        );
+    }
+
+    /// A renewal on a lane with no session changes nothing.
+    #[test]
+    fn a_renewal_without_a_session_is_refused_and_changes_nothing() {
+        let server = PhoneApiServer::new().unwrap();
+        let device = DeviceId::new(PHONE_DEVICE_ID).unwrap();
+        assert!(server.runtime().lease_for(&device).is_none());
+        assert_eq!(
+            server.renew_claim_lease().unwrap_err().code,
+            ErrorCode::StaleSession
+        );
+        assert!(server.runtime().lease_for(&device).is_none());
+    }
+
+    /// A refused renewal leaves the lease exactly as it was.
+    ///
+    /// The authority is put into an outage, which is one of the conditions the
+    /// renewal must refuse. The lease must keep its original window.
+    #[test]
+    fn a_refused_renewal_leaves_the_lease_untouched() {
+        let server = PhoneApiServer::new().unwrap();
+        let session = open(&server, "session-1", "claim-1");
+        let device = DeviceId::new(PHONE_DEVICE_ID).unwrap();
+        let before = server.runtime().lease_for(&device).unwrap();
+
+        server
+            .runtime()
+            .begin_authority_outage(AuthorityHealth::OwnershipUncertain);
+        let error = server.renew_claim_lease().unwrap_err();
+        assert_eq!(error.code, ErrorCode::OwnershipUncertain);
+
+        let after = server.runtime().lease_for(&device).unwrap();
+        assert_eq!(after.issued_at, before.issued_at);
+        assert_eq!(after.expires_at, before.expires_at);
+        assert_eq!(after.scope.claim_epoch, before.scope.claim_epoch);
+        // The session itself is untouched by the refused renewal.
+        assert_eq!(
+            server.runtime().session().unwrap().session_id.as_str(),
+            session["session_id"].as_str().unwrap()
+        );
+    }
+
+    /// A renewal is refused when the lease is no longer `Granted`.
+    ///
+    /// A revoked claim is no longer the active lease, so the renewal is
+    /// refused with the same `stale_claim` the contract reports for a revoked
+    /// claim, and the lease keeps its original window.
+    #[test]
+    fn a_renewal_is_refused_when_the_lease_is_no_longer_granted() {
+        let server = PhoneApiServer::new().unwrap();
+        let _session = open(&server, "session-1", "claim-1");
+        let device = DeviceId::new(PHONE_DEVICE_ID).unwrap();
+        let before = server.runtime().lease_for(&device).unwrap();
+
+        server.runtime().revoke_claim(&device).unwrap();
+
+        let error = server.renew_claim_lease().unwrap_err();
+        assert_eq!(error.code, ErrorCode::StaleClaim);
+
+        let after = server.runtime().lease_for(&device).unwrap();
+        assert_eq!(after.issued_at, before.issued_at);
+        assert_eq!(after.expires_at, before.expires_at);
+        assert_eq!(after.scope.claim_epoch, before.scope.claim_epoch);
+    }
+
+    /// A renewal never resurrects a lease that has already expired.
+    ///
+    /// The renewal is refused once the lease is past its expiry, and the
+    /// expired lease keeps its original window rather than being extended.
+    #[test]
+    fn a_renewal_never_resurrects_an_expired_lease() {
+        let server = PhoneApiServer::new().unwrap();
+        let _session = open(&server, "session-1", "claim-1");
+        let device = DeviceId::new(PHONE_DEVICE_ID).unwrap();
+        let before = server.runtime().lease_for(&device).unwrap();
+
+        // Age the lease past its expiry without renewing it. The runtime's
+        // clock is the daemon's own, so the lease is aged by waiting for it to
+        // expire rather than by moving a private clock.
+        let expiry_ms = before.expires_at.0 - before.issued_at.0;
+        thread::sleep(Duration::from_millis(expiry_ms + 500));
+
+        let error = server.renew_claim_lease().unwrap_err();
+        assert_eq!(error.code, ErrorCode::StaleClaim);
+
+        let after = server.runtime().lease_for(&device).unwrap();
+        assert_eq!(after.issued_at, before.issued_at);
+        assert_eq!(after.expires_at, before.expires_at);
+    }
+
+    /// A renewal never extends a lease that another session now holds.
+    ///
+    /// The lane holds one claim. A second session cannot take the device
+    /// while the first one is live, so the renewal must keep extending the
+    /// lane's own lease and must never extend a foreign one.
+    #[test]
+    fn a_renewal_never_extends_a_lease_held_by_another_session() {
+        let server = PhoneApiServer::new().unwrap();
+        let _session = open(&server, "session-1", "claim-1");
+        let device = DeviceId::new(PHONE_DEVICE_ID).unwrap();
+        let before = server.runtime().lease_for(&device).unwrap();
+
+        // Another identity cannot take the device while the lane holds it.
+        let foreign = dispatch(&server, &claim_json("session-2", "claim-2", 2));
+        assert_eq!(foreign["error"]["code"], "device_claimed");
+
+        server.renew_claim_lease().expect("the renewal is accepted");
+
+        // The renewal extended the lane's own lease, and the foreign session
+        // gained nothing from it.
+        let after = server.runtime().lease_for(&device).unwrap();
+        assert_eq!(after.scope.claim_id, before.scope.claim_id);
+        assert_eq!(after.scope.claim_epoch, before.scope.claim_epoch);
+        assert_eq!(
+            after.scope.os_session_id, before.scope.os_session_id,
+            "the renewal handed the lease to another session"
+        );
+        assert!(
+            after.expires_at >= before.expires_at,
+            "the renewal shortened the lease: {before:?} -> {after:?}"
+        );
     }
 
     #[test]
@@ -527,7 +806,7 @@ mod tests {
         );
 
         let mut wrong_version = claim_json("session-1", "claim-1", 1);
-        wrong_version["api_version"] = json!("2");
+        wrong_version["api_version"] = json!("3");
         assert_eq!(
             dispatch(&server, &wrong_version)["error"]["code"],
             "invalid_request"

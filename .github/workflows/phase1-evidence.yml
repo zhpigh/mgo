@@ -21,7 +21,8 @@ name: phase1-evidence
 #
 #   build-daemon:  cargo build -p mgo-daemon -p mgo-cli -p mgo-mcp
 #   integration:   daemon_smoke -> stdio_contract -> mock_contract ->
-#                  phone_api_contract -> desktop_api_contract ->
+#                  phone_api_contract -> hosted_lane_lease_contract ->
+#                  desktop_api_contract ->
 #                  cli_contract -> mcp_contract ->
 #                  failure_injection -> disk_preflight_test ->
 #                  resource_preflight_test -> skill_package_contract ->
@@ -36,9 +37,9 @@ name: phase1-evidence
 # names both values.
 #
 # integration-vocabulary:
-#   integration-array: 15
-#   behavioural-scripts: 14
-#   harness-importers: 10
+#   integration-array: 16
+#   behavioural-scripts: 15
+#   harness-importers: 11
 #   separate-gate: source_drop_contract.py
 #
 # The integration array therefore has the entries listed above. The behavioural
@@ -239,6 +240,7 @@ jobs:
             stdio_contract.py
             mock_contract.py
             phone_api_contract.py
+            hosted_lane_lease_contract.py
             desktop_api_contract.py
             cli_contract.py
             mcp_contract.py

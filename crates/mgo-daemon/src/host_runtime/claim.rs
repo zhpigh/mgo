@@ -739,6 +739,84 @@ impl<S: ClaimLedgerStorage> HostClaimAuthority<S> {
             .map_err(|error| ProtocolError::new(error.into()))
     }
 
+    /// Extend the active lease for `device_id` by one heartbeat interval.
+    ///
+    /// The lease already declares `heartbeat_interval_ms`; this implements the
+    /// missing renewal so a long-lived daemon session keeps its claim. It
+    /// extends the same lease only: `claim_epoch`, `fence_epoch` and the claim
+    /// identity are never changed, and no new claim, fence or grant is created.
+    ///
+    /// `expected` is the caller's own copy of the lease. The renewal is refused
+    /// unless it is still exactly the active lease, so a renewal can never
+    /// extend a lease that another session or another daemon now holds.
+    ///
+    /// Fail closed: the renewal is refused unless the authority is available,
+    /// the active claim is still the same lease, the lease is still granted and
+    /// cleanup-confirmed, and the lease has not already expired. An expired
+    /// lease is never resurrected.
+    pub fn renew_lease(
+        &self,
+        device_id: &DeviceId,
+        expected: &ClaimLease,
+        now: MonotonicMillis,
+    ) -> Result<ClaimLease, ProtocolError> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.status != ClaimAuthorityStatus::Available {
+            return Err(ProtocolError::new(ErrorCode::OwnershipUncertain));
+        }
+        if now < inner.last_now {
+            return Err(ProtocolError::new(ErrorCode::InvalidRequest));
+        }
+        let active = inner
+            .claims
+            .get(device_id)
+            .ok_or_else(|| ProtocolError::new(ErrorCode::StaleClaim))?;
+        // The caller's lease must still be exactly the active one. A different
+        // session, claim, epoch, daemon instance or OS identity is refused, and
+        // so is a stale copy of the caller's own lease.
+        if active.lease != *expected {
+            return Err(ProtocolError::new(ErrorCode::StaleClaim));
+        }
+        if active.lease.state != ClaimState::Granted {
+            return Err(ProtocolError::new(ErrorCode::OwnershipUncertain));
+        }
+        if !active.cleanup_confirmed {
+            return Err(ProtocolError::new(ErrorCode::StaleClaim));
+        }
+        // An already expired lease stays expired: renewal never revives it.
+        if now >= active.lease.expires_at {
+            return Err(ProtocolError::new(ErrorCode::StaleClaim));
+        }
+        let expires_at = MonotonicMillis(
+            now.0
+                .checked_add(self.config.expiry_ms)
+                .ok_or_else(|| ProtocolError::new(ErrorCode::InvalidRequest))?,
+        );
+        let mut renewed = active.lease.clone();
+        // Slide the window as a whole so the lifetime stays exactly
+        // `expiry_ms` and can never grow beyond the configured ceiling.
+        renewed.issued_at = now;
+        renewed.expires_at = expires_at;
+        validate_claim(&renewed, &renewed.scope, now)
+            .map_err(|error| ProtocolError::new(error.into()))?;
+        let mut next = inner
+            .ledger
+            .clone()
+            .ok_or_else(|| ProtocolError::new(ErrorCode::LedgerUnavailable))?;
+        let Some(claim) = next.claims.get_mut(device_id) else {
+            return Err(ProtocolError::new(ErrorCode::StaleClaim));
+        };
+        claim.lease = renewed.clone();
+        self.persist_snapshot(&mut inner, next)
+            .map_err(|error| ProtocolError::new(error.into()))?;
+        if let Some(stored) = inner.claims.get_mut(device_id) {
+            stored.lease = renewed.clone();
+        }
+        inner.last_now = now;
+        inner.health = AuthorityHealth::Healthy;
+        Ok(renewed)
+    }
+
     pub fn begin_outage(&self, health: AuthorityHealth) {
         let mut inner = self.inner.lock().unwrap();
         inner.status = ClaimAuthorityStatus::Unavailable;

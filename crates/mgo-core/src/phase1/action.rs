@@ -75,6 +75,80 @@ pub enum ActionPayload {
         reference: UiNodeReference,
         expected_revision: crate::phase1::identity::UiRevision,
     },
+    LaunchApp {
+        target: LaunchTarget,
+    },
+}
+
+/// Restricted application identifier, never a shell fragment. Names are private
+/// and must not be included in debug or audit output.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct AppPackage(String);
+
+impl AppPackage {
+    pub fn new(value: impl Into<String>) -> Result<Self, ContractError> {
+        let value = value.into();
+        if value.len() > 255
+            || !value.contains('.')
+            || !value.split('.').all(|part| {
+                let mut bytes = part.bytes();
+                bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+                    && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+        {
+            return Err(ContractError::InvalidRequest);
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for AppPackage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+impl<'de> Deserialize<'de> for AppPackage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+/// The launch target is expressed in the vocabulary of the selected control
+/// direction. No caller supplies an executable path, intent, shell fragment, or
+/// vendor-specific application identifier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "target", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LaunchTarget {
+    /// Direction B: a connected phone addressed by a daemon-issued device id.
+    ConnectedPhone {
+        device_id: DeviceId,
+        package: AppPackage,
+    },
+    /// Direction C: this phone's own application surface.
+    LocalPhone {
+        app_id: AppId,
+        surface_id: SurfaceId,
+    },
+    /// Direction A: a desktop application on this installation.
+    LocalDesktop { app_id: AppId },
+    /// Direction D: a desktop application on the paired computer. The remote
+    /// lease is checked separately by the authority runtime.
+    ConnectedComputer { app_id: AppId },
+}
+
+impl LaunchTarget {
+    pub fn package(&self) -> Option<&AppPackage> {
+        match self {
+            Self::ConnectedPhone { package, .. } => Some(package),
+            _ => None,
+        }
+    }
 }
 
 impl ActionPayload {
@@ -85,6 +159,7 @@ impl ActionPayload {
             Self::InputText { .. } => "input_text",
             Self::PressKey { .. } => "press_key",
             Self::UiReference { .. } => "ui_reference",
+            Self::LaunchApp { .. } => "launch_app",
         }
     }
 
@@ -98,7 +173,76 @@ impl ActionPayload {
                 key.expose_to_authenticated_adapter(),
                 crate::phase1::bounds::MAX_TEXT_BYTES,
             ),
-            Self::Tap { .. } | Self::Swipe { .. } | Self::UiReference { .. } => Ok(()),
+            Self::Tap { .. }
+            | Self::Swipe { .. }
+            | Self::UiReference { .. }
+            | Self::LaunchApp { .. } => Ok(()),
+        }
+    }
+
+    /// A launch is bound to the exact authority target and direction. Direction D
+    /// additionally requires the peer/pairing/principal tuple; the subordinate
+    /// remote lease is validated by the authority runtime, not inferred here.
+    pub fn launch_target_matches_scope(&self, scope: &AuthorityScope) -> bool {
+        use crate::phase1::domain::{ControlDirection, TargetKind};
+
+        let (expected_direction, expected_kind, expected_app_id, expected_surface_id) = match self {
+            Self::Tap { .. }
+            | Self::Swipe { .. }
+            | Self::InputText { .. }
+            | Self::PressKey { .. }
+            | Self::UiReference { .. } => return true,
+            Self::LaunchApp { target } => match target {
+                LaunchTarget::ConnectedPhone { device_id, .. } => {
+                    return scope.control_direction == ControlDirection::ConnectedPhone
+                        && scope.target_kind == TargetKind::ConnectedPhone
+                        && scope.device_id.as_ref() == Some(device_id)
+                        && scope.app_id.is_none()
+                        && scope.surface_id.is_none()
+                        && scope.origin_peer_id.is_none()
+                        && scope.pairing_id.is_none()
+                        && scope.remote_principal_id.is_none()
+                        && scope.remote_session_generation.is_none();
+                }
+                LaunchTarget::LocalPhone { app_id, surface_id } => (
+                    ControlDirection::LocalPhone,
+                    TargetKind::PhoneAppSurface,
+                    app_id,
+                    Some(surface_id),
+                ),
+                LaunchTarget::LocalDesktop { app_id } => (
+                    ControlDirection::LocalDesktop,
+                    TargetKind::DesktopApp,
+                    app_id,
+                    None,
+                ),
+                LaunchTarget::ConnectedComputer { app_id } => (
+                    ControlDirection::ConnectedComputer,
+                    TargetKind::DesktopApp,
+                    app_id,
+                    None,
+                ),
+            },
+        };
+        if scope.control_direction != expected_direction
+            || scope.target_kind != expected_kind
+            || scope.app_id.as_ref() != Some(expected_app_id)
+            || scope.surface_id.as_ref() != expected_surface_id
+            || scope.device_id.is_some()
+        {
+            return false;
+        }
+        match expected_direction {
+            ControlDirection::ConnectedComputer => {
+                scope.origin_peer_id.is_some()
+                    && scope.pairing_id.is_some()
+                    && scope.remote_principal_id.is_some()
+            }
+            _ => {
+                scope.origin_peer_id.is_none()
+                    && scope.pairing_id.is_none()
+                    && scope.remote_principal_id.is_none()
+            }
         }
     }
 }
@@ -234,6 +378,10 @@ impl ActionEnvelope {
             .map_err(|_| ActionValidationError::InvalidScope)?;
         if self.target_id != self.authority_scope.target_id
             || self.surface_id != self.authority_scope.surface_id
+            || (matches!(self.action, ActionPayload::LaunchApp { .. })
+                && !self
+                    .action
+                    .launch_target_matches_scope(&self.authority_scope))
         {
             return Err(ActionValidationError::InvalidScope);
         }
@@ -579,9 +727,142 @@ pub fn redact_action(action: &ActionPayload, policy: &RedactionPolicy) -> Action
         ActionPayload::UiReference { .. } => {
             parameters.insert("reference".to_string(), RedactedValue::Omitted);
         }
+        ActionPayload::LaunchApp { .. } => {
+            parameters.insert("target".to_string(), RedactedValue::Redacted);
+        }
     }
     ActionAuditSummary {
         kind: action.kind().to_string(),
         parameters,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::phase1::human::{HumanActionKind, HumanActionScope};
+    use crate::phase1::{PairingId, PeerId, RemotePrincipalId, SessionGeneration, TargetLineageId};
+
+    fn scope(direction: crate::phase1::domain::ControlDirection) -> AuthorityScope {
+        use crate::phase1::domain::{ControlDirection, TargetKind};
+
+        let app = direction != ControlDirection::ConnectedPhone;
+        let phone = direction == ControlDirection::ConnectedPhone;
+        let local_phone = direction == ControlDirection::LocalPhone;
+        let remote = direction == ControlDirection::ConnectedComputer;
+        AuthorityScope {
+            target_lineage_id: TargetLineageId::new("launch-lineage").unwrap(),
+            target_id: TargetId::new("launch-target").unwrap(),
+            target_kind: if phone {
+                TargetKind::ConnectedPhone
+            } else if local_phone {
+                TargetKind::PhoneAppSurface
+            } else {
+                TargetKind::DesktopApp
+            },
+            deployment_mode: direction.deployment_mode(),
+            control_direction: direction,
+            device_id: phone.then(|| DeviceId::new("phone-1").unwrap()),
+            app_id: app.then(|| AppId::new("app-1").unwrap()),
+            surface_id: local_phone.then(|| SurfaceId::new("surface-1").unwrap()),
+            origin_peer_id: remote.then(|| PeerId::new("peer-1").unwrap()),
+            pairing_id: remote.then(|| PairingId::new("pairing-1").unwrap()),
+            remote_principal_id: remote.then(|| RemotePrincipalId::new("principal-1").unwrap()),
+            remote_session_generation: remote.then(|| SessionGeneration::new(1)),
+        }
+    }
+
+    #[test]
+    fn launch_app_accepts_only_bounded_package_names() {
+        assert!(AppPackage::new("com.example.app").is_ok());
+        for invalid in [
+            "",
+            "com",
+            ".example.app",
+            "com..app",
+            "com.example-app",
+            "com.example/app",
+            "com.example.$app",
+        ] {
+            assert!(AppPackage::new(invalid).is_err(), "accepted {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn launch_app_is_bound_to_direction_and_rejects_legacy_grants() {
+        let action = ActionPayload::LaunchApp {
+            target: LaunchTarget::ConnectedPhone {
+                device_id: DeviceId::new("phone-1").unwrap(),
+                package: AppPackage::new("com.example.secret").unwrap(),
+            },
+        };
+        assert!(AppPackage::new(format!("a.{}", "b".repeat(254))).is_err());
+        assert!(
+            serde_json::from_str::<ActionPayload>(
+                r#"{"action":"launch_app","params":{"package":"com.example.app","extra":"x"}}"#
+            )
+            .is_err()
+        );
+        let legacy =
+            HumanActionScope::new(vec![HumanActionKind::Tap, HumanActionKind::PressKey]).unwrap();
+        assert!(!legacy.permits(HumanActionKind::for_action(&action)));
+        let launch = HumanActionScope::new(vec![HumanActionKind::LaunchApp]).unwrap();
+        assert!(launch.permits(HumanActionKind::for_action(&action)));
+        assert_eq!(action.kind(), "launch_app");
+        assert!(format!("{:?}", action).contains("[redacted]"));
+        let audit = redact_action(&action, &RedactionPolicy::default());
+        assert_eq!(
+            audit.parameters.get("target"),
+            Some(&RedactedValue::Redacted)
+        );
+        assert!(action.launch_target_matches_scope(&scope(
+            crate::phase1::domain::ControlDirection::ConnectedPhone
+        )));
+        assert!(!action.launch_target_matches_scope(&scope(
+            crate::phase1::domain::ControlDirection::LocalDesktop
+        )));
+    }
+
+    #[test]
+    fn launch_app_expresses_all_four_control_directions() {
+        use crate::phase1::domain::ControlDirection;
+
+        let cases = [
+            (
+                LaunchTarget::ConnectedPhone {
+                    device_id: DeviceId::new("phone-1").unwrap(),
+                    package: AppPackage::new("com.example.app").unwrap(),
+                },
+                ControlDirection::ConnectedPhone,
+            ),
+            (
+                LaunchTarget::LocalPhone {
+                    app_id: AppId::new("app-1").unwrap(),
+                    surface_id: SurfaceId::new("surface-1").unwrap(),
+                },
+                ControlDirection::LocalPhone,
+            ),
+            (
+                LaunchTarget::LocalDesktop {
+                    app_id: AppId::new("app-1").unwrap(),
+                },
+                ControlDirection::LocalDesktop,
+            ),
+            (
+                LaunchTarget::ConnectedComputer {
+                    app_id: AppId::new("app-1").unwrap(),
+                },
+                ControlDirection::ConnectedComputer,
+            ),
+        ];
+        for (target, direction) in cases {
+            let action = ActionPayload::LaunchApp { target };
+            assert!(action.launch_target_matches_scope(&scope(direction)));
+            for other in ControlDirection::ALL {
+                if other != direction {
+                    assert!(!action.launch_target_matches_scope(&scope(other)));
+                }
+            }
+        }
     }
 }

@@ -13,7 +13,7 @@ closed phone routes. The five WP1 tools (`negotiate`, `discover`, `session`,
 ## Version
 
 - WP1 protocol: **1.0**
-- Daemon-local phone API: **1**
+- Daemon-local phone API: **2**
 - Daemon-local desktop API: **1**
 
 ## Install / invoke

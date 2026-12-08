@@ -32,7 +32,12 @@ use crate::host_runtime::{
 
 pub use dto::PhoneApiRequest;
 
-pub const PHONE_API_VERSION: &str = "1";
+/// General phone control wire version. Version 1 remains the closed eight-route
+/// surface; version 2 adds the `launch_app` AI action. A v1 request cannot
+/// submit this action, and no old consumer is silently upgraded.
+pub const PHONE_API_VERSION_1: &str = "1";
+pub const PHONE_API_VERSION_2: &str = "2";
+pub const PHONE_API_VERSION: &str = PHONE_API_VERSION_2;
 pub const MAX_PHONE_API_REQUEST_BYTES: usize = 65_536;
 pub const MAX_PHONE_API_TIMEOUT_MS: u64 = 10_000;
 pub const MAX_HUMAN_CREDENTIAL_TTL_MS: u64 = 300_000;
@@ -53,8 +58,13 @@ pub struct PhoneApiContext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PhoneApiError {
     Malformed,
-    Oversized { limit: usize, actual: usize },
+    Oversized {
+        limit: usize,
+        actual: usize,
+    },
     InvalidRequest,
+    /// A new route/field was addressed through an older wire version.
+    UnsupportedVersion,
     Protocol(ProtocolError),
 }
 
@@ -68,6 +78,7 @@ impl PhoneApiError {
             Self::Malformed | Self::Oversized { .. } | Self::InvalidRequest => {
                 ErrorCode::InvalidRequest
             }
+            Self::UnsupportedVersion => ErrorCode::ProtocolVersionMismatch,
             Self::Protocol(error) => error.code,
         }
     }
@@ -84,6 +95,9 @@ impl fmt::Display for PhoneApiError {
                 )
             }
             Self::InvalidRequest => formatter.write_str("invalid phone API request"),
+            Self::UnsupportedVersion => {
+                formatter.write_str("the operation requires a newer phone API version")
+            }
             Self::Protocol(error) => fmt::Display::fmt(error, formatter),
         }
     }
@@ -155,15 +169,6 @@ pub struct PhoneApiResponse {
     pub outcome: PhoneApiOutcome,
 }
 
-impl PhoneApiResponse {
-    fn new(outcome: PhoneApiOutcome) -> Self {
-        Self {
-            api_version: PHONE_API_VERSION,
-            outcome,
-        }
-    }
-}
-
 /// Thin dispatcher over the one authoritative runtime instance.
 ///
 /// `S`, `A`, and `J` are the existing claim ledger, audit sink, and fence
@@ -205,7 +210,12 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> PhoneApiDispatcher<S,
         context: PhoneApiContext,
     ) -> Result<PhoneApiResponse, PhoneApiError> {
         request.validate_version()?;
-        match request {
+        let version = if request.api_version() == PHONE_API_VERSION_1 {
+            PHONE_API_VERSION_1
+        } else {
+            PHONE_API_VERSION_2
+        };
+        let outcome = match request {
             PhoneApiRequest::ClaimOpen { request, .. } => {
                 let (claim, generation, capability_revision) =
                     request.into_parts(context.now, context.at)?;
@@ -218,9 +228,7 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> PhoneApiDispatcher<S,
                     capability_revision,
                     context.at,
                 )?;
-                Ok(PhoneApiResponse::new(PhoneApiOutcome::ClaimOpened {
-                    session,
-                }))
+                PhoneApiOutcome::ClaimOpened { session }
             }
             PhoneApiRequest::SubmitAi { request, .. } => {
                 let envelope = (*request).into_envelope(context.now, context.at)?;
@@ -258,25 +266,22 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> PhoneApiDispatcher<S,
                         PhoneApiAdmission::DuplicateTerminal { result }
                     }
                 };
-                Ok(PhoneApiResponse::new(PhoneApiOutcome::AiAdmission {
-                    admission,
-                }))
+                PhoneApiOutcome::AiAdmission { admission }
             }
             PhoneApiRequest::DispatchNext { .. } => {
                 let result = self.runtime.dispatch_next(context.now, context.at)?;
-                Ok(PhoneApiResponse::new(PhoneApiOutcome::Dispatched {
-                    result,
-                }))
+                PhoneApiOutcome::Dispatched { result }
             }
             PhoneApiRequest::HumanTakeover { request, .. } => {
                 let decision = self
                     .runtime
                     .human_takeover((*request).into_domain(context.at)?, context.now);
-                Ok(PhoneApiResponse::new(PhoneApiOutcome::HumanTakeover {
-                    decision,
-                }))
+                PhoneApiOutcome::HumanTakeover { decision }
             }
             PhoneApiRequest::SubmitHuman { request, .. } => {
+                if matches!(request.action, dto::ActionPayloadWire::LaunchApp { .. }) {
+                    return Err(ErrorCode::UnsupportedCapability.into());
+                }
                 let session = self
                     .runtime
                     .session()
@@ -294,9 +299,7 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> PhoneApiDispatcher<S,
                 let result = self
                     .runtime
                     .submit_human(submission, context.at, context.now)?;
-                Ok(PhoneApiResponse::new(PhoneApiOutcome::HumanAction {
-                    result,
-                }))
+                PhoneApiOutcome::HumanAction { result }
             }
             PhoneApiRequest::ReleaseHumanGrant { request, .. } => {
                 let grant_id: GrantId = request
@@ -305,33 +308,42 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> PhoneApiDispatcher<S,
                     .parse()
                     .map_err(PhoneApiError::from)?;
                 let grant = self.runtime.release_human_grant(&grant_id, context.at)?;
-                Ok(PhoneApiResponse::new(PhoneApiOutcome::HumanGrantReleased {
-                    grant,
-                }))
+                PhoneApiOutcome::HumanGrantReleased { grant }
             }
             PhoneApiRequest::EmergencyFence { request, .. } => {
                 let decision = self
                     .runtime
                     .emergency_fence(request.into_domain(context.at)?, context.now);
-                Ok(PhoneApiResponse::new(PhoneApiOutcome::EmergencyFence {
-                    decision,
-                }))
+                PhoneApiOutcome::EmergencyFence { decision }
             }
             PhoneApiRequest::Recover { .. } => {
                 self.runtime
                     .recover_after_restart(context.at, context.now)?;
-                Ok(PhoneApiResponse::new(PhoneApiOutcome::Recovered))
+                PhoneApiOutcome::Recovered
             }
-        }
+        };
+        Ok(PhoneApiResponse {
+            api_version: version,
+            outcome,
+        })
     }
 }
 
 impl PhoneApiRequest {
-    fn validate_version(&self) -> Result<(), PhoneApiError> {
-        if self.api_version() == PHONE_API_VERSION {
-            Ok(())
-        } else {
-            Err(PhoneApiError::invalid())
+    pub fn validate_version(&self) -> Result<(), PhoneApiError> {
+        let launch = match self {
+            Self::SubmitAi { request, .. } => {
+                matches!(request.action, dto::ActionPayloadWire::LaunchApp { .. })
+            }
+            Self::SubmitHuman { request, .. } => {
+                matches!(request.action, dto::ActionPayloadWire::LaunchApp { .. })
+            }
+            _ => false,
+        };
+        match self.api_version() {
+            PHONE_API_VERSION_1 if launch => Err(PhoneApiError::UnsupportedVersion),
+            PHONE_API_VERSION_1 | PHONE_API_VERSION_2 => Ok(()),
+            _ => Err(PhoneApiError::invalid()),
         }
     }
 }

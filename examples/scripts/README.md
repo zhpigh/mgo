@@ -1,7 +1,7 @@
 # CLI script patterns
 
 Small, source-only patterns for the additive `mgo phase1` CLI. Each pattern
-uses WP1 protocol **1.0** and daemon-local phone API **version 1**, and every
+uses WP1 protocol **1.0** and daemon-local phone API **version 2**, and every
 mutating operation carries a caller-owned **idempotency key**.
 
 These examples do not ship a production transport, listener, caller

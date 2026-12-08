@@ -7,7 +7,7 @@
 > unknown and do not resend under a new idempotency key.
 
 - WP1 protocol version: **1.0**
-- Daemon-local phone API version: **1**
+- Daemon-local phone API version: **2**
 
 This pattern starts from an uncertain `submit-ai` result. The request may or may
 not have reached the daemon. The correct next action is **reconciliation**, not
@@ -21,7 +21,7 @@ Submit once and preserve the identity:
 IDEMPOTENCY_KEY="op-${RUN_ID}-step-1"
 
 mgo phase1 submit-ai \
-  --api-version 1 \
+  --api-version 2 \
   --operation-id "$IDEMPOTENCY_KEY" \
   --device-id "$DEVICE_ID" \
   --authority-scope "{\"target_lineage_id\":\"$TARGET_LINEAGE_ID\",\"target_id\":\"$DEVICE_ID\",\"target_kind\":\"connected_phone\",\"deployment_mode\":\"mobile_embedded\",\"control_direction\":\"connected_phone\",\"device_id\":\"$DEVICE_ID\"}" \
@@ -75,7 +75,7 @@ The uncertain result looks like this and exits `1`:
 {
   "surface": "cli",
   "command": "submit-ai",
-  "api_version": "1",
+  "api_version": "2",
   "request_id": "op-run-1-step-1",
   "correlation_id": "op-run-1-step-1",
   "delivery": "unknown",

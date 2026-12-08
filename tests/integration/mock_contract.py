@@ -564,7 +564,7 @@ def check_phone_api_bridge() -> list[str]:
     dto = read(PHONE_API_DIR / "dto.rs")
     combined = mod + dto
 
-    require('PHONE_API_VERSION: &str = "1"' in mod, "the phone API version is not pinned to 1")
+    require('PHONE_API_VERSION_1: &str = "1"' in mod and 'PHONE_API_VERSION_2: &str = "2"' in mod, "the phone API compatibility versions are not pinned")
     require(
         "MAX_PHONE_API_REQUEST_BYTES: usize = 65_536" in mod,
         "the phone API request size limit is not pinned to 64 KiB",

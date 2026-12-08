@@ -61,7 +61,7 @@ def authority_scope() -> dict:
 
 def claim_request(session_id: str = "session-1", claim_id: str = "claim-1") -> dict:
     return {
-        "api_version": "1",
+        "api_version": "2",
         "op": "claim_open",
         "request": {
             "device_id": DEVICE,
@@ -91,7 +91,7 @@ def claim_request(session_id: str = "session-1", claim_id: str = "claim-1") -> d
 def submit_ai_request(session: dict) -> dict:
     now = epoch_ms()
     return {
-        "api_version": "1",
+        "api_version": "2",
         "op": "submit_ai",
         "request": {
             "operation_id": UUID_ONE,
@@ -126,7 +126,7 @@ def submit_ai_request(session: dict) -> dict:
 def takeover_request(session: dict) -> dict:
     now = epoch_ms()
     return {
-        "api_version": "1",
+        "api_version": "2",
         "op": "human_takeover",
         "request": {
             "actor": {
@@ -160,7 +160,7 @@ def takeover_request(session: dict) -> dict:
 
 def submit_human_request(session: dict) -> dict:
     return {
-        "api_version": "1",
+        "api_version": "2",
         "op": "submit_human",
         "request": {
             "operation_id": UUID_TWO,
@@ -178,7 +178,7 @@ def submit_human_request(session: dict) -> dict:
 
 def release_request() -> dict:
     return {
-        "api_version": "1",
+        "api_version": "2",
         "op": "release_human_grant",
         "request": {"grant_id": "grant-unknown-1"},
     }
@@ -186,7 +186,7 @@ def release_request() -> dict:
 
 def fence_request(session: dict) -> dict:
     return {
-        "api_version": "1",
+        "api_version": "2",
         "op": "emergency_fence",
         "request": {
             "actor": {
@@ -256,13 +256,13 @@ def raw_wire_contract() -> None:
     with PhoneDaemon() as daemon:
         # --- Closed DTO enforcement, before any claim exists. ---
         unknown_field = {
-            "api_version": "1",
+            "api_version": "2",
             "op": "recover",
             "request": {"unexpected": True},
         }
         assert error_code(daemon.rpc(unknown_field)) == "invalid_request"
 
-        wrong_version = {"api_version": "2", "op": "recover", "request": {}}
+        wrong_version = {"api_version": "3", "op": "recover", "request": {}}
         assert error_code(daemon.rpc(wrong_version)) == "invalid_request"
 
         oversized = "x" * (MAX_REQUEST_BYTES + 1)
@@ -275,7 +275,7 @@ def raw_wire_contract() -> None:
         # A fresh daemon for the ordered route walk (recover must run on an
         # empty runtime, equivalent to a restarted daemon).
     with PhoneDaemon() as daemon:
-        assert outcome_tag(daemon.rpc({"api_version": "1", "op": "recover", "request": {}})) == (
+        assert outcome_tag(daemon.rpc({"api_version": "2", "op": "recover", "request": {}})) == (
             "recovered"
         )
 
@@ -285,11 +285,23 @@ def raw_wire_contract() -> None:
         assert session["device_id"] == DEVICE
         assert session["daemon_boot_id"] == "phone-daemon-boot-1"
 
+        launch = submit_ai_request(session)
+        launch["request"]["action"] = {"action": "launch_app", "params": {"target": {
+            "target": "connected_phone", "device_id": DEVICE, "package": "org.example.synthetic"
+        }}}
+        launch["api_version"] = "1"
+        legacy = daemon.rpc(launch)
+        assert legacy["api_version"] == "1" and error_code(legacy) == "protocol_version_mismatch"
+        launch["api_version"] = "2"
+        assert error_code(daemon.rpc(launch)) == "unsupported_capability"
+        empty = daemon.rpc({"api_version": "1", "op": "dispatch_next", "request": {}})
+        assert empty["api_version"] == "1" and empty["outcome"]["result"] is None
+
         admitted = daemon.rpc(submit_ai_request(session))
         assert outcome_tag(admitted) == "ai_admission"
         assert admitted["outcome"]["admission"]["admission"] == "admitted"
 
-        dispatched = daemon.rpc({"api_version": "1", "op": "dispatch_next", "request": {}})
+        dispatched = daemon.rpc({"api_version": "2", "op": "dispatch_next", "request": {}})
         assert outcome_tag(dispatched) == "dispatched"
         result = dispatched["outcome"]["result"]
         # The real Android adapter over the mock transport completed the tap.
@@ -411,7 +423,7 @@ def mcp_reaches_the_daemon() -> None:
             assert result["delivery"] != "not_sent", (name, result)
             return result
 
-        recovered = reached("mgo_phase1_recover", {"api_version": "1", "request": {}})
+        recovered = reached("mgo_phase1_recover", {"api_version": "2", "request": {}})
         assert recovered["outcome"]["outcome"] == "recovered"
 
         claimed = reached("mgo_phase1_claim_open", claim_request("session-mcp", "claim-mcp"))
@@ -421,7 +433,7 @@ def mcp_reaches_the_daemon() -> None:
         admitted = reached("mgo_phase1_submit_ai", submit_ai_request(session))
         assert admitted["outcome"]["outcome"] == "ai_admission"
 
-        dispatched = reached("mgo_phase1_dispatch_next", {"api_version": "1", "request": {}})
+        dispatched = reached("mgo_phase1_dispatch_next", {"api_version": "2", "request": {}})
         assert dispatched["outcome"]["outcome"] == "dispatched"
 
         takeover = reached("mgo_phase1_human_takeover", takeover_request(session))

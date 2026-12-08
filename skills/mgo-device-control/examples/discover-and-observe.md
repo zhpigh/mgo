@@ -10,7 +10,7 @@
 Version-matched example for the additive Phase 1 surface.
 
 - WP1 protocol version: **1.0**
-- Daemon-local phone API version: **1**
+- Daemon-local phone API version: **2**
 - Transport address: supplied by the operator through `MGO_PHONE_API_ADDR`
 
 Every command below prints exactly one JSON object on stdout and returns a
@@ -24,7 +24,7 @@ Every command returns the same envelope:
 {
   "surface": "cli",
   "command": "discover",
-  "api_version": "1.0",
+  "api_version": "2",
   "request_id": "req-...",
   "correlation_id": "req-...",
   "delivery": "response_received",
@@ -39,7 +39,7 @@ On failure `outcome` is `null` and `error` is populated:
 {
   "surface": "cli",
   "command": "discover",
-  "api_version": "1.0",
+  "api_version": "2",
   "request_id": "req-...",
   "correlation_id": "req-...",
   "delivery": "not_sent",
@@ -97,7 +97,7 @@ may observe.
 
 ```sh
 mgo phase1 claim-open \
-  --api-version 1 \
+  --api-version 2 \
   --device-id device-abc \
   --session-id session-abc \
   --claim-id claim-abc \

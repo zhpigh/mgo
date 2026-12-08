@@ -337,6 +337,8 @@ fn to_device_action(action: &ActionPayload) -> Result<Action, ErrorCode> {
         ActionPayload::PressKey { key } => Ok(Action::PressKey {
             key: key.expose_to_authenticated_adapter().to_owned(),
         }),
-        ActionPayload::UiReference { .. } => Err(ErrorCode::UnsupportedCapability),
+        ActionPayload::UiReference { .. } | ActionPayload::LaunchApp { .. } => {
+            Err(ErrorCode::UnsupportedCapability)
+        }
     }
 }

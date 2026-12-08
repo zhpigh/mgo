@@ -569,12 +569,17 @@ def version_pins(text: str) -> tuple[list[str], list[str], list[str]]:
         r"WP1 protocol[^\n]{0,40}?\*\*([0-9]+\.[0-9]+)\*\*", text
     )
     phone = []
-    phone += re.findall(r"--api-version\s+([0-9]+)\b", text)
+    desktop_cli = []
+    # The two command families share a flag, not a version. Join shell line
+    # continuations before classifying each occurrence by its command.
+    for line in text.replace("\\\n", " ").splitlines():
+        pins = desktop_cli if re.search(r"\bmgo\s+desktop\s", line) else phone
+        pins.extend(re.findall(r"--api-version\s+([0-9]+)\b", line))
     phone += re.findall(r'api_version:\s*"([0-9]+)"', text)
     phone += re.findall(
         r"phone\s+API[^\n]{0,40}?\*\*(?:version\s+)?([0-9]+)\*\*", text, re.IGNORECASE
     )
-    desktop = []
+    desktop = desktop_cli
     desktop += re.findall(
         r"desktop\s+API[^\n]{0,40}?\*\*(?:version\s+)?([0-9]+)\*\*",
         text,

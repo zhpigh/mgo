@@ -56,7 +56,9 @@ impl MacOsDesktopInputAdapter {
             ActionPayload::PressKey { key } => Ok(MacOsAction::Key(
                 key.expose_to_authenticated_adapter().to_owned(),
             )),
-            ActionPayload::UiReference { .. } => Err(ErrorCode::UnsupportedCapability),
+            ActionPayload::UiReference { .. } | ActionPayload::LaunchApp { .. } => {
+                Err(ErrorCode::UnsupportedCapability)
+            }
         }
     }
 

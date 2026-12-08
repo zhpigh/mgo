@@ -27,6 +27,10 @@ pub const MAX_ADB_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_UI_TREE_BYTES: usize = 1024 * 1024;
 pub const MAX_UI_NODES: usize = 4096;
 
+pub mod launch;
+#[cfg(unix)]
+pub mod trust;
+
 #[derive(Default)]
 struct ConnectionState {
     serials: BTreeMap<String, String>,

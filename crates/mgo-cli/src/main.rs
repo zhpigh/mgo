@@ -14,7 +14,7 @@ use std::{
 
 const MAX_TEXT_BYTES: usize = 65_536;
 
-const USAGE: &str = "mgo — mock-only shared phone-control client
+const USAGE: &str = "mgo — shared device-control client
 
 Usage:
   mgo phase1 <command> [options]   Additive Phase 1 phone-control surface
@@ -32,7 +32,7 @@ Usage:
   mgo [--addr ADDR] human-text [timeout_ms] < text
   mgo [--addr ADDR] human-key <key> [timeout_ms]
 
-All commands connect to the running daemon. Coordinates are mock-device coordinates,
+Coordinates are device coordinates,
 never desktop/window coordinates. Text is read from stdin and is never echoed.";
 
 fn number<T: std::str::FromStr>(value: &str, name: &str) -> Result<T, String> {

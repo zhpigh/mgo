@@ -15,7 +15,7 @@ use mgo_core::{
         },
         audit::{AuditRecord, AuditSinkState, FenceJournalRecord, FenceJournalState, FenceTrigger},
         capability::{EvidenceKind, EvidenceReference, Sha256},
-        claim::ClaimLease,
+        claim::{ClaimLease, ClaimScope},
         delivery::{DeliveryDisposition, EffectConfirmation},
         domain::{AuthorityScope, ControlDirection, DeploymentMode, TargetKind},
         error::{ErrorCode, OwnerClass},
@@ -4134,4 +4134,307 @@ fn canonical_sha256_vectors_are_stable() {
 
     retry.timeout_ms += 1;
     assert_ne!(super::claim::canonical_hash(&retry).unwrap(), hash);
+}
+
+/// The lease declares a heartbeat interval but the phone lane had no renewal
+/// implementation, so a claim silently expired 13 s after it was granted and
+/// every later takeover failed. Renewal extends the same lease only.
+#[test]
+fn lease_renewal_extends_the_same_lease_without_changing_claim_or_fence_epoch() {
+    let storage = Arc::new(MemoryStorage::new());
+    let authority = HostClaimAuthority::new(
+        storage.clone(),
+        Arc::new(AllowClaimAuth),
+        ClaimAuthorityConfig::default(),
+    );
+    let lease = authority
+        .request_claim(claim_request("session-1", "login-1", 10))
+        .unwrap();
+    // 14 s is past the 13 s dispatch-safe point of the original 15 s lease.
+    let renewed = authority
+        .renew_lease(&device(), &lease, MonotonicMillis(14_000))
+        .unwrap();
+    assert_eq!(renewed.scope.claim_epoch, lease.scope.claim_epoch);
+    assert_eq!(renewed.scope.claim_id, lease.scope.claim_id);
+    assert_eq!(
+        renewed.scope.daemon_instance_id,
+        lease.scope.daemon_instance_id
+    );
+    assert_eq!(renewed.scope.os_user_id, lease.scope.os_user_id);
+    assert_eq!(renewed.scope.os_session_id, lease.scope.os_session_id);
+    assert_eq!(renewed.issued_at, MonotonicMillis(14_000));
+    assert_eq!(renewed.expires_at, MonotonicMillis(29_000));
+    // The lifetime stays exactly `expiry_ms`; it never grows.
+    assert_eq!(renewed.expires_at.0 - renewed.issued_at.0, 15_000);
+    assert_eq!(lease.expires_at.0 - lease.issued_at.0, 15_000);
+    // The renewed lease is still the current claim.
+    let session_id = SessionId::new("session-1").unwrap();
+    authority
+        .validate_current(&renewed, &session_id, MonotonicMillis(14_000))
+        .unwrap();
+    // The durable ledger carries the renewed lease.
+    let durable = storage.load().unwrap();
+    let stored = durable.claims.get(&device()).unwrap();
+    assert_eq!(stored.lease.expires_at, renewed.expires_at);
+    assert_eq!(stored.lease.scope.claim_epoch, lease.scope.claim_epoch);
+    assert_eq!(stored.fence_epoch, FenceEpoch::new(1));
+}
+
+/// A renewal must never be able to resurrect a lease that already expired.
+#[test]
+fn lease_renewal_refuses_an_expired_lease() {
+    let storage = Arc::new(MemoryStorage::new());
+    let authority = HostClaimAuthority::new(
+        storage,
+        Arc::new(AllowClaimAuth),
+        ClaimAuthorityConfig::default(),
+    );
+    let lease = authority
+        .request_claim(claim_request("session-1", "login-1", 10))
+        .unwrap();
+    // 15_010 ms is exactly the lease expiry (issued at 10 ms plus 15 s).
+    assert_eq!(
+        authority
+            .renew_lease(&device(), &lease, MonotonicMillis(15_010))
+            .unwrap_err()
+            .code,
+        ErrorCode::StaleClaim
+    );
+    // One millisecond before the expiry the lease may still be renewed.
+    assert!(
+        authority
+            .renew_lease(&device(), &lease, MonotonicMillis(15_009))
+            .is_ok()
+    );
+    // The refused renewal changed nothing before the successful one.
+    let lease = authority.claim_for(&device()).unwrap();
+    assert_eq!(lease.issued_at, MonotonicMillis(15_009));
+    assert_eq!(lease.expires_at, MonotonicMillis(30_009));
+}
+
+/// Renewal is refused while the authority is in outage or recovery, so a
+/// missing peer can never be papered over by a renewal.
+#[test]
+fn lease_renewal_refuses_during_outage_and_recovery() {
+    let storage = Arc::new(MemoryStorage::new());
+    let authority = HostClaimAuthority::new(
+        storage,
+        Arc::new(AllowClaimAuth),
+        ClaimAuthorityConfig::default(),
+    );
+    let lease = authority
+        .request_claim(claim_request("session-1", "login-1", 10))
+        .unwrap();
+    authority.begin_outage(AuthorityHealth::OwnershipUncertain);
+    assert_eq!(
+        authority
+            .renew_lease(&device(), &lease, MonotonicMillis(12_000))
+            .unwrap_err()
+            .code,
+        ErrorCode::OwnershipUncertain
+    );
+    authority.begin_recovery();
+    assert_eq!(
+        authority
+            .renew_lease(&device(), &lease, MonotonicMillis(12_000))
+            .unwrap_err()
+            .code,
+        ErrorCode::OwnershipUncertain
+    );
+}
+
+/// A claim held by another session is never renewed by this authority.
+#[test]
+fn lease_renewal_refuses_a_claim_owned_by_another_session() {
+    let storage = Arc::new(MemoryStorage::new());
+    let authority = HostClaimAuthority::new(
+        storage,
+        Arc::new(AllowClaimAuth),
+        ClaimAuthorityConfig::default(),
+    );
+    let lease = authority
+        .request_claim(claim_request("session-1", "login-1", 10))
+        .unwrap();
+    // A competing session cannot take the claim while it is active.
+    assert_eq!(
+        authority
+            .request_claim(claim_request("session-2", "login-2", 20))
+            .unwrap_err()
+            .code,
+        ErrorCode::DeviceClaimed
+    );
+    // The original lease is still the one that can be renewed.
+    let renewed = authority
+        .renew_lease(&device(), &lease, MonotonicMillis(12_000))
+        .unwrap();
+    assert_eq!(renewed.scope.claim_epoch, ClaimEpoch::new(1));
+    assert_eq!(
+        authority.claim_for(&device()).unwrap().scope.claim_epoch,
+        ClaimEpoch::new(1)
+    );
+}
+
+/// A revoked or handed-off claim is never renewed.
+#[test]
+fn lease_renewal_refuses_a_revoked_claim() {
+    let storage = Arc::new(MemoryStorage::new());
+    let authority = HostClaimAuthority::new(
+        storage,
+        Arc::new(AllowClaimAuth),
+        ClaimAuthorityConfig::default(),
+    );
+    let lease = authority
+        .request_claim(claim_request("session-1", "login-1", 10))
+        .unwrap();
+    authority.revoke(&lease.scope.device_id).unwrap();
+    // A revoked lease is no longer the active lease, so the renewal is refused
+    // with the same `stale_claim` the contract reports for a revoked claim.
+    assert_eq!(
+        authority
+            .renew_lease(&device(), &lease, MonotonicMillis(12_000))
+            .unwrap_err()
+            .code,
+        ErrorCode::StaleClaim
+    );
+}
+
+/// The takeover route must remain reachable past the 13 s dispatch-safe point
+/// of the original lease, with the same tap/swipe/release scope. Before the
+/// lease renewal existed, every takeover after 13 s failed with
+/// `ownership_uncertain` even though the service and the frames were alive.
+#[test]
+fn takeover_succeeds_past_the_original_lease_window_after_a_renewal() {
+    let fixture = Fixture::new(None);
+    let session = fixture.open();
+    // 14 s is past the original 13 s dispatch-safe point.
+    fixture
+        .runtime
+        .renew_claim_lease(&session.device_id, MonotonicMillis(14_000))
+        .unwrap();
+    let lease = fixture.authority.claim_for(&session.device_id).unwrap();
+    let mut credential = human_credential(&session, &lease);
+    credential.scope = HumanActionScope::new(vec![
+        HumanActionKind::Tap,
+        HumanActionKind::Swipe,
+        HumanActionKind::Release,
+    ])
+    .unwrap();
+    credential.expires_at = TimestampMs(30_000);
+    let decision = fixture.runtime.human_takeover(
+        HumanTakeoverRequest {
+            actor: ActorIdentity::ai_or_untrusted_same_user(actor()),
+            credential,
+            requested_at: TimestampMs(14_500),
+        },
+        MonotonicMillis(14_500),
+    );
+    let mgo_core::phase1::human::HumanTakeoverDecision::Accepted { transition } = decision else {
+        panic!("takeover after renewal must be accepted");
+    };
+    // The scope is still the limited human input scope, never a launch scope.
+    assert_eq!(
+        transition.grant.scope,
+        HumanActionScope::new(vec![
+            HumanActionKind::Tap,
+            HumanActionKind::Swipe,
+            HumanActionKind::Release,
+        ])
+        .unwrap()
+    );
+    assert!(
+        !transition
+            .grant
+            .scope
+            .allowed_actions
+            .contains(&HumanActionKind::LaunchApp)
+    );
+    assert_eq!(transition.previous_fence_epoch, FenceEpoch::new(1));
+    assert_eq!(transition.fence_epoch, FenceEpoch::new(2));
+}
+
+/// A renewal must never extend a lease that another session now holds, and a
+/// refused renewal must leave the original lease exactly as it was.
+#[test]
+fn lease_renewal_refuses_a_lease_held_by_another_session() {
+    let storage = Arc::new(MemoryStorage::new());
+    let authority = HostClaimAuthority::new(
+        storage,
+        Arc::new(AllowClaimAuth),
+        ClaimAuthorityConfig::default(),
+    );
+    let first = authority
+        .request_claim(claim_request("session-1", "login-1", 10))
+        .unwrap();
+    // Build a genuinely foreign lease: same device, different session/claim.
+    let foreign = {
+        let mut lease = first.clone();
+        lease.scope = ClaimScope {
+            device_id: device(),
+            claim_id: ClaimId::new("claim-session-2").unwrap(),
+            claim_epoch: first.scope.claim_epoch,
+            daemon_instance_id: first.scope.daemon_instance_id.clone(),
+            os_user_id: first.scope.os_user_id.clone(),
+            os_session_id: OsSessionId::new("login-2").unwrap(),
+            transport_generation: first.scope.transport_generation,
+        };
+        lease
+    };
+    assert_eq!(
+        authority
+            .renew_lease(&device(), &foreign, MonotonicMillis(12_000))
+            .unwrap_err()
+            .code,
+        ErrorCode::StaleClaim
+    );
+    // The real lease is untouched by the refused renewal.
+    let stored = authority.claim_for(&device()).unwrap();
+    assert_eq!(stored, first);
+    assert_eq!(stored.issued_at, MonotonicMillis(10));
+    assert_eq!(stored.expires_at, MonotonicMillis(15_010));
+}
+
+/// A refused renewal must never change the original lease, and the renewed
+/// lease must never outlive the configured `expiry_ms` window.
+#[test]
+fn lease_renewal_never_changes_the_original_lease_or_grows_its_lifetime() {
+    let storage = Arc::new(MemoryStorage::new());
+    let authority = HostClaimAuthority::new(
+        storage.clone(),
+        Arc::new(AllowClaimAuth),
+        ClaimAuthorityConfig::default(),
+    );
+    let lease = authority
+        .request_claim(claim_request("session-1", "login-1", 10))
+        .unwrap();
+    let before = lease.clone();
+    // Refused: the caller's copy is stale.
+    let stale = {
+        let mut stale = lease.clone();
+        stale.issued_at = MonotonicMillis(11_000);
+        stale
+    };
+    assert_eq!(
+        authority
+            .renew_lease(&device(), &stale, MonotonicMillis(12_000))
+            .unwrap_err()
+            .code,
+        ErrorCode::StaleClaim
+    );
+    assert_eq!(authority.claim_for(&device()).unwrap(), before);
+    // Accepted: the lifetime stays exactly `expiry_ms` and the epochs never move.
+    let renewed = authority
+        .renew_lease(&device(), &lease, MonotonicMillis(12_000))
+        .unwrap();
+    assert_eq!(renewed.expires_at.0 - renewed.issued_at.0, 15_000);
+    assert_eq!(renewed.scope.claim_epoch, before.scope.claim_epoch);
+    assert_eq!(
+        storage
+            .load()
+            .unwrap()
+            .claims
+            .get(&device())
+            .unwrap()
+            .fence_epoch,
+        FenceEpoch::new(1)
+    );
 }

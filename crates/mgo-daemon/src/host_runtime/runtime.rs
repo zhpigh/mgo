@@ -15,8 +15,8 @@ use mgo_core::{
     },
     phase1::{
         action::{
-            ActionEnvelope, DispatchAcceptance, DispatchReceipt, RedactionPolicy, redact_action,
-            validate_action_envelope,
+            ActionEnvelope, ActionPayload, DispatchAcceptance, DispatchReceipt, RedactionPolicy,
+            redact_action, validate_action_envelope,
         },
         audit::{
             AuditActor, AuditEvent, ClaimAuditTransition, FenceAuditTransition, FenceJournalRecord,
@@ -113,6 +113,18 @@ pub trait InputAdapter: Send + Sync {
         Ok(())
     }
 
+    /// Optional launch capability. The default fails closed so existing
+    /// adapters cannot accidentally acquire package-launch authority.
+    fn supports_launch(&self) -> bool {
+        false
+    }
+    fn dispatch_launch(
+        &self,
+        _envelope: &ActionEnvelope,
+        _at: TimestampMs,
+    ) -> Result<AdapterDispatch, ErrorCode> {
+        Err(ErrorCode::UnsupportedCapability)
+    }
     fn dispatch(
         &self,
         envelope: &ActionEnvelope,
@@ -392,6 +404,84 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> SessionRuntime<S, A, 
         self.inner.lock().unwrap().session.clone()
     }
 
+    /// The heartbeat interval the active claim lease declares.
+    ///
+    /// The lease states its own renewal cadence, so a caller that keeps a
+    /// session alive renews on the lease's schedule rather than on a cadence
+    /// of its own. There is no lease yet before the first claim, so `None` is
+    /// returned then.
+    pub fn claim_heartbeat_interval(&self) -> Option<std::time::Duration> {
+        let inner = self.inner.lock().unwrap();
+        let lease = inner.lease.as_ref()?;
+        Some(std::time::Duration::from_millis(
+            lease.heartbeat_interval_ms,
+        ))
+    }
+
+    /// The active claim lease for `device_id`, as the runtime holds it.
+    ///
+    /// This is the runtime's own copy of the one lease the authority owns. It
+    /// is a read of existing state; it creates no claim, fence or grant.
+    pub fn lease_for(&self, device_id: &DeviceId) -> Option<ClaimLease> {
+        let inner = self.inner.lock().unwrap();
+        let lease = inner.lease.as_ref()?;
+        if lease.scope.device_id != *device_id {
+            return None;
+        }
+        Some(lease.clone())
+    }
+
+    /// Put the claim authority into an outage.
+    ///
+    /// The authority stops accepting claim work, and every active claim
+    /// becomes uncertain. It is the runtime's own authority state, not a
+    /// second one: the runtime forwards to the single authority it holds.
+    pub fn begin_authority_outage(&self, health: AuthorityHealth) {
+        self.authority.begin_outage(health);
+    }
+
+    /// Revoke the active claim for `device_id`.
+    ///
+    /// The authority owns the claim; this forwards to the single authority the
+    /// runtime holds. A revoked claim is no longer `Granted`, so a renewal of
+    /// it is refused.
+    pub fn revoke_claim(&self, device_id: &DeviceId) -> Result<(), ProtocolError> {
+        self.authority.revoke(device_id)
+    }
+
+    /// Renew the active claim lease for `device_id`.
+    ///
+    /// The authority owns the lease; this only keeps the runtime's copy of the
+    /// same lease in step with the renewed one. It creates no claim, fence or
+    /// grant, and never changes `claim_epoch` or `fence_epoch`. A refused
+    /// renewal leaves the existing lease untouched and keeps the original
+    /// error semantics.
+    pub fn renew_claim_lease(
+        &self,
+        device_id: &DeviceId,
+        now: MonotonicMillis,
+    ) -> Result<(), ProtocolError> {
+        // The runtime lock is held across the authority renewal so the
+        // runtime's copy of the lease and the authority's copy can never
+        // disagree: a concurrent renewal would otherwise observe the
+        // authority's already-renewed lease, be refused as a stale copy, and
+        // leave the runtime holding the old one. The lock order
+        // runtime-then-authority is the one the rest of the runtime uses.
+        let mut inner = self.inner.lock().unwrap();
+        let Some(expected) = inner.lease.clone() else {
+            return Err(ProtocolError::new(ErrorCode::StaleClaim));
+        };
+        if expected.scope.device_id != *device_id {
+            return Err(ProtocolError::new(ErrorCode::StaleClaim));
+        }
+        let renewed = self.authority.renew_lease(device_id, &expected, now)?;
+        let Some(lease) = inner.lease.as_mut() else {
+            return Err(ProtocolError::new(ErrorCode::StaleClaim));
+        };
+        *lease = renewed;
+        Ok(())
+    }
+
     pub fn human_grant(&self, grant_id: &GrantId) -> Option<HumanActionGrant> {
         self.inner.lock().unwrap().grants.get(grant_id).cloned()
     }
@@ -440,6 +530,12 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> SessionRuntime<S, A, 
             .map_err(|error| ProtocolError::new(error.into()))?;
         self.authority
             .validate_current(lease, &session.session_id, now)?;
+        if matches!(envelope.action, ActionPayload::LaunchApp { .. })
+            && (!self.adapter.supports_launch()
+                || envelope.authority_scope != self.config.authority_scope)
+        {
+            return Err(ProtocolError::new(ErrorCode::UnsupportedCapability));
+        }
         let idempotency_key = envelope
             .idempotency_key
             .clone()
@@ -596,7 +692,11 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> SessionRuntime<S, A, 
             .map_err(ProtocolError::from)?;
         inner.queue.pop_front();
 
-        let dispatch = self.adapter.dispatch(&queued.envelope, at);
+        let dispatch = if matches!(queued.envelope.action, ActionPayload::LaunchApp { .. }) {
+            self.adapter.dispatch_launch(&queued.envelope, at)
+        } else {
+            self.adapter.dispatch(&queued.envelope, at)
+        };
         let dispatch = match dispatch {
             Ok(mut dispatch) => {
                 // `accepted_at` is the immutable authority admission time, not
@@ -975,6 +1075,9 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> SessionRuntime<S, A, 
         now: TimestampMs,
         monotonic_now: MonotonicMillis,
     ) -> Result<OperationResult, ProtocolError> {
+        if matches!(submission.request.action, ActionPayload::LaunchApp { .. }) {
+            return Err(ProtocolError::new(ErrorCode::UnsupportedCapability));
+        }
         let mut inner = self.inner.lock().unwrap();
         if monotonic_now < inner.last_now {
             return Err(ProtocolError::new(ErrorCode::InvalidRequest));

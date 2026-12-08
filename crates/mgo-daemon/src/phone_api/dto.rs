@@ -10,8 +10,8 @@ use std::str::FromStr;
 use mgo_core::phase1::{
     action::{
         ActionEnvelope, ActionPayload, ActionPostcondition, ActionPrecondition, Deadline,
-        HeldInputKind, HeldInputPlan, ObservationPredicate, SensitiveText, WaitPredicate,
-        WaitTimeoutBehavior,
+        HeldInputKind, HeldInputPlan, LaunchTarget, ObservationPredicate, SensitiveText,
+        WaitPredicate, WaitTimeoutBehavior,
     },
     capability::{EvidenceKind, EvidenceReference, Sha256},
     domain::{AuthorityScope, ControlDirection, DeploymentMode, TargetKind},
@@ -555,6 +555,9 @@ impl ControlDirectionWire {
     deny_unknown_fields
 )]
 pub enum ActionPayloadWire {
+    LaunchApp {
+        target: LaunchTarget,
+    },
     Tap {
         x: u32,
         y: u32,
@@ -580,6 +583,7 @@ pub enum ActionPayloadWire {
 impl ActionPayloadWire {
     fn into_domain(self) -> Result<ActionPayload, PhoneApiError> {
         let action = match self {
+            Self::LaunchApp { target } => ActionPayload::LaunchApp { target },
             Self::Tap { x, y } => ActionPayload::Tap { x, y },
             Self::Swipe { x1, y1, x2, y2 } => ActionPayload::Swipe { x1, y1, x2, y2 },
             Self::InputText { text } => ActionPayload::InputText {

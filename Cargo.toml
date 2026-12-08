@@ -21,6 +21,7 @@ members = [
     "crates/mgo-phone-runtime",
     "crates/mgo-harness",
     "crates/mgo-observation",
+    "crates/mgo-mirror",
     "crates/mgo-integration",
     "sdk/mgo-sdk",
 ]

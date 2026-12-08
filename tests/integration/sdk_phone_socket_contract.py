@@ -206,7 +206,7 @@ def sdk_local_refusals() -> None:
             [
                 call("unknown_field", "recover", {"unexpected": True}),
                 call("oversized_body", "claim_open", oversized),
-                call("wrong_version", "recover", {}, api_version="2"),
+                call("wrong_version", "recover", {}, api_version="3"),
                 # None of the refusals reached the daemon: this exact pair opens.
                 call(
                     "after_refusals",

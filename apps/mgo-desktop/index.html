@@ -31,10 +31,11 @@
       font-family: var(--mono);
       line-height: 1.5;
     }
-    button, input { font: inherit; }
+    button, input, select { font: inherit; }
+    select { min-width: 0; max-width: 58%; background: var(--paper); color: var(--ink); padding: 5px; }
     button { cursor: pointer; }
     button:disabled { cursor: not-allowed; opacity: .45; }
-    button:focus-visible, input:focus-visible { outline: 3px solid var(--orange); outline-offset: 2px; }
+    select:focus-visible, button:focus-visible, input:focus-visible { outline: 3px solid var(--orange); outline-offset: 2px; }
     .shell { max-width: 1440px; margin: 0 auto; padding: 28px clamp(18px, 4vw, 56px) 56px; }
     .masthead {
       display: grid;
@@ -106,9 +107,11 @@
       background: repeating-linear-gradient(0deg, transparent 0 3px, rgba(255,255,255,.025) 3px 4px);
     }
     .device-top { display: flex; justify-content: space-between; padding: 16px 16px 0; font-size: .64rem; color: #aeb6a1; text-transform: uppercase; letter-spacing: .1em; }
-    .mock-screen { position: absolute; inset: 58px 22px 54px; display: grid; place-items: center; text-align: center; border: 1px dashed #59614e; }
+    .mock-screen { position: absolute; inset: 58px 22px 54px; display: grid; place-items: center; text-align: center; border: 1px dashed #59614e; overflow: hidden; }
+    .mock-screen canvas { display: block; width: 100%; height: 100%; object-fit: contain; touch-action: none; cursor: crosshair; }
     .mock-screen strong { display: block; font-family: var(--display); font-size: 2rem; font-weight: 400; line-height: 1; }
     .mock-screen small { display: block; max-width: 210px; margin-top: 12px; color: #9fa794; font-size: .68rem; }
+    .frame-meta { position: absolute; left: 8px; right: 8px; bottom: 6px; z-index: 2; color: #d8ff3e; text-align: left; font-size: .56rem; letter-spacing: .04em; pointer-events: none; }
     .device-bottom { position: absolute; left: 16px; right: 16px; bottom: 16px; display: flex; justify-content: space-between; color: #9fa794; font-size: .62rem; text-transform: uppercase; }
     .readout { display: grid; grid-template-columns: 1fr auto; gap: 8px 16px; border-top: 1px solid #4b5143; padding-top: 14px; font-size: .74rem; }
     .readout dt { color: #9fa794; }
@@ -213,26 +216,28 @@
       <div>
         <p class="eyebrow">Local phone control daemon / observation bench</p>
         <h1>mgo<span>.</span> shared control</h1>
-        <p class="subtitle">One mock device. Two kinds of intent. Every action crosses the same daemon lease, fence, and backend boundary.</p>
+        <p class="subtitle">Select a daemon target to inspect its session. Only the synthetic Android contract accepts bench actions; the preview never sends pointer or keyboard events.</p>
       </div>
-      <div class="mock-stamp">Mock backend<br>not a real device<br>no frame stream</div>
+      <div class="mock-stamp" id="modeStamp">No selection · no frame stream</div>
     </header>
 
     <div class="layout">
-      <section class="instrument" aria-label="Mock device observation">
+      <section class="instrument" aria-label="Selected target observation">
         <div class="instrument-head">
-          <span class="instrument-title">Device local / synthetic observation</span>
-          <span class="lamp" aria-hidden="true"></span>
+          <label class="instrument-title" for="target">Daemon target</label>
+          <select id="target" disabled><option value="">Select a target…</option></select>
         </div>
         <div class="device">
-          <div class="device-top"><span>mgo mock</span><span id="deviceOnline">online</span></div>
-          <div class="mock-screen">
-            <div>
+          <div class="device-top"><span id="targetLabel">no selection</span><span id="deviceOnline">—</span></div>
+          <div class="mock-screen" id="frameSurface" aria-label="Selected phone frame">
+            <canvas id="frameCanvas" hidden aria-label="Latest selected phone frame"></canvas>
+            <div id="frameEmpty">
               <strong>No frame.</strong>
-              <small>This is a deterministic state mirror, not video, a screenshot, or a UI tree.</small>
+              <small>The console has no trusted phone-frame provider. Status below is metadata, not a screenshot or video.</small>
             </div>
+            <div class="frame-meta" id="frameMeta" hidden></div>
           </div>
-          <div class="device-bottom"><span id="lastAction">last executed: none</span><span>L0 / L1</span></div>
+          <div class="device-bottom"><span id="lastAction">—</span><span>no stream</span></div>
         </div>
         <dl class="readout">
           <dt>Backend</dt><dd id="backendName">loading</dd>
@@ -243,6 +248,8 @@
           <dt>Input transport success (lifetime)</dt><dd id="inputReached" title="Does not confirm remote shell success or a UI effect.">unknown</dd>
           <dt>Real transport calls</dt><dd id="realCalls">unknown</dd>
           <dt>Queue</dt><dd id="queue">unknown</dd>
+          <dt>Frames shown</dt><dd id="frameCount">0</dd>
+          <dt>Frames rejected</dt><dd id="frameDropped">0</dd>
         </dl>
       </section>
 
@@ -259,10 +266,10 @@
           <section class="card">
             <h2><span>01</span>Session &amp; ownership</h2>
             <div class="row">
-              <button class="btn primary" id="acquire">Acquire AI lease</button>
-              <button class="btn" id="releaseLease">Release AI</button>
-              <button class="btn human" id="takeover">Human takeover</button>
-              <button class="btn" id="releaseHuman">Release human</button>
+              <button disabled class="btn primary" id="acquire">Acquire AI lease</button>
+              <button disabled class="btn" id="releaseLease">Release AI</button>
+              <button disabled class="btn human" id="takeover">Human takeover</button>
+              <button disabled class="btn" id="releaseHuman">Release human</button>
             </div>
             <div class="lease-grid">
               <label>Lease<output id="leaseId">—</output></label>
@@ -270,9 +277,9 @@
               <label>Session<output id="session">—</output></label>
             </div>
             <div class="row">
-              <button class="btn danger" id="pause">Pause</button>
-              <button class="btn" id="resume">Resume</button>
-              <button class="btn" id="reconnect">Reconnect mock</button>
+              <button disabled class="btn danger" id="pause">Pause</button>
+              <button disabled class="btn" id="resume">Resume</button>
+              <button disabled class="btn" id="reconnect">Reconnect mock</button>
             </div>
             <p class="hint">Takeover, human input, pause, disconnect, and restart invalidate AI leases and clear queued AI actions.</p>
           </section>
@@ -280,29 +287,36 @@
           <section class="card">
             <h2><span>02</span>AI device-level action</h2>
             <div class="coordinates">
-              <label class="field">Mock X<input id="aiX" type="number" min="0" value="20" inputmode="numeric"></label>
-              <label class="field">Mock Y<input id="aiY" type="number" min="0" value="40" inputmode="numeric"></label>
+              <label class="field">Mock X<input disabled id="aiX" type="number" min="0" value="20" inputmode="numeric"></label>
+              <label class="field">Mock Y<input disabled id="aiY" type="number" min="0" value="40" inputmode="numeric"></label>
             </div>
-            <div class="row"><button class="btn primary" id="aiTap">Send mock tap</button></div>
+            <div class="row"><button disabled class="btn primary" id="aiTap">Send mock tap</button></div>
             <label class="field" style="margin-top:12px">AI text (never retained)
-              <input id="aiText" type="password" autocomplete="off" placeholder="synthetic text only">
+              <input disabled id="aiText" type="password" autocomplete="off" placeholder="synthetic text only">
             </label>
-            <div class="row" style="margin-top:8px"><button class="btn" id="aiTextSend">Send AI text</button></div>
+            <div class="row" style="margin-top:8px"><button disabled class="btn" id="aiTextSend">Send AI text</button></div>
             <p class="hint">Requires a live AI lease. These are mock-device coordinates, never desktop or window coordinates.</p>
           </section>
 
           <section class="card">
             <h2><span>03</span>Human override</h2>
             <div class="coordinates">
-              <label class="field">Mock X<input id="humanX" type="number" min="0" value="60" inputmode="numeric"></label>
-              <label class="field">Mock Y<input id="humanY" type="number" min="0" value="80" inputmode="numeric"></label>
+              <label class="field">Mock X<input disabled id="humanX" type="number" min="0" value="60" inputmode="numeric"></label>
+              <label class="field">Mock Y<input disabled id="humanY" type="number" min="0" value="80" inputmode="numeric"></label>
             </div>
-            <div class="row"><button class="btn human" id="humanTap">Human mock tap</button></div>
+            <div class="row"><button disabled class="btn human" id="humanTap">Human mock tap</button></div>
             <label class="field" style="margin-top:12px">Human text (never retained)
-              <input id="humanText" type="password" autocomplete="off" placeholder="synthetic text only">
+              <input disabled id="humanText" type="password" autocomplete="off" placeholder="synthetic text only">
             </label>
-            <div class="row" style="margin-top:8px"><button class="btn human" id="humanTextSend">Send human text</button></div>
-            <p class="hint">Human input goes through the daemon/backend boundary and fences AI work before execution.</p>
+            <div class="row" style="margin-top:8px"><button disabled class="btn human" id="humanTextSend">Send human text</button></div>
+            <p class="hint" id="humanNotice">Not connected. A human action needs a same-session runtime grant from the shared authority, then submit_human. The console does not claim to be the human and does not use the legacy input route.</p>
+          </section>
+
+          <section class="card">
+            <h2><span>06</span>Frame input</h2>
+            <p class="hint" style="margin-top:0" id="frameInputHint">No frame input. A tap on the frame needs a server-issued input sink in this session.</p>
+            <div class="row"><button disabled class="btn human" id="frameTap">Tap the shown frame</button></div>
+            <p class="hint">A tap is mapped from the displayed frame to device coordinates with the server transform, and is bound to the frame it was aimed at. The browser cannot claim to be the human.</p>
           </section>
 
           <section class="card">
@@ -314,7 +328,7 @@
               <dt>Input path</dt><dd>daemon → backend trait</dd>
               <dt>Host input path</dt><dd>none</dd>
             </dl>
-            <p class="notice">Real ADB/scrcpy transport, physical-device input, frames, UI tree, latency, and takeover remain unverified.</p>
+            <p class="notice" id="inputNotice">Select a target. No frame or real-device input is available in this console.</p>
           </section>
 
           <section class="card wide">
@@ -327,64 +341,372 @@
     </div>
 
     <footer>
-      <span>mgo Phase 0 / mock-only evidence increment</span>
+      <span>mgo / selected-session observation bench</span>
       <span>Loopback only · unauthenticated · not a security boundary</span>
     </footer>
   </main>
 
   <script>
-    const $ = (id) => document.getElementById(id);
-    let lease = null;
-    let lastResponse = null;
+    // ── Frame consumer ────────────────────────────────────────────────────────
+    // One component owns the pixel surface, the frame generation gate and the
+    // presentation→device coordinate mapping. It never opens a transport, never
+    // invents a frame, and never injects device input: it produces a
+    // frame-bound request and hands it to the page, which forwards it only when
+    // a trusted server sink is present.
+    //
+    // Intake shape is the server's FrameReady projection:
+    //   key:      device_id, session_id, stream_id, subscription_id
+    //   token:    sequence, credit_generation
+    //   metadata: display_transform{generation, rotation, device_width,
+    //             device_height, viewport_width, viewport_height,
+    //             offset_x, offset_y}
+    // Pixel bytes stay in memory: never stored, logged or audited.
+    const FrameSurface = (() => {
+      const ROTATIONS = {degrees_0: 0, degrees_90: 90, degrees_180: 180, degrees_270: 270};
 
-    function show(value) {
-      lastResponse = value;
-      $("console").textContent = JSON.stringify(value, null, 2);
+      // Flatten a FrameReady projection into what the surface gates on.
+      function normalize(event) {
+        if (!event || !event.key || !event.token || !event.metadata) return null;
+        const key = event.key, token = event.token, metadata = event.metadata;
+        const transform = metadata.display_transform;
+        if (!transform) return null;
+        return {
+          device_id: key.device_id,
+          session_id: key.session_id,
+          stream_id: key.stream_id,
+          subscription_id: key.subscription_id,
+          sequence: token.sequence,
+          credit_generation: token.credit_generation,
+          transform_generation: transform.generation,
+          display_transform: transform
+        };
+      }
+
+      function u64(value) {
+        if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return BigInt(value);
+        if (typeof value === "string" && /^[0-9]+$/.test(value) && value.length <= 20) {
+          try { const parsed = BigInt(value); return parsed <= 0xffffffffffffffffn ? parsed : null; } catch (_) { return null; }
+        }
+        return null;
+      }
+
+      // A frame is admissible only when it belongs to the selected device and
+      // the exact selected session, and when it is newer than what is on
+      // screen in sequence, credit generation and transform generation.
+      // These are u64 tokens and are compared as BigInt to avoid rounding.
+      function admissible(frame, binding, shown) {
+        if (!frame || !binding) return {ok: false, reason: "no_binding"};
+        if (frame.device_id !== binding.deviceId) return {ok: false, reason: "other_device"};
+        if (frame.session_id !== binding.sessionId) return {ok: false, reason: "other_session"};
+        const sequence = u64(frame.sequence), credit = u64(frame.credit_generation), generation = u64(frame.transform_generation);
+        if (sequence === null) return {ok: false, reason: "bad_sequence"};
+        if (credit === null) return {ok: false, reason: "bad_credit"};
+        if (generation === null) return {ok: false, reason: "bad_generation"};
+        if (shown) {
+          if (frame.session_id !== shown.session_id) return {ok: false, reason: "session_changed"};
+          if (frame.stream_id !== shown.stream_id || frame.subscription_id !== shown.subscription_id) return {ok: false, reason: "other_stream"};
+          if (credit < u64(shown.credit_generation)) return {ok: false, reason: "stale_credit"};
+          if (generation < u64(shown.transform_generation)) return {ok: false, reason: "stale_generation"};
+          if (sequence <= u64(shown.sequence)) return {ok: false, reason: "stale_sequence"};
+        }
+        return {ok: true};
+      }
+
+      // Presentation → device coordinates, driven by the server transform.
+      //
+      // The console's reading of the shared DisplayTransform (the shared owner
+      // owns the authoritative semantics):
+      //   * The delivered image is the viewport as the backend rendered it,
+      //     black bars included, at `image.width` × `image.height` pixels.
+      //   * The viewport measures viewport_width × viewport_height in viewport
+      //     units, which are device pixels.
+      //   * Inside the viewport, the device surface sits at (offset_x,
+      //     offset_y). Before rotation it measures device_width ×
+      //     device_height; `rotation` is the clockwise rotation applied to it
+      //     inside the viewport, so the rotated surface occupies
+      //     (device_height × device_width) at 90°/270°.
+      //   * A point in a black bar has no device coordinate and is rejected.
+      //   * The console fits the image into its element box; the unused strips
+      //     are the browser-level bars and are rejected too.
+      function toDevicePoint(frame, point, box, image) {
+        const t = frame.display_transform;
+        if (!t) return {ok: false, reason: "no_transform"};
+        const rotation = ROTATIONS[t.rotation];
+        if (rotation === undefined) return {ok: false, reason: "unknown_rotation"};
+        const dw = t.device_width, dh = t.device_height;
+        if (!Number.isFinite(dw) || !Number.isFinite(dh) || dw <= 0 || dh <= 0) return {ok: false, reason: "bad_device_size"};
+        const vw = Number.isFinite(t.viewport_width) && t.viewport_width > 0 ? t.viewport_width : dw;
+        const vh = Number.isFinite(t.viewport_height) && t.viewport_height > 0 ? t.viewport_height : dh;
+        if (!(box.width > 0) || !(box.height > 0)) return {ok: false, reason: "empty_rect"};
+        if (!(image.width > 0) || !(image.height > 0)) return {ok: false, reason: "empty_image"};
+
+        // Browser-level letterbox: the image is fitted, aspect preserved.
+        const fit = Math.min(box.width / image.width, box.height / image.height);
+        const drawW = image.width * fit;
+        const drawH = image.height * fit;
+        const drawLeft = box.left + (box.width - drawW) / 2;
+        const drawTop = box.top + (box.height - drawH) / 2;
+        const px = point.x - drawLeft;
+        const py = point.y - drawTop;
+        if (!(px >= 0 && px <= drawW && py >= 0 && py <= drawH)) return {ok: false, reason: "outside_frame"};
+
+        // Image pixels → viewport units.
+        const u = px / fit * (vw / image.width);
+        const v = py / fit * (vh / image.height);
+
+        // Viewport-level letterbox: subtract the surface offset.
+        const ox = Number.isFinite(t.offset_x) ? t.offset_x : 0;
+        const oy = Number.isFinite(t.offset_y) ? t.offset_y : 0;
+        const su = u - ox;
+        const sv = v - oy;
+        const presentedW = rotation === 90 || rotation === 270 ? dh : dw;
+        const presentedH = rotation === 90 || rotation === 270 ? dw : dh;
+        if (!(su >= 0 && su <= presentedW && sv >= 0 && sv <= presentedH)) return {ok: false, reason: "outside_viewport"};
+
+        // Undo the presentation rotation to reach device coordinates.
+        let x, y;
+        if (rotation === 0) { x = su; y = sv; }
+        else if (rotation === 90) { x = sv; y = dh - su; }
+        else if (rotation === 180) { x = dw - su; y = dh - sv; }
+        else { x = dw - sv; y = su; }
+
+        if (!(x >= 0 && y >= 0 && x < dw && y < dh)) return {ok: false, reason: "outside_device"};
+        return {ok: true, x: Math.round(x), y: Math.round(y)};
+      }
+
+      function create(options) {
+        const canvas = options.canvas;
+        const meta = options.meta;
+        const context = canvas.getContext("2d");
+        let shown = null;      // the frame currently on screen
+        let binding = null;    // the selected device + exact session
+        let dropped = 0;
+
+        function clear(reason) {
+          shown = null;
+          if (context) context.clearRect(0, 0, canvas.width, canvas.height);
+          canvas.hidden = true;
+          meta.hidden = true;
+          meta.textContent = "";
+          if (options.onClear) options.onClear(reason);
+        }
+
+        function bind(next) {
+          binding = next;
+          clear("binding_changed");
+        }
+
+        function paint(frame, bitmap) {
+          shown = frame;
+          canvas.width = bitmap.width;
+          canvas.height = bitmap.height;
+          if (context) context.drawImage(bitmap, 0, 0);
+          canvas.hidden = false;
+          meta.hidden = false;
+          meta.textContent = `seq ${frame.sequence} · gen ${frame.transform_generation} · ${bitmap.width}×${bitmap.height}`;
+          if (options.onPaint) options.onPaint(shown);
+        }
+
+        return {
+          get shown() { return shown; },
+          get dropped() { return dropped; },
+          bind,
+          clear,
+          // Accepts a frame candidate; rejects stale device, session, sequence
+          // and transform generation. `bitmap` is only read when accepted.
+          offer(frame, bitmap) {
+            const verdict = admissible(frame, binding, shown);
+            if (!verdict.ok) {
+              ++dropped;
+              if (options.onDrop) options.onDrop(verdict.reason, frame);
+              return verdict;
+            }
+            paint(frame, bitmap);
+            return verdict;
+          },
+          // Maps the pointer position inside the frame to device coordinates.
+          map(point) {
+            if (!shown) return {ok: false, reason: "no_frame"};
+            const rect = canvas.getBoundingClientRect();
+            return toDevicePoint(shown, point, rect, {width: canvas.width, height: canvas.height});
+          },
+          // The frame-bound request the host page may send. It carries the
+          // frame identity so a sink can reject a request aimed at a frame
+          // that is no longer on screen.
+          requestFor(point) {
+            if (!shown) return {ok: false, reason: "no_frame"};
+            const mapped = this.map(point);
+            if (!mapped.ok) return mapped;
+            return {
+              ok: true,
+              request: {
+                device_id: shown.device_id,
+                session_id: shown.session_id,
+                stream_id: shown.stream_id,
+                subscription_id: shown.subscription_id,
+                frame_sequence: shown.sequence,
+                credit_generation: shown.credit_generation,
+                transform_generation: shown.transform_generation,
+                action: {action: "tap", params: {x: mapped.x, y: mapped.y}}
+              }
+            };
+          }
+        };
+      }
+      return {create, toDevicePoint, admissible, normalize};
+    })();
+    const $ = (id) => document.getElementById(id);
+    // Selection is an explicit (daemon target, exact u64 session) pair, not an adb serial.
+    let targets = new Map(), selected = null, snapshot = null, lease = null;
+    let revision = 0, busy = false, freshUntil = 0;
+    let bridgeBinding = null;
+    const actions = new Map();
+    const actor = `browser-${crypto.randomUUID()}`;
+    // Frame intake. The console has no trusted frame provider today, so this
+    // stays empty and the surface stays blank. The seam below is the only
+    // thing that may fill it: a frame that is bound to the selected device and
+    // the exact selected session.
+    const frameInbox = [];
+    let frameSeq = 0;
+    const surface = FrameSurface.create({
+      canvas: $("frameCanvas"),
+      meta: $("frameMeta"),
+      onPaint: () => { $("frameCount").textContent = String(++frameSeq); },
+      onDrop: reason => { $("frameDropped").textContent = String(surface.dropped); $("console").textContent = `frame rejected: ${reason}`; },
+      onClear: reason => { frameSeq = 0; $("frameCount").textContent = "0"; $("frameDropped").textContent = String(surface.dropped); if (reason !== "binding_changed") $("console").textContent = `frame surface cleared: ${reason}`; }
+    });
+    function pumpFrames() {
+      while (frameInbox.length) {
+        const candidate = frameInbox.shift();
+        surface.offer(candidate.frame, candidate.bitmap);
+      }
+    }
+    // Display-only seam for a future daemon-owned frame provider. It can put a
+    // frame on screen; it grants no input right and cannot address a device
+    // that is not the selected target.
+    //
+    // The input sink is a server-owned function. The browser never mints a
+    // grant, claim, credential or epoch: it hands the server a frame-bound
+    // intent and the server resolves the grant in the same session and
+    // re-checks claim/session/fence/grant at dispatch. With no sink installed
+    // the console writes nothing.
+    let inputSink = null;
+    window.mgoConsole = {
+      offerFrame(frame, bitmap) {
+        const normalized = FrameSurface.normalize(frame);
+        if (!normalized || !bitmap) return {ok: false, reason: "invalid_frame"};
+        frameInbox.push({frame: normalized, bitmap});
+        pumpFrames();
+        return surface.shown === normalized ? {ok: true, shown: surface.shown} : {ok: false, reason: "frame_rejected"};
+      },
+      clearFrames() { surface.clear("provider_cleared"); },
+      // Installed by the server-owned page code. The sink must not be
+      // synthesised by the browser: it is the only path from a frame to a
+      // device action.
+      setInputSink(sink) { inputSink = typeof sink === "function" ? sink : null; }
+    };
+
+    // A frame tap is only offered when the server has installed an input sink
+    // for this session. The sink is the trust gate: the browser does not
+    // decide that it may act. No capability string is invented here; the
+    // shared protocol owns the capability names.
+    function frameInputReady() {
+      return !!inputSink && !!snapshot;
     }
 
     async function rpc(request) {
-      try {
-        const response = await fetch("/api/rpc", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify(request),
-          cache: "no-store"
-        });
-        const value = await response.json();
-        show(value);
-        if (!value.ok) throw new Error(value.data?.error?.code || "request failed");
-        return value.data;
-      } catch (error) {
-        show({ok: false, data: {error: {code: "browser_transport"}, message: String(error.message)}});
-        throw error;
-      }
+      const response = await fetch("/api/rpc", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(request), cache: "no-store", signal: AbortSignal.timeout(2500)
+      });
+      if (!response.ok) throw new Error("unreachable");
+      // Controller session IDs are Unix nanoseconds and exceed Number.MAX_SAFE_INTEGER.
+      // Keep their exact JSON integer tokens. Never compare or return rounded IDs.
+      const reply = JSON.parse(await response.text(), (key, value, context) => {
+        if (key !== "session_id") return value;
+        const token = context?.source ?? (Number.isSafeInteger(value) ? String(value) : "");
+        if (!/^[1-9]\d{0,19}$/.test(token) || BigInt(token) > 0xffffffffffffffffn) throw new Error("invalid session");
+        return token;
+      });
+      if (reply.ok !== true) throw new Error("RPC rejected");
+      return reply.data;
     }
 
-    function clearLease() {
-      lease = null;
-      $("leaseId").textContent = "—";
-      $("fence").textContent = "—";
+    function setControls() {
+      for (const [id, action] of actions) $(id).disabled = !allowed(action);
+      $("frameTap").disabled = !frameInputReady() || busy || !surface.shown;
+      // The legacy human route is not wired. These controls stay disabled so the
+      // console cannot show an unconnected path as available.
+      $("takeover").disabled = true;
+      $("releaseHuman").disabled = true;
+      $("humanTap").disabled = true;
+      $("humanTextSend").disabled = true;
+      $("humanX").disabled = true;
+      $("humanY").disabled = true;
+      $("humanText").disabled = true;
+      $("frameInputHint").textContent = frameInputReady() && surface.shown
+        ? "Server input sink ready for the currently shown frame."
+        : "No frame input. A tap on the frame needs a server-issued input sink in this session.";
+      for (const [field, button] of [["aiX", "aiTap"], ["aiY", "aiTap"], ["aiText", "aiTextSend"], ["humanX", "humanTap"], ["humanY", "humanTap"], ["humanText", "humanTextSend"]]) $(field).disabled = $(button).disabled;
+    }
+
+    function stop(message) {
+      ++revision;
+      selected = snapshot = lease = null;
+      bridgeBinding = null;
+      freshUntil = 0;
+      surface.bind(null);
+      inputSink = null;
+      $("target").value = "";
+      for (const id of ["targetLabel", "deviceOnline", "queue", "session", "leaseId", "fence", "backendName", "backendTransport", "backendMode", "backendOnline", "realDevice", "executedCalls", "attemptedCalls", "inputReached", "realCalls", "lastAction", "capabilities"]) $(id).textContent = "—";
+      $("statePanel").dataset.state = "offline";
+      $("stateValue").textContent = "STOPPED";
+      $("stateCode").textContent = message;
+      $("modeStamp").textContent = "No selection · no frame stream";
+      $("inputNotice").textContent = "No device input. Select an online target to inspect its session.";
+      $("console").textContent = message;
+      $("aiText").value = $("humanText").value = "";
+      setControls();
+    }
+
+    function isMock(backend) {
+      return backend?.name === "android-mock-contract" && backend.transport === "mock-contract" && backend.mock === true && backend.real_device === false;
+    }
+
+    function sameProvider(a, b) {
+      return !!a && !!b && a.mock === b.mock && a.name === b.name && a.transport === b.transport && a.real_device === b.real_device && a.bridge === b.bridge;
+    }
+
+    function allowed(action) {
+      const s = snapshot;
+      if (!selected || !s || busy || performance.now() >= freshUntil || !isMock(s.backend)) return false;
+      if (s.paused) return action.op === "resume";
+      if (action.op === "resume") return false;
+      if (action.capability && !s.capabilities.includes(action.capability)) return false;
+      if (action.op === "execute" || action.op === "release_lease") return s.owner === "ai" && !!lease && typeof JSON.rawJSON === "function";
+      if (action.op === "release_human") return s.owner === "human";
+      if (action.op === "acquire_lease") return s.owner !== "human" && (!s.lease || s.lease.ttl_ms === 0) && typeof JSON.rawJSON === "function";
+      return true;
     }
 
     function render(status) {
-      const state = !status.online ? "offline" : status.paused ? "paused" : status.owner;
-      $("statePanel").dataset.state = state;
+      const state = status.paused ? "paused" : status.owner;      $("statePanel").dataset.state = state;
       $("stateValue").textContent = state.toUpperCase();
-      $("stateCode").textContent = !status.online ? "backend offline" : status.paused ? "session paused" : `${status.owner} owner`;
-      $("deviceOnline").textContent = status.online ? "online" : "offline";
+      $("stateCode").textContent = status.paused ? "session paused" : `${status.owner} owner`;
+      $("deviceOnline").textContent = "online";
       $("queue").textContent = String(status.queued);
       $("session").textContent = String(status.session_id);
-      if (status.lease) {
-        lease = status.lease;
-        $("leaseId").textContent = String(status.lease.id);
-        $("fence").textContent = String(status.lease.fence);
-      } else if (status.owner !== "ai") {
-        clearLease();
-      }
-      const backend = status.backend || {};
+      lease = status.lease?.actor_id === actor && status.lease?.session_id === selected.session && status.lease.ttl_ms > 0 &&
+        Number.isSafeInteger(status.lease.id) && Number.isSafeInteger(status.lease.fence) ? status.lease : null;
+      $("leaseId").textContent = String(lease?.id ?? "—");
+      $("fence").textContent = String(lease?.fence ?? "—");
+      const backend = status.backend;
+      $("targetLabel").textContent = selected.id;
+      $("modeStamp").textContent = isMock(backend) ? "Mock backend · not a real device · no frame stream" : "Observation only · no frame stream";
+      $("inputNotice").textContent = isMock(backend) ? "Mock device-level input only. The preview is not an input surface." : "Real-device input and takeover are disabled: this console has no session-bound human input provider.";
       $("backendName").textContent = backend.name || "none";
       $("backendTransport").textContent = backend.transport || "none";
-      $("backendMode").textContent = backend.mock ? "MOCK CONTRACT" : "non-mock / unverified";
+      $("backendMode").textContent = isMock(backend) ? "MOCK CONTRACT" : backend.mock ? "other mock / read-only" : "non-mock / unverified";
       $("backendOnline").textContent = String(Boolean(backend.online));
       $("realDevice").textContent = String(backend.real_device ?? "unknown");
       $("executedCalls").textContent = String(backend.action_calls ?? "unknown");
@@ -393,73 +715,212 @@
       $("realCalls").textContent = String(backend.real_transport_calls ?? "unknown");
       $("lastAction").textContent = `last executed: ${backend.last_action || "none"}`;
       $("capabilities").textContent = (status.capabilities || []).join(", ") || "none";
-      $("acquire").disabled = status.owner === "human" || status.paused || !status.online;
-      $("aiTap").disabled = !lease || status.owner !== "ai" || status.paused || !status.online;
-      $("aiTextSend").disabled = !lease || status.owner !== "ai" || status.paused || !status.online;
+      setControls();
+    }
+
+    function setTargets(devices) {
+      const next = new Map();
+      for (const d of devices) {
+        if (!d.id || typeof d.id !== "string" || !d.session_id || next.has(d.id)) throw new Error("ambiguous target");
+        next.set(d.id, d);
+      }
+      const select = $("target");
+      // Preserve keyboard focus and an open picker while polling an unchanged list.
+      if (next.size !== targets.size || [...next].some(([id,d]) => !targets.has(id) || targets.get(id).online !== d.online || !sameProvider(d.backend, targets.get(id).backend))) {
+        const options = [new Option("Select a target…", "")];
+        for (const d of next.values()) {
+          const mode = isMock(d.backend) ? "mock" : d.backend?.mock === false ? "non-mock" : "unverified";
+          const option = new Option(`${d.id} · ${mode}${d.online ? "" : " · offline"}`, d.id);
+          option.disabled = d.online !== true;
+          options.push(option);
+        }
+        select.replaceChildren(...options);
+        select.value = selected?.id ?? "";
+      }
+      targets = next;
+      select.disabled = ![...next.values()].some(d => d.online === true);
+    }
+
+    async function ensureBrowserBridge(status) {
+      if (!selected || !status.backend?.bridge) return;
+      if (bridgeBinding?.device_id === selected.id && bridgeBinding?.session_id === selected.session &&
+          (bridgeBinding.grant_id ?? null) === (status.grant_id ?? null)) return;
+      const bridge = await rpc({op: "bridge_open", request: {device_id: selected.id, session_id: selected.session}});
+      bridgeBinding = bridge.phone_bridge;
+      window.mgoConsole.setInputSink(bridgeBinding.grant_id ? async request => {
+        if (!bridgeBinding || request.device_id !== bridgeBinding.device_id || request.session_id !== bridgeBinding.session_id) throw new Error("bridge binding changed");
+        const result = await rpc({
+          op: "frame_input",
+          bridge_token: bridgeBinding.bridge_token,
+          binding: bridgeBinding,
+          request: {
+            ...request,
+            operation_id: bridgeBinding.operation_id,
+            idempotency_key: bridgeBinding.idempotency_key
+          }
+        });
+        if (result.outcome?.outcome !== "accepted") throw new Error("frame input refused");
+        bridgeBinding = null;
+      } : null);
+    }
+
+    async function pollBrowserFrame() {
+      if (!bridgeBinding || !selected) return;
+      const data = await rpc({
+        op: "frame_next",
+        bridge_token: bridgeBinding.bridge_token,
+        binding: bridgeBinding,
+        request: {
+          device_id: bridgeBinding.device_id,
+          session_id: bridgeBinding.session_id,
+          stream_id: bridgeBinding.stream_id,
+          subscription_id: bridgeBinding.subscription_id
+        }
+      });
+      if (!data?.pixels_base64) throw new Error("frame unavailable");
+      const bytes = Uint8Array.from(atob(data.pixels_base64), character => character.charCodeAt(0));
+      const bitmap = await createImageBitmap(new Blob([bytes], {type: "image/png"}));
+      const offered = surface.offer(data, bitmap);
+      bitmap.close?.();
+      if (!offered.ok) throw new Error(`frame rejected: ${offered.reason}`);
     }
 
     async function refresh() {
+      const ticket = ++revision;
       try {
-        const response = await fetch("/api/status", {cache: "no-store"});
-        const value = await response.json();
-        if (!value.ok) throw new Error(value.data?.error?.code || "status failed");
-        render(value.data);
-        if (!lastResponse) show(value);
-      } catch (error) {
-        $("statePanel").dataset.state = "offline";
-        $("stateValue").textContent = "OFFLINE";
-        $("stateCode").textContent = "daemon unreachable";
-        $("deviceOnline").textContent = "offline";
-        $("realDevice").textContent = "unknown";
-        $("inputReached").textContent = "unknown";
+        const {devices} = await rpc({op: "list_devices"});
+        if (ticket !== revision) return;
+        setTargets(devices);
+        if (!selected) return;
+        const d = targets.get(selected.id);
+        if (d?.online !== true || d.session_id !== selected.session || !sameProvider(d.backend, selected.backend)) throw new Error("session lost");
+        const s = await rpc({op: "get_status", device_id: d.id});
+        if (ticket !== revision) return;
+        // get_status is scoped by the RPC request, not by a mutable selection at reply time.
+        if (s.session_id !== d.session_id || s.online !== true || s.backend?.online !== true ||
+            typeof s.backend.mock !== "boolean" || typeof s.backend.real_device !== "boolean" || !sameProvider(s.backend, selected.backend) ||
+            !Array.isArray(s.capabilities) || !["idle", "human", "ai"].includes(s.owner) || typeof s.paused !== "boolean") throw new Error("status mismatch");
+        snapshot = s;
+        freshUntil = performance.now() + 2500;
+        render(s);
+        if (s.backend.bridge === true) {
+          await ensureBrowserBridge(s);
+          await pollBrowserFrame();
+        }
+        return true;
+      } catch (_) {
+        if (ticket !== revision) return;
+        setTargets([]);
+        stop("Target or session unavailable; select again");
       }
     }
 
-    function bind(id, handler) {
+    $("target").addEventListener("change", async () => {
+      const d = targets.get($("target").value);
+      stop("No active session");
+      if (d?.online !== true) return;
+      selected = {id: d.id, session: d.session_id, backend: d.backend};
+      surface.bind({deviceId: d.id, sessionId: d.session_id});
+      $("target").value = d.id;
+      $("console").textContent = "Reading selected session…";
+      await refresh();
+      if (selected && snapshot) $("console").textContent = "Selected session ready";
+    });
+
+    function bind(id, op, params = () => ({}), capability = null) {
+      const action = {op, capability};
+      actions.set(id, action);
       $(id).addEventListener("click", async () => {
-        try { await handler(); } catch (_) { /* response already shown */ }
-        await refresh();
+        if (!allowed(action)) return;
+        const binding = selected;
+        // A fresh list/status round trip precedes each mock mutation. Human RPCs do not
+        // carry a session precondition, so this client-side check is NOT a real input fence.
+        busy = true;
+        setControls();
+        try {
+          const confirmed = await refresh();
+          busy = false;
+          if (!confirmed || binding !== selected || !allowed(action)) return;
+          busy = true;
+          await rpc({op, device_id: binding.id, ...params()});
+          if (binding === selected) $("console").textContent = `${op}: daemon accepted (mock)`;
+        } catch (_) {
+          if (binding === selected) stop("Request failed or outcome unknown; select again");
+        } finally {
+          busy = false;
+          await refresh();
+        }
       });
     }
 
-    bind("acquire", async () => {
-      const data = await rpc({op: "acquire_lease", device_id: "local", ttl_ms: 30000, actor_id: "browser"});
-      lease = data;
-    });
-    bind("releaseLease", async () => {
-      if (!lease) return;
-      await rpc({op: "release_lease", device_id: "local", lease_id: lease.id, fence: lease.fence, session_id: lease.session_id});
-      clearLease();
-    });
-    bind("takeover", async () => { clearLease(); await rpc({op: "take_over", device_id: "local"}); });
-    bind("releaseHuman", async () => rpc({op: "release_human", device_id: "local"}));
-    bind("pause", async () => { clearLease(); await rpc({op: "pause", device_id: "local"}); });
-    bind("resume", async () => rpc({op: "resume", device_id: "local"}));
-    bind("reconnect", async () => { clearLease(); await rpc({op: "reconnect", device_id: "local"}); });
-
-    function aiAction(action) {
-      if (!lease) throw new Error("acquire an AI lease first");
-      return rpc({op: "execute", device_id: "local", lease_id: lease.id, fence: lease.fence, session_id: lease.session_id, action, timeout_ms: 2000});
+    function leaseParams() {
+      return {lease_id: lease.id, fence: lease.fence, session_id: JSON.rawJSON(lease.session_id)};
     }
-    bind("aiTap", () => aiAction({action: "tap", params: {x: Number($("aiX").value), y: Number($("aiY").value)}}));
-    bind("aiTextSend", async () => {
-      const text = $("aiText").value;
-      $("aiText").value = "";
-      await aiAction({action: "input_text", params: {text}});
+    function tap(prefix) {
+      return {action: "tap", params: {x: Number($(prefix + "X").value), y: Number($(prefix + "Y").value)}};
+    }
+    function text(prefix) {
+      const input = $(prefix + "Text"), value = input.value;
+      input.value = "";
+      return {action: "input_text", params: {text: value}};
+    }
+    bind("acquire", "acquire_lease", () => ({ttl_ms: 30000, actor_id: actor}));
+    bind("releaseLease", "release_lease", leaseParams);
+    // Legacy /api/rpc human takeover/input is deliberately not wired: the
+    // shared authority must issue a same-session runtime grant first, then
+    // submit_human must re-check claim/session/fence/grant at dispatch. The
+    // browser does not claim to be the human and does not use the legacy route.
+    bind("pause", "pause");
+    bind("resume", "resume");
+    bind("reconnect", "reconnect");
+    bind("aiTap", "execute", () => ({...leaseParams(), action: tap("ai"), timeout_ms: 2000}), "touch");
+    bind("aiTextSend", "execute", () => ({...leaseParams(), action: text("ai"), timeout_ms: 2000}), "text_input");
+    // Legacy human_input is deliberately not sent through /api/rpc. The
+    // controls remain visible as a contract note but are always disabled.
+
+    // A tap on the shown frame. The request names the frame it was aimed at so
+    // the server can reject it once that frame is gone, and the server owns the
+    // grant, claim and fence re-check.
+    $("frameCanvas").addEventListener("click", async (event) => {
+      if (!frameInputReady() || busy) return;
+      const rect = $("frameCanvas").getBoundingClientRect();
+      const aimed = surface.requestFor({x: event.clientX, y: event.clientY});
+      if (!aimed.ok) {
+        $("console").textContent = `frame tap rejected: ${aimed.reason}`;
+        return;
+      }
+      busy = true;
+      setControls();
+      try {
+        await inputSink(aimed.request);
+        $("console").textContent = `frame tap submitted for seq ${aimed.request.frame_sequence}`;
+      } catch (error) {
+        $("console").textContent = `frame tap not accepted: ${String(error && error.message || error)}`;
+      } finally {
+        busy = false;
+        await refresh();
+      }
     });
-    bind("humanTap", async () => {
-      clearLease();
-      await rpc({op: "human_input", device_id: "local", action: {action: "tap", params: {x: Number($("humanX").value), y: Number($("humanY").value)}}, timeout_ms: 2000});
-    });
-    bind("humanTextSend", async () => {
-      const text = $("humanText").value;
-      $("humanText").value = "";
-      clearLease();
-      await rpc({op: "human_input", device_id: "local", action: {action: "input_text", params: {text}}, timeout_ms: 2000});
+    $("frameTap").addEventListener("click", () => {
+      if (!frameInputReady() || !surface.shown) return;
+      const rect = $("frameCanvas").getBoundingClientRect();
+      // Tap the centre of the displayed frame: a deliberate, reproducible aim.
+      const aimed = surface.requestFor({x: rect.left + rect.width / 2, y: rect.top + rect.height / 2});
+      if (!aimed.ok) {
+        $("console").textContent = `frame tap rejected: ${aimed.reason}`;
+        return;
+      }
+      $("frameCanvas").dispatchEvent(new MouseEvent("click", {
+        clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2, bubbles: true
+      }));
     });
 
-    refresh();
-    setInterval(refresh, 750);
+    stop("Select an online target");
+    async function poll() {
+      if (!busy) await refresh();
+      setTimeout(poll, 750);
+    }
+    poll();
   </script>
 </body>
 </html>

@@ -291,8 +291,8 @@ fn version_property() -> Value {
 fn api_version_property() -> Value {
     json!({
         "type":"string",
-        "const":"1",
-        "description":"Daemon-local phone API version. Must be 1."
+        "enum":["1",mgo_harness::phase1::PHONE_API_VERSION],
+        "description":"Daemon-local phone API version; legacy actions also accept 1."
     })
 }
 

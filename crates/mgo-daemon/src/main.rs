@@ -25,6 +25,26 @@ use std::{
 const MAX_REQUEST_BYTES: usize = 65_536;
 const DEFAULT_DESKTOP_API_ADDR: &str = "127.0.0.1:8790";
 
+/// One controlled launch backend. The only admitted action is `launch_app`.
+/// It starts no phone listener of its own; the control plane owns authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchBackend {
+    /// A daemon-created, OS-verified launch path. The transport and target
+    /// binding are daemon-owned; no caller supplies an executable or grant.
+    LocalUsb,
+}
+
+impl LaunchBackend {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "local-usb" => Ok(Self::LocalUsb),
+            _ => Err(format!(
+                "unsupported launch backend {value:?}; supported: local-usb"
+            )),
+        }
+    }
+}
+
 /// The backend a daemon invocation routes every action to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackendKind {
@@ -188,6 +208,10 @@ struct Config {
     desktop_api: Option<String>,
     desktop_flags_used: bool,
     phone_api: Option<String>,
+    launch: Option<LaunchBackend>,
+    usb_pin: Option<(String, u64)>,
+    adb_sha256: Option<String>,
+    adb_version: Option<String>,
 }
 
 impl Default for Config {
@@ -207,6 +231,10 @@ impl Default for Config {
             desktop_api: None,
             desktop_flags_used: false,
             phone_api: None,
+            launch: None,
+            usb_pin: None,
+            adb_sha256: None,
+            adb_version: None,
         }
     }
 }
@@ -229,9 +257,9 @@ fn parse_args() -> Result<Option<Config>, String> {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "mgo-daemon [127.0.0.1:8787] [--stdio] [--http 127.0.0.1:8788] [--backend mock|android|desktop|phone] [--adb-path PATH] [--mock-failure none|timeout|disconnect|error] [--mock-delay-ms N] [--read-timeout-ms N]\n\
+                    "mgo-daemon [127.0.0.1:8787] [--stdio] [--http 127.0.0.1:8788] [--backend mock|android|desktop|phone] [--adb-path PATH] [--adb-sha256 HEX --adb-version VERSION] [--mock-failure none|timeout|disconnect|error] [--mock-delay-ms N] [--read-timeout-ms N]\n\
                      \x20 [--desktop-platform macos|windows|linux] [--desktop-mode mock|native] [--desktop-store memory|unavailable] [--desktop-api 127.0.0.1:8790]\n\
-                     \x20 [--phone-api 127.0.0.1:8791]\n\n\
+                     \x20 [--phone-api 127.0.0.1:8791] | --backend phone --stdio --launch local-usb --usb-pin SERIAL TRANSPORT_ID\n\n\
                      Backend selection:\n\
                      \x20 --backend mock (default): deterministic mock contract. No ADB, scrcpy,\n\
                      \x20   real-device input, frame stream, or host pointer/keyboard path.\n\
@@ -252,11 +280,13 @@ fn parse_args() -> Result<Option<Config>, String> {
                      \x20   over the mock transport. No real device, ADB, credential, or account is used.\n\
                      \x20   It owns no mock fallback authority. Default: --phone-api 127.0.0.1:8791.\n\n\
                      The mock options (--mock-failure, --mock-delay-ms) apply only to\n\
-                     --backend mock. --adb-path overrides adb discovery for --backend android.\n\
+                     --backend mock. --adb-path overrides adb discovery for --backend android, or\n\
+                     supplies the explicitly pinned executable for --backend phone USB launch.\n\
                      The --desktop-* options apply only to --backend desktop; --stdio, --http and\n\
                      a positional TCP address are rejected there. --phone-api applies only to\n\
-                     --backend phone; --stdio, --http, --adb-path, the --mock-* options, the\n\
-                     --desktop-* options and a positional TCP address are rejected there.\n\
+                     --backend phone; phone API mode rejects --stdio, --http and --adb-path,\n\
+                     while USB launch accepts --stdio, --http and all explicit ADB trust pins. The\n\
+                     --mock-* options, the --desktop-* options and a positional TCP address are rejected there.\n\
                      Every bind address must be numeric loopback."
                 );
                 return Ok(None);
@@ -280,6 +310,20 @@ fn parse_args() -> Result<Option<Config>, String> {
                     return Err("--adb-path must not be empty".into());
                 }
                 config.adb_path = Some(value);
+            }
+            "--adb-sha256" => {
+                let value = args.next().ok_or("--adb-sha256 needs a value")?;
+                if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err("--adb-sha256 must be 64 hexadecimal characters".into());
+                }
+                config.adb_sha256 = Some(value.to_ascii_lowercase());
+            }
+            "--adb-version" => {
+                let value = args.next().ok_or("--adb-version needs a value")?;
+                if value.trim().is_empty() || value.len() > 64 {
+                    return Err("--adb-version must be a bounded non-empty value".into());
+                }
+                config.adb_version = Some(value);
             }
             "--mock-failure" => {
                 let value = args.next().ok_or("--mock-failure needs a value")?;
@@ -322,6 +366,32 @@ fn parse_args() -> Result<Option<Config>, String> {
                 let value = args.next().ok_or("--phone-api needs an address")?;
                 config.phone_api = Some(value);
             }
+            "--launch" => {
+                let value = args.next().ok_or("--launch needs a value")?;
+                config.launch = Some(LaunchBackend::parse(&value)?);
+            }
+            "--usb-pin" => {
+                if config.usb_pin.is_some() {
+                    return Err("duplicate USB binding".into());
+                }
+                let serial = args.next().ok_or("missing USB serial")?;
+                let transport = args
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|v| *v > 0)
+                    .ok_or("invalid transport id")?;
+                config.usb_pin = Some((serial, transport));
+            }
+            "--launch-stop-ui" => {
+                #[cfg(target_os = "macos")]
+                {
+                    launch_mac::guard::client()
+                        .map_err(|error| format!("launch stop UI failed: {}", error.as_str()))?;
+                    return Ok(None);
+                }
+                #[cfg(not(target_os = "macos"))]
+                return Err("--launch-stop-ui is not supported on this platform".into());
+            }
             _ if arg.starts_with('-') => return Err(format!("unknown option: {arg}")),
             _ => {
                 if positional.replace(arg).is_some() {
@@ -363,7 +433,7 @@ fn finalize_config(mut config: Config, positional: Option<String>) -> Result<Con
 }
 
 fn validate_config(config: &Config) -> Result<(), String> {
-    if config.stdio && config.http.is_some() {
+    if config.stdio && config.http.is_some() && config.launch.is_none() {
         return Err("--stdio cannot be combined with --http".into());
     }
     if config.backend == BackendKind::Mock && config.adb_path.is_some() {
@@ -379,6 +449,26 @@ fn validate_config(config: &Config) -> Result<(), String> {
     }
     if config.backend != BackendKind::Phone && config.phone_api.is_some() {
         return Err("--phone-api requires --backend phone".into());
+    }
+    if config.launch.is_some() != config.usb_pin.is_some()
+        || (config.launch.is_some()
+            && (config.backend != BackendKind::Phone
+                || !config.stdio
+                || config.phone_api.is_some()))
+    {
+        return Err("USB launch requires --backend phone --stdio, an explicit USB pin, and no network listener".into());
+    }
+    if config.launch.is_some()
+        && (config.adb_path.is_none()
+            || config.adb_sha256.is_none()
+            || config.adb_version.is_none())
+    {
+        return Err(
+            "USB launch requires explicit --adb-path, --adb-sha256, and --adb-version".into(),
+        );
+    }
+    if config.launch.is_none() && (config.adb_sha256.is_some() || config.adb_version.is_some()) {
+        return Err("--adb-sha256 and --adb-version require USB launch".into());
     }
     if config.backend == BackendKind::Desktop {
         if config.stdio {
@@ -397,14 +487,17 @@ fn validate_config(config: &Config) -> Result<(), String> {
         loopback_addr(desktop_api)?;
     }
     if config.backend == BackendKind::Phone {
-        if config.stdio {
+        if config.stdio && config.launch.is_none() {
             return Err("--backend phone cannot be combined with --stdio".into());
         }
-        if config.http.is_some() {
-            return Err("--backend phone cannot be combined with --http".into());
+        if config.http.is_some() && config.launch.is_none() {
+            return Err(
+                "--backend phone cannot be combined with --http unless USB launch is enabled"
+                    .into(),
+            );
         }
-        if config.adb_path.is_some() {
-            return Err("--backend phone does not use --adb-path".into());
+        if config.adb_path.is_some() && config.launch.is_none() {
+            return Err("--backend phone does not use --adb-path outside USB launch".into());
         }
         let phone_api = config
             .phone_api
@@ -668,6 +761,28 @@ fn run_desktop(config: &Config) {
 /// ADB, credential, account, or network service is contacted, and there is no
 /// fallback to another authority.
 fn run_phone(config: &Config) {
+    if let Some((serial, transport)) = &config.usb_pin {
+        #[cfg(target_os = "macos")]
+        if let Err(error) = launch_mac::serve(
+            serial,
+            *transport,
+            config.adb_path.as_deref(),
+            config.adb_sha256.as_deref(),
+            config.adb_version.as_deref(),
+            config.http.as_deref(),
+        ) {
+            eprintln!("{}", error.as_str());
+            std::process::exit(2);
+        } else {
+            return;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (serial, transport);
+            eprintln!("unsupported_capability");
+            std::process::exit(2);
+        }
+    }
     let server = match PhoneApiServer::new() {
         Ok(server) => Arc::new(server),
         Err(error) => {
@@ -695,6 +810,9 @@ fn run_phone(config: &Config) {
         std::process::exit(1);
     }
 }
+
+#[cfg(target_os = "macos")]
+mod launch_mac;
 
 fn main() {
     let config = match parse_args() {
@@ -861,6 +979,22 @@ mod tests {
         assert!(error.contains("phone"), "{error}");
         assert_eq!(BackendKind::Desktop.label(), "desktop");
         assert_eq!(BackendKind::Phone.label(), "phone");
+    }
+
+    #[test]
+    fn phone_usb_launch_accepts_explicit_adb_trust_configuration() {
+        let config = Config {
+            backend: BackendKind::Phone,
+            stdio: true,
+            http: Some("127.0.0.1:8788".into()),
+            launch: Some(LaunchBackend::LocalUsb),
+            usb_pin: Some(("SERIAL".into(), 15)),
+            adb_path: Some("/absolute/path/to/adb".into()),
+            adb_sha256: Some("a".repeat(64)),
+            adb_version: Some("37.0.1-15733141".into()),
+            ..Config::default()
+        };
+        assert!(finalize_config(config, None).is_ok());
     }
 
     #[test]

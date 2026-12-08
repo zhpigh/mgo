@@ -1007,7 +1007,7 @@ fn malformed_oversized_unknown_version_and_unbounded_times_are_rejected() {
     ));
 
     let mut wrong_version = claim_request_json("session-1", "claim-1", 1, 1, 1_000);
-    wrong_version["api_version"] = json!("2");
+    wrong_version["api_version"] = json!("3");
     let error = dispatch_value(&fixture, &wrong_version, context(100, 1_000)).unwrap_err();
     assert_eq!(error.code(), ErrorCode::InvalidRequest);
 

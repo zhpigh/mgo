@@ -43,7 +43,7 @@ use crate::{
 
 /// Version of the daemon-local phone API. This is independent of the WP1
 /// protocol semantic version (`1.0`).
-pub const PHONE_API_VERSION: &str = "1";
+pub const PHONE_API_VERSION: &str = "2";
 /// The daemon's frozen phone-request byte limit.
 pub const MAX_PHONE_API_REQUEST_BYTES: usize = 65_536;
 /// The daemon's frozen per-phone-call timeout limit.
@@ -431,7 +431,7 @@ fn take_optional_string(
 ///
 /// Named arguments are the frozen DTO fields, plus the version field:
 /// * WP1: `{"version":{"major":1,"minor":0}, ...dto fields}`
-/// * phone: `{"api_version":"1", ...dto fields}`
+/// * phone: `{"api_version":"2", ...dto fields}`
 /// * capabilities: `{}`
 ///
 /// The mapping is closed: `get_session` accepts exactly one DTO field, and
@@ -622,7 +622,7 @@ pub fn execute_surface<C: CommonClient>(
 ///
 /// `input` is exactly one of:
 /// * WP1: `{"version":{"major":1,"minor":0},"params":{...}}`
-/// * phone: `{"api_version":"1","request":{...}}`
+/// * phone: `{"api_version":"2","request":{...}}`
 /// * capabilities: `{}` (local inventory; no I/O)
 ///
 /// Surface-level request/correlation ids and timeout are passed separately so
@@ -795,7 +795,7 @@ pub fn invoke_phone_checked<C: CommonClient>(
     body: &Value,
     timeout: Duration,
 ) -> Result<Value, AdapterError> {
-    if api_version != PHONE_API_VERSION {
+    if api_version != PHONE_API_VERSION && api_version != "1" {
         return Err(AdapterError {
             code: ErrorCode::ProtocolVersionIncompatible,
             retryable: false,
@@ -840,7 +840,7 @@ pub fn invoke_phone_checked<C: CommonClient>(
     }
     let reply: PhoneApiReply =
         serde_json::from_slice(&bytes).map_err(|_| internal_response_error())?;
-    if reply.api_version != PHONE_API_VERSION {
+    if reply.api_version != api_version {
         return Err(AdapterError {
             code: ErrorCode::ProtocolVersionMismatch,
             retryable: false,

@@ -520,6 +520,13 @@ pub fn validate_action_audit_summary(summary: &ActionAuditSummary) -> Result<(),
                     )
                 })
         }
+        "launch_app" => {
+            summary.parameters.len() == 1
+                && matches!(
+                    summary.parameters.get("target"),
+                    Some(RedactedValue::Redacted)
+                )
+        }
         "input_text" => {
             summary.parameters.len() == 1
                 && matches!(

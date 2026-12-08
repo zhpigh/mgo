@@ -6,7 +6,7 @@
 > `no WP1 endpoint is served`.
 
 - WP1 protocol version: **1.0**
-- Daemon-local phone API version: **1**
+- Daemon-local phone API version: **2**
 - Transport: `MGO_PHONE_API_ADDR` (operator-configured)
 
 ## Preconditions
@@ -21,7 +21,7 @@
 IDEMPOTENCY_KEY="op-${RUN_ID}-step-1"
 
 mgo phase1 submit-ai \
-  --api-version 1 \
+  --api-version 2 \
   --operation-id "$IDEMPOTENCY_KEY" \
   --device-id "$DEVICE_ID" \
   --authority-scope "{\"target_lineage_id\":\"$TARGET_LINEAGE_ID\",\"target_id\":\"$DEVICE_ID\",\"target_kind\":\"connected_phone\",\"deployment_mode\":\"mobile_embedded\",\"control_direction\":\"connected_phone\",\"device_id\":\"$DEVICE_ID\"}" \
@@ -45,7 +45,7 @@ mgo phase1 submit-ai \
 Only after an admitted outcome:
 
 ```sh
-mgo phase1 dispatch-next --api-version 1
+mgo phase1 dispatch-next --api-version 2
 ```
 
 Then confirm the effect and audit:
@@ -72,7 +72,7 @@ Every command prints one object of this shape:
 {
   "surface": "cli",
   "command": "submit-ai",
-  "api_version": "1",
+  "api_version": "2",
   "request_id": "op-run-1-step-1",
   "correlation_id": "op-run-1-step-1",
   "delivery": "response_received",

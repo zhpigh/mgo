@@ -54,7 +54,7 @@ Commands:
 
 Options:
   --version <major.minor>   Required for WP1 commands. This release: 1.0.
-  --api-version <v>         Required for phone commands. This release: 1.
+  --api-version <v>         Required for phone commands. Current: 2; legacy actions also accept 1.
   --<field> <value>         Named parameter, kebab-case maps to snake_case.
   --json <object>           Inline JSON object of named parameters.
   --input <path|->          Read a JSON object of named parameters from a file

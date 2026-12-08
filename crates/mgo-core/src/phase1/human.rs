@@ -78,6 +78,7 @@ pub enum HumanActionKind {
     PressKey,
     UiReference,
     Release,
+    LaunchApp,
 }
 
 impl HumanActionKind {
@@ -88,6 +89,7 @@ impl HumanActionKind {
             ActionPayload::InputText { .. } => Self::InputText,
             ActionPayload::PressKey { .. } => Self::PressKey,
             ActionPayload::UiReference { .. } => Self::UiReference,
+            ActionPayload::LaunchApp { .. } => Self::LaunchApp,
         }
     }
 }

@@ -531,7 +531,7 @@ fn to_device_action(
         ActionPayload::PressKey { key } => Action::PressKey {
             key: key.expose_to_authenticated_adapter().to_owned(),
         },
-        ActionPayload::UiReference { .. } => {
+        ActionPayload::UiReference { .. } | ActionPayload::LaunchApp { .. } => {
             return Err(contract_error(ErrorCode::UnsupportedCapability));
         }
     })

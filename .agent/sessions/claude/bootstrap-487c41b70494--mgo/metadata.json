@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "tool": "claude",
+  "session_id": "bootstrap-487c41b70494",
+  "projection_id": "bootstrap-487c41b70494--mgo",
+  "project_id": "mgo",
+  "repository": {
+    "remote": "https://github.com/zhpigh/mgo.git",
+    "branch": "zhpigh/local-android-app-launch"
+  },
+  "scope_paths": [],
+  "redacted": true,
+  "title": "未命名 claude 会话 (bootstrap-487c41b70494)",
+  "work_items": [],
+  "summary": "",
+  "updated_at": "2026-12-07T18:28:27.110230Z",
+  "last_commit": "fbc04c77088912141470e498a9bab72b9f06b0b1",
+  "device_id": "zhanpingdemacbook-pro.local"
+}

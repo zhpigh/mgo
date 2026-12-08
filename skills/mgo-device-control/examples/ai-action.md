@@ -6,7 +6,7 @@
 > `unsupported_capability` and the reason `no WP1 endpoint is served`; do not
 > rely on them for effect confirmation or audit in this source drop.
 
-Version-matched example for WP1 protocol **1.0** and phone API **version 1**.
+Version-matched example for WP1 protocol **1.0** and phone API **version 2**.
 Use this only after the discovery/claim/observation sequence in
 `discover-and-observe.md` has succeeded and the daemon has admitted a claim for
 the caller.
@@ -20,7 +20,7 @@ creating a duplicate. The surface keeps no idempotency map of its own.
 
 ```sh
 mgo phase1 submit-ai \
-  --api-version 1 \
+  --api-version 2 \
   --operation-id op-run-42-step-1 \
   --device-id device-abc \
   --authority-scope '{"target_lineage_id":"lineage-1","target_id":"device-abc","target_kind":"connected_phone","deployment_mode":"mobile_embedded","control_direction":"connected_phone","device_id":"device-abc"}' \
@@ -61,7 +61,7 @@ tagged by the daemon:
 {
   "surface": "cli",
   "command": "submit-ai",
-  "api_version": "1",
+  "api_version": "2",
   "request_id": "op-run-42-step-1",
   "correlation_id": "op-run-42-step-1",
   "delivery": "response_received",
@@ -80,7 +80,7 @@ id.
 ## 2 — Dispatch the admitted operation
 
 ```sh
-mgo phase1 dispatch-next --api-version 1
+mgo phase1 dispatch-next --api-version 2
 ```
 
 This is the only dispatch entry point. Never dispatch an operation that was not
@@ -90,7 +90,7 @@ admitted by the daemon.
 {
   "surface": "cli",
   "command": "dispatch-next",
-  "api_version": "1",
+  "api_version": "2",
   "request_id": "req-...",
   "correlation_id": "req-...",
   "delivery": "response_received",
@@ -132,7 +132,7 @@ mgo phase1 audit-summary \
 {
   "surface": "cli",
   "command": "audit-summary",
-  "api_version": "1.0",
+  "api_version": "2",
   "request_id": "req-...",
   "correlation_id": "req-...",
   "delivery": "response_received",

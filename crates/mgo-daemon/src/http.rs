@@ -11,12 +11,30 @@ pub const INDEX_HTML: &str = include_str!("../../../apps/mgo-desktop/index.html"
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 65_536;
 
+/// A daemon-owned extension for a narrowly scoped RPC surface.
+///
+/// The ordinary HTTP listener remains backed by the legacy controller. A
+/// platform lane may install one bridge for its own already-authenticated
+/// session. The bridge sees the raw body only after the HTTP host, origin and
+/// content-type checks, and it must return `None` for requests it does not own.
+pub trait RpcBridge: Send + Sync {
+    fn handle_rpc(&self, body: &[u8]) -> Option<(u16, Vec<u8>)>;
+}
+
 pub fn serve(listener: TcpListener, core: Controller) {
-    serve_incoming(listener.incoming(), core);
+    serve_with_bridge(listener, core, None);
+}
+
+pub fn serve_with_bridge(
+    listener: TcpListener,
+    core: Controller,
+    bridge: Option<std::sync::Arc<dyn RpcBridge>>,
+) {
+    serve_incoming(listener.incoming(), core, bridge);
     drop(listener);
 }
 
-fn serve_incoming<I>(incoming: I, core: Controller)
+fn serve_incoming<I>(incoming: I, core: Controller, bridge: Option<std::sync::Arc<dyn RpcBridge>>)
 where
     I: IntoIterator<Item = io::Result<TcpStream>>,
 {
@@ -24,7 +42,8 @@ where
         match stream {
             Ok(stream) => {
                 let core = core.clone();
-                thread::spawn(move || handle(stream, core));
+                let bridge = bridge.clone();
+                thread::spawn(move || handle(stream, core, bridge.as_deref()));
             }
             Err(error) => {
                 eprintln!("http accept error: {error}");
@@ -233,7 +252,7 @@ fn validate_http_request(
     Ok(())
 }
 
-fn handle(stream: std::net::TcpStream, core: Controller) {
+fn handle(stream: std::net::TcpStream, core: Controller, bridge: Option<&dyn RpcBridge>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let local = match stream.local_addr() {
@@ -285,21 +304,28 @@ fn handle(stream: std::net::TcpStream, core: Controller) {
             },
             &core,
         )),
-        ("POST", "/api/rpc") => match serde_json::from_slice::<Request>(&request.body) {
-            Ok(request) => {
-                if let Request::Execute { action, .. } | Request::HumanInput { action, .. } =
-                    &request
-                {
-                    eprintln!("mock action: {}", redact_action(action));
+        ("POST", "/api/rpc") => {
+            if let Some((status, body)) = bridge.and_then(|bridge| bridge.handle_rpc(&request.body))
+            {
+                (status, "application/json", body)
+            } else {
+                match serde_json::from_slice::<Request>(&request.body) {
+                    Ok(request) => {
+                        if let Request::Execute { action, .. }
+                        | Request::HumanInput { action, .. } = &request
+                        {
+                            eprintln!("mock action: {}", redact_action(action));
+                        }
+                        json_response(handle_request(request, &core))
+                    }
+                    Err(_) => (
+                        400,
+                        "application/json",
+                        serde_json::to_vec(&Response::error("invalid_request")).unwrap(),
+                    ),
                 }
-                json_response(handle_request(request, &core))
             }
-            Err(_) => (
-                400,
-                "application/json",
-                serde_json::to_vec(&Response::error("invalid_request")).unwrap(),
-            ),
-        },
+        }
         ("GET", _) | ("POST", _) => (
             404,
             "application/json",
@@ -394,7 +420,7 @@ mod tests {
             Err(io::Error::other("must not be consumed")),
         ]
         .into_iter();
-        serve_incoming(&mut incoming, Controller::new(None));
+        serve_incoming(&mut incoming, Controller::new(None), None);
         assert!(
             incoming.next().is_some(),
             "a fatal accept error must stop the loop instead of hot-looping"

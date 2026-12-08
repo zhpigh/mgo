@@ -64,6 +64,7 @@ impl TargetCapabilitySnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum TargetAction {
+    LaunchApp,
     Observe,
     Act,
     Cancel,
@@ -76,6 +77,7 @@ impl TargetAction {
     /// Stable capability key used by target capability snapshots.
     pub const fn capability_name(self) -> &'static str {
         match self {
+            Self::LaunchApp => "launch_app",
             Self::Observe => "observe",
             Self::Act => "act",
             Self::Cancel => "cancel",
@@ -349,7 +351,10 @@ impl TargetActionEnvelope {
         self.authority_scope.validate()?;
         self.actor.validate()?;
         self.original_scope.validate()?;
-        if self.protocol_version != ProtocolVersion::CURRENT
+        if !self
+            .action
+            .launch_target_matches_scope(&self.authority_scope)
+            || self.protocol_version != ProtocolVersion::CURRENT
             || self.schema_version != SchemaVersion::PROTOCOL_V1
             || self.original_scope.actor_id != self.actor.actor_id
             || self.original_scope.authority.target_lineage_id
@@ -369,7 +374,13 @@ impl TargetActionEnvelope {
     ) -> Result<(), ContractError> {
         self.validate()?;
         session.validate()?;
-        if !session.is_usable_at(now)
+        let required = if matches!(self.action, ActionPayload::LaunchApp { .. }) {
+            TargetAction::LaunchApp
+        } else {
+            TargetAction::Act
+        };
+        if (required == TargetAction::LaunchApp && session.local_lease.is_none())
+            || !session.is_usable_at(now)
             || self.authority_scope != session.authority_scope
             || self.session_id != session.session_id
             || self.session_generation != session.session_generation
@@ -382,11 +393,11 @@ impl TargetActionEnvelope {
             || self.protocol_version != session.protocol_version
             || self.schema_version != session.schema_version
             || self.actor.actor_id != session.actor_id
-            || !session.policy.allowed_actions.contains(&TargetAction::Act)
+            || !session.policy.allowed_actions.contains(&required)
             || !session
                 .capabilities
                 .allowed_actions
-                .contains(TargetAction::Act.capability_name())
+                .contains(required.capability_name())
         {
             return Err(ContractError::InvalidScope);
         }
@@ -397,14 +408,14 @@ impl TargetActionEnvelope {
                 .ok_or(ContractError::InvalidScope)?;
             if lease.lease_id != *lease_id
                 || !lease.is_valid_at(now, self.fence_epoch)
-                || !lease.allowed_actions.contains(&TargetAction::Act)
+                || !lease.allowed_actions.contains(&required)
             {
                 return Err(ContractError::InvalidScope);
             }
         }
         if let Some(lease) = &session.local_lease
             && (!lease.is_valid_at(now, self.fence_epoch)
-                || !lease.allowed_actions.contains(&TargetAction::Act))
+                || !lease.allowed_actions.contains(&required))
         {
             return Err(ContractError::InvalidScope);
         }

@@ -6,7 +6,7 @@ description: Control supported phone targets or the local desktop direction thro
 # MGO device control (Phase 1)
 
 This skill targets the frozen WP1 protocol **1.0**, the daemon-local phone API
-**version 1**, and the daemon-local desktop API **version 1**.
+**version 2**, and the daemon-local desktop API **version 1**.
 
 The daemon now ships a **loopback-only phone API listener** (`mgo-daemon
 --backend phone`, default `127.0.0.1:8791`, overridable with `--phone-api`). It
@@ -47,6 +47,17 @@ are reachable and the refusal is a daemon authority decision, not a transport
 failure; a human workflow cannot succeed here until a phone human credential
 provider exists. Use `mgo_phase1_emergency_fence` to stop AI action.
 
+**The hosted phone lane and the local USB launch lane are different entry
+points.** The statement above is about the hosted lane only
+(`mgo-daemon --backend phone --phone-api <loopback>`), which wires
+`NoHumanCredentialProvider` and therefore never issues a grant. The local USB
+launch lane (`mgo-daemon --backend phone --stdio --launch local-usb --usb-pin
+SERIAL TRANSPORT_ID`) is a different entry point: it does request a real system
+biometric presence check for a takeover, and it can issue a limited human grant
+when that presence is confirmed. That lane is **implemented, verified at fixture
+and unit level, real-device end-to-end NOT verified**. It is not reachable
+through the `mgo_phase1_*` surface above, which only speaks to the hosted lane.
+
 `mgo_phase1_capabilities` reports the same split at runtime
 (`transport.listener_shipped: true`, `transport.wp1_endpoint_served: false`).
 
@@ -60,7 +71,7 @@ provider exists. Use `mgo_phase1_emergency_fence` to stop AI action.
   arguments and reports daemon outcomes; it does not grant authority.
 - The legacy `"local"` device identity is invalid on the Phase 1 surface.
 - API version is mandatory: `version: 1.0` for WP1 protocol commands and
-  `api_version: "1"` for phone API commands.
+  `api_version: "2"` for phone API commands.
 - Never send a caller wall-clock timestamp for runtime decisions. Monotonic
   deadlines and credential time windows are validated by the daemon's clock.
 - Human identity can come only from a runtime-issued grant/credential; this
@@ -79,12 +90,12 @@ workflow because this source drop serves no WP1 endpoint (see
    protocol/API versions and that the target platform is not blocked.
 2. **Recover only when the daemon needs it.** If the daemon independently needs
    recovery (for example, after a restart), an authorized operator can call
-   `mgo_phase1_recover` / `mgo phase1 recover --api-version 1`. This is a daemon
+   `mgo_phase1_recover` / `mgo phase1 recover --api-version 2`. This is a daemon
    authority transition, not a local reset: the daemon cleans up old authority
    and leaves no active session. A `recovered` reply does not report any
    action's result.
 3. **Claim.** Call `mgo_phase1_claim_open` / `mgo phase1 claim-open` with
-   `api_version: "1"` and the daemon-issued/validated claim fields. Keep the
+   `api_version: "2"` and the daemon-issued/validated claim fields. Keep the
    returned claim/session/fence values only for the immediate authorized
    workflow; do not turn them into a second authority store.
 4. **Act.** Submit one action with `mgo_phase1_submit_ai` / `mgo phase1 submit-ai`
@@ -110,6 +121,11 @@ is refused with `broker_unavailable` once it reaches credential verification.
 Do not call it expecting a credential or a grant: no grant is ever issued, and
 `mgo_phase1_submit_human` / `mgo_phase1_release_human_grant` can only be
 refused. To stop AI action, use `mgo_phase1_emergency_fence`.
+
+The local USB launch lane (`--launch local-usb --stdio`) is a different entry
+point and does request a system biometric presence for a takeover. It is
+implemented, verified at fixture and unit level, real-device end-to-end NOT
+verified. The `mgo_phase1_*` tools above do not reach it.
 
 - On human takeover request, **stop all AI action immediately**. Do not queue
   another AI action behind the takeover.

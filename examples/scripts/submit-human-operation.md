@@ -12,9 +12,18 @@
 > credential provider exists. `audit-summary` below has **no endpoint** and
 > fails closed with `unsupported_capability` and the reason `no WP1 endpoint is
 > served`.
+>
+> **A different entry point exists.** The hosted lane above wires
+> `NoHumanCredentialProvider`. The local USB launch lane
+> (`mgo-daemon --backend phone --stdio --launch local-usb --usb-pin SERIAL
+> TRANSPORT_ID`) is a separate entry that does request a real system biometric
+> presence for a takeover and can issue a limited human grant once that
+> presence is confirmed. That lane is implemented, verified at fixture and unit
+> level, real-device end-to-end NOT verified. The pattern below describes the
+> hosted lane only.
 
 - WP1 protocol version: **1.0**
-- Daemon-local phone API version: **1**
+- Daemon-local phone API version: **2**
 - Transport: `MGO_PHONE_API_ADDR` (operator-configured)
 
 ## Preconditions
@@ -32,7 +41,7 @@ Takeover (only when the human has asked for control):
 
 ```sh
 mgo phase1 human-takeover \
-  --api-version 1 \
+  --api-version 2 \
   --actor "{\"actor_class\":\"ai_or_untrusted_same_user\",\"actor_id\":\"$ACTOR_ID\",\"harness\":{\"name\":\"$HARNESS_NAME\",\"run_id\":\"$RUN_ID\"}}" \
   --credential "$MGO_RUNTIME_TAKEOVER_CREDENTIAL"
 ```
@@ -43,7 +52,7 @@ The human action:
 IDEMPOTENCY_KEY="human-${RUN_ID}-step-1"
 
 mgo phase1 submit-human \
-  --api-version 1 \
+  --api-version 2 \
   --operation-id "$IDEMPOTENCY_KEY" \
   --idempotency-key "$IDEMPOTENCY_KEY" \
   --grant-id "$GRANT_ID" \
@@ -58,7 +67,7 @@ mgo phase1 submit-human \
 Release the grant:
 
 ```sh
-mgo phase1 release-human-grant --api-version 1 --grant-id "$GRANT_ID"
+mgo phase1 release-human-grant --api-version 2 --grant-id "$GRANT_ID"
 ```
 
 Audit:
@@ -80,7 +89,7 @@ human credential provider exists.
 {
   "surface": "cli",
   "command": "submit-human",
-  "api_version": "1",
+  "api_version": "2",
   "request_id": "human-run-1-step-1",
   "correlation_id": "human-run-1-step-1",
   "delivery": "response_received",
@@ -96,7 +105,7 @@ is `stale_session`):
 {
   "surface": "cli",
   "command": "submit-human",
-  "api_version": "1",
+  "api_version": "2",
   "request_id": "req-...",
   "correlation_id": "req-...",
   "delivery": "response_received",

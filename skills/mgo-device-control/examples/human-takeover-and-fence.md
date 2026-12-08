@@ -1,6 +1,6 @@
 # Human takeover, fence, release
 
-Version-matched example for WP1 protocol **1.0** and phone API **version 1**.
+Version-matched example for WP1 protocol **1.0** and phone API **version 2**.
 
 This sequence is the fail-closed path. It is used when a human must take over
 control of a target, or when AI action must stop immediately.
@@ -44,7 +44,7 @@ must never be filled with, a real credential.
 CREDENTIAL_JSON="${MGO_RUNTIME_TAKEOVER_CREDENTIAL}"
 
 mgo phase1 human-takeover \
-  --api-version 1 \
+  --api-version 2 \
   --actor '{"actor_class":"ai_or_untrusted_same_user","actor_id":"actor-run-42","harness":{"name":"example-harness","run_id":"run-42"}}' \
   --credential "$CREDENTIAL_JSON"
 ```
@@ -64,7 +64,7 @@ failures are refused with their own codes):
 {
   "surface": "cli",
   "command": "human-takeover",
-  "api_version": "1",
+  "api_version": "2",
   "request_id": "req-...",
   "correlation_id": "req-...",
   "delivery": "response_received",
@@ -91,7 +91,7 @@ inside `outcome.decision`, not in a top-level `error`.
 {
   "surface": "cli",
   "command": "human-takeover",
-  "api_version": "1",
+  "api_version": "2",
   "request_id": "req-...",
   "correlation_id": "req-...",
   "delivery": "response_received",
@@ -117,7 +117,7 @@ provider exists.
 
 ```sh
 mgo phase1 submit-human \
-  --api-version 1 \
+  --api-version 2 \
   --operation-id op-run-42-human-1 \
   --idempotency-key op-run-42-human-1 \
   --grant-id grant-abc \
@@ -137,7 +137,7 @@ local counter.
 {
   "surface": "cli",
   "command": "submit-human",
-  "api_version": "1",
+  "api_version": "2",
   "request_id": "req-...",
   "correlation_id": "req-...",
   "delivery": "response_received",
@@ -156,7 +156,7 @@ is `stale_session`):
 {
   "surface": "cli",
   "command": "submit-human",
-  "api_version": "1",
+  "api_version": "2",
   "request_id": "req-...",
   "correlation_id": "req-...",
   "delivery": "response_received",
@@ -181,7 +181,7 @@ step does work in this lane.
 
 ```sh
 mgo phase1 emergency-fence \
-  --api-version 1 \
+  --api-version 2 \
   --actor '{"actor_class":"ai_or_untrusted_same_user","actor_id":"actor-run-42","harness":{"name":"example-harness","run_id":"run-42"}}' \
   --device-id device-abc \
   --session-id session-abc \
@@ -193,7 +193,7 @@ mgo phase1 emergency-fence \
 {
   "surface": "cli",
   "command": "emergency-fence",
-  "api_version": "1",
+  "api_version": "2",
   "request_id": "req-...",
   "correlation_id": "req-...",
   "delivery": "response_received",
@@ -217,14 +217,14 @@ to release; with a session present the call is refused with
 provider exists.
 
 ```sh
-mgo phase1 release-human-grant --api-version 1 --grant-id grant-abc
+mgo phase1 release-human-grant --api-version 2 --grant-id grant-abc
 ```
 
 ```json
 {
   "surface": "cli",
   "command": "release-human-grant",
-  "api_version": "1",
+  "api_version": "2",
   "request_id": "req-...",
   "correlation_id": "req-...",
   "delivery": "response_received",
@@ -243,7 +243,7 @@ is `stale_session`):
 {
   "surface": "cli",
   "command": "release-human-grant",
-  "api_version": "1",
+  "api_version": "2",
   "request_id": "req-...",
   "correlation_id": "req-...",
   "delivery": "response_received",
@@ -276,7 +276,7 @@ and never assume that a local cleanup ends the grant.
 - Exit `4`: human authority was denied (for example `submit-human` or
   `release-human-grant` with no grant). Stop; do not attempt a different
   credential, actor, or claim.
-- Exit `5`: the phone API version is not `1`. Terminal.
+- Exit `5`: the phone API version is unsupported. Terminal.
 - Exit `2`: the request shape is invalid (for example a missing grant id).
   Fix the parameters; do not resend the same body.
 - Never include a credential, a nonce, a pairing secret, or node text in a
