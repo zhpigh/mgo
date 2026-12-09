@@ -462,6 +462,13 @@ pub(super) fn serve(
         )
         .map_err(|e| e.code)?,
     );
+    // The presence gate blocks for up to eight seconds. A lease renewed
+    // during that window slides its own `issued_at` forward, so the takeover
+    // path validates the lease against the clock as it is *after* the gate.
+    // Without this the owner's legitimate takeover is refused with
+    // `stale_claim` after their fingerprint was already accepted.
+    let post_gate_clock = clock.clone();
+    runtime.set_post_gate_clock(Arc::new(move || post_gate_clock.context().now));
     let dispatcher = PhoneApiDispatcher::new(runtime.clone());
     #[cfg(test)]
     let adb = tests::fixture_adb()?;
@@ -669,6 +676,15 @@ pub(super) fn serve(
                                 return Err(DENY);
                             }
                         } else {
+                            // A human who has already taken over excludes AI
+                            // work. Refuse it here, before the consent gate,
+                            // so the owner is not asked for a second
+                            // fingerprint to approve a launch the runtime is
+                            // going to refuse anyway. `submit_ai` still makes
+                            // the same check at admission.
+                            if runtime.ai_excluded_by_human_grant(ctx.at) {
+                                return Err(ErrorCode::HumanActionNotAuthorized);
+                            }
                             let deadline = until.min(
                                 Instant::now()
                                     + Duration::from_millis(

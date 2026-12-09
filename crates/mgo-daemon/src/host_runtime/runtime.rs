@@ -236,6 +236,25 @@ pub struct SessionRuntime<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> 
     adapter: Arc<dyn InputAdapter>,
     verifier: Arc<dyn HumanTakeoverVerifier>,
     remote_principals: Arc<dyn RemotePrincipalAuthenticator>,
+    /// Re-reads the host clock after the human presence gate returns.
+    ///
+    /// The presence gate blocks for up to eight seconds while the owner's
+    /// fingerprint is being collected. A claim lease that is renewed during
+    /// that window slides its own `issued_at` forward, so the timestamp the
+    /// request was issued with no longer describes the current lease. The
+    /// takeover path therefore needs the *current* time once the gate is
+    /// through, not the time the request was minted.
+    ///
+    /// This is a separate seam rather than a `RuntimeConfig` field so the
+    /// frozen backend crates keep constructing `RuntimeConfig` unchanged. When
+    /// it is unset the takeover path validates against exactly the
+    /// caller-supplied `now`, reproducing the previous behaviour bit for bit,
+    /// which is what the deterministic tests rely on.
+    ///
+    /// The seam only ever moves the validation point *forward*. It never
+    /// moves it backwards, so it cannot make an expired lease look live, and
+    /// it does not touch the expiry comparison itself.
+    post_gate_now: Mutex<Option<Arc<dyn Fn() -> MonotonicMillis + Send + Sync>>>,
     inner: Mutex<RuntimeInner>,
 }
 
@@ -259,6 +278,7 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> SessionRuntime<S, A, 
             adapter,
             verifier,
             remote_principals,
+            post_gate_now: Mutex::new(None),
             inner: Mutex::new(RuntimeInner {
                 session: None,
                 lease: None,
@@ -274,6 +294,23 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> SessionRuntime<S, A, 
                 next_grant: 1,
             }),
         })
+    }
+
+    /// Install the clock the takeover path re-reads once the presence gate
+    /// returns.
+    ///
+    /// The seam exists because the human presence gate blocks for up to eight
+    /// seconds. A lease renewed during that window slides its own `issued_at`
+    /// forward, so the timestamp carried by the request no longer describes
+    /// the lease that is being validated. Re-reading the clock after the gate
+    /// makes the validation describe the lease as it is *now*.
+    ///
+    /// The injected clock only supplies the later of two times; it can never
+    /// make the validation point earlier than the caller's `now`. That keeps
+    /// the change one-directional: an expired lease stays expired, and a
+    /// lease that has passed its expiry is still refused.
+    pub fn set_post_gate_clock(&self, clock: Arc<dyn Fn() -> MonotonicMillis + Send + Sync>) {
+        *self.post_gate_now.lock().unwrap() = Some(clock);
     }
 
     pub fn open_claimed_session(
@@ -488,6 +525,27 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> SessionRuntime<S, A, 
 
     pub fn queued_actions(&self) -> usize {
         self.inner.lock().unwrap().queue.len()
+    }
+
+    /// Whether an active human grant currently excludes AI work.
+    ///
+    /// This is the same exclusivity rule `submit_ai` applies, exposed so a
+    /// caller can refuse AI work *before* it asks the owner for a second
+    /// biometric confirmation. Asking the owner to approve a launch that the
+    /// runtime is going to refuse anyway spends the owner's fingerprint for
+    /// nothing.
+    ///
+    /// The check reads the same grant table and the same expiry comparison
+    /// `submit_ai` uses, so a caller that consults it and then calls
+    /// `submit_ai` cannot see a different answer: the grant is still checked
+    /// again at admission. A race between the two reads can only make the
+    /// second check stricter, never looser.
+    pub fn ai_excluded_by_human_grant(&self, at: TimestampMs) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .grants
+            .values()
+            .any(|grant| grant.state == HumanGrantState::Active && at < grant.expires_at)
     }
 
     pub fn submit_ai(
@@ -937,6 +995,22 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> SessionRuntime<S, A, 
                 Some(credential_id),
             );
         }
+        // The presence gate above blocked for up to eight seconds. A lease
+        // renewed during that window slid its own `issued_at` forward, so the
+        // request's `now` no longer describes the lease being validated and
+        // `validate_claim` would read it as "before the lease was issued" and
+        // refuse a legitimate takeover with `stale_claim`.
+        //
+        // Re-read the clock *after* the gate and validate against the later of
+        // the two. The clock only ever moves the validation point forward:
+        // an expired lease still fails the expiry comparison, a revoked or
+        // superseded lease still fails the identity comparison, and a lease
+        // whose window has genuinely closed is still refused. Only the
+        // "the request predates the current lease window" case changes.
+        let fenced_now = match self.post_gate_now.lock().unwrap().as_ref() {
+            Some(clock) => std::cmp::max(now, clock()),
+            None => now,
+        };
         {
             let mut inner = self.inner.lock().unwrap();
             if self
@@ -963,7 +1037,7 @@ impl<S: ClaimLedgerStorage, A: AuditSink, J: FenceJournal> SessionRuntime<S, A, 
             actor: &verified_actor,
             trigger: FenceTrigger::HumanTakeover,
             at: request.requested_at,
-            now,
+            now: fenced_now,
         }) {
             Ok(attempt) => attempt,
             Err(error) => return human::rejected_decision(error, Some(credential_id)),

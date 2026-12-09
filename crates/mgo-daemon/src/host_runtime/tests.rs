@@ -2212,6 +2212,229 @@ fn human_takeover_fences_before_grant_and_consumes_credential_once() {
     ));
 }
 
+/// A lazily-resolved handle on the runtime that owns the claim lease.
+///
+/// The verifier renews the lease from inside the presence gate, and the
+/// renewal needs the runtime, but the runtime needs the verifier. The handle
+/// breaks that cycle.
+type RuntimeHandle =
+    Arc<Mutex<Option<Arc<SessionRuntime<MemoryStorage, MemoryAudit, MemoryJournal>>>>>;
+
+/// A verifier that renews the claim lease while the presence gate is still
+/// open, then lets the gate pass.
+///
+/// This reproduces the real defect deterministically: on the device the
+/// biometric gate blocks for up to eight seconds, the daemon's renewal tick
+/// fires inside that window and slides the lease's `issued_at` forward, and
+/// the takeover is then refused with `stale_claim` even though the owner's
+/// fingerprint was already accepted.
+struct RenewingVerifier {
+    consumed: Mutex<BTreeSet<CredentialId>>,
+    /// Renews the lease exactly once, from inside the presence gate.
+    on_gate: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl RenewingVerifier {
+    fn new(on_gate: Box<dyn FnOnce() + Send>) -> Self {
+        Self {
+            consumed: Mutex::new(BTreeSet::new()),
+            on_gate: Mutex::new(Some(on_gate)),
+        }
+    }
+}
+
+impl HumanTakeoverVerifier for RenewingVerifier {
+    fn verify_and_consume(
+        &self,
+        credential: &HumanTakeoverCredential,
+        expected: &CredentialExpectation,
+    ) -> Result<VerifiedHumanIdentity, HumanCredentialError> {
+        if credential.subject_actor_id != expected.actor_id
+            || credential.device_id != expected.device_id
+            || credential.session_id != expected.session_id
+            || credential.claim_id != expected.claim_id
+            || credential.claim_epoch != expected.claim_epoch
+            || credential.os_user_id != expected.os_user_id
+            || credential.os_session_id != expected.os_session_id
+            || expected.now < credential.issued_at
+            || expected.now >= credential.expires_at
+        {
+            return Err(HumanCredentialError::WrongScope);
+        }
+        // The presence gate is open here. The lease is renewed inside this
+        // window, exactly as the daemon's renewal tick does on the device.
+        if let Some(renew) = self.on_gate.lock().unwrap().take() {
+            renew();
+        }
+        if !self
+            .consumed
+            .lock()
+            .unwrap()
+            .insert(credential.credential_id.clone())
+        {
+            return Err(HumanCredentialError::Replayed);
+        }
+        Ok(VerifiedHumanIdentity {
+            actor_id: credential.subject_actor_id.clone(),
+            credential_id: credential.credential_id.clone(),
+            actor_class: ActorClass::HumanBrokerVerified,
+        })
+    }
+}
+
+/// A lease renewed while the presence gate is open must not turn a legitimate
+/// takeover into `stale_claim`.
+///
+/// The renewal slides the lease's `issued_at` forward. The request's own
+/// timestamp then predates the current lease window, and validating the lease
+/// against that stale timestamp reads as "before the lease was issued". The
+/// takeover path therefore has to re-read the clock once the gate is through.
+#[test]
+fn a_lease_renewed_during_the_presence_gate_does_not_refuse_a_legitimate_takeover() {
+    let storage = Arc::new(MemoryStorage::new());
+    let authority = Arc::new(HostClaimAuthority::new(
+        storage.clone(),
+        Arc::new(AllowClaimAuth),
+        ClaimAuthorityConfig::default(),
+    ));
+    let audit = Arc::new(AuditService::new(
+        Arc::new(MemoryAudit::available()),
+        Arc::new(MemoryJournal::available()),
+    ));
+    let adapter = Arc::new(MockAdapter {
+        events: None,
+        ..Default::default()
+    });
+    // The renewal happens inside the presence gate. It needs the runtime that
+    // owns the lease, so the verifier holds a lazily-resolved handle.
+    let runtime: RuntimeHandle = Arc::new(Mutex::new(None));
+    let renewal_handle = runtime.clone();
+    let verifier = Arc::new(RenewingVerifier::new(Box::new(move || {
+        let runtime = renewal_handle.lock().unwrap().clone().unwrap();
+        // Renew at 5_000 ms: the request was minted at 200 ms, so the
+        // renewed lease's `issued_at` is far ahead of the request timestamp.
+        runtime
+            .renew_claim_lease(&device(), MonotonicMillis(5_000))
+            .expect("the renewal inside the presence gate is accepted");
+    })));
+    let session_runtime = SessionRuntime::new(
+        runtime_config(),
+        authority.clone(),
+        audit,
+        adapter,
+        verifier,
+        Arc::new(MockRemotePrincipals),
+    )
+    .unwrap();
+    let session_runtime = Arc::new(session_runtime);
+    *runtime.lock().unwrap() = Some(session_runtime.clone());
+    // The production seam: the clock is re-read once the gate is through.
+    session_runtime.set_post_gate_clock(Arc::new(|| MonotonicMillis(5_000)));
+
+    let session = session_runtime
+        .open_claimed_session(
+            claim_request("session-1", "os-session-1", 100),
+            SessionGeneration::new(1),
+            CapabilityRevision::new(1),
+            TimestampMs(1_000),
+        )
+        .unwrap();
+    let lease = authority.claim_for(&session.device_id).unwrap();
+    assert_eq!(lease.issued_at, MonotonicMillis(100));
+    let credential = human_credential(&session, &lease);
+    let request = HumanTakeoverRequest {
+        actor: ActorIdentity::ai_or_untrusted_same_user(actor()),
+        credential,
+        requested_at: TimestampMs(2_000),
+    };
+
+    // Before the fix this was rejected with `stale_claim`: the renewal had
+    // slid the lease's `issued_at` to 5_000 ms, and the request's `now` of
+    // 200 ms compared as "before the lease was issued".
+    let decision = session_runtime.human_takeover(request, MonotonicMillis(200));
+    let transition = match decision {
+        mgo_core::phase1::human::HumanTakeoverDecision::Accepted { transition } => transition,
+        mgo_core::phase1::human::HumanTakeoverDecision::Rejected { error, .. } => {
+            panic!("the takeover must be accepted, but it was refused with {error:?}")
+        }
+    };
+    assert_eq!(
+        transition.grant.scope,
+        HumanActionScope::new(vec![HumanActionKind::Tap]).unwrap()
+    );
+    assert_eq!(transition.fence_epoch, FenceEpoch::new(2));
+    assert_eq!(transition.previous_fence_epoch, FenceEpoch::new(1));
+    // The lease really was renewed during the gate, so the fix is not passing
+    // because the renewal never happened.
+    assert_eq!(
+        authority.claim_for(&session.device_id).unwrap().issued_at,
+        MonotonicMillis(5_000)
+    );
+}
+
+/// The clock seam must not resurrect a lease whose window has genuinely
+/// closed. A lease that expired before the gate is still refused.
+#[test]
+fn a_lease_that_expired_before_the_presence_gate_is_still_refused() {
+    let storage = Arc::new(MemoryStorage::new());
+    let authority = Arc::new(HostClaimAuthority::new(
+        storage.clone(),
+        Arc::new(AllowClaimAuth),
+        ClaimAuthorityConfig::default(),
+    ));
+    let audit = Arc::new(AuditService::new(
+        Arc::new(MemoryAudit::available()),
+        Arc::new(MemoryJournal::available()),
+    ));
+    let adapter = Arc::new(MockAdapter {
+        events: None,
+        ..Default::default()
+    });
+    let verifier = Arc::new(MockVerifier::default());
+    let session_runtime = Arc::new(
+        SessionRuntime::new(
+            runtime_config(),
+            authority.clone(),
+            audit,
+            adapter,
+            verifier,
+            Arc::new(MockRemotePrincipals),
+        )
+        .unwrap(),
+    );
+    // The clock is re-read at 99_000 ms: far past the lease's 15 s expiry.
+    session_runtime.set_post_gate_clock(Arc::new(|| MonotonicMillis(99_000)));
+
+    let session = session_runtime
+        .open_claimed_session(
+            claim_request("session-1", "os-session-1", 100),
+            SessionGeneration::new(1),
+            CapabilityRevision::new(1),
+            TimestampMs(1_000),
+        )
+        .unwrap();
+    let lease = authority.claim_for(&session.device_id).unwrap();
+    let credential = human_credential(&session, &lease);
+    let request = HumanTakeoverRequest {
+        actor: ActorIdentity::ai_or_untrusted_same_user(actor()),
+        credential,
+        requested_at: TimestampMs(2_000),
+    };
+    let decision = session_runtime.human_takeover(request, MonotonicMillis(200));
+    assert!(matches!(
+        decision,
+        mgo_core::phase1::human::HumanTakeoverDecision::Rejected {
+            error: ErrorCode::StaleClaim,
+            ..
+        }
+    ));
+    // No grant was issued.
+    assert_eq!(
+        session_runtime.session().unwrap().fence_epoch,
+        FenceEpoch::new(1)
+    );
+}
+
 #[test]
 fn fence_audits_active_human_grant_revocation() {
     let fixture = Fixture::new(None);
