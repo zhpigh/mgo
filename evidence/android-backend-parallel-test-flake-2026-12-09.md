@@ -413,6 +413,22 @@ failures.
 Only `crates/mgo-backend-android/src/adb.rs` is modified by this change, and
 only inside `mod tests`.
 
+### Per-tree coverage
+
+Scanning every worktree under `/Users/zhanping/orca/workspaces/mgo/*/` for the
+feature symbols (`OnceLock|symlink`) in
+`crates/mgo-backend-android/src/adb.rs`:
+
+- **38** worktrees contain the crate.
+- **3 of 38** contain the feature symbols: `goldfish` (8 matches),
+  `mgo-effect-confirmation` (8), `shovelnose` (9).
+- The other **35 of 38** have **0** matches and still carry the original
+  per-fixture script.
+
+Of those three, only `shovelnose` — this tree — has the fix **committed**, so
+it is the only one another tree can obtain by cherry-picking a SHA. The
+`goldfish` and `mgo-effect-confirmation` copies are uncommitted worktree state.
+
 Not touched, per the task's boundaries: `crates/mgo-daemon/src/launch_mac/**`,
 `crates/mgo-mirror/**`, `crates/mgo-backend-android/src/transport/trust.rs`,
 the `sha2` line in `crates/mgo-backend-android/Cargo.toml`, and the root
