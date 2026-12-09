@@ -6,6 +6,13 @@ edition.workspace = true
 [dependencies]
 mgo-core.workspace = true
 serde.workspace = true
+# SHA-256 for the explicitly configured ADB trust check. The workspace already
+# depends on this crate (it is a transitive dependency through `mgo-core`, and
+# `sha2 = "0.10"` is declared in the root manifest), so declaring it here adds
+# no new dependency to the tree. It replaces a hand-written primitive that
+# ran at 6.8-9.5 MB/s in release and 0.8 MB/s in a debug build, on the
+# daemon's startup path.
+sha2.workspace = true
 
 [dev-dependencies]
 # The end-to-end regressions exercise this platform's mock transport through the

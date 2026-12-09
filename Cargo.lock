@@ -147,6 +147,7 @@ dependencies = [
  "mgo-core",
  "mgo-daemon",
  "serde",
+ "sha2",
 ]
 
 [[package]]
