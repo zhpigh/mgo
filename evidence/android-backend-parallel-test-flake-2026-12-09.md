@@ -20,6 +20,40 @@ in the tree the other lanes branch from, and not only in the two lane trees
   See "Scope".
 - No push, no PR, no merge, no tag.
 
+## The verified version, pinned
+
+The results below belong to one specific source revision. Pinning it here
+matters because an earlier round of runs was performed against a *previous*
+build of this file, and a report that does not name the version it verified
+cannot be checked against the code it describes.
+
+| Artifact | mtime | Identity |
+|---|---|---|
+| `crates/mgo-backend-android/src/adb.rs` | **2026-12-09 17:28:19** | the source that was verified |
+| `target/debug/deps/mgo_backend_android-feb26f3dc222f015` | **2026-12-09 17:29:28** | the binary those results came from |
+
+The binary is **69 seconds newer than the source it was built from**, so it was
+built from the verified revision. The source file has **not been modified
+since** — its mtime is still 17:28:19, which is before the binary build and
+before the commit that carries it. Every round in the "Evidence" section below
+was run against this binary.
+
+(The commit that carries this file is identified by the report rather than by
+a SHA quoted here, because a commit cannot state its own hash: amending the
+commit to fix this file would change the hash and invalidate the reference.)
+
+Binary content checks that tie the binary to the source:
+
+```
+$ strings target/debug/deps/mgo_backend_android-feb26f3dc222f015 | grep -c 'mgo-fake-adb-shared'
+1
+$ strings target/debug/deps/mgo_backend_android-feb26f3dc222f015 | grep -c 'mgo-adb-connected-test'
+1
+```
+
+The first confirms the shared-script path is in the binary; the second
+confirms the per-fixture prefix that `unique_fixture_name` still produces.
+
 ## Why the flake escaped CI
 
 `justfile`'s `test` target runs the workspace with `--test-threads=2`:
@@ -123,6 +157,38 @@ unique within the process and the process id keeps it unique across processes.
 This is a defect **of the port**, not of the upstream fix: `goldfish` and
 `mgo-effect-confirmation` carry the same vulnerable naming. A tree that
 cherry-picks only the upstream change will keep this failure mode.
+
+#### What `unique_fixture_name` changes, and what it does not
+
+The function is at `crates/mgo-backend-android/src/adb.rs:417`:
+
+```rust
+fn unique_fixture_name(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{}-{sequence}", std::process::id())
+}
+```
+
+It is called from both fixtures (`fake_adb` and `fake_connected_adb`), which
+previously named their directory from `SystemTime::now().as_nanos()`.
+
+What it changes: **only the per-test directory name.** The directory is still
+created fresh for every test, and its name is still unique both within the
+process (the atomic counter) and across processes (the process id).
+
+What it does **not** change: the mechanism that fixes the original flake is
+untouched. There is still exactly **one shared script per process**, named
+`mgo-fake-adb-shared-<pid>`, and every fixture still **symlinks** to that
+already-warmed target. So the per-test execution cost is still ~30 ms against
+the one-second `connect_device` budget — a margin of roughly **33×**. The
+warm-up still happens once per process, before any test's budget starts.
+
+In other words: the shared-script/symlink mechanism removes the per-test
+executable-validation cost, and the counter only makes sure two tests never
+fight over the same directory. The two are independent, and the counter is not
+what makes the suite green — the symlink is.
 
 ### Files and lines changed
 
