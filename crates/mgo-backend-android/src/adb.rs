@@ -306,6 +306,121 @@ mod tests {
         );
     }
 
+    /// The file name of the per-fixture device listing the fake `adb` serves.
+    #[cfg(unix)]
+    const DEVICES_FILE: &str = "devices.txt";
+
+    /// The file name of the per-fixture marker the fake `adb` appends to.
+    #[cfg(unix)]
+    const INVOKED_FILE: &str = "invoked";
+
+    /// The file name of the fake `adb` executable inside a fixture directory.
+    #[cfg(unix)]
+    const ADB_FILE: &str = "adb";
+
+    /// The shared fake `adb` script, written and executed at most once per
+    /// test process.
+    ///
+    /// macOS charges a one-time validation cost when a newly written
+    /// executable is first executed: measured here at roughly 130 ms to
+    /// 810 ms, against a one-second budget, and it lands on whichever
+    /// command happens to run first. Every fixture used to write its own
+    /// script, so every test paid that cost on its own first
+    /// `adb devices -l` -- the call inside `connect_device` -- and under a
+    /// parallel run that cost sometimes exceeded the budget and turned into a
+    /// `Timeout`. Writing the script once and pointing every fixture at it
+    /// through a symlink pays the cost once per process instead of once per
+    /// test, and the symlink is resolved by the kernel without re-validating
+    /// the target.
+    #[cfg(unix)]
+    fn shared_fake_adb_script() -> &'static std::path::Path {
+        use std::sync::OnceLock;
+        static SCRIPT: OnceLock<std::path::PathBuf> = OnceLock::new();
+        SCRIPT
+            .get_or_init(|| {
+                use std::io::Write;
+                use std::os::unix::fs::PermissionsExt;
+                let directory = std::env::temp_dir()
+                    .join(format!("mgo-fake-adb-shared-{}", std::process::id()));
+                std::fs::create_dir_all(&directory).unwrap();
+                let script = directory.join(ADB_FILE);
+                // The script is generic: each fixture supplies its own
+                // device listing and marker, and the script finds them next to
+                // its own invocation path.
+                let mut file = std::fs::File::create(&script).unwrap();
+                writeln!(file, "#!/bin/sh").unwrap();
+                writeln!(file, "printf 'invoked\\n' >> \"${{0%/*}}/{INVOKED_FILE}\"").unwrap();
+                writeln!(file, "case \"$*\" in").unwrap();
+                writeln!(
+                    file,
+                    "  *\"devices -l\"*) cat \"${{0%/*}}/{DEVICES_FILE}\" ;;"
+                )
+                .unwrap();
+                writeln!(
+                    file,
+                    "  *\"getprop ro.build.version.sdk\"*) printf '34\\n' ;;"
+                )
+                .unwrap();
+                writeln!(file, "  *\"shell input \"*)").unwrap();
+                writeln!(file, "    : > \"${{0%/*}}/input-started\"").unwrap();
+                writeln!(
+                    file,
+                    "    while [ -e \"${{0%/*}}/hold-input\" ]; do sleep 0.01; done"
+                )
+                .unwrap();
+                writeln!(file, "    printf 'ok\\n' ;;").unwrap();
+                writeln!(file, "  *) : ;;").unwrap();
+                writeln!(file, "esac").unwrap();
+                drop(file);
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+                // Pay the one-time validation cost here, while the shared script
+                // is being installed, instead of inside a test's timeout budget.
+                // `OnceLock` also serialises this: the first caller initialises
+                // and warms the script, and every other caller blocks until that
+                // is done, so no test ever starts a timer against an unvalidated
+                // script.
+                let warmup = std::process::Command::new(&script)
+                    .status()
+                    .expect("the shared fake adb must be executable");
+                assert!(warmup.success(), "the shared fake adb must run");
+                script
+            })
+            .as_path()
+    }
+
+    /// Point a fixture directory at the shared fake `adb` script.
+    ///
+    /// The symlink keeps the per-fixture behaviour: the script resolves the
+    /// device listing and marker from `${0%/*}`, which is the directory the
+    /// symlink itself lives in, not the shared script's own directory.
+    #[cfg(unix)]
+    fn link_shared_fake_adb(directory: &std::path::Path) -> std::path::PathBuf {
+        let script = directory.join(ADB_FILE);
+        std::os::unix::fs::symlink(shared_fake_adb_script(), &script)
+            .expect("linking the shared fake adb must succeed");
+        script
+    }
+
+    /// Build a unique fixture directory name for this process.
+    ///
+    /// The fixture directory used to be named after the wall clock alone, but
+    /// the clock does not have nanosecond resolution: on this host
+    /// `SystemTime::now()` yielded only 130 distinct nanosecond values across
+    /// 1600 samples taken from concurrent threads. Two fixtures created
+    /// concurrently could therefore land in the same directory. That was
+    /// survivable while each fixture wrote its own script, because
+    /// `File::create` truncates an existing file, but it is fatal for a
+    /// symlink: the second `symlink` call fails with `AlreadyExists` and the
+    /// test panics. The counter makes the name unique within the process, and
+    /// the process id keeps it unique across processes.
+    #[cfg(unix)]
+    fn unique_fixture_name(prefix: &str) -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}-{}-{sequence}", std::process::id())
+    }
+
     /// Write a deterministic fake `adb` under a test-owned temp directory.
     ///
     /// The backend owns a concrete `AdbTransport`, so injecting a mock
@@ -317,28 +432,13 @@ mod tests {
     fn fake_adb(
         devices_output: &str,
     ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-        let unique = format!(
-            "mgo-adb-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
+        let unique = unique_fixture_name("mgo-adb-test");
         let directory = std::env::temp_dir().join(unique);
         std::fs::create_dir_all(&directory).unwrap();
-        let output_file = directory.join("devices.txt");
+        let output_file = directory.join(DEVICES_FILE);
         std::fs::write(&output_file, devices_output).unwrap();
-        let marker = directory.join("invoked");
-        let script = directory.join("adb");
-        let mut file = std::fs::File::create(&script).unwrap();
-        writeln!(file, "#!/bin/sh").unwrap();
-        writeln!(file, "printf 'invoked\\n' >> \"{}\"", marker.display()).unwrap();
-        writeln!(file, "cat \"{}\"", output_file.display()).unwrap();
-        drop(file);
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let marker = directory.join(INVOKED_FILE);
+        let script = link_shared_fake_adb(&directory);
         (script, marker, directory)
     }
 
@@ -347,46 +447,17 @@ mod tests {
     /// No physical device, credential or account is involved.
     #[cfg(unix)]
     fn fake_connected_adb() -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-        let unique = format!(
-            "mgo-adb-connected-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
+        let unique = unique_fixture_name("mgo-adb-connected-test");
         let directory = std::env::temp_dir().join(unique);
         std::fs::create_dir_all(&directory).unwrap();
-        let marker = directory.join("invoked");
-        let script = directory.join("adb");
-        let mut file = std::fs::File::create(&script).unwrap();
-        writeln!(file, "#!/bin/sh").unwrap();
-        writeln!(file, "printf 'invoked\\n' >> \"{}\"", marker.display()).unwrap();
-        writeln!(file, "case \"$*\" in").unwrap();
-        writeln!(
-            file,
-            "  *\"devices -l\"*) printf 'List of devices attached\\nSYNTHETICDEVICE01     device usb:1-1 transport_id:1\\n' ;;"
+        let output_file = directory.join(DEVICES_FILE);
+        std::fs::write(
+            &output_file,
+            "List of devices attached\nSYNTHETICDEVICE01     device usb:1-1 transport_id:1\n",
         )
         .unwrap();
-        writeln!(
-            file,
-            "  *\"getprop ro.build.version.sdk\"*) printf '34\\n' ;;"
-        )
-        .unwrap();
-        writeln!(file, "  *\"shell input \"*)").unwrap();
-        writeln!(file, "    : > \"${{0%/*}}/input-started\"").unwrap();
-        writeln!(
-            file,
-            "    while [ -e \"${{0%/*}}/hold-input\" ]; do sleep 0.01; done"
-        )
-        .unwrap();
-        writeln!(file, "    printf 'ok\\n' ;;").unwrap();
-        writeln!(file, "  *) : ;;").unwrap();
-        writeln!(file, "esac").unwrap();
-        drop(file);
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let marker = directory.join(INVOKED_FILE);
+        let script = link_shared_fake_adb(&directory);
         (script, marker, directory)
     }
 
