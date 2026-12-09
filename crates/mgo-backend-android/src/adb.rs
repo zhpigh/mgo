@@ -306,6 +306,199 @@ mod tests {
         );
     }
 
+    /// The file name of the fake `adb` hold gate inside a fixture directory.
+    ///
+    /// The gate is a named pipe: the fake `adb` blocks on a read of it while it
+    /// holds a device input. A named pipe read sleeps in the kernel, so a
+    /// holding fake `adb` spends no CPU and forks no processes. The busy-wait
+    /// it replaces (`while [ -e ... ]; do sleep 0.01; done`) forked a fresh
+    /// `/bin/sleep` about a hundred times a second for the whole hold.
+    #[cfg(unix)]
+    const INPUT_GATE_FILE: &str = "input-gate";
+
+    /// The file name of the marker that requests that the fake `adb` hold a
+    /// device input until the gate is released.
+    #[cfg(unix)]
+    const HOLD_INPUT_FILE: &str = "hold-input";
+
+    /// The file name of the marker that records that the fake `adb` reached
+    /// the held input.
+    #[cfg(unix)]
+    const INPUT_STARTED_FILE: &str = "input-started";
+
+    /// The file name of the per-fixture device listing the fake `adb` serves.
+    #[cfg(unix)]
+    const DEVICES_FILE: &str = "devices.txt";
+
+    /// The file name of the per-fixture marker the fake `adb` appends to.
+    #[cfg(unix)]
+    const INVOKED_FILE: &str = "invoked";
+
+    /// The file name of the fake `adb` executable inside a fixture directory.
+    #[cfg(unix)]
+    const ADB_FILE: &str = "adb";
+
+    /// The shared fake `adb` script, written and executed at most once per
+    /// test process.
+    ///
+    /// macOS charges a one-time validation cost when a newly written
+    /// executable is first executed: measured here at roughly 130 ms to
+    /// 810 ms, against a one-second budget, and it lands on whichever
+    /// command happens to run first. Every fixture used to write its own
+    /// script, so every test paid that cost on its own first
+    /// `adb devices -l` -- the call inside `connect_device` -- and under a
+    /// parallel run that cost sometimes exceeded the budget and turned into a
+    /// `Timeout`. Writing the script once and pointing every fixture at it
+    /// through a symlink pays the cost once per process instead of once per
+    /// test, and the symlink is resolved by the kernel without re-validating
+    /// the target.
+    #[cfg(unix)]
+    fn shared_fake_adb_script() -> &'static std::path::Path {
+        use std::sync::OnceLock;
+        static SCRIPT: OnceLock<std::path::PathBuf> = OnceLock::new();
+        SCRIPT.get_or_init(|| {
+            use std::io::Write;
+            use std::os::unix::fs::PermissionsExt;
+            let directory = std::env::temp_dir().join(format!(
+                "mgo-fake-adb-shared-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&directory).unwrap();
+            let script = directory.join(ADB_FILE);
+            // The script is generic: each fixture supplies its own
+            // device listing, marker and hold gate, and the script finds
+            // them next to its own invocation path.
+            let mut file = std::fs::File::create(&script).unwrap();
+            writeln!(file, "#!/bin/sh").unwrap();
+            writeln!(
+                file,
+                "printf 'invoked\\n' >> \"${{0%/*}}/{INVOKED_FILE}\""
+            )
+            .unwrap();
+            writeln!(file, "case \"$*\" in").unwrap();
+            writeln!(
+                file,
+                "  *\"devices -l\"*) cat \"${{0%/*}}/{DEVICES_FILE}\" ;;"
+            )
+            .unwrap();
+            writeln!(
+                file,
+                "  *\"getprop ro.build.version.sdk\"*) printf '34\\n' ;;"
+            )
+            .unwrap();
+            writeln!(file, "  *\"shell input \"*)").unwrap();
+            // Open the hold gate before announcing that the input started.
+            // The gate exists only in fixtures that ask for a hold, so the
+            // open is conditional. Opening it first also means the gate is
+            // already open when the test observes the marker and releases
+            // it, so the release cannot race ahead of this open and be lost.
+            writeln!(
+                file,
+                "    if [ -p \"${{0%/*}}/{INPUT_GATE_FILE}\" ]; then exec 3<> \"${{0%/*}}/{INPUT_GATE_FILE}\"; fi"
+            )
+            .unwrap();
+            writeln!(file, "    : > \"${{0%/*}}/{INPUT_STARTED_FILE}\"").unwrap();
+            writeln!(
+                file,
+                "    if [ -e \"${{0%/*}}/{HOLD_INPUT_FILE}\" ] && [ -p \"${{0%/*}}/{INPUT_GATE_FILE}\" ]; then IFS= read -r release <&3; fi"
+            )
+            .unwrap();
+            writeln!(file, "    printf 'ok\\n' ;;").unwrap();
+            writeln!(file, "  *) : ;;").unwrap();
+            writeln!(file, "esac").unwrap();
+            drop(file);
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Pay the one-time validation cost here, while the shared script
+            // is being installed, instead of inside a test's timeout budget.
+            // `OnceLock` also serialises this: the first caller initialises
+            // and warms the script, and every other caller blocks until that
+            // is done, so no test ever starts a timer against an unvalidated
+            // script.
+            let warmup = std::process::Command::new(&script)
+                .status()
+                .expect("the shared fake adb must be executable");
+            assert!(warmup.success(), "the shared fake adb must run");
+            script
+        })
+        .as_path()
+    }
+
+    /// Point a fixture directory at the shared fake `adb` script.
+    ///
+    /// The symlink keeps the per-fixture behaviour: the script resolves the
+    /// device listing, marker and hold gate from `${0%/*}`, which is the
+    /// directory the symlink itself lives in, not the shared script's own
+    /// directory.
+    #[cfg(unix)]
+    fn link_shared_fake_adb(directory: &std::path::Path) -> std::path::PathBuf {
+        let script = directory.join(ADB_FILE);
+        std::os::unix::fs::symlink(shared_fake_adb_script(), &script)
+            .expect("linking the shared fake adb must succeed");
+        script
+    }
+
+    /// The path of the named pipe the fake `adb` holds on.
+    #[cfg(unix)]
+    fn input_gate(directory: &std::path::Path) -> std::path::PathBuf {
+        directory.join(INPUT_GATE_FILE)
+    }
+
+    /// Create the named pipe the fake `adb` holds on.
+    ///
+    /// `mkfifo` is POSIX and is only used to build a test fixture. The real
+    /// ADB path never creates a pipe and never waits on one.
+    #[cfg(unix)]
+    fn create_input_gate(directory: &std::path::Path) -> std::path::PathBuf {
+        let gate = input_gate(directory);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .expect("mkfifo must be available to build the fake adb hold gate");
+        assert!(status.success(), "mkfifo failed for {}", gate.display());
+        gate
+    }
+
+    /// Release the fake `adb` that is holding a device input.
+    ///
+    /// The gate is opened read/write, exactly as the fake `adb` opens it. A
+    /// read/write open never blocks, so this release can neither stall on an
+    /// absent reader nor depend on the fake `adb` still being alive. The gate
+    /// path is passed as a positional argument and never interpolated into the
+    /// script text, so a temp directory that contains spaces or shell
+    /// metacharacters stays inert.
+    #[cfg(unix)]
+    fn release_held_input(directory: &std::path::Path) {
+        let gate = input_gate(directory);
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exec 3<> \"$1\"; printf 'release\\n' >&3")
+            .arg("release-held-input")
+            .arg(&gate)
+            .status()
+            .expect("sh must be available to release the fake adb hold gate");
+        assert!(status.success(), "releasing the fake adb hold gate failed");
+    }
+
+    /// Build a unique fixture directory name for this process.
+    ///
+    /// The fixture directory used to be named after the wall clock alone, but
+    /// the clock does not have nanosecond resolution: on this host
+    /// `SystemTime::now()` yielded only 130 distinct nanosecond values across
+    /// 1600 samples taken from concurrent threads. Two fixtures created
+    /// concurrently could therefore land in the same directory. That was
+    /// survivable while each fixture wrote its own script, because
+    /// `File::create` truncates an existing file, but it is fatal for a
+    /// symlink: the second `symlink` call fails with `AlreadyExists` and the
+    /// test panics. The counter makes the name unique within the process, and
+    /// the process id keeps it unique across processes.
+    #[cfg(unix)]
+    fn unique_fixture_name(prefix: &str) -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}-{}-{sequence}", std::process::id())
+    }
+
     /// Write a deterministic fake `adb` under a test-owned temp directory.
     ///
     /// The backend owns a concrete `AdbTransport`, so injecting a mock
@@ -317,28 +510,13 @@ mod tests {
     fn fake_adb(
         devices_output: &str,
     ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-        let unique = format!(
-            "mgo-adb-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
+        let unique = unique_fixture_name("mgo-adb-test");
         let directory = std::env::temp_dir().join(unique);
         std::fs::create_dir_all(&directory).unwrap();
-        let output_file = directory.join("devices.txt");
+        let output_file = directory.join(DEVICES_FILE);
         std::fs::write(&output_file, devices_output).unwrap();
-        let marker = directory.join("invoked");
-        let script = directory.join("adb");
-        let mut file = std::fs::File::create(&script).unwrap();
-        writeln!(file, "#!/bin/sh").unwrap();
-        writeln!(file, "printf 'invoked\\n' >> \"{}\"", marker.display()).unwrap();
-        writeln!(file, "cat \"{}\"", output_file.display()).unwrap();
-        drop(file);
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let marker = directory.join(INVOKED_FILE);
+        let script = link_shared_fake_adb(&directory);
         (script, marker, directory)
     }
 
@@ -347,46 +525,17 @@ mod tests {
     /// No physical device, credential or account is involved.
     #[cfg(unix)]
     fn fake_connected_adb() -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-        let unique = format!(
-            "mgo-adb-connected-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
+        let unique = unique_fixture_name("mgo-adb-connected-test");
         let directory = std::env::temp_dir().join(unique);
         std::fs::create_dir_all(&directory).unwrap();
-        let marker = directory.join("invoked");
-        let script = directory.join("adb");
-        let mut file = std::fs::File::create(&script).unwrap();
-        writeln!(file, "#!/bin/sh").unwrap();
-        writeln!(file, "printf 'invoked\\n' >> \"{}\"", marker.display()).unwrap();
-        writeln!(file, "case \"$*\" in").unwrap();
-        writeln!(
-            file,
-            "  *\"devices -l\"*) printf 'List of devices attached\\nSYNTHETICDEVICE01     device usb:1-1 transport_id:1\\n' ;;"
+        let output_file = directory.join(DEVICES_FILE);
+        std::fs::write(
+            &output_file,
+            "List of devices attached\nSYNTHETICDEVICE01     device usb:1-1 transport_id:1\n",
         )
         .unwrap();
-        writeln!(
-            file,
-            "  *\"getprop ro.build.version.sdk\"*) printf '34\\n' ;;"
-        )
-        .unwrap();
-        writeln!(file, "  *\"shell input \"*)").unwrap();
-        writeln!(file, "    : > \"${{0%/*}}/input-started\"").unwrap();
-        writeln!(
-            file,
-            "    while [ -e \"${{0%/*}}/hold-input\" ]; do sleep 0.01; done"
-        )
-        .unwrap();
-        writeln!(file, "    printf 'ok\\n' ;;").unwrap();
-        writeln!(file, "  *) : ;;").unwrap();
-        writeln!(file, "esac").unwrap();
-        drop(file);
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let marker = directory.join(INVOKED_FILE);
+        let script = link_shared_fake_adb(&directory);
         (script, marker, directory)
     }
 
@@ -609,6 +758,7 @@ mod tests {
         use std::{fs, thread, time::Instant};
 
         let (script, _marker, directory) = fake_connected_adb();
+        create_input_gate(&directory);
         let backend = AdbAndroidBackend::new(script.display().to_string(), None);
         let request = AndroidConnectRequest {
             device_id: "android-1".into(),
@@ -620,8 +770,8 @@ mod tests {
             .connect_device(&request, Duration::from_secs(5))
             .unwrap();
 
-        let hold = directory.join("hold-input");
-        let started = directory.join("input-started");
+        let hold = directory.join(HOLD_INPUT_FILE);
+        let started = directory.join(INPUT_STARTED_FILE);
         fs::write(&hold, []).unwrap();
         let (waiting, pending, result) = thread::scope(|scope| {
             let worker = scope
@@ -634,7 +784,7 @@ mod tests {
             // return successfully until we release it. Poll before releasing.
             let waiting = started.exists() && !worker.is_finished();
             let pending = backend.status();
-            fs::remove_file(&hold).unwrap();
+            release_held_input(&directory);
             (waiting, pending, worker.join().unwrap())
         });
         let finished = backend.status();
