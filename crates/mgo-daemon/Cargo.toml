@@ -2,14 +2,18 @@
 name = "mgo-daemon"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 mgo-core.workspace = true
-mgo-protocol.workspace = true
-mgo-desktop-runtime = { path = "../mgo-desktop-runtime" }
-mgo-desktop-host.workspace = true
-mgo-backend-android.workspace = true
-mgo-backend-ios.workspace = true
-mgo-backend-harmonyos.workspace = true
+mgo-backends.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

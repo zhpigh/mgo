@@ -1,4 +1,0 @@
-    Checking mgo-core v0.1.0 (~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.23s
-
-EXIT_CODE=0

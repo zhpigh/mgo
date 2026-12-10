@@ -1,3 +1,0 @@
-cooldown_start=2026-12-06T10:39:20Z
-cooldown_seconds=660
-reason=quiet window before the benchmark preflight, so the 5-minute swap baseline falls entirely inside a window in which this worker ran nothing

@@ -1,2 +1,0 @@
-benchmarking tauri: target/release/mgo-desktop-tauri
-benchmark incomplete: process exited 0 before UI-ready marker

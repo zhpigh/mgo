@@ -1,5 +1,0 @@
-Canonical current WP1 PeerBridgePort snapshot: `crates/mgo-core/src/peer_ports.rs`, SHA-256 `f28bb13c4048324eb23db187a9c9e8a2b2c9ef400f66c9224875583aa1d049b0`; it supersedes `063c9e5cf2c9749a4c1abbb094e639727ee435759c78a205c02c88d934755c5e`.
-
-Changes since `063c9e5c`: `PairRequest.proof` and `AuthenticateRequest.proof` now use `SecretProof` instead of `Vec<u8>`; construct it with `SecretProof::new(Vec<u8>)`, read authenticated proof bytes with `expose_to_authenticated_peer()`, and expect redacted `Debug` output. `PeerBridgeOperation::ALL` (11 operations) and `PeerBridgeError::ALL` (12 errors) were added; the typed runtime-attested `PeerAuthorityHook::map_remote_principal` contract is unchanged from `063c9e5c`.
-
-The supplied WP4b `crates/mgo-peer/src/session/port.rs` SHA-256 `d25cb4be9ea801c61ec93b8f00ddceb27cd886f55ad48da40fd0037162ec5ba5` targets the superseded proof API: its `proof.as_slice()` calls and raw `to_vec()` proof construction need a refresh to `SecretProof`. WP3 and WP4 should pin the canonical hash above; WP4b should refresh its proof construction/access without changing peer state-machine ownership.

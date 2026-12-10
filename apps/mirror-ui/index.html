@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>mgo v2 — Unified Mirror &amp; Control</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --border: #1f2937;
+      --text: #e5e7eb;
+      --muted: #94a3b8;
+      --idle: #64748b;
+      --ai: #3b82f6;
+      --human: #10b981;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg); color: var(--text); display: flex; flex-direction: column; height: 100vh;
+    }
+    header {
+      display: flex; align-items: center; gap: 12px; padding: 10px 16px;
+      background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap;
+    }
+    .brand { font-weight: 700; letter-spacing: 0.4px; }
+    select, button {
+      background: #1e293b; color: var(--text); border: 1px solid #334155;
+      border-radius: 6px; padding: 6px 10px; font-size: 13px; cursor: pointer;
+    }
+    button:hover { background: #334155; }
+    button.takeover { border-color: var(--human); color: #a7f3d0; }
+    button.release { border-color: var(--warn); color: #fde68a; }
+    .pill {
+      padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700;
+      text-transform: uppercase; letter-spacing: 0.5px;
+    }
+    .pill.idle { background: #334155; color: #e2e8f0; }
+    .pill.ai { background: #1d4ed8; color: #dbeafe; }
+    .pill.human { background: #047857; color: #d1fae5; }
+    .pill.mock { background: #78350f; color: #fef3c7; }
+    .meta { font-size: 12px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    main { display: grid; grid-template-columns: 1fr 380px; flex: 1; min-height: 0; }
+    .stage {
+      display: flex; align-items: center; justify-content: center; padding: 16px;
+      background: #060a14; position: relative; overflow: auto;
+    }
+    canvas {
+      max-width: 100%; max-height: 100%; background: #000; border: 1px solid var(--border);
+      border-radius: 10px; cursor: crosshair; touch-action: none;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+    }
+    aside {
+      border-left: 1px solid var(--border); background: var(--panel);
+      display: flex; flex-direction: column; min-height: 0;
+    }
+    .aside-head {
+      padding: 10px 14px; border-bottom: 1px solid var(--border);
+      display: flex; justify-content: space-between; align-items: center; font-size: 13px; font-weight: 600;
+    }
+    #audit-list {
+      flex: 1; overflow-y: auto; padding: 8px 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px; line-height: 1.5;
+    }
+    .audit-row {
+      padding: 6px 8px; border-bottom: 1px solid #1e293b; word-break: break-word;
+    }
+    .audit-row .ev { color: #93c5fd; font-weight: 600; }
+    .audit-row .out { color: #86efac; }
+    .audit-row .dim { color: var(--muted); }
+    @media (max-width: 900px) {
+      main { grid-template-columns: 1fr; grid-template-rows: 1fr 240px; }
+      aside { border-left: none; border-top: 1px solid var(--border); }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <span class="brand">mgo v2</span>
+    <select id="device-select" title="Select local, attached, or paired remote device"></select>
+    <button id="btn-refresh">Refresh</button>
+    <span id="owner-pill" class="pill idle">IDLE</span>
+    <span id="mock-pill" class="pill mock" style="display:none">MOCK</span>
+    <span id="fence-meta" class="meta">Fence #0</span>
+    <span id="p95-meta" class="meta">P95: -- ms</span>
+    <span id="codec-meta" class="meta">Codec: --</span>
+    <button id="btn-takeover" class="takeover">Take Over (0ms)</button>
+    <button id="btn-release" class="release">Release to Idle</button>
+  </header>
+
+  <main>
+    <section class="stage">
+      <canvas id="mirror-canvas" width="360" height="640"></canvas>
+    </section>
+    <aside>
+      <div class="aside-head">
+        <span>Live Audit Trail (Redacted)</span>
+        <span id="audit-cov" class="meta">coverage: --</span>
+      </div>
+      <div id="audit-list"></div>
+    </aside>
+  </main>
+
+  <script>
+    const deviceSelect = document.getElementById("device-select");
+    const ownerPill = document.getElementById("owner-pill");
+    const mockPill = document.getElementById("mock-pill");
+    const fenceMeta = document.getElementById("fence-meta");
+    const p95Meta = document.getElementById("p95-meta");
+    const codecMeta = document.getElementById("codec-meta");
+    const auditList = document.getElementById("audit-list");
+    const auditCov = document.getElementById("audit-cov");
+    const canvas = document.getElementById("mirror-canvas");
+    const ctx = canvas.getContext("2d");
+
+    let currentSessionId = null;
+    let ws = null;
+    let devWidth = 360;
+    let devHeight = 640;
+    let pointerDown = false;
+    let videoDecoder = null;
+    let spsPpsConfigured = false;
+    let latencies = [];
+
+    function updateOwner(owner, fenceEpoch, isMock) {
+      const kind = (owner && owner.kind) ? owner.kind : "idle";
+      ownerPill.textContent = kind.toUpperCase();
+      ownerPill.className = "pill " + kind;
+      fenceMeta.textContent = "Fence #" + (fenceEpoch || 0);
+      mockPill.style.display = isMock ? "inline-block" : "none";
+    }
+
+    function recordLatency(tsMs) {
+      const delta = Math.max(0, Date.now() - Number(tsMs));
+      latencies.push(delta);
+      if (latencies.length > 64) latencies.shift();
+      const sorted = [...latencies].sort((a, b) => a - b);
+      const p95 = sorted[Math.floor((sorted.length - 1) * 0.95)] || 0;
+      p95Meta.textContent = "P95: " + p95 + " ms";
+    }
+
+    function initH264Decoder() {
+      if (!("VideoDecoder" in window)) return;
+      if (videoDecoder) {
+        try { videoDecoder.close(); } catch (_) {}
+      }
+      spsPpsConfigured = false;
+      videoDecoder = new VideoDecoder({
+        output: (frame) => {
+          if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+            canvas.width = frame.displayWidth;
+            canvas.height = frame.displayHeight;
+            devWidth = frame.displayWidth;
+            devHeight = frame.displayHeight;
+          }
+          ctx.drawImage(frame, 0, 0);
+          frame.close();
+        },
+        error: (e) => console.warn("VideoDecoder error:", e)
+      });
+    }
+
+    function handleH264Nal(kind, tsMs, payload) {
+      if (!("VideoDecoder" in window)) return;
+      if (!videoDecoder) initH264Decoder();
+      if (kind === 1) {
+        try {
+          videoDecoder.configure({ codec: "avc1.42E01E", optimizeForLatency: true });
+          spsPpsConfigured = true;
+        } catch (e) {
+          console.warn("H264 configure failed:", e);
+        }
+        return;
+      }
+      if (!spsPpsConfigured) {
+        try {
+          videoDecoder.configure({ codec: "avc1.42E01E", optimizeForLatency: true });
+          spsPpsConfigured = true;
+        } catch (_) { return; }
+      }
+      try {
+        const chunk = new EncodedVideoChunk({
+          type: kind === 2 ? "key" : "delta",
+          timestamp: Number(tsMs) * 1000,
+          data: payload
+        });
+        videoDecoder.decode(chunk);
+      } catch (e) {
+        console.warn("decode chunk failed:", e);
+      }
+    }
+
+    async function handlePngFrame(payload) {
+      const blob = new Blob([payload], { type: "image/png" });
+      const bmp = await createImageBitmap(blob);
+      if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+        canvas.width = bmp.width;
+        canvas.height = bmp.height;
+        devWidth = bmp.width;
+        devHeight = bmp.height;
+      }
+      ctx.drawImage(bmp, 0, 0);
+      bmp.close();
+    }
+
+    function mapCoords(evt) {
+      const rect = canvas.getBoundingClientRect();
+      const x = Math.round(((evt.clientX - rect.left) / Math.max(1, rect.width)) * devWidth);
+      const y = Math.round(((evt.clientY - rect.top) / Math.max(1, rect.height)) * devHeight);
+      return {
+        x: Math.max(0, Math.min(devWidth - 1, x)),
+        y: Math.max(0, Math.min(devHeight - 1, y))
+      };
+    }
+
+    function sendHumanEvent(msg) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(msg));
+      }
+    }
+
+    canvas.addEventListener("pointerdown", (e) => {
+      pointerDown = true;
+      canvas.setPointerCapture(e.pointerId);
+      const { x, y } = mapCoords(e);
+      sendHumanEvent({ type: "pointer_down", x, y });
+    });
+    canvas.addEventListener("pointermove", (e) => {
+      if (!pointerDown) return;
+      const { x, y } = mapCoords(e);
+      sendHumanEvent({ type: "pointer_move", x, y });
+    });
+    canvas.addEventListener("pointerup", (e) => {
+      if (!pointerDown) return;
+      pointerDown = false;
+      const { x, y } = mapCoords(e);
+      sendHumanEvent({ type: "pointer_up", x, y });
+    });
+    window.addEventListener("keydown", (e) => {
+      if (document.activeElement && document.activeElement.tagName === "SELECT") return;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        sendHumanEvent({ type: "key_press", key: e.key });
+      }
+    });
+
+    async function openSessionForDevice(deviceId) {
+      if (ws) {
+        ws.close();
+        ws = null;
+      }
+      latencies = [];
+      const res = await fetch("/api/v2/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ device_id: deviceId })
+      });
+      if (!res.ok) return;
+      const session = await res.json();
+      currentSessionId = session.session_id;
+      updateOwner(session.owner, session.fence_epoch, session.is_mock);
+
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      ws = new WebSocket(`${proto}//${location.host}/ws/v2/sessions/${currentSessionId}/mirror`);
+      ws.binaryType = "arraybuffer";
+      ws.onmessage = async (evt) => {
+        if (typeof evt.data === "string") {
+          const msg = JSON.parse(evt.data);
+          if (msg.type === "init") {
+            devWidth = msg.width || 360;
+            devHeight = msg.height || 640;
+            canvas.width = devWidth;
+            canvas.height = devHeight;
+            codecMeta.textContent = "Codec: " + (msg.codec || "unknown").toUpperCase();
+            updateOwner(msg.owner, msg.fence_epoch, msg.is_mock);
+            if (msg.codec === "h264") initH264Decoder();
+          } else if (msg.type === "state") {
+            updateOwner(msg.owner, msg.fence_epoch, msg.is_mock);
+          }
+          return;
+        }
+        const buf = new Uint8Array(evt.data);
+        if (buf.byteLength < 13) return;
+        const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        const kind = view.getUint8(0);
+        const tsMs = view.getBigUint64(5, false);
+        const payload = buf.subarray(13);
+        recordLatency(tsMs);
+        if (kind === 4) {
+          await handlePngFrame(payload);
+        } else {
+          handleH264Nal(kind, tsMs, payload);
+        }
+      };
+    }
+
+    async function refreshDevices() {
+      const res = await fetch("/api/v2/devices");
+      if (!res.ok) return;
+      const data = await res.json();
+      const prev = deviceSelect.value;
+      deviceSelect.innerHTML = "";
+      for (const dev of data.devices || []) {
+        const opt = document.createElement("option");
+        opt.value = dev.id;
+        opt.textContent = `[${dev.target_kind}/${dev.platform}] ${dev.name} (${dev.state})${dev.is_mock ? " [MOCK]" : ""}`;
+        deviceSelect.appendChild(opt);
+      }
+      if (prev && [...deviceSelect.options].some((o) => o.value === prev)) {
+        deviceSelect.value = prev;
+      } else if (deviceSelect.options.length > 0 && !currentSessionId) {
+        await openSessionForDevice(deviceSelect.value);
+      }
+    }
+
+    async function refreshAudit() {
+      const q = currentSessionId ? `?session_id=${currentSessionId}&limit=40` : "?limit=40";
+      const res = await fetch("/api/v2/audit" + q);
+      if (!res.ok) return;
+      const rep = await res.json();
+      auditCov.textContent = rep.coverage_complete ? "coverage: complete" : `gaps: ${rep.gaps.length}`;
+      auditList.innerHTML = (rep.entries || [])
+        .slice()
+        .reverse()
+        .map((e) => `<div class="audit-row"><span class="ev">#${e.seq} ${e.event_type}</span> <span class="dim">fence=${e.fence_epoch} actor=${e.actor}</span><br/><span class="out">${e.outcome_summary}</span></div>`)
+        .join("");
+    }
+
+    deviceSelect.addEventListener("change", () => {
+      if (deviceSelect.value) openSessionForDevice(deviceSelect.value);
+    });
+    document.getElementById("btn-refresh").addEventListener("click", refreshDevices);
+    document.getElementById("btn-takeover").addEventListener("click", async () => {
+      if (!currentSessionId) return;
+      const res = await fetch(`/api/v2/sessions/${currentSessionId}/human/takeover`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: "ui_takeover_button" })
+      });
+      if (res.ok) {
+        const s = await res.json();
+        updateOwner(s.owner, s.fence_epoch, s.is_mock);
+      }
+    });
+    document.getElementById("btn-release").addEventListener("click", async () => {
+      if (!currentSessionId) return;
+      const res = await fetch(`/api/v2/sessions/${currentSessionId}/human/release`, { method: "POST" });
+      if (res.ok) {
+        const s = await res.json();
+        updateOwner(s.owner, s.fence_epoch, s.is_mock);
+      }
+    });
+
+    refreshDevices();
+    setInterval(refreshAudit, 1000);
+  </script>
+</body>
+</html>

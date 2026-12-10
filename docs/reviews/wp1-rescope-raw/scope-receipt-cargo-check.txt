@@ -1,7 +1,0 @@
-    Checking itoa v1.0.19
-    Checking zmij v1.0.23
-    Checking memchr v2.8.3
-    Checking mgo-core v0.1.0 (~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-core)
-    Checking serde_json v1.0.154
-    Checking mgo-protocol v0.1.0 (~/orca/workspaces/mgo/wp1-phase1-domain-wire-impl/crates/mgo-protocol)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.80s
