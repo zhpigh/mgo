@@ -112,6 +112,7 @@ pub struct FrameDecoder {
     vt_disabled: bool,
     sw: Option<OpenH264Decoder>,
     sw_primed: bool,
+    h264_seen_keyframe: bool,
     latency_ms: LatencyTracker,
     last_backend: Option<DecoderBackendKind>,
     frames_decoded: u64,
@@ -135,6 +136,7 @@ impl FrameDecoder {
             vt_disabled: false,
             sw: None,
             sw_primed: false,
+            h264_seen_keyframe: false,
             latency_ms: LatencyTracker::new(256),
             last_backend: None,
             frames_decoded: 0,
@@ -214,6 +216,7 @@ impl FrameDecoder {
             annex_b.extend_from_slice(pps);
             self.sps_pps_annex_b = Some(annex_b);
             self.sw_primed = false;
+            self.h264_seen_keyframe = false;
 
             // Eagerly warm up Apple VideoToolbox session on SPS/PPS config arrival so
             // the first IDR frame decodes with steady-state sub-millisecond hardware latency.
@@ -243,12 +246,20 @@ impl FrameDecoder {
             2 => {
                 // H.264 Annex-B IDR keyframe
                 self.ingest_parameter_sets(payload);
-                self.decode_h264(payload, true)?
+                if !self.has_parameter_sets() {
+                    return Ok(None);
+                }
+                let frame = self.decode_h264(payload, true)?;
+                if frame.is_some() {
+                    self.h264_seen_keyframe = true;
+                }
+                frame
             }
             3 => {
-                // H.264 Annex-B delta frame
+                // H.264 Annex-B delta frame: never feed unreferenced P-frames before an IDR
+                // keyframe arrives, which would error out VideoToolbox hardware decode.
                 self.ingest_parameter_sets(payload);
-                if !self.has_parameter_sets() {
+                if !self.has_parameter_sets() || !self.h264_seen_keyframe {
                     return Ok(None);
                 }
                 self.decode_h264(payload, false)?
@@ -549,5 +560,81 @@ mod tests {
         assert_eq!((frame.width, frame.height), (32, 32));
         assert_eq!(frame.backend, DecoderBackendKind::Png);
         assert_eq!(&frame.rgba[0..4], &[40, 120, 220, 255]);
+    }
+
+    #[test]
+    fn skips_delta_before_idr_and_switches_seamlessly_from_png_to_h264() {
+        let (cfg_bytes, idr_bytes) = encode_synthetic_h264_annex_b(128, 128);
+        let rgba = [20u8, 160, 240, 255].repeat(64 * 64);
+        let png_bytes = encode_rgba_to_png(&RgbaFrame {
+            width: 64,
+            height: 64,
+            captured_at_ms: 100,
+            rgba,
+        })
+        .expect("encode png");
+
+        let mut dec = FrameDecoder::new();
+
+        // 1. Warm-up PNG frame decodes immediately.
+        let png_wire = FramePacket {
+            seq: 1,
+            timestamp_ms: 100,
+            codec: VideoCodecKind::Png,
+            is_config: false,
+            is_keyframe: true,
+            width: 64,
+            height: 64,
+            payload: Bytes::from(png_bytes),
+        }
+        .to_ws_binary();
+        let f0 = dec.decode_ws_binary(&png_wire).unwrap().expect("png frame");
+        assert_eq!(f0.backend, DecoderBackendKind::Png);
+        assert_eq!((f0.width, f0.height), (64, 64));
+
+        // 2. SPS/PPS followed by a delta frame before any IDR must be skipped without erroring
+        //    or disabling VideoToolbox.
+        let cfg_wire = FramePacket {
+            seq: 2,
+            timestamp_ms: 120,
+            codec: VideoCodecKind::H264,
+            is_config: true,
+            is_keyframe: false,
+            width: 128,
+            height: 128,
+            payload: Bytes::from(cfg_bytes),
+        }
+        .to_ws_binary();
+        assert!(dec.decode_ws_binary(&cfg_wire).unwrap().is_none());
+
+        let fake_delta_wire = FramePacket {
+            seq: 3,
+            timestamp_ms: 130,
+            codec: VideoCodecKind::H264,
+            is_config: false,
+            is_keyframe: false,
+            width: 128,
+            height: 128,
+            payload: Bytes::from_static(&[0, 0, 0, 1, 0x21, 0x9a, 0x00, 0x01]),
+        }
+        .to_ws_binary();
+        assert!(dec.decode_ws_binary(&fake_delta_wire).unwrap().is_none());
+
+        // 3. Subsequent IDR decodes cleanly with hardware VideoToolbox on macOS.
+        let idr_wire = FramePacket {
+            seq: 4,
+            timestamp_ms: 140,
+            codec: VideoCodecKind::H264,
+            is_config: false,
+            is_keyframe: true,
+            width: 128,
+            height: 128,
+            payload: Bytes::from(idr_bytes),
+        }
+        .to_ws_binary();
+        let f1 = dec.decode_ws_binary(&idr_wire).unwrap().expect("idr frame");
+        assert_eq!((f1.width, f1.height), (128, 128));
+        #[cfg(target_os = "macos")]
+        assert_eq!(f1.backend, DecoderBackendKind::VideoToolboxHardware);
     }
 }

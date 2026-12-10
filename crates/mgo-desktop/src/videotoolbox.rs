@@ -199,11 +199,11 @@ extern "C" fn decompression_callback(
                     .iter()
                     .zip(dst_row.as_chunks_mut::<4>().0)
                 {
-                    // BGRA -> RGBA
+                    // BGRA -> RGBA (H.264 frames are opaque; force alpha = 255)
                     dst_px[0] = src_px[2];
                     dst_px[1] = src_px[1];
                     dst_px[2] = src_px[0];
-                    dst_px[3] = src_px[3];
+                    dst_px[3] = 255;
                 }
             }
             slot.frame = Some((w as u32, h as u32, rgba));

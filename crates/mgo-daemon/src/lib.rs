@@ -1720,6 +1720,14 @@ async fn handle_peer_remote_mirror_socket(
             return;
         }
     }
+    if let Some(kf_pkt) = stream.initial_keyframe {
+        let Ok(sealed) = seal_remote_mirror_frame(&shared_key, &aad, &kf_pkt) else {
+            return;
+        };
+        if ws_tx.send(Message::Binary(sealed.into())).await.is_err() {
+            return;
+        }
+    }
 
     let mut rx = stream.rx;
     loop {
@@ -1808,6 +1816,14 @@ async fn handle_mirror_socket(socket: WebSocket, st: AppState, view: SessionView
     if let Some(cfg_pkt) = stream.initial_config
         && ws_tx
             .send(Message::Binary(cfg_pkt.to_ws_binary().into()))
+            .await
+            .is_err()
+    {
+        return;
+    }
+    if let Some(kf_pkt) = stream.initial_keyframe
+        && ws_tx
+            .send(Message::Binary(kf_pkt.to_ws_binary().into()))
             .await
             .is_err()
     {

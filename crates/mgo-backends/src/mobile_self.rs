@@ -273,6 +273,7 @@ where
         height,
         codec: VideoCodecKind::Png,
         initial_config: Some(initial_pkt),
+        initial_keyframe: None,
     })
 }
 

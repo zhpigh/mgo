@@ -33,8 +33,12 @@ struct Args {
     smoke_mock: bool,
 
     /// Window title for the native desktop mirror
-    #[arg(long, default_value = "mgo v2 — Multi-Device Mirror")]
+    #[arg(long, default_value = "mgo")]
     title: String,
+
+    /// Opt-in debugging flag to include the host's own LocalDesktop in the mirror window (disabled by default to prevent Hall-of-Mirrors)
+    #[arg(long, default_value_t = false)]
+    include_local_desktop: bool,
 }
 
 fn main() {
@@ -95,6 +99,7 @@ fn main() {
             daemon_url,
             window_title: args.title,
             poll_interval_ms: 2_000,
+            include_local_desktop: args.include_local_desktop,
         },
     );
 

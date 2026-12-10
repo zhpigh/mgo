@@ -1,9 +1,12 @@
 //! Pure-Rust `wgpu` minimalist macOS iPhone Mirroring GPU renderer.
 //!
 //! Automatic GPU backend fallback (`Metal` -> `DX12` -> `Vulkan` -> `GL` -> software fallback).
-//! Renders sleek dark rounded-bezel phone/desktop frames, live hardware/software-decoded
-//! video textures, crisp colored status indicator dots, and subtle frosted top overlay pills
-//! with zero external font-shaping dependencies.
+//! Renders a tight Apple-style dark titanium rounded-bezel frame hugging live video textures
+//! edge-to-edge with zero permanent HUD bars or retro bitmap text:
+//! - Default (not hovering top bezel): 100% unobstructed phone display inside concentric rounded
+//!   bezel, with only a subtle colored rim / 4px bezel dot when AI or Human control is active.
+//! - Hovering the top ~34pt of a phone bezel: softly reveals a minimal translucent SDF vector
+//!   control pill (status dot + subtle handle + Home icon) with zero jagged bitmap fonts.
 
 use crate::client::TileSnapshot;
 use crate::layout::{Rect, TileLayout};
@@ -21,9 +24,9 @@ const QUAD_WGSL: &str = r#"
 struct QuadUniform {
     rect: vec4<f32>,         // x, y, w, h in logical px
     viewport: vec4<f32>,     // vw, vh, radius, border_width
-    fill_color: vec4<f32>,   // rgba
-    border_color: vec4<f32>, // rgba
-    params: vec4<f32>,       // mode (0=bezel, 1=textured, 2=backdrop), pad, opacity, unused
+    fill_color: vec4<f32>,   // linear rgba
+    border_color: vec4<f32>, // linear rgba (for mode 3: status dot rgb + border alpha)
+    params: vec4<f32>,       // mode (0=bezel, 1=textured, 2=backdrop, 3=hover_pill), accent, opacity, unused
 };
 
 @group(0) @binding(0) var<uniform> u: QuadUniform;
@@ -65,14 +68,9 @@ fn sd_rounded_box(p: vec2<f32>, half_size: vec2<f32>, r: f32) -> f32 {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let mode = u.params.x;
-    if (mode > 1.5) {
-        // Minimalist deep midnight-slate ambient backdrop
-        let base = vec3<f32>(0.024, 0.035, 0.067);
-        let d1 = length(in.uv - vec2<f32>(0.18, 0.14));
-        let d2 = length(in.uv - vec2<f32>(0.82, 0.86));
-        let g1 = exp(-d1 * d1 * 6.0) * vec3<f32>(0.025, 0.085, 0.135);
-        let g2 = exp(-d2 * d2 * 6.0) * vec3<f32>(0.015, 0.085, 0.055);
-        return vec4<f32>(base + g1 + g2, 1.0);
+    if (mode > 1.5 && mode < 2.5) {
+        // Clean flat obsidian backdrop (#0b0c0f in sRGB) matching the metallic phone bezel.
+        return vec4<f32>(u.fill_color.rgb, 1.0);
     }
 
     let size = u.rect.zw;
@@ -85,21 +83,47 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
+    if (mode > 2.5) {
+        // Mode 3: Apple-style translucent frosted hover pill with crisp anti-aliased SDF vector icons.
+        let pill_border = smoothstep(-1.25, -0.15, dist);
+        let rim_rgb = vec3<f32>(0.75, 0.78, 0.84);
+        var rgb = mix(u.fill_color.rgb, rim_rgb, pill_border * 0.22);
+        var alpha = u.fill_color.a;
+
+        // 1. Left status dot (crisp circle)
+        let dot_center = vec2<f32>(-half_size.x + half_size.y, 0.0);
+        let dot_d = length(local - dot_center) - 3.4;
+        let dot_cov = 1.0 - smoothstep(-0.6, 0.6, dot_d);
+        rgb = mix(rgb, u.border_color.rgb, dot_cov);
+        alpha = max(alpha, dot_cov);
+
+        // 2. Center subtle pill grab handle
+        let bar_d = sd_rounded_box(local, vec2<f32>(max(half_size.x * 0.22, 8.0), 1.6), 1.6);
+        let bar_cov = (1.0 - smoothstep(-0.6, 0.6, bar_d)) * 0.42;
+        rgb = mix(rgb, vec3<f32>(0.85, 0.88, 0.92), bar_cov);
+
+        // 3. Right minimal Home icon (crisp rounded-square outline)
+        let home_center = vec2<f32>(half_size.x - half_size.y, 0.0);
+        let home_box = abs(sd_rounded_box(local - home_center, vec2<f32>(4.6, 4.6), 1.8)) - 0.75;
+        let home_cov = (1.0 - smoothstep(-0.55, 0.55, home_box)) * 0.78;
+        rgb = mix(rgb, vec3<f32>(0.90, 0.92, 0.96), home_cov);
+        alpha = max(alpha, home_cov * 0.9);
+
+        return vec4<f32>(rgb, alpha * aa * u.params.z);
+    }
+
     if (mode > 0.5) {
         let texel = textureSample(t_diffuse, s_diffuse, in.uv);
-        let border_w = u.viewport.w;
-        if (border_w > 0.0) {
-            let b_alpha = smoothstep(-border_w - 0.75, -border_w + 0.75, dist);
-            let col = mix(texel.rgb, u.border_color.rgb, b_alpha * u.border_color.a);
-            return vec4<f32>(col, texel.a * aa * u.params.z);
-        }
         return vec4<f32>(texel.rgb, texel.a * aa * u.params.z);
     }
 
-    // Rounded bezel with crisp anti-aliased status rim
+    // Mode 0: Sleek dark metallic phone bezel with crisp anti-aliased hairline rim.
     let border_w = max(u.viewport.w, 1.0);
-    let border_mix = smoothstep(-border_w - 0.75, -border_w + 0.5, dist);
-    let rgb = mix(u.fill_color.rgb, u.border_color.rgb, border_mix * u.border_color.a);
+    let border_mix = smoothstep(-border_w - 0.75, -border_w + 0.45, dist);
+    // Subtle vertical titanium sheen along the bezel frame
+    let sheen = (1.0 - in.uv.y) * 0.004;
+    let body_rgb = u.fill_color.rgb + vec3<f32>(sheen, sheen, sheen);
+    let rgb = mix(body_rgb, u.border_color.rgb, border_mix * u.border_color.a);
     let alpha = max(u.fill_color.a, border_mix * u.border_color.a) * aa * u.params.z;
     return vec4<f32>(rgb, alpha);
 }
@@ -123,11 +147,6 @@ struct GpuTextureEntry {
     bind_group: wgpu::BindGroup,
 }
 
-struct CachedPill {
-    key: String,
-    bind_group: wgpu::BindGroup,
-}
-
 pub struct GpuRenderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -140,10 +159,8 @@ pub struct GpuRenderer {
     sampler: wgpu::Sampler,
     dummy_tex_bg: wgpu::BindGroup,
     tile_textures: HashMap<String, GpuTextureEntry>,
-    tile_pills: HashMap<String, CachedPill>,
-    hud_pill: Option<CachedPill>,
-    empty_pill: Option<CachedPill>,
     adapter_name: String,
+    surface_is_srgb: bool,
 }
 
 impl GpuRenderer {
@@ -204,6 +221,7 @@ impl GpuRenderer {
             .copied()
             .find(|f| f.is_srgb())
             .unwrap_or(caps.formats[0]);
+        let surface_is_srgb = format.is_srgb();
         let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
             wgpu::PresentMode::Fifo
         } else {
@@ -324,6 +342,7 @@ impl GpuRenderer {
             ..Default::default()
         });
 
+        // Subtle dark slate placeholder until first frame arrives (never harsh neon or blue-grey).
         let (_dummy_tex, dummy_tex_bg) = create_rgba_texture(
             &device,
             &queue,
@@ -331,7 +350,7 @@ impl GpuRenderer {
             &sampler,
             1,
             1,
-            &[12, 16, 26, 255],
+            &[14, 15, 19, 255],
         );
 
         Ok(Self {
@@ -346,10 +365,8 @@ impl GpuRenderer {
             sampler,
             dummy_tex_bg,
             tile_textures: HashMap::new(),
-            tile_pills: HashMap::new(),
-            hud_pill: None,
-            empty_pill: None,
             adapter_name,
+            surface_is_srgb,
         })
     }
 
@@ -365,6 +382,20 @@ impl GpuRenderer {
         }
     }
 
+    fn color(&self, r: u8, g: u8, b: u8, a: f32) -> [f32; 4] {
+        if self.surface_is_srgb {
+            [
+                srgb_u8_to_linear(r),
+                srgb_u8_to_linear(g),
+                srgb_u8_to_linear(b),
+                a,
+            ]
+        } else {
+            [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a]
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         logical_w: f32,
@@ -372,6 +403,7 @@ impl GpuRenderer {
         tiles: &[TileSnapshot],
         layouts: &[TileLayout],
         focused_device: Option<&str>,
+        hovered_top_device: Option<&str>,
         daemon_connected: bool,
     ) -> Result<(), wgpu::SurfaceError> {
         // Upload any newly decoded video frames to per-device GPU textures.
@@ -416,142 +448,59 @@ impl GpuRenderer {
             }
         }
 
-        // Prune removed devices from GPU texture caches.
+        // Prune removed devices from GPU texture cache.
         let active_ids: std::collections::HashSet<&str> =
             tiles.iter().map(|t| t.descriptor.id.as_str()).collect();
         self.tile_textures
             .retain(|k, _| active_ids.contains(k.as_str()));
-        self.tile_pills
-            .retain(|k, _| active_ids.contains(k.as_str()));
 
-        // Refresh cached top overlay pill textures when state changes.
-        for (tile, layout) in tiles.iter().zip(layouts.iter()) {
-            let (status_tag, dot_rgba) = status_badge(&tile.owner, tile.reconnecting);
-            let short_name = truncate_ascii(&tile.descriptor.name, 16);
-            let mock_tag = if tile.descriptor.is_mock { " MOCK" } else { "" };
-            let label = format!("{short_name}  {status_tag} F{}{mock_tag}", tile.fence_epoch);
-            let pw = (layout.pill_rect.w.round() as u32 * 2).clamp(120, 520);
-            let ph = (layout.pill_rect.h.round() as u32 * 2).clamp(32, 64);
-            let key = format!("{label}|{dot_rgba:?}|{pw}x{ph}");
-            let needs_update = self
-                .tile_pills
-                .get(&tile.descriptor.id)
-                .is_none_or(|p| p.key != key);
-            if needs_update {
-                let rgba = rasterize_pill_rgba(pw, ph, dot_rgba, &label);
-                let (_texture, bind_group) = create_rgba_texture(
-                    &self.device,
-                    &self.queue,
-                    &self.tex_bgl,
-                    &self.sampler,
-                    pw,
-                    ph,
-                    &rgba,
-                );
-                self.tile_pills
-                    .insert(tile.descriptor.id.clone(), CachedPill { key, bind_group });
-            }
-        }
-
-        // Refresh window HUD strip pill.
-        let hud_text = format!(
-            "MGO V2 | {} DEV | CMD+T TAKEOVER | CMD+R RELEASE | CMD+H HOME | ESC BACK",
-            tiles.len()
-        );
-        let hud_dot = if daemon_connected {
-            [16, 185, 129, 255]
-        } else {
-            [245, 158, 11, 255]
-        };
-        let hud_w = 560u32;
-        let hud_h = 36u32;
-        let hud_key = format!("{hud_text}|{hud_dot:?}");
-        if self.hud_pill.as_ref().is_none_or(|p| p.key != hud_key) {
-            let rgba = rasterize_pill_rgba(hud_w, hud_h, hud_dot, &hud_text);
-            let (_texture, bind_group) = create_rgba_texture(
-                &self.device,
-                &self.queue,
-                &self.tex_bgl,
-                &self.sampler,
-                hud_w,
-                hud_h,
-                &rgba,
-            );
-            self.hud_pill = Some(CachedPill {
-                key: hud_key,
-                bind_group,
-            });
-        }
-
-        if tiles.is_empty() {
-            let empty_text = if daemon_connected {
-                "WAITING FOR CONNECTED DEVICES..."
-            } else {
-                "CONNECTING TO MGO-DAEMON..."
-            };
-            if self.empty_pill.as_ref().is_none_or(|p| p.key != empty_text) {
-                let rgba = rasterize_pill_rgba(440, 48, hud_dot, empty_text);
-                let (_texture, bind_group) = create_rgba_texture(
-                    &self.device,
-                    &self.queue,
-                    &self.tex_bgl,
-                    &self.sampler,
-                    440,
-                    48,
-                    &rgba,
-                );
-                self.empty_pill = Some(CachedPill {
-                    key: empty_text.to_string(),
-                    bind_group,
-                });
-            }
-        }
-
-        // Build quad draw list for this frame.
         enum TexKind {
             Dummy,
             Tile(String),
-            TilePill(String),
-            Hud,
-            Empty,
         }
-        let mut draws: Vec<(QuadUniform, TexKind)> = Vec::with_capacity(tiles.len() * 3 + 3);
+        let mut draws: Vec<(QuadUniform, TexKind)> = Vec::with_capacity(tiles.len() * 4 + 3);
 
-        // 1. Ambient dark backdrop
+        // 1. Clean obsidian backdrop (#0b0c0f) matching the dark titanium phone bezel.
+        let bg_col = self.color(11, 12, 15, 1.0);
         draws.push((
             QuadUniform {
                 rect: [0.0, 0.0, logical_w, logical_h],
                 viewport: [logical_w, logical_h, 0.0, 0.0],
-                fill_color: [0.0, 0.0, 0.0, 1.0],
+                fill_color: bg_col,
                 border_color: [0.0, 0.0, 0.0, 0.0],
                 params: [2.0, 0.0, 1.0, 0.0],
             },
             TexKind::Dummy,
         ));
 
-        // 2. Phone / Desktop floating rounded bezels + video screens + top overlay pills
+        // 2. Floating rounded dark metallic bezels + unobstructed live video displays
         for (tile, layout) in tiles.iter().zip(layouts.iter()) {
             let is_focused = focused_device == Some(tile.descriptor.id.as_str());
-            let rim = bezel_rim_color(&tile.owner, tile.reconnecting, is_focused);
+            let is_hovered = hovered_top_device == Some(tile.descriptor.id.as_str());
+            let rim =
+                self.bezel_rim_color(&tile.owner, tile.reconnecting, is_focused, tiles.len() > 1);
+            let active_control = tile.reconnecting || !matches!(tile.owner, ControlOwner::Idle);
+            let border_w = if active_control {
+                2.0
+            } else if is_focused && tiles.len() > 1 {
+                1.6
+            } else {
+                1.2
+            };
 
-            // Outer bezel frame
+            // Outer metallic titanium bezel (#16171c)
             draws.push((
                 QuadUniform {
                     rect: rect_arr(layout.bezel_rect),
-                    viewport: [
-                        logical_w,
-                        logical_h,
-                        layout.bezel_radius,
-                        if is_focused { 2.0 } else { 1.3 },
-                    ],
-                    fill_color: [0.051, 0.067, 0.102, 0.98],
+                    viewport: [logical_w, logical_h, layout.bezel_radius, border_w],
+                    fill_color: self.color(22, 23, 28, 1.0),
                     border_color: rim,
                     params: [0.0, 0.0, 1.0, 0.0],
                 },
                 TexKind::Dummy,
             ));
 
-            // Inner live video screen
+            // Inner unobstructed live video screen with concentric rounded corners
             let screen_tex = if self.tile_textures.contains_key(&tile.descriptor.id) {
                 TexKind::Tile(tile.descriptor.id.clone())
             } else {
@@ -568,50 +517,78 @@ impl GpuRenderer {
                 screen_tex,
             ));
 
-            // Subtle thin top overlay pill inside the tile
-            if self.tile_pills.contains_key(&tile.descriptor.id) {
+            // Subtle 4px colored bezel indicator dot ONLY when AI/Human/Reconnecting is active
+            // (completely hidden when Idle so the phone display is 100% pure).
+            if active_control && !is_hovered {
+                let dot_sz = 4.5f32;
+                let dot_x = layout.bezel_rect.x + (layout.bezel_rect.w - dot_sz) * 0.5;
+                let dot_y = layout.bezel_rect.y + 1.0;
+                let dot_col = self.status_dot_color(&tile.owner, tile.reconnecting);
+                draws.push((
+                    QuadUniform {
+                        rect: [dot_x, dot_y, dot_sz, dot_sz],
+                        viewport: [logical_w, logical_h, dot_sz * 0.5, 0.0],
+                        fill_color: dot_col,
+                        border_color: dot_col,
+                        params: [0.0, 0.0, 0.95, 0.0],
+                    },
+                    TexKind::Dummy,
+                ));
+            }
+
+            // Minimal translucent Apple-style SDF vector hover pill ONLY when hovering top bezel.
+            if is_hovered {
+                let dot_col = self.status_dot_color(&tile.owner, tile.reconnecting);
                 draws.push((
                     QuadUniform {
                         rect: rect_arr(layout.pill_rect),
                         viewport: [logical_w, logical_h, layout.pill_rect.h * 0.5, 1.0],
-                        fill_color: [0.04, 0.06, 0.11, 0.84],
-                        border_color: [1.0, 1.0, 1.0, 0.16],
-                        params: [1.0, 0.0, 0.94, 0.0],
+                        fill_color: self.color(18, 20, 25, 0.84),
+                        border_color: dot_col,
+                        params: [3.0, 0.0, 1.0, 0.0],
                     },
-                    TexKind::TilePill(tile.descriptor.id.clone()),
+                    TexKind::Dummy,
                 ));
             }
         }
 
-        // 3. Minimalist top-right window HUD pill
-        if self.hud_pill.is_some() {
-            let hw = (logical_w - 28.0).min(470.0);
-            let hh = 24.0;
+        // 3. Minimalist empty-state phone silhouette (no retro bitmap text).
+        if tiles.is_empty() {
+            let pad = 10.0f32;
+            let bw = (logical_w - pad * 2.0).max(48.0);
+            let bh = (logical_h - pad * 2.0).max(80.0);
+            let br = (bw.min(bh) * 0.13).clamp(14.0, 44.0);
             draws.push((
                 QuadUniform {
-                    rect: [logical_w - hw - 14.0, 10.0, hw, hh],
-                    viewport: [logical_w, logical_h, hh * 0.5, 1.0],
-                    fill_color: [0.05, 0.08, 0.14, 0.8],
-                    border_color: [0.58, 0.64, 0.72, 0.2],
-                    params: [1.0, 0.0, 0.92, 0.0],
+                    rect: [pad, pad, bw, bh],
+                    viewport: [logical_w, logical_h, br, 1.3],
+                    fill_color: self.color(16, 17, 21, 1.0),
+                    border_color: self.color(54, 58, 68, 0.55),
+                    params: [0.0, 0.0, 1.0, 0.0],
                 },
-                TexKind::Hud,
+                TexKind::Dummy,
             ));
-        }
 
-        // 4. Centered empty-state pill when 0 devices connected
-        if tiles.is_empty() && self.empty_pill.is_some() {
-            let ew = 320.0;
-            let eh = 34.0;
+            let dot_sz = 8.0f32;
+            let dot_col = if daemon_connected {
+                self.color(16, 185, 129, 0.85)
+            } else {
+                self.color(245, 158, 11, 0.85)
+            };
             draws.push((
                 QuadUniform {
-                    rect: [(logical_w - ew) * 0.5, (logical_h - eh) * 0.5, ew, eh],
-                    viewport: [logical_w, logical_h, eh * 0.5, 1.0],
-                    fill_color: [0.05, 0.08, 0.14, 0.85],
-                    border_color: [0.58, 0.64, 0.72, 0.22],
-                    params: [1.0, 0.0, 0.95, 0.0],
+                    rect: [
+                        (logical_w - dot_sz) * 0.5,
+                        (logical_h - dot_sz) * 0.5,
+                        dot_sz,
+                        dot_sz,
+                    ],
+                    viewport: [logical_w, logical_h, dot_sz * 0.5, 0.0],
+                    fill_color: dot_col,
+                    border_color: dot_col,
+                    params: [0.0, 0.0, 1.0, 0.0],
                 },
-                TexKind::Empty,
+                TexKind::Dummy,
             ));
         }
 
@@ -641,9 +618,9 @@ impl GpuRenderer {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.024,
-                            g: 0.035,
-                            b: 0.067,
+                            r: bg_col[0] as f64,
+                            g: bg_col[1] as f64,
+                            b: bg_col[2] as f64,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -665,21 +642,6 @@ impl GpuRenderer {
                         .get(id)
                         .map(|e| &e.bind_group)
                         .unwrap_or(&self.dummy_tex_bg),
-                    TexKind::TilePill(id) => self
-                        .tile_pills
-                        .get(id)
-                        .map(|p| &p.bind_group)
-                        .unwrap_or(&self.dummy_tex_bg),
-                    TexKind::Hud => self
-                        .hud_pill
-                        .as_ref()
-                        .map(|p| &p.bind_group)
-                        .unwrap_or(&self.dummy_tex_bg),
-                    TexKind::Empty => self
-                        .empty_pill
-                        .as_ref()
-                        .map(|p| &p.bind_group)
-                        .unwrap_or(&self.dummy_tex_bg),
                 };
                 pass.set_bind_group(1, bg, &[]);
                 pass.draw(0..6, 0..1);
@@ -688,55 +650,55 @@ impl GpuRenderer {
 
         self.queue.submit(Some(encoder.finish()));
         output.present();
-        let _ = &self.tile_pills;
-        let _ = &self.hud_pill;
-        let _ = &self.empty_pill;
         Ok(())
+    }
+
+    fn status_dot_color(&self, owner: &ControlOwner, reconnecting: bool) -> [f32; 4] {
+        if reconnecting {
+            return self.color(245, 158, 11, 1.0);
+        }
+        match owner {
+            ControlOwner::Idle => self.color(148, 163, 184, 0.85),
+            ControlOwner::Ai { .. } => self.color(56, 189, 248, 1.0),
+            ControlOwner::Human { .. } => self.color(16, 185, 129, 1.0),
+        }
+    }
+
+    fn bezel_rim_color(
+        &self,
+        owner: &ControlOwner,
+        reconnecting: bool,
+        focused: bool,
+        multi_device: bool,
+    ) -> [f32; 4] {
+        if reconnecting {
+            return self.color(245, 158, 11, 0.88);
+        }
+        match owner {
+            ControlOwner::Idle => {
+                if focused && multi_device {
+                    self.color(115, 122, 138, 0.65)
+                } else {
+                    self.color(68, 72, 82, 0.58)
+                }
+            }
+            ControlOwner::Ai { .. } => self.color(56, 189, 248, 0.92),
+            ControlOwner::Human { .. } => self.color(16, 185, 129, 0.92),
+        }
+    }
+}
+
+fn srgb_u8_to_linear(c: u8) -> f32 {
+    let s = c as f32 / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
     }
 }
 
 fn rect_arr(r: Rect) -> [f32; 4] {
     [r.x, r.y, r.w, r.h]
-}
-
-fn status_badge(owner: &ControlOwner, reconnecting: bool) -> (&'static str, [u8; 4]) {
-    if reconnecting {
-        return ("RECONNECT", [245, 158, 11, 255]);
-    }
-    match owner {
-        ControlOwner::Idle => ("IDLE", [100, 116, 139, 255]),
-        ControlOwner::Ai { .. } => ("AI", [56, 189, 248, 255]),
-        ControlOwner::Human { .. } => ("HUMAN", [16, 185, 129, 255]),
-    }
-}
-
-fn bezel_rim_color(owner: &ControlOwner, reconnecting: bool, focused: bool) -> [f32; 4] {
-    let alpha = if focused { 0.92 } else { 0.55 };
-    if reconnecting {
-        return [0.96, 0.62, 0.04, alpha];
-    }
-    match owner {
-        ControlOwner::Idle => [0.85, 0.90, 0.98, if focused { 0.36 } else { 0.14 }],
-        ControlOwner::Ai { .. } => [0.22, 0.74, 0.97, alpha],
-        ControlOwner::Human { .. } => [0.06, 0.73, 0.51, alpha],
-    }
-}
-
-fn truncate_ascii(s: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    for ch in s.chars() {
-        if out.len() >= max_chars {
-            break;
-        }
-        if ch.is_ascii() {
-            out.push(ch.to_ascii_uppercase());
-        }
-    }
-    if out.is_empty() {
-        "DEVICE".to_string()
-    } else {
-        out
-    }
 }
 
 fn create_rgba_texture(
@@ -805,123 +767,4 @@ fn upload_rgba(queue: &wgpu::Queue, texture: &wgpu::Texture, width: u32, height:
             depth_or_array_layers: 1,
         },
     );
-}
-
-/// Rasterizes a frosted translucent pill containing a crisp colored status dot + 5x7 ASCII text.
-fn rasterize_pill_rgba(w: u32, h: u32, dot_rgba: [u8; 4], text: &str) -> Vec<u8> {
-    let (w, h) = (w as usize, h as usize);
-    let mut buf = vec![0u8; w * h * 4];
-    for px in buf.as_chunks_mut::<4>().0 {
-        px[0] = 10;
-        px[1] = 15;
-        px[2] = 28;
-        px[3] = 220;
-    }
-
-    // Draw crisp anti-aliased status dot on the left.
-    let dot_r = ((h as f32) * 0.19).clamp(3.0, 7.0);
-    let dot_cx = dot_r + 12.0;
-    let dot_cy = h as f32 * 0.5;
-    for y in 0..h {
-        for x in 0..w {
-            let dx = x as f32 + 0.5 - dot_cx;
-            let dy = y as f32 + 0.5 - dot_cy;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist <= dot_r + 1.2 {
-                let cov = (dot_r + 0.7 - dist).clamp(0.0, 1.0);
-                let idx = (y * w + x) * 4;
-                for c in 0..3 {
-                    let bg = buf[idx + c] as f32;
-                    let fg = dot_rgba[c] as f32;
-                    buf[idx + c] = (bg + (fg - bg) * cov).round() as u8;
-                }
-                buf[idx + 3] = 255;
-            }
-        }
-    }
-
-    // Draw 2x scaled crisp 5x7 ASCII glyphs.
-    let scale = if h >= 36 { 2usize } else { 1usize };
-    let glyph_step = 6 * scale;
-    let mut cursor_x = (dot_cx + dot_r + 10.0) as usize;
-    let origin_y = h.saturating_sub(7 * scale) / 2;
-
-    for ch in text.chars() {
-        if cursor_x + 5 * scale >= w.saturating_sub(8) {
-            break;
-        }
-        let rows = glyph_5x7(ch.to_ascii_uppercase());
-        for (ry, &bits) in rows.iter().enumerate() {
-            for rx in 0..5 {
-                if (bits & (1 << (4 - rx))) != 0 {
-                    for sy in 0..scale {
-                        for sx in 0..scale {
-                            let px = cursor_x + rx * scale + sx;
-                            let py = origin_y + ry * scale + sy;
-                            if px < w && py < h {
-                                let idx = (py * w + px) * 4;
-                                buf[idx] = 226;
-                                buf[idx + 1] = 232;
-                                buf[idx + 2] = 240;
-                                buf[idx + 3] = 255;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        cursor_x += glyph_step;
-    }
-
-    buf
-}
-
-fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch {
-        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
-        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0E],
-        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
-        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
-        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
-        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-        '6' => [0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E],
-        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E],
-        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
-        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
-        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
-        '#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
-        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
-        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-        _ => [0x00; 7],
-    }
 }
