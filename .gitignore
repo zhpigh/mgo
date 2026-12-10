@@ -12,3 +12,7 @@
 .env
 .env.local
 .env.*.local
+
+# Python bytecode caches (e.g. from `python3 -m py_compile`).
+__pycache__/
+*.py[cod]

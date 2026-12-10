@@ -25,6 +25,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Format check
         run: cargo fmt --all -- --check
+      - name: License gate (zero-GPL / permissive-only)
+        run: |
+          python3 scripts/check-licenses.py --self-test
+          python3 scripts/check-licenses.py
       - name: Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Unit & workspace tests
@@ -41,9 +45,13 @@ jobs:
             cargo test -p mgo-backends --test linux_x11_xvfb -- --nocapture
       - name: Native desktop headless smoke (WS + decode + 0ms preemption)
         run: cargo run -p mgo-desktop -- --smoke-mock
-      - name: AI Harness script smoke (CLI --json + MCP stdio)
+      - name: AI Harness script smoke (CLI --json + MCP stdio + doctor + multi-phone mock)
         run: |
+          set -euo pipefail
           cargo build -p mgo-cli
+          python3 -m py_compile scripts/check-licenses.py examples/scripts/*.py
+          DOCTOR_JSON="$(./target/debug/mgo doctor --json)"
+          python3 -c "import json, sys; r = json.loads(sys.argv[1]); assert r['host']['os'] and isinstance(r['checks'], list) and len(r['checks']) > 0, r" "$DOCTOR_JSON"
           ./target/debug/mgo daemon --mock --bind 127.0.0.1:17329 &
           DAEMON_PID=$!
           trap "kill ${DAEMON_PID} 2>/dev/null || true" EXIT
@@ -54,6 +62,7 @@ jobs:
           MGO_BIN=./target/debug/mgo ./examples/scripts/drive-target.sh mock-android-01 http://127.0.0.1:17329
           MGO_BIN=./target/debug/mgo python3 ./examples/scripts/mcp-smoke.py mock-android-01 http://127.0.0.1:17329
           MGO_BIN=./target/debug/mgo node ./examples/scripts/mcp-smoke.mjs mock-desktop-01 http://127.0.0.1:17329
+          MGO_BIN=./target/debug/mgo python3 ./examples/scripts/multi-phone-mcp-demo.py --mock
 
   windows:
     name: check (windows-latest)
@@ -65,12 +74,31 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: License gate (zero-GPL / permissive-only)
+        run: |
+          python scripts/check-licenses.py --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/check-licenses.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Unit & workspace tests
         run: cargo test --workspace
       - name: End-to-end mock verification
         run: cargo run -p mgo-cli -- verify --mock --json
+      - name: Doctor JSON & Python script smoke (multi-phone MCP mock)
+        run: |
+          $env:PYTHONUTF8 = "1"
+          $pyFiles = @("scripts/check-licenses.py") + @(Get-ChildItem examples/scripts/*.py | ForEach-Object { $_.FullName })
+          python -m py_compile @pyFiles
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $doctorJson = (.\target\debug\mgo.exe doctor --json) -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $doctorJson | python -c "import json, sys; r = json.load(sys.stdin); assert r['host']['os'] and isinstance(r['checks'], list) and len(r['checks']) > 0, r"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:MGO_BIN = (Resolve-Path .\target\debug\mgo.exe).Path
+          python examples/scripts/multi-phone-mcp-demo.py --mock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Native desktop headless smoke (WS + decode + 0ms preemption)
         run: cargo run -p mgo-desktop -- --smoke-mock
 
@@ -84,11 +112,22 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: License gate (zero-GPL / permissive-only)
+        run: |
+          python3 scripts/check-licenses.py --self-test
+          python3 scripts/check-licenses.py
       - name: Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Unit & workspace tests
         run: cargo test --workspace
       - name: End-to-end mock verification
         run: cargo run -p mgo-cli -- verify --mock --json
+      - name: Doctor JSON & Python script smoke (multi-phone MCP mock)
+        run: |
+          set -euo pipefail
+          python3 -m py_compile scripts/check-licenses.py examples/scripts/*.py
+          DOCTOR_JSON="$(./target/debug/mgo doctor --json)"
+          python3 -c "import json, sys; r = json.loads(sys.argv[1]); assert r['host']['os'] and isinstance(r['checks'], list) and len(r['checks']) > 0, r" "$DOCTOR_JSON"
+          MGO_BIN=./target/debug/mgo python3 ./examples/scripts/multi-phone-mcp-demo.py --mock
       - name: Native desktop headless smoke (WS + decode + 0ms preemption)
         run: cargo run -p mgo-desktop -- --smoke-mock

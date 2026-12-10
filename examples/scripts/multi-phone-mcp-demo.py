@@ -54,11 +54,15 @@ class McpClient:
         assert self._proc.stdin is not None and self._proc.stdout is not None
 
     def __enter__(self) -> "McpClient":
-        init = self.rpc("initialize", {})
-        server_name = init.get("result", {}).get("serverInfo", {}).get("name")
-        if server_name != "mgo-mcp":
-            raise RuntimeError(f"unexpected MCP serverInfo: {init}")
-        return self
+        try:
+            init = self.rpc("initialize", {})
+            server_name = init.get("result", {}).get("serverInfo", {}).get("name")
+            if server_name != "mgo-mcp":
+                raise RuntimeError(f"unexpected MCP serverInfo: {init}")
+            return self
+        except BaseException:
+            self.close()
+            raise
 
     def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
         self.close()
