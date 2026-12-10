@@ -78,6 +78,249 @@ pub struct RunnerHealth {
     pub scale: Option<f64>,
 }
 
+/// Default per-UDID TTL for caching positive `/health` responses (1500ms) so rapid or
+/// concurrent `discover()` polls do not hammer `/var/run/usbmuxd`.
+pub const DEFAULT_HEALTH_CACHE_TTL: Duration = Duration::from_millis(1_500);
+/// Default maximum consecutive transient retries when `mgo-ios-capture` exits/EOFs during
+/// macOS CoreMediaIO USB re-enumeration.
+pub const DEFAULT_CAPTURE_MAX_RETRIES: u32 = 2;
+/// Default initial backoff before retry #1 of `mgo-ios-capture`.
+pub const DEFAULT_CAPTURE_INITIAL_BACKOFF: Duration = Duration::from_millis(350);
+/// Default maximum backoff cap for bounded `mgo-ios-capture` recovery.
+pub const DEFAULT_CAPTURE_MAX_BACKOFF: Duration = Duration::from_millis(1_500);
+
+#[derive(Debug, Clone)]
+struct CachedHealthEntry {
+    health: RunnerHealth,
+    cached_at: std::time::Instant,
+}
+
+#[derive(Debug, Default)]
+struct HealthSlot {
+    entry: Option<CachedHealthEntry>,
+    generation: u64,
+}
+
+/// Short-TTL per-UDID cache for positive iOS runner `/health` responses.
+///
+/// Safety guarantees:
+/// - Only positive (`health.ok == true`) responses are cached; errors/disconnects never cache.
+/// - `invalidate(udid)` is synchronous, non-blocking, and bumps a per-UDID generation counter
+///   so any transport error immediately invalidates the cache AND prevents an in-flight probe
+///   from resurrecting stale health (fail-closed preserved).
+/// - Concurrent polls for the same UDID coalesce behind a per-UDID probe gate without blocking
+///   other UDIDs.
+#[derive(Clone, Default)]
+pub struct RunnerHealthCache {
+    slots: Arc<std::sync::Mutex<HashMap<String, HealthSlot>>>,
+    probe_gates: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+impl RunnerHealthCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_fresh(&self, udid: &str, ttl: Duration) -> Option<RunnerHealth> {
+        self.snapshot_fresh_or_gen(udid, ttl).ok()
+    }
+
+    pub fn insert(&self, udid: &str, health: RunnerHealth) {
+        if !health.ok {
+            self.invalidate(udid);
+            return;
+        }
+        let mut map = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let slot = map.entry(udid.to_string()).or_default();
+        slot.generation = slot.generation.wrapping_add(1);
+        slot.entry = Some(CachedHealthEntry {
+            health,
+            cached_at: std::time::Instant::now(),
+        });
+    }
+
+    /// Immediately invalidates any cached `/health` entry for `udid`.
+    pub fn invalidate(&self, udid: &str) {
+        let mut map = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let slot = map.entry(udid.to_string()).or_default();
+        slot.entry = None;
+        slot.generation = slot.generation.wrapping_add(1);
+    }
+
+    /// Invalidates `udid` immediately whenever `res` is an error (transport/timeout/unavailable).
+    pub fn invalidate_on_error<T>(&self, udid: &str, res: &Result<T, BackendError>) {
+        if res.is_err() {
+            self.invalidate(udid);
+        }
+    }
+
+    fn snapshot_fresh_or_gen(&self, udid: &str, ttl: Duration) -> Result<RunnerHealth, u64> {
+        let mut map = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let slot = map.entry(udid.to_string()).or_default();
+        if let Some(ref cached) = slot.entry {
+            if cached.health.ok && cached.cached_at.elapsed() < ttl {
+                return Ok(cached.health.clone());
+            }
+            slot.entry = None;
+        }
+        Err(slot.generation)
+    }
+
+    fn commit_probe_result(&self, udid: &str, expected_gen: u64, health: Option<&RunnerHealth>) {
+        let mut map = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let slot = map.entry(udid.to_string()).or_default();
+        match health {
+            Some(h) if h.ok => {
+                // Only cache if no concurrent invalidation occurred while the probe was in flight.
+                if slot.generation == expected_gen {
+                    slot.entry = Some(CachedHealthEntry {
+                        health: h.clone(),
+                        cached_at: std::time::Instant::now(),
+                    });
+                }
+            }
+            _ => {
+                slot.entry = None;
+                slot.generation = slot.generation.wrapping_add(1);
+            }
+        }
+    }
+
+    fn probe_gate_for(&self, udid: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self
+            .probe_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            gates
+                .entry(udid.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    /// Returns a cached fresh `/health` result within `ttl`, or runs `probe` once per UDID
+    /// and caches positive responses if not concurrently invalidated.
+    pub async fn get_or_probe<F, Fut>(
+        &self,
+        udid: &str,
+        ttl: Duration,
+        probe: F,
+    ) -> Option<RunnerHealth>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Option<RunnerHealth>>,
+    {
+        if let Ok(cached) = self.snapshot_fresh_or_gen(udid, ttl) {
+            return Some(cached);
+        }
+        let gate = self.probe_gate_for(udid);
+        let _guard = gate.lock().await;
+        let expected_gen = match self.snapshot_fresh_or_gen(udid, ttl) {
+            Ok(cached) => return Some(cached),
+            Err(generation) => generation,
+        };
+        let result = probe().await;
+        self.commit_probe_result(udid, expected_gen, result.as_ref());
+        result.filter(|h| h.ok)
+    }
+}
+
+/// Bounded retry/backoff policy for transient `mgo-ios-capture` CoreMediaIO USB re-enumeration
+/// exits or EOFs during startup or stream restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureRetryPolicy {
+    pub max_consecutive_retries: u32,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+}
+
+impl Default for CaptureRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_consecutive_retries: DEFAULT_CAPTURE_MAX_RETRIES,
+            initial_backoff: DEFAULT_CAPTURE_INITIAL_BACKOFF,
+            max_backoff: DEFAULT_CAPTURE_MAX_BACKOFF,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureGiveUpReason {
+    ShutdownRequested,
+    DeviceDisconnectedFromUsb,
+    RetriesExhausted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureRetryDecision {
+    RetryAfter { attempt: u32, backoff: Duration },
+    GiveUp(CaptureGiveUpReason),
+}
+
+/// Deterministic bounded retry/backoff state tracker for `mgo-ios-capture` transient exits.
+#[derive(Debug, Clone)]
+pub struct CaptureRetryState {
+    policy: CaptureRetryPolicy,
+    consecutive_failures: u32,
+}
+
+impl CaptureRetryState {
+    pub fn new(policy: CaptureRetryPolicy) -> Self {
+        Self {
+            policy,
+            consecutive_failures: 0,
+        }
+    }
+
+    /// Resets the consecutive failure budget once live video frames are flowing cleanly.
+    pub fn record_live_frame(&mut self) {
+        self.consecutive_failures = 0;
+    }
+
+    pub fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+
+    /// Evaluates whether a transient `mgo-ios-capture` exit/EOF should be retried.
+    pub fn on_capture_exit(
+        &mut self,
+        still_alive: bool,
+        usb_connected: bool,
+    ) -> CaptureRetryDecision {
+        if !still_alive {
+            return CaptureRetryDecision::GiveUp(CaptureGiveUpReason::ShutdownRequested);
+        }
+        if !usb_connected {
+            return CaptureRetryDecision::GiveUp(CaptureGiveUpReason::DeviceDisconnectedFromUsb);
+        }
+        if self.consecutive_failures >= self.policy.max_consecutive_retries {
+            return CaptureRetryDecision::GiveUp(CaptureGiveUpReason::RetriesExhausted);
+        }
+        let attempt = self.consecutive_failures.saturating_add(1);
+        let shift = self.consecutive_failures.min(16);
+        let factor = 1u32 << shift;
+        let backoff = self
+            .policy
+            .initial_backoff
+            .saturating_mul(factor)
+            .min(self.policy.max_backoff);
+        self.consecutive_failures = attempt;
+        CaptureRetryDecision::RetryAfter { attempt, backoff }
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[derive(Debug, Deserialize)]
 struct RunnerTreeResponse {
@@ -745,6 +988,7 @@ struct IosStreamState {
     cached_keyframe: Arc<RwLock<Option<FramePacket>>>,
     snap_rx: watch::Receiver<Option<RgbaFrame>>,
     alive: Arc<AtomicBool>,
+    shutdown_tx: watch::Sender<bool>,
     last_h264_ms: Arc<AtomicU64>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     latency: Arc<Mutex<LatencyTracker>>,
@@ -782,6 +1026,7 @@ impl IosStreamState {
 
     async fn shutdown(&self) {
         self.alive.store(false, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
         // Send QUIT\n and wait briefly for mgo-ios-capture to run `session.stopRunning()`
         // BEFORE aborting the stdout reader task so the stdout pipe does not break while
         // the helper is processing QUIT.
@@ -812,6 +1057,7 @@ impl IosStreamState {
 impl Drop for IosStreamState {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
         for task in &self.tasks {
             task.abort();
         }
@@ -973,6 +1219,7 @@ type RunnerConnSlot = Arc<Mutex<Option<PooledKeepAliveConn<UsbmuxTransport>>>>;
 struct RunnerConnPool {
     slots: Arc<Mutex<HashMap<String, RunnerConnSlot>>>,
     ready_at_ms: Arc<Mutex<HashMap<String, u64>>>,
+    health_cache: RunnerHealthCache,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -993,7 +1240,12 @@ impl RunnerConnPool {
     }
 
     async fn invalidate_ready(&self, udid: &str) {
+        self.health_cache.invalidate(udid);
         self.ready_at_ms.lock().await.remove(udid);
+    }
+
+    fn health_cache(&self) -> &RunnerHealthCache {
+        &self.health_cache
     }
 
     async fn is_recently_ready(&self, udid: &str, max_age_ms: u64) -> bool {
@@ -1174,6 +1426,27 @@ impl IosBackend {
     }
 
     #[cfg(target_os = "macos")]
+    async fn is_usb_device_connected(udid: &str) -> bool {
+        let check_timeout = Duration::from_millis(500);
+        let Ok(Ok(mut list_sock)) =
+            timeout(check_timeout, UnixStream::connect(USBMUXD_SOCKET_PATH)).await
+        else {
+            return false;
+        };
+        let Ok(list_xml) = usbmux_rpc_with_timeout(
+            &mut list_sock,
+            build_usbmux_list_devices_plist(),
+            1,
+            check_timeout,
+        )
+        .await
+        else {
+            return false;
+        };
+        parse_usbmux_device_id(&list_xml, udid).is_some()
+    }
+
+    #[cfg(target_os = "macos")]
     async fn usbmux_connect(udid: &str, port: u16) -> Result<UnixStream, BackendError> {
         let mut list_sock = UnixStream::connect(USBMUXD_SOCKET_PATH)
             .await
@@ -1298,13 +1571,21 @@ impl IosBackend {
             };
             let res = timeout(req_timeout, fut)
                 .await
-                .map_err(|_| BackendError::Unavailable(format!("iOS runner timeout on {path}")))?;
-            if res.is_ok() {
-                pool.mark_ready(udid).await;
-            } else {
-                pool.invalidate_ready(udid).await;
-            }
-            return res;
+                .map_err(|_| BackendError::Unavailable(format!("iOS runner timeout on {path}")));
+            return match res {
+                Ok(Ok(ok)) => {
+                    pool.mark_ready(udid).await;
+                    Ok(ok)
+                }
+                Ok(Err(e)) => {
+                    pool.invalidate_ready(udid).await;
+                    Err(e)
+                }
+                Err(timeout_err) => {
+                    pool.invalidate_ready(udid).await;
+                    Err(timeout_err)
+                }
+            };
         }
 
         let port = Self::runner_port();
@@ -1354,15 +1635,25 @@ impl IosBackend {
         udid: &str,
         probe_timeout: Duration,
     ) -> Option<RunnerHealth> {
-        let (status, body) = self
-            .runner_http_request(udid, "GET", "/health", None, probe_timeout)
+        self.runner_pool
+            .health_cache()
+            .get_or_probe(udid, DEFAULT_HEALTH_CACHE_TTL, || async {
+                let (status, body) = self
+                    .runner_http_request(udid, "GET", "/health", None, probe_timeout)
+                    .await
+                    .ok()?;
+                if status != 200 {
+                    self.runner_pool.invalidate_ready(udid).await;
+                    return None;
+                }
+                let health: RunnerHealth = serde_json::from_slice(&body).ok()?;
+                if !health.ok {
+                    self.runner_pool.invalidate_ready(udid).await;
+                    return None;
+                }
+                Some(health)
+            })
             .await
-            .ok()?;
-        if status != 200 {
-            return None;
-        }
-        let health: RunnerHealth = serde_json::from_slice(&body).ok()?;
-        health.ok.then_some(health)
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1389,35 +1680,73 @@ impl IosBackend {
     #[cfg(target_os = "macos")]
     async fn capture_once_png(&self, udid: &str) -> Result<RgbaFrame, BackendError> {
         let bin = self.ensure_capture_binary().await?;
-        let out = timeout(
-            Duration::from_secs(10),
-            Command::new(&bin)
+        let mut retry_state = CaptureRetryState::new(CaptureRetryPolicy::default());
+
+        loop {
+            let child = Command::new(&bin)
                 .args(["--udid", udid, "--once-png"])
+                .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .output(),
-        )
-        .await
-        .map_err(|_| BackendError::Unavailable("iOS USB frame capture timed out".into()))?
-        .map_err(|e| BackendError::Internal(format!("spawn mgo-ios-capture failed: {e}")))?;
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| {
+                    BackendError::Internal(format!("spawn mgo-ios-capture failed: {e}"))
+                })?;
 
-        if !out.status.success() || out.stdout.len() < 21 {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(BackendError::Unavailable(format!(
-                "iOS USB frame capture failed: {}",
-                err.trim()
-            )));
+            let attempt_res: Result<RgbaFrame, BackendError> =
+                match timeout(Duration::from_secs(10), child.wait_with_output()).await {
+                    Err(_) => Err(BackendError::Unavailable(
+                        "iOS USB frame capture timed out".into(),
+                    )),
+                    Ok(Err(e)) => Err(BackendError::Unavailable(format!(
+                        "mgo-ios-capture wait failed: {e}"
+                    ))),
+                    Ok(Ok(out)) => {
+                        if !out.status.success() || out.stdout.len() < 21 {
+                            let err = String::from_utf8_lossy(&out.stderr);
+                            Err(BackendError::Unavailable(format!(
+                                "iOS USB frame capture failed: {}",
+                                err.trim()
+                            )))
+                        } else {
+                            let mut hdr_buf = [0u8; 21];
+                            hdr_buf.copy_from_slice(&out.stdout[..21]);
+                            let hdr = parse_capture_header(&hdr_buf);
+                            let end = 21 + hdr.payload_len as usize;
+                            if hdr.kind != 4 || out.stdout.len() < end {
+                                Err(BackendError::Internal(
+                                    "unexpected capture frame from mgo-ios-capture --once-png"
+                                        .into(),
+                                ))
+                            } else {
+                                decode_png_to_rgba(&out.stdout[21..end], hdr.timestamp_ms)
+                                    .map_err(BackendError::Internal)
+                            }
+                        }
+                    }
+                };
+
+            match attempt_res {
+                Ok(frame) => return Ok(frame),
+                Err(err @ BackendError::Unavailable(_)) => {
+                    let usb_connected = Self::is_usb_device_connected(udid).await;
+                    match retry_state.on_capture_exit(true, usb_connected) {
+                        CaptureRetryDecision::RetryAfter { attempt, backoff } => {
+                            debug!(
+                                udid = %udid,
+                                attempt,
+                                backoff_ms = backoff.as_millis() as u64,
+                                "transient mgo-ios-capture --once-png exit; retrying"
+                            );
+                            sleep(backoff).await;
+                        }
+                        CaptureRetryDecision::GiveUp(_) => return Err(err),
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         }
-        let mut hdr_buf = [0u8; 21];
-        hdr_buf.copy_from_slice(&out.stdout[..21]);
-        let hdr = parse_capture_header(&hdr_buf);
-        let end = 21 + hdr.payload_len as usize;
-        if hdr.kind != 4 || out.stdout.len() < end {
-            return Err(BackendError::Internal(
-                "unexpected capture frame from mgo-ios-capture --once-png".into(),
-            ));
-        }
-        decode_png_to_rgba(&out.stdout[21..end], hdr.timestamp_ms).map_err(BackendError::Internal)
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1439,6 +1768,7 @@ impl IosBackend {
         )
         .await?;
         if status != 200 || png_bytes.is_empty() {
+            pool.invalidate_ready(udid).await;
             return Err(BackendError::Unavailable(format!(
                 "iOS runner /screenshot failed (HTTP {status})"
             )));
@@ -1510,6 +1840,7 @@ impl ControlBackend for IosBackend {
                     self.probe_runner_health(&e.identifier, Duration::from_millis(500))
                         .await
                 } else {
+                    self.runner_pool.invalidate_ready(&e.identifier).await;
                     None
                 };
                 let mut desc = build_ios_device_descriptor(
@@ -1600,6 +1931,7 @@ impl ControlBackend for IosBackend {
             let cached_config = Arc::new(RwLock::new(None::<FramePacket>));
             let cached_keyframe = Arc::new(RwLock::new(None::<FramePacket>));
             let alive = Arc::new(AtomicBool::new(true));
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let last_h264_ms = Arc::new(AtomicU64::new(0));
             let seq_counter = Arc::new(AtomicU32::new(0));
             let latency = Arc::new(Mutex::new(LatencyTracker::new(64)));
@@ -1608,14 +1940,16 @@ impl ControlBackend for IosBackend {
 
             let mut tasks = Vec::new();
 
-            // Task 1: Hardware-encoded CoreMediaIO USB H.264 stream (60fps) with automatic
-            // clean restart if CoreMediaIO is momentarily busy or resets.
+            // Task 1: Hardware-encoded CoreMediaIO USB H.264 stream (60fps) with bounded
+            // auto-recovery (up to 2 retries with short bounded backoff when the device is
+            // still attached over USB) on transient CoreMediaIO USB re-enumeration exits/EOFs.
             if let Some(bin) = capture_bin {
                 let tx_c = tx.clone();
                 let dims_tx_c = dims_tx.clone();
                 let cfg_c = Arc::clone(&cached_config);
                 let kf_c = Arc::clone(&cached_keyframe);
                 let alive_c = Arc::clone(&alive);
+                let mut shutdown_rx_c = shutdown_rx.clone();
                 let last_h264_c = Arc::clone(&last_h264_ms);
                 let seq_c = Arc::clone(&seq_counter);
                 let lat_c = Arc::clone(&latency);
@@ -1624,8 +1958,8 @@ impl ControlBackend for IosBackend {
                 let udid_c = udid.clone();
 
                 tasks.push(tokio::spawn(async move {
-                    let mut restart_backoff_ms: u64 = 1_500;
-                    while alive_c.load(Ordering::Acquire) {
+                    let mut retry_state = CaptureRetryState::new(CaptureRetryPolicy::default());
+                    while alive_c.load(Ordering::Acquire) && !*shutdown_rx_c.borrow() {
                         let spawned = Command::new(&bin)
                             .args(["--udid", &udid_c, "--max-fps", "60"])
                             .stdin(Stdio::piped())
@@ -1636,28 +1970,61 @@ impl ControlBackend for IosBackend {
                         let mut child = match spawned {
                             Ok(c) => c,
                             Err(err) => {
-                                debug!(udid = %udid_c, error = %err, "mgo-ios-capture spawn failed; retrying");
-                                sleep(Duration::from_millis(restart_backoff_ms)).await;
-                                restart_backoff_ms = (restart_backoff_ms * 2).min(5_000);
-                                continue;
+                                let still_alive =
+                                    alive_c.load(Ordering::Acquire) && !*shutdown_rx_c.borrow();
+                                let usb_ok = if still_alive {
+                                    Self::is_usb_device_connected(&udid_c).await
+                                } else {
+                                    false
+                                };
+                                match retry_state.on_capture_exit(still_alive, usb_ok) {
+                                    CaptureRetryDecision::RetryAfter { attempt, backoff } => {
+                                        debug!(
+                                            udid = %udid_c,
+                                            error = %err,
+                                            attempt,
+                                            backoff_ms = backoff.as_millis() as u64,
+                                            "mgo-ios-capture spawn failed; bounded retry"
+                                        );
+                                        tokio::select! {
+                                            _ = sleep(backoff) => {}
+                                            _ = shutdown_rx_c.changed() => {
+                                                if *shutdown_rx_c.borrow() {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    CaptureRetryDecision::GiveUp(reason) => {
+                                        debug!(
+                                            udid = %udid_c,
+                                            error = %err,
+                                            ?reason,
+                                            "mgo-ios-capture spawn recovery stopped"
+                                        );
+                                        break;
+                                    }
+                                }
                             }
                         };
 
                         let Some(c_stdin) = child.stdin.take() else {
                             let _ = child.kill().await;
+                            let _ = timeout(Duration::from_millis(200), child.wait()).await;
                             break;
                         };
                         let Some(mut c_stdout) = child.stdout.take() else {
                             let _ = child.kill().await;
+                            let _ = timeout(Duration::from_millis(200), child.wait()).await;
                             break;
                         };
 
                         *stdin_c.lock().await = Some(c_stdin);
                         *child_c.lock().await = Some(child);
 
-                        let mut got_h264_frame = false;
                         let mut hdr_buf = [0u8; 21];
-                        while alive_c.load(Ordering::Acquire) {
+                        while alive_c.load(Ordering::Acquire) && !*shutdown_rx_c.borrow() {
                             if c_stdout.read_exact(&mut hdr_buf).await.is_err() {
                                 debug!(udid = %udid_c, "mgo-ios-capture stdout closed");
                                 break;
@@ -1690,8 +2057,7 @@ impl ControlBackend for IosBackend {
                                     if is_config {
                                         *cfg_c.write().await = Some(pkt.clone());
                                     } else {
-                                        got_h264_frame = true;
-                                        restart_backoff_ms = 1_500;
+                                        retry_state.record_live_frame();
                                         last_h264_c.store(now_ms(), Ordering::Release);
                                         let delta = now_ms().saturating_sub(hdr.timestamp_ms);
                                         lat_c.lock().await.record(delta);
@@ -1718,7 +2084,7 @@ impl ControlBackend for IosBackend {
                             }
                         }
 
-                        // Cleanly release child handles before retrying.
+                        // Cleanly release and reap child handles before evaluating bounded retry.
                         *stdin_c.lock().await = None;
                         if let Some(mut c) = child_c.lock().await.take()
                             && timeout(Duration::from_millis(500), c.wait()).await.is_err()
@@ -1726,14 +2092,39 @@ impl ControlBackend for IosBackend {
                             let _ = c.kill().await;
                             let _ = timeout(Duration::from_millis(200), c.wait()).await;
                         }
-                        if !alive_c.load(Ordering::Acquire) {
-                            break;
-                        }
-                        if !got_h264_frame {
-                            sleep(Duration::from_millis(restart_backoff_ms)).await;
-                            restart_backoff_ms = (restart_backoff_ms * 2).min(5_000);
+
+                        let still_alive =
+                            alive_c.load(Ordering::Acquire) && !*shutdown_rx_c.borrow();
+                        let usb_ok = if still_alive {
+                            Self::is_usb_device_connected(&udid_c).await
                         } else {
-                            sleep(Duration::from_millis(1_000)).await;
+                            false
+                        };
+                        match retry_state.on_capture_exit(still_alive, usb_ok) {
+                            CaptureRetryDecision::RetryAfter { attempt, backoff } => {
+                                debug!(
+                                    udid = %udid_c,
+                                    attempt,
+                                    backoff_ms = backoff.as_millis() as u64,
+                                    "mgo-ios-capture transient exit/EOF with USB connected; retrying"
+                                );
+                                tokio::select! {
+                                    _ = sleep(backoff) => {}
+                                    _ = shutdown_rx_c.changed() => {
+                                        if *shutdown_rx_c.borrow() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            CaptureRetryDecision::GiveUp(reason) => {
+                                debug!(
+                                    udid = %udid_c,
+                                    ?reason,
+                                    "mgo-ios-capture recovery stopped"
+                                );
+                                break;
+                            }
                         }
                     }
                 }));
@@ -1748,17 +2139,25 @@ impl ControlBackend for IosBackend {
                 let dims_tx_c = dims_tx.clone();
                 let kf_c = Arc::clone(&cached_keyframe);
                 let alive_c = Arc::clone(&alive);
+                let mut shutdown_rx_c = shutdown_rx.clone();
                 let last_h264_c = Arc::clone(&last_h264_ms);
                 let seq_c = Arc::clone(&seq_counter);
                 let lat_c = Arc::clone(&latency);
                 let udid_c = udid.clone();
 
                 tasks.push(tokio::spawn(async move {
-                    while alive_c.load(Ordering::Acquire) {
+                    while alive_c.load(Ordering::Acquire) && !*shutdown_rx_c.borrow() {
                         let last_h264 = last_h264_c.load(Ordering::Acquire);
                         if last_h264 > 0 && now_ms().saturating_sub(last_h264) < 2_500 {
                             // Live 60fps CoreMediaIO H.264 is healthy; stay idle with zero overhead.
-                            sleep(Duration::from_millis(400)).await;
+                            tokio::select! {
+                                _ = sleep(Duration::from_millis(400)) => {}
+                                _ = shutdown_rx_c.changed() => {
+                                    if *shutdown_rx_c.borrow() {
+                                        break;
+                                    }
+                                }
+                            }
                             continue;
                         }
                         match Self::runner_screenshot_png(
@@ -1790,10 +2189,24 @@ impl ControlBackend for IosBackend {
                                 *kf_c.write().await = Some(pkt.clone());
                                 let _ = tx_c.send(pkt);
                                 let _ = dims_tx_c.send((w, h));
-                                sleep(Duration::from_millis(120)).await;
+                                tokio::select! {
+                                    _ = sleep(Duration::from_millis(120)) => {}
+                                    _ = shutdown_rx_c.changed() => {
+                                        if *shutdown_rx_c.borrow() {
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                             Err(_) => {
-                                sleep(Duration::from_millis(600)).await;
+                                tokio::select! {
+                                    _ = sleep(Duration::from_millis(600)) => {}
+                                    _ = shutdown_rx_c.changed() => {
+                                        if *shutdown_rx_c.borrow() {
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1829,6 +2242,7 @@ impl ControlBackend for IosBackend {
                 cached_keyframe,
                 snap_rx,
                 alive,
+                shutdown_tx,
                 last_h264_ms,
                 stdin: stdin_slot,
                 latency,
@@ -1964,6 +2378,7 @@ impl ControlBackend for IosBackend {
                 .runner_http_request(udid, "GET", "/tree", None, Duration::from_secs(5))
                 .await?;
             if status != 200 {
+                self.runner_pool.invalidate_ready(udid).await;
                 return Err(BackendError::Unavailable(format!(
                     "iOS XCUITest runner /tree returned HTTP {status}"
                 )));
@@ -2055,6 +2470,7 @@ impl ControlBackend for IosBackend {
                         )
                         .await?;
                     if status != 200 {
+                        self.runner_pool.invalidate_ready(udid).await;
                         return Err(BackendError::Unavailable(format!(
                             "iOS XCUITest runner {path} failed with HTTP {status}"
                         )));
@@ -2074,6 +2490,7 @@ impl ControlBackend for IosBackend {
                         )
                         .await?;
                     if status != 200 {
+                        self.runner_pool.invalidate_ready(udid).await;
                         return Err(BackendError::Unavailable(format!(
                             "iOS XCUITest runner /key failed with HTTP {status}"
                         )));
@@ -2186,6 +2603,7 @@ impl ControlBackend for IosBackend {
                 .runner_http_request(udid, "POST", path, Some(&body), Duration::from_secs(8))
                 .await?;
             if status != 200 {
+                self.runner_pool.invalidate_ready(udid).await;
                 return Err(BackendError::Unavailable(format!(
                     "iOS XCUITest runner rejected {path} with HTTP {status}"
                 )));
@@ -3005,5 +3423,203 @@ mod tests {
         assert_eq!(code3, 200);
         assert_eq!(b3, b"fresh");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn health_probe_ttl_cache_hits_coalesces_expires_and_invalidates_immediately_on_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = RunnerHealthCache::new();
+        let probes = Arc::new(AtomicUsize::new(0));
+        let ok_health = || RunnerHealth {
+            ok: true,
+            runner: Some("mgo-ios-xcuitest".into()),
+            screen_points: Some(RunnerDimensions {
+                width: 390,
+                height: 844,
+            }),
+            screen_pixels: Some(RunnerDimensions {
+                width: 1170,
+                height: 2532,
+            }),
+            scale: Some(3.0),
+        };
+
+        // 1. Cold miss invokes probe once and caches within TTL
+        let p1 = Arc::clone(&probes);
+        let h1 = cache
+            .get_or_probe("UDID-CACHE-1", Duration::from_millis(500), || async move {
+                p1.fetch_add(1, Ordering::SeqCst);
+                Some(ok_health())
+            })
+            .await
+            .expect("expected healthy response");
+        assert!(h1.ok);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        // 2. Rapid subsequent polls hit cache without probing usbmuxd again
+        for _ in 0..5 {
+            let p_hit = Arc::clone(&probes);
+            let h = cache
+                .get_or_probe("UDID-CACHE-1", Duration::from_millis(500), || async move {
+                    p_hit.fetch_add(1, Ordering::SeqCst);
+                    Some(ok_health())
+                })
+                .await
+                .expect("expected cached health hit");
+            assert_eq!(h.screen_pixels.unwrap().width, 1170);
+        }
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        // 3. Immediate invalidation on transport error (Unavailable) preserves fail-closed semantics
+        let transport_err: Result<(), BackendError> =
+            Err(BackendError::Unavailable("runner disconnected".into()));
+        cache.invalidate_on_error("UDID-CACHE-1", &transport_err);
+        assert!(
+            cache
+                .get_fresh("UDID-CACHE-1", Duration::from_secs(10))
+                .is_none()
+        );
+
+        // Next poll MUST re-probe and return None when runner is actually down (fail closed!)
+        let p_down = Arc::clone(&probes);
+        let h_down = cache
+            .get_or_probe("UDID-CACHE-1", Duration::from_millis(500), || async move {
+                p_down.fetch_add(1, Ordering::SeqCst);
+                None
+            })
+            .await;
+        assert!(h_down.is_none());
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+
+        // 4. Short TTL expiry forces a fresh probe after TTL elapses
+        let p_short = Arc::clone(&probes);
+        assert!(
+            cache
+                .get_or_probe("UDID-TTL", Duration::from_millis(40), || async move {
+                    p_short.fetch_add(1, Ordering::SeqCst);
+                    Some(ok_health())
+                })
+                .await
+                .is_some()
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let p_expired = Arc::clone(&probes);
+        assert!(
+            cache
+                .get_or_probe("UDID-TTL", Duration::from_millis(40), || async move {
+                    p_expired.fetch_add(1, Ordering::SeqCst);
+                    Some(ok_health())
+                })
+                .await
+                .is_some()
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 4);
+
+        // 5. Concurrent invalidation while an in-flight probe is running must NOT resurrect stale health
+        let started = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        let cache_c = cache.clone();
+        let started_c = Arc::clone(&started);
+        let proceed_c = Arc::clone(&proceed);
+        let inflight = tokio::spawn(async move {
+            cache_c
+                .get_or_probe("UDID-RACE", Duration::from_secs(5), || async move {
+                    started_c.notify_one();
+                    proceed_c.notified().await;
+                    Some(ok_health())
+                })
+                .await
+        });
+        started.notified().await;
+        cache.invalidate("UDID-RACE");
+        proceed.notify_one();
+        let _ = inflight.await.unwrap();
+        assert!(
+            cache
+                .get_fresh("UDID-RACE", Duration::from_secs(5))
+                .is_none(),
+            "stale in-flight probe must not overwrite a concurrent transport-error invalidation"
+        );
+    }
+
+    #[test]
+    fn capture_retry_state_enforces_bounded_backoff_usb_presence_and_shutdown() {
+        let policy = CaptureRetryPolicy {
+            max_consecutive_retries: 2,
+            initial_backoff: Duration::from_millis(350),
+            max_backoff: Duration::from_millis(1_000),
+        };
+        let mut state = CaptureRetryState::new(policy);
+
+        // Attempt 1 & 2 retry with bounded exponential backoff while USB is still connected
+        assert_eq!(
+            state.on_capture_exit(true, true),
+            CaptureRetryDecision::RetryAfter {
+                attempt: 1,
+                backoff: Duration::from_millis(350),
+            }
+        );
+        assert_eq!(state.consecutive_failures(), 1);
+
+        assert_eq!(
+            state.on_capture_exit(true, true),
+            CaptureRetryDecision::RetryAfter {
+                attempt: 2,
+                backoff: Duration::from_millis(700),
+            }
+        );
+        assert_eq!(state.consecutive_failures(), 2);
+
+        // Attempt 3 exhausts bounded budget -> gives up cleanly (no infinite respawn loop)
+        assert_eq!(
+            state.on_capture_exit(true, true),
+            CaptureRetryDecision::GiveUp(CaptureGiveUpReason::RetriesExhausted)
+        );
+
+        // Receiving a live frame resets retry budget for future transient USB re-enumeration
+        state.record_live_frame();
+        assert_eq!(state.consecutive_failures(), 0);
+        assert_eq!(
+            state.on_capture_exit(true, true),
+            CaptureRetryDecision::RetryAfter {
+                attempt: 1,
+                backoff: Duration::from_millis(350),
+            }
+        );
+
+        // Unplugging USB gives up immediately without wasting backoff or leaking processes
+        assert_eq!(
+            state.on_capture_exit(true, false),
+            CaptureRetryDecision::GiveUp(CaptureGiveUpReason::DeviceDisconnectedFromUsb)
+        );
+
+        // Shutdown gives up immediately even when USB is still connected
+        assert_eq!(
+            state.on_capture_exit(false, true),
+            CaptureRetryDecision::GiveUp(CaptureGiveUpReason::ShutdownRequested)
+        );
+
+        // Backoff cap is strictly respected even with larger retry budgets
+        let mut capped = CaptureRetryState::new(CaptureRetryPolicy {
+            max_consecutive_retries: 4,
+            initial_backoff: Duration::from_millis(600),
+            max_backoff: Duration::from_millis(1_000),
+        });
+        assert_eq!(
+            capped.on_capture_exit(true, true),
+            CaptureRetryDecision::RetryAfter {
+                attempt: 1,
+                backoff: Duration::from_millis(600),
+            }
+        );
+        assert_eq!(
+            capped.on_capture_exit(true, true),
+            CaptureRetryDecision::RetryAfter {
+                attempt: 2,
+                backoff: Duration::from_millis(1_000),
+            }
+        );
     }
 }
