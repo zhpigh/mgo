@@ -12,26 +12,31 @@ use mgo_core::{
     validate_app_id,
 };
 use serde::Deserialize;
-#[cfg(target_os = "macos")]
 use std::collections::HashMap;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::process::Stdio;
-#[cfg(target_os = "macos")]
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(target_os = "macos")]
+use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 #[cfg(target_os = "macos")]
 use tokio::net::UnixStream;
 #[cfg(target_os = "macos")]
 use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::RwLock;
 #[cfg(target_os = "macos")]
-use tokio::sync::{Mutex, Notify, RwLock, broadcast};
+use tokio::sync::{Mutex, broadcast, watch};
 #[cfg(target_os = "macos")]
 use tokio::time::{Duration, sleep, timeout};
 #[cfg(target_os = "macos")]
 use tracing::{debug, warn};
+
+/// Maximum HTTP response size accepted from the iOS XCUITest runner (16 MiB).
+pub const MAX_RUNNER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 #[cfg(target_os = "macos")]
 const CAPTURE_HELPER_SWIFT: &str = include_str!("../ios_capture/mgo_ios_capture.swift");
@@ -135,7 +140,8 @@ pub fn parse_usbmux_result_code(xml: &str) -> Option<i64> {
         .ok()
 }
 
-/// Parses a single HTTP/1.1 response into `(status_code, body_bytes)`.
+/// Parses a single HTTP/1.1 response into `(status_code, body_bytes)`, validating any
+/// `Content-Length` header against negative, non-numeric, conflicting, or oversized values.
 pub fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
     let sep = raw
         .windows(4)
@@ -143,8 +149,8 @@ pub fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
         .ok_or_else(|| "malformed HTTP response: missing header terminator".to_string())?;
     let header_str = std::str::from_utf8(&raw[..sep])
         .map_err(|_| "malformed HTTP response: non-UTF8 headers".to_string())?;
-    let status_line = header_str
-        .lines()
+    let mut lines = header_str.lines();
+    let status_line = lines
         .next()
         .ok_or_else(|| "malformed HTTP response: empty status line".to_string())?;
     let status_code = status_line
@@ -152,7 +158,103 @@ pub fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| format!("malformed HTTP status line: {status_line}"))?;
-    Ok((status_code, raw[sep + 4..].to_vec()))
+
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            let val = v.trim();
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("invalid Content-Length header: {val}"));
+            }
+            let cl = val
+                .parse::<usize>()
+                .map_err(|_| format!("overflowing Content-Length header: {val}"))?;
+            if cl > MAX_RUNNER_RESPONSE_BYTES {
+                return Err(format!(
+                    "Content-Length {cl} exceeds {MAX_RUNNER_RESPONSE_BYTES}-byte limit"
+                ));
+            }
+            if let Some(prev) = content_length
+                && prev != cl
+            {
+                return Err("conflicting duplicate Content-Length headers".to_string());
+            }
+            content_length = Some(cl);
+        }
+    }
+
+    let body = &raw[sep + 4..];
+    if let Some(cl) = content_length {
+        if body.len() < cl {
+            return Err(format!(
+                "truncated HTTP response body: got {} bytes, expected {cl}",
+                body.len()
+            ));
+        }
+        return Ok((status_code, body[..cl].to_vec()));
+    }
+    Ok((status_code, body.to_vec()))
+}
+
+/// Reads an HTTP/1.1 response from `reader`, capping memory growth strictly at `max_bytes`.
+pub async fn read_bounded_http_response<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<(u16, Vec<u8>), BackendError> {
+    let mut raw = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    reader
+        .take(limit)
+        .read_to_end(&mut raw)
+        .await
+        .map_err(|e| BackendError::Unavailable(format!("runner response read failed: {e}")))?;
+    if raw.len() > max_bytes {
+        return Err(BackendError::Internal(format!(
+            "iOS runner HTTP response exceeded {max_bytes}-byte limit"
+        )));
+    }
+    parse_http_response(&raw).map_err(BackendError::Internal)
+}
+
+/// Stream registry slot trait enabling automatic dead-stream pruning and safe generation-checked removal.
+pub trait LiveStreamSlot: Send + Sync {
+    fn stream_id(&self) -> u64;
+    fn is_alive(&self) -> bool;
+}
+
+/// Returns a live stream for `key`, pruning any exited/zombie entry automatically so callers can reconnect.
+pub async fn get_live_stream_or_prune<S: LiveStreamSlot>(
+    streams: &RwLock<HashMap<String, Arc<S>>>,
+    key: &str,
+) -> Option<Arc<S>> {
+    let candidate = streams.read().await.get(key).cloned()?;
+    if candidate.is_alive() {
+        return Some(candidate);
+    }
+    let mut map = streams.write().await;
+    if let Some(cur) = map.get(key) {
+        if cur.is_alive() {
+            return Some(Arc::clone(cur));
+        }
+        map.remove(key);
+    }
+    None
+}
+
+/// Removes `key` from `streams` only if the stored entry still matches `stream_id`.
+pub async fn remove_stream_if_matching_id<S: LiveStreamSlot>(
+    streams: &RwLock<HashMap<String, Arc<S>>>,
+    key: &str,
+    stream_id: u64,
+) -> bool {
+    let mut map = streams.write().await;
+    if map.get(key).is_some_and(|s| s.stream_id() == stream_id) {
+        map.remove(key);
+        return true;
+    }
+    false
 }
 
 fn normalize_udid(s: &str) -> String {
@@ -259,12 +361,12 @@ pub fn build_ios_device_descriptor(
 
 #[cfg(target_os = "macos")]
 struct IosStreamState {
-    width: Arc<RwLock<u32>>,
-    height: Arc<RwLock<u32>>,
+    stream_id: u64,
+    dims_rx: watch::Receiver<(u32, u32)>,
     tx: broadcast::Sender<FramePacket>,
     cached_config: Arc<RwLock<Option<FramePacket>>>,
-    latest_png: Arc<RwLock<Option<RgbaFrame>>>,
-    snap_notify: Arc<Notify>,
+    snap_rx: watch::Receiver<Option<RgbaFrame>>,
+    alive: Arc<AtomicBool>,
     stdin: Arc<Mutex<ChildStdin>>,
     latency: Arc<Mutex<LatencyTracker>>,
     child: Mutex<Child>,
@@ -272,8 +374,24 @@ struct IosStreamState {
 }
 
 #[cfg(target_os = "macos")]
+impl LiveStreamSlot for IosStreamState {
+    fn stream_id(&self) -> u64 {
+        self.stream_id
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire) && !self.reader_task.is_finished()
+    }
+}
+
+#[cfg(target_os = "macos")]
 impl IosStreamState {
+    fn dimensions(&self) -> (u32, u32) {
+        *self.dims_rx.borrow()
+    }
+
     async fn shutdown(&self) {
+        self.alive.store(false, Ordering::Release);
         self.reader_task.abort();
         let _ = self.stdin.lock().await.write_all(b"QUIT\n").await;
         let _ = self.child.lock().await.kill().await;
@@ -283,6 +401,7 @@ impl IosStreamState {
 #[cfg(target_os = "macos")]
 impl Drop for IosStreamState {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
         self.reader_task.abort();
     }
 }
@@ -304,7 +423,9 @@ struct PointerDragStart {
 pub struct IosBackend {
     node_id: String,
     #[cfg(target_os = "macos")]
-    streams: RwLock<HashMap<String, Arc<IosStreamState>>>,
+    streams: Arc<RwLock<HashMap<String, Arc<IosStreamState>>>>,
+    #[cfg(target_os = "macos")]
+    next_stream_id: AtomicU64,
     #[cfg(target_os = "macos")]
     capture_bin: Mutex<Option<PathBuf>>,
     #[cfg(target_os = "macos")]
@@ -318,7 +439,9 @@ impl IosBackend {
         Self {
             node_id: node_id.into(),
             #[cfg(target_os = "macos")]
-            streams: RwLock::new(HashMap::new()),
+            streams: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(target_os = "macos")]
+            next_stream_id: AtomicU64::new(1),
             #[cfg(target_os = "macos")]
             capture_bin: Mutex::new(None),
             #[cfg(target_os = "macos")]
@@ -569,16 +692,36 @@ impl IosBackend {
                     )));
                 }
             };
-            let resp = timeout(req_timeout, req.send())
+            let fut = async {
+                let mut resp = req.send().await.map_err(|e| {
+                    BackendError::Unavailable(format!("iOS runner HTTP error: {e}"))
+                })?;
+                let status = resp.status().as_u16();
+                if let Some(cl) = resp.content_length()
+                    && cl > MAX_RUNNER_RESPONSE_BYTES as u64
+                {
+                    return Err(BackendError::Internal(format!(
+                        "iOS runner HTTP response Content-Length {cl} exceeds {MAX_RUNNER_RESPONSE_BYTES}-byte limit"
+                    )));
+                }
+                let mut out = Vec::new();
+                while let Some(chunk) = resp
+                    .chunk()
+                    .await
+                    .map_err(|e| BackendError::Unavailable(format!("iOS runner read error: {e}")))?
+                {
+                    if out.len().saturating_add(chunk.len()) > MAX_RUNNER_RESPONSE_BYTES {
+                        return Err(BackendError::Internal(format!(
+                            "iOS runner HTTP response exceeded {MAX_RUNNER_RESPONSE_BYTES}-byte limit"
+                        )));
+                    }
+                    out.extend_from_slice(&chunk);
+                }
+                Ok((status, out))
+            };
+            return timeout(req_timeout, fut)
                 .await
-                .map_err(|_| BackendError::Unavailable(format!("iOS runner timeout on {path}")))?
-                .map_err(|e| BackendError::Unavailable(format!("iOS runner HTTP error: {e}")))?;
-            let status = resp.status().as_u16();
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| BackendError::Unavailable(format!("iOS runner read error: {e}")))?;
-            return Ok((status, bytes.to_vec()));
+                .map_err(|_| BackendError::Unavailable(format!("iOS runner timeout on {path}")))?;
         }
 
         let port = Self::runner_port();
@@ -594,11 +737,7 @@ impl IosBackend {
             stream.write_all(&req).await.map_err(|e| {
                 BackendError::Unavailable(format!("runner request write failed: {e}"))
             })?;
-            let mut raw = Vec::new();
-            stream.read_to_end(&mut raw).await.map_err(|e| {
-                BackendError::Unavailable(format!("runner response read failed: {e}"))
-            })?;
-            parse_http_response(&raw).map_err(BackendError::Internal)
+            read_bounded_http_response(&mut stream, MAX_RUNNER_RESPONSE_BYTES).await
         };
         timeout(req_timeout, fut).await.map_err(|_| {
             BackendError::Unavailable(format!(
@@ -626,9 +765,8 @@ impl IosBackend {
 
     #[cfg(target_os = "macos")]
     async fn frame_dimensions_for_input(&self, udid: &str) -> (u32, u32) {
-        if let Some(state) = self.streams.read().await.get(udid).cloned() {
-            let w = *state.width.read().await;
-            let h = *state.height.read().await;
+        if let Some(state) = get_live_stream_or_prune(&self.streams, udid).await {
+            let (w, h) = state.dimensions();
             if w > 0 && h > 0 {
                 return (w, h);
             }
@@ -752,10 +890,11 @@ impl ControlBackend for IosBackend {
                     runner_health.as_ref(),
                 );
                 if desc.width == 0
-                    && let Some(st) = self.streams.read().await.get(&e.identifier)
+                    && let Some(st) = get_live_stream_or_prune(&self.streams, &e.identifier).await
                 {
-                    desc.width = *st.width.read().await;
-                    desc.height = *st.height.read().await;
+                    let (w, h) = st.dimensions();
+                    desc.width = w;
+                    desc.height = h;
                 }
                 results.push(desc);
             }
@@ -772,11 +911,12 @@ impl ControlBackend for IosBackend {
         #[cfg(target_os = "macos")]
         {
             let udid = Self::parse_udid(device_id).to_string();
-            if let Some(existing) = self.streams.read().await.get(&udid).cloned() {
+            if let Some(existing) = get_live_stream_or_prune(&self.streams, &udid).await {
+                let (w, h) = existing.dimensions();
                 return Ok(StreamHandle {
                     rx: existing.tx.subscribe(),
-                    width: *existing.width.read().await,
-                    height: *existing.height.read().await,
+                    width: w,
+                    height: h,
                     codec: VideoCodecKind::H264,
                     initial_config: existing.cached_config.read().await.clone(),
                 });
@@ -801,29 +941,24 @@ impl ControlBackend for IosBackend {
                 BackendError::Internal("mgo-ios-capture stdout unavailable".into())
             })?;
 
+            let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = broadcast::channel::<FramePacket>(128);
-            let width = Arc::new(RwLock::new(0u32));
-            let height = Arc::new(RwLock::new(0u32));
+            let (dims_tx, mut dims_rx) = watch::channel::<(u32, u32)>((0, 0));
+            let (snap_tx, snap_rx) = watch::channel::<Option<RgbaFrame>>(None);
             let cached_config = Arc::new(RwLock::new(None::<FramePacket>));
-            let latest_png = Arc::new(RwLock::new(None::<RgbaFrame>));
-            let snap_notify = Arc::new(Notify::new());
-            let first_frame_notify = Arc::new(Notify::new());
+            let alive = Arc::new(AtomicBool::new(true));
             let latency = Arc::new(Mutex::new(LatencyTracker::new(64)));
 
             let tx_c = tx.clone();
-            let w_c = Arc::clone(&width);
-            let h_c = Arc::clone(&height);
             let cfg_c = Arc::clone(&cached_config);
-            let png_c = Arc::clone(&latest_png);
-            let snap_c = Arc::clone(&snap_notify);
-            let first_c = Arc::clone(&first_frame_notify);
+            let alive_c = Arc::clone(&alive);
             let lat_c = Arc::clone(&latency);
+            let streams_c = Arc::clone(&self.streams);
             let udid_c = udid.clone();
 
             let reader_task = tokio::spawn(async move {
                 let mut seq: u32 = 0;
                 let mut hdr_buf = [0u8; 21];
-                let mut notified_first = false;
                 loop {
                     if child_stdout.read_exact(&mut hdr_buf).await.is_err() {
                         debug!(udid = %udid_c, "mgo-ios-capture stdout closed");
@@ -837,10 +972,6 @@ impl ControlBackend for IosBackend {
                     let mut payload = vec![0u8; hdr.payload_len as usize];
                     if child_stdout.read_exact(&mut payload).await.is_err() {
                         break;
-                    }
-                    if hdr.width > 0 && hdr.height > 0 {
-                        *w_c.write().await = hdr.width;
-                        *h_c.write().await = hdr.height;
                     }
 
                     match hdr.kind {
@@ -865,15 +996,16 @@ impl ControlBackend for IosBackend {
                                 lat_c.lock().await.record(delta);
                             }
                             let _ = tx_c.send(pkt);
-                            if !notified_first && hdr.width > 0 && hdr.height > 0 {
-                                notified_first = true;
-                                first_c.notify_waiters();
+                            if hdr.width > 0 && hdr.height > 0 {
+                                let _ = dims_tx.send((hdr.width, hdr.height));
                             }
                         }
                         4 => {
+                            if hdr.width > 0 && hdr.height > 0 {
+                                let _ = dims_tx.send((hdr.width, hdr.height));
+                            }
                             if let Ok(rgba) = decode_png_to_rgba(&payload, hdr.timestamp_ms) {
-                                *png_c.write().await = Some(rgba);
-                                snap_c.notify_waiters();
+                                let _ = snap_tx.send(Some(rgba));
                             }
                         }
                         other => {
@@ -881,41 +1013,38 @@ impl ControlBackend for IosBackend {
                         }
                     }
                 }
+                alive_c.store(false, Ordering::Release);
+                remove_stream_if_matching_id(&streams_c, &udid_c, stream_id).await;
             });
 
-            // Wait up to 6s for CoreMediaIO iOS USB handshake + first H.264 packet
-            let wait_res = timeout(Duration::from_secs(6), async {
-                loop {
-                    if *width.read().await > 0 && *height.read().await > 0 {
-                        break;
-                    }
-                    let notified = first_frame_notify.notified();
-                    if *width.read().await > 0 && *height.read().await > 0 {
-                        break;
-                    }
-                    notified.await;
-                }
-            })
-            .await;
+            // Race-free wait up to 6s via watch::Receiver::wait_for (never loses wakeups;
+            // returns immediately if reader_task exits early).
+            let got_first = matches!(
+                timeout(
+                    Duration::from_secs(6),
+                    dims_rx.wait_for(|&(w, h)| w > 0 && h > 0),
+                )
+                .await,
+                Ok(Ok(_))
+            );
 
-            let w = *width.read().await;
-            let h = *height.read().await;
+            let (w, h) = *dims_rx.borrow();
             let init_cfg = cached_config.read().await.clone();
 
             let state = Arc::new(IosStreamState {
-                width,
-                height,
+                stream_id,
+                dims_rx,
                 tx,
                 cached_config,
-                latest_png,
-                snap_notify,
+                snap_rx,
+                alive,
                 stdin: Arc::new(Mutex::new(child_stdin)),
                 latency,
                 child: Mutex::new(child),
                 reader_task,
             });
 
-            if wait_res.is_err() || w == 0 || h == 0 {
+            if !got_first || w == 0 || h == 0 || !state.is_alive() {
                 state.shutdown().await;
                 return Err(BackendError::Unavailable(format!(
                     "timed out waiting for live CoreMediaIO USB video frame from {device_id}"
@@ -972,23 +1101,22 @@ impl ControlBackend for IosBackend {
             }
 
             // Priority 1: Live CoreMediaIO stream instant PNG snapshot via stdin "SNAP\n"
-            if let Some(state) = self.streams.read().await.get(udid).cloned() {
+            // Uses watch::Receiver marked before sending SNAP so wakeups can never be lost.
+            if let Some(state) = get_live_stream_or_prune(&self.streams, udid).await {
                 let target_ts = min_timestamp_ms.max(now_ms());
-                let notified = state.snap_notify.notified();
+                let mut snap_rx = state.snap_rx.clone();
+                let _ = snap_rx.borrow_and_update();
                 if state.stdin.lock().await.write_all(b"SNAP\n").await.is_ok() {
-                    let _ = timeout(Duration::from_secs(2), async {
-                        notified.await;
-                        loop {
-                            if let Some(ref f) = *state.latest_png.read().await
-                                && f.captured_at_ms >= target_ts.saturating_sub(50)
-                            {
-                                break;
-                            }
-                            state.snap_notify.notified().await;
-                        }
-                    })
+                    let wait = timeout(
+                        Duration::from_secs(2),
+                        snap_rx.wait_for(|opt| {
+                            opt.as_ref()
+                                .is_some_and(|f| f.captured_at_ms >= target_ts.saturating_sub(50))
+                        }),
+                    )
                     .await;
-                    if let Some(frame) = state.latest_png.read().await.clone()
+                    if let Ok(Ok(guard)) = wait
+                        && let Some(frame) = guard.clone()
                         && (min_timestamp_ms == 0 || frame.captured_at_ms >= min_timestamp_ms)
                     {
                         return Ok(frame);
@@ -1381,9 +1509,116 @@ mod tests {
         assert_eq!(hdr.timestamp_ms, 1_733_846_000_123);
         assert_eq!(hdr.payload_len, 4096);
 
-        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}";
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
         let (code, body) = parse_http_response(raw).unwrap();
         assert_eq!(code, 200);
         assert_eq!(body, b"{\"ok\":true}");
+    }
+
+    #[test]
+    fn http_response_rejects_invalid_and_oversized_content_length() {
+        assert!(
+            parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: -5\r\n\r\n").is_err(),
+            "negative Content-Length must be rejected"
+        );
+        assert!(
+            parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n").is_err(),
+            "non-numeric Content-Length must be rejected"
+        );
+        assert!(
+            parse_http_response(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999\r\n\r\n"
+            )
+            .is_err(),
+            "overflowing Content-Length must be rejected"
+        );
+        assert!(
+            parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\n\r\n").is_err(),
+            "Content-Length above MAX_RUNNER_RESPONSE_BYTES must be rejected"
+        );
+        assert!(
+            parse_http_response(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\ntest"
+            )
+            .is_err(),
+            "conflicting duplicate Content-Length headers must be rejected"
+        );
+        assert!(
+            parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nshort").is_err(),
+            "truncated body shorter than Content-Length must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_http_reader_enforces_max_response_bytes() {
+        let ok_raw = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong";
+        let mut cur = std::io::Cursor::new(&ok_raw[..]);
+        let (code, body) = read_bounded_http_response(&mut cur, 128).await.unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(body, b"pong");
+
+        let mut oversized = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        oversized.extend(vec![b'x'; 256]);
+        let mut cur_big = std::io::Cursor::new(&oversized[..]);
+        let err = read_bounded_http_response(&mut cur_big, 128)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("exceeded 128-byte limit"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_stream_slot_is_pruned_and_generation_guarded() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FakeSlot {
+            id: u64,
+            alive: AtomicBool,
+        }
+        impl LiveStreamSlot for FakeSlot {
+            fn stream_id(&self) -> u64 {
+                self.id
+            }
+            fn is_alive(&self) -> bool {
+                self.alive.load(Ordering::Acquire)
+            }
+        }
+
+        let streams: RwLock<HashMap<String, Arc<FakeSlot>>> = RwLock::new(HashMap::new());
+        let slot1 = Arc::new(FakeSlot {
+            id: 1,
+            alive: AtomicBool::new(true),
+        });
+        streams
+            .write()
+            .await
+            .insert("UDID-A".to_string(), Arc::clone(&slot1));
+
+        // Live stream is returned
+        assert_eq!(
+            get_live_stream_or_prune(&streams, "UDID-A")
+                .await
+                .unwrap()
+                .stream_id(),
+            1
+        );
+
+        // Once stream exits, lookup automatically prunes the zombie entry
+        slot1.alive.store(false, Ordering::Release);
+        assert!(get_live_stream_or_prune(&streams, "UDID-A").await.is_none());
+        assert!(!streams.read().await.contains_key("UDID-A"));
+
+        // Reconnected stream #2 must NOT be removed by late cleanup of stream #1
+        let slot2 = Arc::new(FakeSlot {
+            id: 2,
+            alive: AtomicBool::new(true),
+        });
+        streams.write().await.insert("UDID-A".to_string(), slot2);
+        assert!(!remove_stream_if_matching_id(&streams, "UDID-A", 1).await);
+        assert!(streams.read().await.contains_key("UDID-A"));
+        assert!(remove_stream_if_matching_id(&streams, "UDID-A", 2).await);
+        assert!(!streams.read().await.contains_key("UDID-A"));
     }
 }

@@ -54,6 +54,10 @@ final class MgoRunnerServerTests: XCTestCase {
     private var activeBundleId: String = "com.apple.springboard"
     private var keepRunning = true
 
+    private static let maxHeaderBytes = 16 * 1024
+    private static let maxBodyBytes = 1_048_576
+    private static let readTimeoutSec: TimeInterval = 5.0
+
     override func setUp() {
         super.setUp()
         continueAfterFailure = true
@@ -66,15 +70,18 @@ final class MgoRunnerServerTests: XCTestCase {
             return
         }
 
+        // Bind strictly to device loopback (127.0.0.1) so Wi-Fi/LAN peers can never reach the runner.
+        // macOS connects over USB via /var/run/usbmuxd, which forwards directly to device loopback.
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
-        let nwListener = try NWListener(using: params, on: port)
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: port)
+        let nwListener = try NWListener(using: params)
         self.listener = nwListener
 
         nwListener.stateUpdateHandler = { state in
             switch state {
             case .ready:
-                NSLog("MGO_IOS_RUNNER_READY port=%u", portNum)
+                NSLog("MGO_IOS_RUNNER_READY loopback=127.0.0.1 port=%u", portNum)
             case .failed(let err):
                 NSLog("MGO_IOS_RUNNER_FAILED err=%@", String(describing: err))
             default:
@@ -96,35 +103,128 @@ final class MgoRunnerServerTests: XCTestCase {
         nwListener.cancel()
     }
 
-    private func handleConnection(_ conn: NWConnection) {
-        conn.start(queue: netQueue)
-        receiveRequest(conn: conn, buffer: Data())
+    private static func isLoopbackEndpoint(_ endpoint: NWEndpoint) -> Bool {
+        guard case let .hostPort(host, _) = endpoint else { return false }
+        switch host {
+        case .ipv4(let v4):
+            let bytes = v4.rawValue
+            return bytes.count == 4 && bytes[0] == 127
+        case .ipv6(let v6):
+            if v6 == .loopback { return true }
+            let bytes = v6.rawValue
+            if bytes.count == 16
+                && bytes[0..<10].allSatisfy({ $0 == 0 })
+                && bytes[10] == 0xff
+                && bytes[11] == 0xff
+                && bytes[12] == 127
+            {
+                return true
+            }
+            return false
+        case .name(let name, _):
+            let lower = name.lowercased()
+            return lower == "localhost" || lower == "127.0.0.1" || lower == "::1"
+        @unknown default:
+            return false
+        }
     }
 
-    private func receiveRequest(conn: NWConnection, buffer: Data) {
+    private func handleConnection(_ conn: NWConnection) {
+        guard Self.isLoopbackEndpoint(conn.endpoint) else {
+            NSLog("MGO_IOS_RUNNER_REJECT_NON_LOOPBACK")
+            conn.cancel()
+            return
+        }
+        conn.start(queue: netQueue)
+        var finished = false
+        let timeoutWork = DispatchWorkItem { [weak self] in
+            guard !finished else { return }
+            finished = true
+            self?.sendResponse(
+                conn: conn,
+                status: "408 Request Timeout",
+                contentType: "application/json",
+                body: Data("{\"ok\":false,\"error\":\"read_timeout\"}".utf8)
+            )
+        }
+        netQueue.asyncAfter(deadline: .now() + Self.readTimeoutSec, execute: timeoutWork)
+        receiveRequest(conn: conn, buffer: Data(), timeoutWork: timeoutWork) {
+            finished = true
+            timeoutWork.cancel()
+        }
+    }
+
+    private func receiveRequest(
+        conn: NWConnection,
+        buffer: Data,
+        timeoutWork: DispatchWorkItem,
+        markFinished: @escaping () -> Void
+    ) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             guard let self = self else {
+                markFinished()
                 conn.cancel()
                 return
             }
+            if timeoutWork.isCancelled {
+                return
+            }
             if error != nil {
+                markFinished()
                 conn.cancel()
                 return
             }
             var acc = buffer
             if let chunk = data {
+                if acc.count + chunk.count > Self.maxHeaderBytes + Self.maxBodyBytes + 4 {
+                    markFinished()
+                    self.sendResponse(
+                        conn: conn,
+                        status: "413 Payload Too Large",
+                        contentType: "application/json",
+                        body: Data("{\"ok\":false,\"error\":\"payload_too_large\"}".utf8)
+                    )
+                    return
+                }
                 acc.append(chunk)
             }
 
-            if let parsed = Self.tryParseHttpRequest(acc) {
+            switch Self.tryParseHttpRequest(acc) {
+            case .parsed(let parsed):
+                markFinished()
                 self.dispatchRequest(parsed, conn: conn)
                 return
-            }
-            if isComplete || acc.count > 1_048_576 {
-                self.sendResponse(conn: conn, status: "400 Bad Request", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"malformed_http\"}".utf8))
+            case .badRequest(let err):
+                markFinished()
+                self.sendResponse(
+                    conn: conn,
+                    status: "400 Bad Request",
+                    contentType: "application/json",
+                    body: Data("{\"ok\":false,\"error\":\"\(err)\"}".utf8)
+                )
                 return
+            case .payloadTooLarge:
+                markFinished()
+                self.sendResponse(
+                    conn: conn,
+                    status: "413 Payload Too Large",
+                    contentType: "application/json",
+                    body: Data("{\"ok\":false,\"error\":\"payload_too_large\"}".utf8)
+                )
+                return
+            case .incomplete:
+                if isComplete {
+                    markFinished()
+                    self.sendResponse(
+                        conn: conn,
+                        status: "400 Bad Request",
+                        contentType: "application/json",
+                        body: Data("{\"ok\":false,\"error\":\"malformed_http\"}".utf8)
+                    )
+                    return
+                }
+                self.receiveRequest(conn: conn, buffer: acc, timeoutWork: timeoutWork, markFinished: markFinished)
             }
-            self.receiveRequest(conn: conn, buffer: acc)
         }
     }
 
@@ -134,31 +234,67 @@ final class MgoRunnerServerTests: XCTestCase {
         let body: Data
     }
 
-    private static func tryParseHttpRequest(_ data: Data) -> HttpRequest? {
-        let separator = Data("\r\n\r\n".utf8)
-        guard let headerEnd = data.range(of: separator) else { return nil }
-        guard let headerStr = String(data: data[..<headerEnd.lowerBound], encoding: .utf8) else { return nil }
-        let lines = headerStr.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return nil }
-        let parts = requestLine.split(separator: " ")
-        guard parts.count >= 2 else { return nil }
+    private enum HttpParseResult {
+        case incomplete
+        case parsed(HttpRequest)
+        case badRequest(String)
+        case payloadTooLarge
+    }
 
-        var contentLength = 0
+    private static func tryParseHttpRequest(_ data: Data) -> HttpParseResult {
+        let separator = Data("\r\n\r\n".utf8)
+        guard let headerEnd = data.range(of: separator) else {
+            if data.count > maxHeaderBytes {
+                return .badRequest("headers_too_large")
+            }
+            return .incomplete
+        }
+        if headerEnd.lowerBound > maxHeaderBytes {
+            return .badRequest("headers_too_large")
+        }
+        guard let headerStr = String(data: data[..<headerEnd.lowerBound], encoding: .utf8) else {
+            return .badRequest("invalid_utf8_headers")
+        }
+        let lines = headerStr.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first else {
+            return .badRequest("empty_request_line")
+        }
+        let parts = requestLine.split(separator: " ")
+        guard parts.count >= 2 else {
+            return .badRequest("malformed_request_line")
+        }
+
+        var parsedContentLength: Int? = nil
         for line in lines.dropFirst() {
             if let colon = line.firstIndex(of: ":") {
                 let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                if key == "transfer-encoding" {
+                    return .badRequest("unsupported_transfer_encoding")
+                }
                 if key == "content-length" {
-                    let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                    contentLength = Int(val) ?? 0
+                    guard !val.isEmpty, val.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }) else {
+                        return .badRequest("invalid_content_length")
+                    }
+                    guard let cl = Int(val), cl <= maxBodyBytes else {
+                        return .payloadTooLarge
+                    }
+                    if let prev = parsedContentLength, prev != cl {
+                        return .badRequest("conflicting_content_length")
+                    }
+                    parsedContentLength = cl
                 }
             }
         }
+
+        let contentLength = parsedContentLength ?? 0
         let bodyStart = headerEnd.upperBound
-        if data.count < bodyStart + contentLength {
-            return nil
+        let neededTotal = bodyStart + contentLength
+        if data.count < neededTotal {
+            return .incomplete
         }
-        let body = data[bodyStart..<(bodyStart + contentLength)]
-        return HttpRequest(method: String(parts[0]), path: String(parts[1]), body: Data(body))
+        let body = data[bodyStart..<neededTotal]
+        return .parsed(HttpRequest(method: String(parts[0]), path: String(parts[1]), body: Data(body)))
     }
 
     private func dispatchRequest(_ req: HttpRequest, conn: NWConnection) {

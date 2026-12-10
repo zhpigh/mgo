@@ -80,6 +80,13 @@ xcodebuild test-without-building \
   - Reversible restore `mgo_action` (`key: volume_down`, `operation_id: 65f6af24-ef09-43fe-9a7e-22585606c0ff`) → `status: "sent"`, `verified_effect: "confirmed"`, `changed_pixels: 2055`, `cluster_pixels: 207`, `cluster_bbox: [1107, 1074, 1143, 1153]`.
 - **Redacted Audit Completeness**: `mgo_audit` returned `10/10` entries (`seq=1..10`), `coverage_complete: true`, `gaps: []`, `is_mock: false` on every entry.
 
+### 5. Post-Review Security & Reliability Hardening Re-Verification (2026-12-11)
+Re-built and re-verified on the same connected **iPhone 12 Pro (`00008101-000D0D9622B9003A`, iOS `18.7.8`)** after hardening `MgoRunnerServer.swift` and `crates/mgo-backends/src/ios.rs`:
+- **Loopback-Only Binding (`127.0.0.1:8187`)**: Runner logged `MGO_IOS_RUNNER_READY loopback=127.0.0.1 port=8187` and answered `GET /health` with `HTTP/1.1 200 OK` over `/var/run/usbmuxd`.
+- **Non-Loopback Refused**: Direct TCP connect to the non-loopback CoreDevice IPv6 tunnel (`[fdd9:be0c:98ff::1]:8187`) failed immediately with `ConnectionRefusedError: [Errno 61] Connection refused` (Wi-Fi/LAN/non-loopback exposure eliminated).
+- **Strict Bounded Request Parsing**: Negative `Content-Length: -5` returned `HTTP/1.1 400 Bad Request {"ok":false,"error":"invalid_content_length"}`; oversized `Content-Length: 9999999` returned `HTTP/1.1 413 Payload Too Large {"ok":false,"error":"payload_too_large"}`; per-connection 5s read timeout cancels idle clients.
+- **Race-Free `tokio::sync::watch` & Stream Re-Verify**: Live H.264 mirror delivered `1170×2532` (`p50 = 1 ms`, `p95 = 2 ms`), `observe` returned `1170×2532` (`12` AX nodes, `is_mock: false`), human `home` input preempted AI (`fence 2 -> 3`, blocked with `409 HUMAN_CONTROL_ACTIVE`), and 12-tool MCP executed reversible `volume_up` (`ambiguous`)/`volume_down` (`confirmed`) with `deduplicated: true` and `10/10` `coverage_complete: true` audit.
+
 ## Limitations & Boundaries
 
 - **USB + macOS Required for B2**: CoreMediaIO USB screen capture and `/var/run/usbmuxd` are macOS-only (`#[cfg(target_os = "macos")]`). Non-macOS hosts (`B6`, `B8`) continue to fail closed locally (or route through `RemotePeerBackend`).

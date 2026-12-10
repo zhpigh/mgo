@@ -3,7 +3,7 @@
 Clean-room MIT/Apache-2.0 Apple XCUITest device-level control runner for `mgo` (`B2: macOS -> iOS`).
 
 - **Zero third-party dependencies**: uses only Apple `XCTest`, `UIKit`, `Foundation`, and `Network.framework`.
-- **Transport**: listens on TCP port `8187` (override via `MGO_RUNNER_PORT`) reachable from macOS over USB via `/var/run/usbmuxd` or CoreDevice IPv6 tunnel.
+- **Transport**: binds strictly to device loopback `127.0.0.1:8187` (override port via `MGO_RUNNER_PORT`) and rejects any non-loopback peer; macOS connects over USB via `/var/run/usbmuxd`.
 - **Privacy**: never persists screenshots or typed/UI text to disk.
 
 ## Endpoints
