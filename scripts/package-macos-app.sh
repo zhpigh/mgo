@@ -389,10 +389,21 @@ EOF
   chmod 0755 "$launcher_path"
 }
 
+validate_version() {
+  local label="$1"
+  local value="$2"
+  local pattern='^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$'
+  if [[ "$value" == *$'\n'* || "$value" == *$'\r'* || ! "$value" =~ $pattern ]]; then
+    die "Invalid ${label}: must match ^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$ (no XML/control characters or whitespace)"
+  fi
+}
+
 write_info_plist() {
   local plist_path="$1"
   local short_ver="$2"
   local bundle_ver="$3"
+  validate_version "CFBundleShortVersionString" "$short_ver"
+  validate_version "CFBundleVersion" "$bundle_ver"
   cat >"$plist_path" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -433,7 +444,7 @@ EOF
 
 sign_bundle() {
   local app_dir="$1"
-  command -v codesign >/dev/null 2>&1 || die "--ad-hoc-sign requested but macOS `codesign` was not found"
+  command -v codesign >/dev/null 2>&1 || die "--ad-hoc-sign requested but macOS 'codesign' was not found"
 
   log "Ad-hoc signing Mach-O binaries and mgo.app bundle..."
   codesign --force --sign - "$app_dir/Contents/MacOS/mgo"
@@ -451,7 +462,9 @@ main() {
   if [[ -z "$VERSION" ]]; then
     VERSION="$(read_workspace_version)"
   fi
+  validate_version "--version" "$VERSION"
   local short_version="${VERSION#v}"
+  validate_version "version (after stripping leading v)" "$short_version"
   local bundle_version
   bundle_version="$(printf '%s' "$short_version" | sed -E 's/^([0-9]+(\.[0-9]+){0,2}).*$/\1/')"
   if [[ ! "$bundle_version" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
