@@ -760,18 +760,23 @@ async fn handle_approve_pending(
     approval_id: Uuid,
     wake: &WakeCallback,
 ) -> Result<ApprovalToken, String> {
+    let now = now_ms();
     let target_session_id = {
         let guard = store.lock().expect("tile store lock");
-        let tile = guard.tiles.get(device_id);
-        tile.and_then(|t| {
+        guard.tiles.get(device_id).and_then(|t| {
             t.pending_approval
                 .as_ref()
-                .filter(|p| p.pending_id == approval_id)
+                .filter(|p| {
+                    p.pending_id == approval_id
+                        && p.device_id == device_id
+                        && is_pending_approval_active(p, now)
+                })
                 .map(|p| p.session_id)
-                .or(t.session_id)
         })
     }
-    .ok_or_else(|| format!("no active session for device {device_id}"))?;
+    .ok_or_else(|| {
+        format!("no active matching pending approval {approval_id} for device {device_id}")
+    })?;
 
     let resp = http
         .post(format!(
@@ -852,50 +857,39 @@ async fn handle_dismiss_pending(
         .is_ok_and(|r| r.status().is_success() || r.status() == reqwest::StatusCode::NOT_FOUND)
 }
 
-async fn fetch_session_pending_approval(
+/// Polls the explicit local loopback human-UI pending-approval endpoint scoped to `device_id`
+/// (`GET /api/v2/approvals/pending?device_id=<url_encoded_device_id>`).
+///
+/// Strictly verifies `p.device_id == device_id` and `is_pending_approval_active(p, now)` before
+/// surfacing any entry on the tile (no ambiguous 404 fallback across endpoints).
+async fn fetch_device_pending_approval(
     http: &reqwest::Client,
     base_url: &str,
-    session_id: Uuid,
     device_id: &str,
 ) -> Result<Option<PendingApproval>, ()> {
-    let session_url = format!("{base_url}/api/v2/sessions/{session_id}/approvals/pending");
     let resp = http
-        .get(&session_url)
+        .get(format!("{base_url}/api/v2/approvals/pending"))
+        .query(&[("device_id", device_id)])
         .timeout(APPROVAL_HTTP_TIMEOUT)
         .send()
         .await
         .map_err(|_| ())?;
 
-    let list: Vec<PendingApproval> = if resp.status().is_success() {
-        resp.json().await.map_err(|_| ())?
-    } else if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        // Fallback for older daemons that only expose `/api/v2/approvals/pending`.
-        let fallback = http
-            .get(format!("{base_url}/api/v2/approvals/pending"))
-            .timeout(APPROVAL_HTTP_TIMEOUT)
-            .send()
-            .await
-            .map_err(|_| ())?;
-        if !fallback.status().is_success() {
-            return Err(());
-        }
-        fallback.json().await.map_err(|_| ())?
-    } else {
+    if !resp.status().is_success() {
         return Err(());
-    };
+    }
 
+    let list: Vec<PendingApproval> = resp.json().await.map_err(|_| ())?;
     let now = now_ms();
     Ok(list
         .into_iter()
         .find(|p| p.device_id == device_id && is_pending_approval_active(p, now)))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_session_approval_poller(
+async fn run_device_approval_poller(
     http: reqwest::Client,
     base_url: String,
     device_id: String,
-    session_id: Uuid,
     store: Arc<Mutex<TileStore>>,
     mut stop_rx: watch::Receiver<bool>,
     poll_interval: Duration,
@@ -912,7 +906,7 @@ async fn run_session_approval_poller(
                 let fetched = tokio::select! {
                     biased;
                     _ = wait_for_cancel(&mut stop_rx) => break,
-                    res = fetch_session_pending_approval(&http, &base_url, session_id, &device_id) => res,
+                    res = fetch_device_pending_approval(&http, &base_url, &device_id) => res,
                 };
                 let changed = match fetched {
                     Ok(pending) => store
@@ -1074,11 +1068,10 @@ async fn run_device_worker(
 
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
         let (approval_stop_tx, approval_stop_rx) = watch::channel(false);
-        let approval_task = tokio::spawn(run_session_approval_poller(
+        let approval_task = tokio::spawn(run_device_approval_poller(
             http.clone(),
             base_url.clone(),
             device_id.clone(),
-            session_id,
             Arc::clone(&store),
             approval_stop_rx,
             approval_poll_interval,
@@ -1594,7 +1587,8 @@ mod tests {
             }
         ));
 
-        // 3. Verify `client.rs` polls `GET /api/v2/sessions/{id}/approvals/pending` and surfaces the entry.
+        // 3. Verify `client.rs` polls `GET /api/v2/approvals/pending?device_id=...` and surfaces
+        //    the entry strictly on `mock-android-01`.
         let mut fetched_pending: Option<PendingApproval> = None;
         for _ in 0..80 {
             if let Some(p) = client
@@ -1613,7 +1607,21 @@ mod tests {
         assert_eq!(pending.action_kind, "text");
         assert_eq!(pending.payload_digest, high_risk_action.payload_sha256());
 
-        // 4. Approve via `client.approve_pending_async` -> POST `/api/v2/sessions/{id}/human/approve`.
+        // Mismatched device or unknown approval_id MUST fail closed without approving.
+        assert!(
+            client
+                .approve_pending_async("mock-desktop-01", pending.pending_id)
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .approve_pending_async("mock-android-01", Uuid::new_v4())
+                .await
+                .is_err()
+        );
+
+        // 4. Approve via `client.approve_pending_async` -> POST `/api/v2/sessions/{p.session_id}/human/approve`.
         let token = client
             .approve_pending_async("mock-android-01", pending.pending_id)
             .await
