@@ -32,6 +32,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -50,15 +51,20 @@ class McpClient:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
         )
         assert self._proc.stdin is not None and self._proc.stdout is not None
 
     def __enter__(self) -> "McpClient":
-        init = self.rpc("initialize", {})
-        server_name = init.get("result", {}).get("serverInfo", {}).get("name")
-        if server_name != "mgo-mcp":
-            raise RuntimeError(f"unexpected MCP serverInfo: {init}")
-        return self
+        try:
+            init = self.rpc("initialize", {})
+            server_name = init.get("result", {}).get("serverInfo", {}).get("name")
+            if server_name != "mgo-mcp":
+                raise RuntimeError(f"unexpected MCP serverInfo: {init}")
+            return self
+        except BaseException:
+            self.close()
+            raise
 
     def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
         self.close()
@@ -166,18 +172,26 @@ def wait_for_daemon_health(daemon_url: str, timeout_s: float = 10.0) -> dict[str
 
 
 def run_doctor_preflight(mgo_bin: str, daemon_url: str) -> dict[str, Any]:
-    proc = subprocess.run(
-        [mgo_bin, "--daemon-url", daemon_url, "doctor", "--json"],
-        capture_output=True,
-        text=True,
-        timeout=20,
-        check=False,
-    )
+    # Capture via temp files rather than PIPE so a background helper spawned
+    # during device probing (e.g. `adb.exe fork-server` on Windows) cannot keep
+    # an inherited stdout/stderr pipe handle open past `mgo doctor` exit.
+    with tempfile.TemporaryFile(mode="w+b") as out_f, tempfile.TemporaryFile(mode="w+b") as err_f:
+        proc = subprocess.run(
+            [mgo_bin, "--daemon-url", daemon_url, "doctor", "--json"],
+            stdout=out_f,
+            stderr=err_f,
+            timeout=20,
+            check=False,
+        )
+        out_f.seek(0)
+        err_f.seek(0)
+        stdout_text = out_f.read().decode("utf-8", errors="replace")
+        stderr_text = err_f.read().decode("utf-8", errors="replace")
     if proc.returncode != 0:
         raise RuntimeError(
-            f"mgo doctor --json failed (exit {proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+            f"mgo doctor --json failed (exit {proc.returncode}): {stderr_text.strip() or stdout_text.strip()}"
         )
-    report = json.loads(proc.stdout)
+    report = json.loads(stdout_text)
     checks = report.get("checks", [])
     summary = {
         "ok": sum(1 for c in checks if c.get("status") == "ok"),
@@ -286,9 +300,10 @@ def main() -> int:
                     bind_addr,
                     "--no-lan-discovery",
                 ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 text=True,
+                encoding="utf-8",
             )
             wait_for_daemon_health(daemon_url, timeout_s=10.0)
         else:

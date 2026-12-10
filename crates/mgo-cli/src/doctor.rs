@@ -873,6 +873,25 @@ async fn probe_windows_host(os: String, arch: String, platform: Platform) -> Hos
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn parse_adb_server_port(env_val: Option<&str>) -> u16 {
+    env_val
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&port| port > 0)
+        .unwrap_or(5037)
+}
+
+#[cfg(windows)]
+async fn probe_adb_server_listening() -> bool {
+    let port = parse_adb_server_port(std::env::var("ANDROID_ADB_SERVER_PORT").ok().as_deref());
+    tokio::time::timeout(
+        LOOPBACK_TIMEOUT,
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
+}
+
 async fn probe_usbmuxd_reachability() -> (String, String, bool) {
     #[cfg(unix)]
     {
@@ -1391,6 +1410,15 @@ pub async fn run_doctor(daemon_url: &str) -> DoctorReport {
         },
         async {
             if adb_path_buf.is_none() {
+                return Vec::new();
+            }
+            // On Windows, `adb.exe devices -l` auto-spawns a detached `adb.exe fork-server`
+            // daemon when no ADB server is listening, which inherits piped stdio handles and
+            // can wedge Tokio's blocking-pool pipe reader past `DISCOVERY_TIMEOUT`. Keep
+            // `mgo doctor` strictly read-only on Windows by only querying live devices when an
+            // ADB server is already listening on loopback.
+            #[cfg(windows)]
+            if !probe_adb_server_listening().await {
                 return Vec::new();
             }
             let android = AndroidBackend::new("doctor");
@@ -2112,5 +2140,14 @@ mod tests {
         assert!(PROBE_TIMEOUT <= Duration::from_secs(3));
         assert!(DISCOVERY_TIMEOUT <= Duration::from_secs(3));
         assert!(LOOPBACK_TIMEOUT <= Duration::from_secs(3));
+    }
+
+    #[test]
+    fn parse_adb_server_port_defaults_and_validates() {
+        assert_eq!(parse_adb_server_port(None), 5037);
+        assert_eq!(parse_adb_server_port(Some("")), 5037);
+        assert_eq!(parse_adb_server_port(Some("0")), 5037);
+        assert_eq!(parse_adb_server_port(Some("not-a-port")), 5037);
+        assert_eq!(parse_adb_server_port(Some(" 5038 ")), 5038);
     }
 }

@@ -602,7 +602,7 @@ struct Index {
     if (this.updateModifierState(event.keyCode, isDown)) {
       return;
     }
-    if (!isDown || this.activeSessionId.length === 0) {
+    if (!isDown || this.activeSessionId.length === 0 || this.pairingPeerUrl.length > 0) {
       return;
     }
 

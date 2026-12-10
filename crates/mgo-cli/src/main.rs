@@ -236,11 +236,19 @@ async fn main() {
 
     let cli = Cli::parse();
     let as_json = cli.json;
+    let is_doctor = matches!(cli.command, Commands::Doctor { .. });
     if let Err(err) = run(cli).await {
         if !as_json {
             eprintln!("error: {err}");
         }
         std::process::exit(1);
+    }
+    if is_doctor {
+        // Flush and exit immediately so a timed-out OS tool probe whose detached
+        // grandchild holds an inherited stdio pipe cannot stall Tokio Runtime::drop().
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        std::process::exit(0);
     }
 }
 
