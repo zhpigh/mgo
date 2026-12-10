@@ -4,14 +4,16 @@
 //! Renders ONLY sleek dark titanium rounded-bezel phone silhouettes over a fully transparent
 //! `(0.0, 0.0, 0.0, 0.0)` surface so the rounded iPhone floats natively on the desktop with
 //! zero rectangular outer border, zero dark corner wedges, and zero permanent traffic lights:
-//! - Default (not hovering top 28pt zone): 100% pure floating iPhone with zero overlays.
+//! - Default (not hovering top 28pt zone, no pending approval): 100% pure floating iPhone with zero overlays.
 //! - Hovering the top 28pt bezel zone: smoothly fades in a minimal translucent SDF vector
 //!   control pill (red close dot, device control status dot, drag handle, and Home icon).
+//! - On-demand high-risk approval pending on a tile: renders a sleek translucent rounded-glass
+//!   bottom SDF vector pill with a crisp green check button (Approve) and subtle X button (Dismiss).
 
-use crate::client::TileSnapshot;
+use crate::client::{TileSnapshot, is_pending_approval_active};
 use crate::layout::{Rect, TileLayout};
 use bytemuck::{Pod, Zeroable};
-use mgo_core::ControlOwner;
+use mgo_core::{ControlOwner, now_ms};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::info;
@@ -25,8 +27,8 @@ struct QuadUniform {
     rect: vec4<f32>,         // x, y, w, h in logical px
     viewport: vec4<f32>,     // vw, vh, radius, border_width
     fill_color: vec4<f32>,   // linear rgba
-    border_color: vec4<f32>, // linear rgba (for mode 3: status dot rgb + border alpha)
-    params: vec4<f32>,       // mode (0=bezel, 1=textured, 2=backdrop, 3=hover_pill), accent, opacity, unused
+    border_color: vec4<f32>, // linear rgba (mode 3: status dot rgb; mode 4: amber alert rgb)
+    params: vec4<f32>,       // mode (0=bezel, 1=textured, 2=backdrop, 3=hover_pill, 4=approval_pill), accent, opacity, unused
 };
 
 @group(0) @binding(0) var<uniform> u: QuadUniform;
@@ -65,6 +67,13 @@ fn sd_rounded_box(p: vec2<f32>, half_size: vec2<f32>, r: f32) -> f32 {
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - r;
 }
 
+fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 0.0001), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let mode = u.params.x;
@@ -81,6 +90,81 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let aa = 1.0 - smoothstep(-0.75, 0.75, dist);
     if (aa <= 0.001) {
         discard;
+    }
+
+    if (mode > 3.5) {
+        // Mode 4: Sleek on-demand translucent rounded-glass bottom approval pill:
+        // [amber alert dot] [minimal glass bar] [green check Approve] [subtle X Dismiss]
+        let pill_border = smoothstep(-1.25, -0.15, dist);
+        let rim_rgb = mix(vec3<f32>(0.78, 0.81, 0.88), u.border_color.rgb, 0.25);
+        var rgb = mix(u.fill_color.rgb, rim_rgb, pill_border * 0.30);
+        var alpha = u.fill_color.a;
+
+        let btn_r = half_size.y * 0.72;
+
+        // 1. Left amber high-risk indicator (soft halo + crisp core dot)
+        let alert_c = vec2<f32>(-half_size.x + half_size.y, 0.0);
+        let alert_dist = length(local - alert_c);
+        let halo_cov = (1.0 - smoothstep(half_size.y * 0.22, half_size.y * 0.56, alert_dist)) * 0.28;
+        let core_cov = 1.0 - smoothstep(-0.55, 0.55, alert_dist - half_size.y * 0.28);
+        rgb = mix(rgb, u.border_color.rgb, max(halo_cov, core_cov));
+        alpha = max(alpha, core_cov);
+
+        // 2. Subtle frosted accent bar between indicator and Approve button when wide enough
+        let approve_c = vec2<f32>(half_size.x - half_size.y * 2.70, 0.0);
+        let bar_left = alert_c.x + half_size.y * 0.62;
+        let bar_right = approve_c.x - btn_r - 6.0;
+        let bar_half_w = (bar_right - bar_left) * 0.5;
+        if (bar_half_w >= 4.0) {
+            let bar_c = vec2<f32>((bar_left + bar_right) * 0.5, 0.0);
+            let bar_d = sd_rounded_box(local - bar_c, vec2<f32>(bar_half_w, 1.6), 1.6);
+            let bar_cov = (1.0 - smoothstep(-0.55, 0.55, bar_d)) * 0.26;
+            rgb = mix(rgb, vec3<f32>(0.88, 0.90, 0.95), bar_cov);
+        }
+
+        // 3. Crisp emerald green circular Approve button + razor-sharp white checkmark
+        let approve_d = length(local - approve_c) - btn_r;
+        let approve_cov = 1.0 - smoothstep(-0.65, 0.65, approve_d);
+        let approve_rgb = select(
+            vec3<f32>(0.063, 0.725, 0.506),
+            vec3<f32>(0.0052, 0.485, 0.219),
+            u.params.y > 0.5
+        );
+        rgb = mix(rgb, approve_rgb, approve_cov);
+        alpha = max(alpha, approve_cov);
+
+        let p_chk = local - approve_c;
+        let chk_a = vec2<f32>(-0.34, 0.02) * btn_r;
+        let chk_b = vec2<f32>(-0.08, 0.28) * btn_r;
+        let chk_c = vec2<f32>(0.38, -0.24) * btn_r;
+        let chk_stroke = max(btn_r * 0.13, 1.05);
+        let chk_d = min(sd_segment(p_chk, chk_a, chk_b), sd_segment(p_chk, chk_b, chk_c)) - chk_stroke;
+        let chk_cov = (1.0 - smoothstep(-0.55, 0.55, chk_d)) * approve_cov;
+        rgb = mix(rgb, vec3<f32>(0.98, 0.99, 1.0), chk_cov);
+
+        // 4. Subtle frosted circular Dismiss button + crisp light-grey X
+        let dismiss_c = vec2<f32>(half_size.x - half_size.y, 0.0);
+        let dismiss_d = length(local - dismiss_c) - btn_r;
+        let dismiss_cov = 1.0 - smoothstep(-0.65, 0.65, dismiss_d);
+        let dismiss_bg = select(
+            vec3<f32>(0.26, 0.28, 0.34),
+            vec3<f32>(0.055, 0.063, 0.094),
+            u.params.y > 0.5
+        );
+        rgb = mix(rgb, dismiss_bg, dismiss_cov * 0.75);
+        alpha = max(alpha, dismiss_cov * 0.88);
+
+        let p_x = local - dismiss_c;
+        let x_arm = btn_r * 0.28;
+        let x_stroke = max(btn_r * 0.11, 0.95);
+        let x_d = min(
+            sd_segment(p_x, vec2<f32>(-x_arm, -x_arm), vec2<f32>(x_arm, x_arm)),
+            sd_segment(p_x, vec2<f32>(x_arm, -x_arm), vec2<f32>(-x_arm, x_arm))
+        ) - x_stroke;
+        let x_cov = (1.0 - smoothstep(-0.55, 0.55, x_d)) * 0.88 * dismiss_cov;
+        rgb = mix(rgb, vec3<f32>(0.88, 0.90, 0.95), x_cov);
+
+        return vec4<f32>(rgb, alpha * aa * u.params.z);
     }
 
     if (mode > 2.5) {
@@ -476,9 +560,10 @@ impl GpuRenderer {
             Dummy,
             Tile(String),
         }
-        let mut draws: Vec<(QuadUniform, TexKind)> = Vec::with_capacity(tiles.len() * 4 + 3);
+        let mut draws: Vec<(QuadUniform, TexKind)> = Vec::with_capacity(tiles.len() * 5 + 3);
         let pill_alpha = pill_opacity.clamp(0.0, 1.0);
         let srgb_flag = if self.surface_is_srgb { 1.0 } else { 0.0 };
+        let now = now_ms();
 
         // Surface clears to transparent (0, 0, 0, 0) — ZERO opaque rectangular backdrop quad!
         // 1. Floating rounded dark metallic bezels + unobstructed live video displays
@@ -553,6 +638,21 @@ impl GpuRenderer {
                         fill_color: self.color(18, 20, 25, 0.86),
                         border_color: dot_col,
                         params: [3.0, srgb_flag, pill_alpha, 0.0],
+                    },
+                    TexKind::Dummy,
+                ));
+            }
+
+            // Sleek on-demand translucent rounded-glass bottom approval pill ONLY when this tile
+            // has an active unexpired pending high-risk approval (ZERO chrome when None!).
+            if should_render_approval_pill(tile, now) {
+                draws.push((
+                    QuadUniform {
+                        rect: rect_arr(layout.approval_pill_rect),
+                        viewport: [logical_w, logical_h, layout.approval_pill_rect.h * 0.5, 1.0],
+                        fill_color: self.color(18, 20, 26, 0.90),
+                        border_color: self.color(245, 158, 11, 1.0),
+                        params: [4.0, srgb_flag, 1.0, 0.0],
                     },
                     TexKind::Dummy,
                 ));
@@ -665,6 +765,14 @@ impl GpuRenderer {
             ControlOwner::Human { .. } => self.color(16, 185, 129, 1.0),
         }
     }
+}
+
+/// Returns `true` ONLY when `tile` holds an active (unexpired) pending high-risk approval.
+/// Guarantees zero extra visual chrome in idle state (`pending_approval == None`) or after TTL expiry.
+pub fn should_render_approval_pill(tile: &TileSnapshot, now: u64) -> bool {
+    tile.pending_approval
+        .as_ref()
+        .is_some_and(|p| is_pending_approval_active(p, now))
 }
 
 /// Resolves the bezel rim RGBA color and logical stroke width for a phone tile.
@@ -821,8 +929,80 @@ fn upload_rgba(queue: &wgpu::Queue, texture: &wgpu::Texture, width: u32, height:
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_bezel_rim_style, select_transparent_alpha_mode};
-    use mgo_core::ControlOwner;
+    use super::{
+        resolve_bezel_rim_style, select_transparent_alpha_mode, should_render_approval_pill,
+    };
+    use crate::client::TileSnapshot;
+    use mgo_core::{
+        ConnectionState, ControlOwner, DeviceCapabilities, DeviceDescriptor, LatencyStats,
+        PendingApproval, Platform, TargetKind,
+    };
+    use uuid::Uuid;
+
+    fn sample_tile(pending_approval: Option<PendingApproval>) -> TileSnapshot {
+        TileSnapshot {
+            descriptor: DeviceDescriptor {
+                id: "ios:test".to_string(),
+                name: "iPhone".to_string(),
+                platform: Platform::Ios,
+                target_kind: TargetKind::AttachedPhone,
+                state: ConnectionState::Ready,
+                is_mock: true,
+                width: 1170,
+                height: 2532,
+                node_id: "node-test".to_string(),
+                remote_peer_id: None,
+                capabilities: DeviceCapabilities::default(),
+                detail: None,
+            },
+            session_id: Some(Uuid::new_v4()),
+            owner: ControlOwner::Idle,
+            fence_epoch: 1,
+            reconnecting: false,
+            latest_frame: None,
+            frame_generation: 0,
+            frames_decoded: 0,
+            last_backend: None,
+            latency: LatencyStats::default(),
+            pending_approval,
+        }
+    }
+
+    #[test]
+    fn approval_pill_renders_only_for_active_unexpired_pending_approval() {
+        let now = 1_000_000u64;
+        // Idle state: ZERO extra chrome.
+        assert!(!should_render_approval_pill(&sample_tile(None), now));
+
+        // Active pending approval: renders pill.
+        let active = PendingApproval {
+            pending_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            device_id: "ios:test".to_string(),
+            app_id: Some("com.example.wallet".to_string()),
+            action_kind: "text".to_string(),
+            payload_digest: "0".repeat(64),
+            created_at_ms: now - 5_000,
+            expires_at_ms: now + 55_000,
+        };
+        assert!(should_render_approval_pill(&sample_tile(Some(active)), now));
+
+        // Expired pending approval: hidden immediately.
+        let expired = PendingApproval {
+            pending_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            device_id: "ios:test".to_string(),
+            app_id: None,
+            action_kind: "tap".to_string(),
+            payload_digest: "1".repeat(64),
+            created_at_ms: now - 60_000,
+            expires_at_ms: now,
+        };
+        assert!(!should_render_approval_pill(
+            &sample_tile(Some(expired)),
+            now
+        ));
+    }
 
     #[test]
     fn prefers_transparent_composite_alpha_modes() {

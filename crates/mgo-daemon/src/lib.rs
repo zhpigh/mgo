@@ -475,6 +475,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v2/sessions/{id}/human/release", post(human_release))
         .route("/api/v2/sessions/{id}/human/input", post(human_input))
         .route("/api/v2/sessions/{id}/human/approve", post(human_approve))
+        .route(
+            "/api/v2/sessions/{id}/approvals/pending",
+            get(list_session_pending_approvals),
+        )
         .route("/api/v2/approvals/pending", get(list_pending_approvals))
         .route(
             "/api/v2/approvals/pending/{pending_id}",
@@ -978,6 +982,23 @@ async fn list_pending_approvals(
     Query(q): Query<PendingApprovalsQuery>,
 ) -> Json<Vec<PendingApproval>> {
     Json(st.policy.list_pending(q.session_id))
+}
+
+async fn list_session_pending_approvals(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> axum::response::Response {
+    let view = match st.sessions.get_session(id) {
+        Ok(v) => v,
+        Err(e) => return err_resp(e.code, e.message),
+    };
+    let items: Vec<PendingApproval> = st
+        .policy
+        .list_pending(None)
+        .into_iter()
+        .filter(|p| p.session_id == id || p.device_id == view.device_id)
+        .collect();
+    Json(items).into_response()
 }
 
 async fn dismiss_pending_approval(
