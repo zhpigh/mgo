@@ -1,12 +1,12 @@
-//! Pure-Rust `wgpu` minimalist macOS iPhone Mirroring GPU renderer.
+//! Pure-Rust `wgpu` minimalist frameless transparent macOS iPhone Mirroring GPU renderer.
 //!
 //! Automatic GPU backend fallback (`Metal` -> `DX12` -> `Vulkan` -> `GL` -> software fallback).
-//! Renders a tight Apple-style dark titanium rounded-bezel frame hugging live video textures
-//! edge-to-edge with zero permanent HUD bars or retro bitmap text:
-//! - Default (not hovering top bezel): 100% unobstructed phone display inside concentric rounded
-//!   bezel, with only a subtle colored rim / 4px bezel dot when AI or Human control is active.
-//! - Hovering the top ~34pt of a phone bezel: softly reveals a minimal translucent SDF vector
-//!   control pill (status dot + subtle handle + Home icon) with zero jagged bitmap fonts.
+//! Renders ONLY sleek dark titanium rounded-bezel phone silhouettes over a fully transparent
+//! `(0.0, 0.0, 0.0, 0.0)` surface so the rounded iPhone floats natively on the desktop with
+//! zero rectangular outer border, zero dark corner wedges, and zero permanent traffic lights:
+//! - Default (not hovering top 28pt zone): 100% pure floating iPhone with zero overlays.
+//! - Hovering the top 28pt bezel zone: smoothly fades in a minimal translucent SDF vector
+//!   control pill (red close dot, device control status dot, drag handle, and Home icon).
 
 use crate::client::TileSnapshot;
 use crate::layout::{Rect, TileLayout};
@@ -84,30 +84,44 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (mode > 2.5) {
-        // Mode 3: Apple-style translucent frosted hover pill with crisp anti-aliased SDF vector icons.
+        // Mode 3: Apple-style translucent frosted hover pill with crisp anti-aliased SDF vector icons:
+        // [red close dot] [status dot] [subtle drag handle] [Home rounded-square icon]
         let pill_border = smoothstep(-1.25, -0.15, dist);
-        let rim_rgb = vec3<f32>(0.75, 0.78, 0.84);
-        var rgb = mix(u.fill_color.rgb, rim_rgb, pill_border * 0.22);
+        let rim_rgb = vec3<f32>(0.78, 0.81, 0.88);
+        var rgb = mix(u.fill_color.rgb, rim_rgb, pill_border * 0.24);
         var alpha = u.fill_color.a;
 
-        // 1. Left status dot (crisp circle)
-        let dot_center = vec2<f32>(-half_size.x + half_size.y, 0.0);
-        let dot_d = length(local - dot_center) - 3.4;
-        let dot_cov = 1.0 - smoothstep(-0.6, 0.6, dot_d);
-        rgb = mix(rgb, u.border_color.rgb, dot_cov);
-        alpha = max(alpha, dot_cov);
+        // 1. Left red macOS-style close dot (#FF5F57 in linear/sRGB via params.y)
+        let close_center = vec2<f32>(-half_size.x + half_size.y, 0.0);
+        let close_d = length(local - close_center) - 4.4;
+        let close_cov = 1.0 - smoothstep(-0.6, 0.6, close_d);
+        let close_rgb = select(
+            vec3<f32>(1.0, 0.372, 0.341),
+            vec3<f32>(1.0, 0.114, 0.095),
+            u.params.y > 0.5
+        );
+        rgb = mix(rgb, close_rgb, close_cov);
+        alpha = max(alpha, close_cov);
 
-        // 2. Center subtle pill grab handle
-        let bar_d = sd_rounded_box(local, vec2<f32>(max(half_size.x * 0.22, 8.0), 1.6), 1.6);
-        let bar_cov = (1.0 - smoothstep(-0.6, 0.6, bar_d)) * 0.42;
+        // 2. Subtle device status dot next to close dot
+        let status_center = vec2<f32>(-half_size.x + half_size.y + 16.0, 0.0);
+        let status_d = length(local - status_center) - 3.1;
+        let status_cov = 1.0 - smoothstep(-0.6, 0.6, status_d);
+        rgb = mix(rgb, u.border_color.rgb, status_cov);
+        alpha = max(alpha, status_cov);
+
+        // 3. Center-right subtle pill drag handle bar
+        let bar_center = vec2<f32>(6.0, 0.0);
+        let bar_d = sd_rounded_box(local - bar_center, vec2<f32>(max(half_size.x * 0.19, 9.0), 1.5), 1.5);
+        let bar_cov = (1.0 - smoothstep(-0.6, 0.6, bar_d)) * 0.44;
         rgb = mix(rgb, vec3<f32>(0.85, 0.88, 0.92), bar_cov);
 
-        // 3. Right minimal Home icon (crisp rounded-square outline)
+        // 4. Right minimal Home icon (crisp rounded-square outline)
         let home_center = vec2<f32>(half_size.x - half_size.y, 0.0);
         let home_box = abs(sd_rounded_box(local - home_center, vec2<f32>(4.6, 4.6), 1.8)) - 0.75;
-        let home_cov = (1.0 - smoothstep(-0.55, 0.55, home_box)) * 0.78;
+        let home_cov = (1.0 - smoothstep(-0.55, 0.55, home_box)) * 0.82;
         rgb = mix(rgb, vec3<f32>(0.90, 0.92, 0.96), home_cov);
-        alpha = max(alpha, home_cov * 0.9);
+        alpha = max(alpha, home_cov * 0.92);
 
         return vec4<f32>(rgb, alpha * aa * u.params.z);
     }
@@ -228,13 +242,16 @@ impl GpuRenderer {
             caps.present_modes[0]
         };
 
+        let alpha_mode = select_transparent_alpha_mode(&caps.alpha_modes);
+        info!(?alpha_mode, available = ?caps.alpha_modes, "configured wgpu surface alpha mode");
+
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width,
             height,
             present_mode,
-            alpha_mode: caps.alpha_modes[0],
+            alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
@@ -404,6 +421,7 @@ impl GpuRenderer {
         layouts: &[TileLayout],
         focused_device: Option<&str>,
         hovered_top_device: Option<&str>,
+        pill_opacity: f32,
         daemon_connected: bool,
     ) -> Result<(), wgpu::SurfaceError> {
         // Upload any newly decoded video frames to per-device GPU textures.
@@ -459,21 +477,11 @@ impl GpuRenderer {
             Tile(String),
         }
         let mut draws: Vec<(QuadUniform, TexKind)> = Vec::with_capacity(tiles.len() * 4 + 3);
+        let pill_alpha = pill_opacity.clamp(0.0, 1.0);
+        let srgb_flag = if self.surface_is_srgb { 1.0 } else { 0.0 };
 
-        // 1. Clean obsidian backdrop (#0b0c0f) matching the dark titanium phone bezel.
-        let bg_col = self.color(11, 12, 15, 1.0);
-        draws.push((
-            QuadUniform {
-                rect: [0.0, 0.0, logical_w, logical_h],
-                viewport: [logical_w, logical_h, 0.0, 0.0],
-                fill_color: bg_col,
-                border_color: [0.0, 0.0, 0.0, 0.0],
-                params: [2.0, 0.0, 1.0, 0.0],
-            },
-            TexKind::Dummy,
-        ));
-
-        // 2. Floating rounded dark metallic bezels + unobstructed live video displays
+        // Surface clears to transparent (0, 0, 0, 0) — ZERO opaque rectangular backdrop quad!
+        // 1. Floating rounded dark metallic bezels + unobstructed live video displays
         for (tile, layout) in tiles.iter().zip(layouts.iter()) {
             let is_focused = focused_device == Some(tile.descriptor.id.as_str());
             let is_hovered = hovered_top_device == Some(tile.descriptor.id.as_str());
@@ -518,8 +526,8 @@ impl GpuRenderer {
             ));
 
             // Subtle 4px colored bezel indicator dot ONLY when AI/Human/Reconnecting is active
-            // (completely hidden when Idle so the phone display is 100% pure).
-            if active_control && !is_hovered {
+            // and the hover pill is completely hidden.
+            if active_control && (!is_hovered || pill_alpha <= 0.02) {
                 let dot_sz = 4.5f32;
                 let dot_x = layout.bezel_rect.x + (layout.bezel_rect.w - dot_sz) * 0.5;
                 let dot_y = layout.bezel_rect.y + 1.0;
@@ -536,25 +544,26 @@ impl GpuRenderer {
                 ));
             }
 
-            // Minimal translucent Apple-style SDF vector hover pill ONLY when hovering top bezel.
-            if is_hovered {
+            // Minimal translucent Apple-style SDF vector hover pill ONLY while hovering top 28pt zone
+            // (smoothly faded via `pill_alpha`).
+            if is_hovered && pill_alpha > 0.01 {
                 let dot_col = self.status_dot_color(&tile.owner, tile.reconnecting);
                 draws.push((
                     QuadUniform {
                         rect: rect_arr(layout.pill_rect),
                         viewport: [logical_w, logical_h, layout.pill_rect.h * 0.5, 1.0],
-                        fill_color: self.color(18, 20, 25, 0.84),
+                        fill_color: self.color(18, 20, 25, 0.86),
                         border_color: dot_col,
-                        params: [3.0, 0.0, 1.0, 0.0],
+                        params: [3.0, srgb_flag, pill_alpha, 0.0],
                     },
                     TexKind::Dummy,
                 ));
             }
         }
 
-        // 3. Minimalist empty-state phone silhouette (no retro bitmap text).
+        // 2. Minimalist empty-state floating rounded phone silhouette (transparent outside!).
         if tiles.is_empty() {
-            let pad = 10.0f32;
+            let pad = 2.0f32;
             let bw = (logical_w - pad * 2.0).max(48.0);
             let bh = (logical_h - pad * 2.0).max(80.0);
             let br = (bw.min(bh) * 0.13).clamp(14.0, 44.0);
@@ -617,12 +626,7 @@ impl GpuRenderer {
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: bg_col[0] as f64,
-                            g: bg_col[1] as f64,
-                            b: bg_col[2] as f64,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -685,6 +689,26 @@ impl GpuRenderer {
             ControlOwner::Ai { .. } => self.color(56, 189, 248, 0.92),
             ControlOwner::Human { .. } => self.color(16, 185, 129, 0.92),
         }
+    }
+}
+
+/// Selects a transparent-capable composite alpha mode (`PreMultiplied` or `PostMultiplied`)
+/// whenever supported by the GPU surface so pixels outside the rounded phone bezel composite
+/// with true `alpha = 0` against the host desktop.
+pub fn select_transparent_alpha_mode(
+    modes: &[wgpu::CompositeAlphaMode],
+) -> wgpu::CompositeAlphaMode {
+    if modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
+        wgpu::CompositeAlphaMode::PreMultiplied
+    } else if modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied) {
+        wgpu::CompositeAlphaMode::PostMultiplied
+    } else if modes.contains(&wgpu::CompositeAlphaMode::Auto) {
+        wgpu::CompositeAlphaMode::Auto
+    } else {
+        modes
+            .first()
+            .copied()
+            .unwrap_or(wgpu::CompositeAlphaMode::Opaque)
     }
 }
 
@@ -767,4 +791,32 @@ fn upload_rgba(queue: &wgpu::Queue, texture: &wgpu::Texture, width: u32, height:
             depth_or_array_layers: 1,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_transparent_alpha_mode;
+
+    #[test]
+    fn prefers_transparent_composite_alpha_modes() {
+        assert_eq!(
+            select_transparent_alpha_mode(&[
+                wgpu::CompositeAlphaMode::Opaque,
+                wgpu::CompositeAlphaMode::PostMultiplied,
+            ]),
+            wgpu::CompositeAlphaMode::PostMultiplied
+        );
+        assert_eq!(
+            select_transparent_alpha_mode(&[
+                wgpu::CompositeAlphaMode::Opaque,
+                wgpu::CompositeAlphaMode::PreMultiplied,
+                wgpu::CompositeAlphaMode::PostMultiplied,
+            ]),
+            wgpu::CompositeAlphaMode::PreMultiplied
+        );
+        assert_eq!(
+            select_transparent_alpha_mode(&[wgpu::CompositeAlphaMode::Opaque]),
+            wgpu::CompositeAlphaMode::Opaque
+        );
+    }
 }

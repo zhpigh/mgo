@@ -1,5 +1,6 @@
 pub mod app;
 pub mod client;
+pub mod cursor;
 pub mod decoder;
 pub mod layout;
 pub mod renderer;

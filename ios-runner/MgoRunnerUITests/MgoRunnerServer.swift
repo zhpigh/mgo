@@ -2,6 +2,7 @@
 // Zero third-party dependencies: uses only Apple XCTest, UIKit, Foundation, and Network.framework.
 import Foundation
 import Network
+import ObjectiveC.runtime
 import UIKit
 import XCTest
 
@@ -18,6 +19,7 @@ private struct SwipeRequest: Decodable {
     let x2: Double
     let y2: Double
     let duration_ms: Double?
+    let interactive: Bool?
     let frame_width: Double?
     let frame_height: Double?
 }
@@ -53,10 +55,16 @@ final class MgoRunnerServerTests: XCTestCase {
     private let netQueue = DispatchQueue(label: "com.mgo.iosrunner.net")
     private var activeBundleId: String = "com.apple.springboard"
     private var keepRunning = true
+    private var springboard: XCUIApplication!
+    private var springboardOrigin: XCUICoordinate!
+    private var cachedPortraitWidthPt: Double = 390.0
+    private var cachedPortraitHeightPt: Double = 844.0
+    private var cachedScale: Double = 3.0
 
     private static let maxHeaderBytes = 16 * 1024
     private static let maxBodyBytes = 1_048_576
     private static let readTimeoutSec: TimeInterval = 5.0
+    private static let keepAliveIdleTimeoutSec: TimeInterval = 60.0
 
     override func setUp() {
         super.setUp()
@@ -64,6 +72,25 @@ final class MgoRunnerServerTests: XCTestCase {
     }
 
     func testRunMgoControlServer() throws {
+        // Cache SpringBoard proxy, origin coordinate, and true logical screen points ONCE at
+        // startup. `MgoRunnerUITests-Runner.app` lacks a LaunchStoryboard so UIScreen.main.bounds
+        // reports legacy 320x480; querying `springboard.frame` once at startup captures exact
+        // hardware points (e.g. 390x844 on iPhone 12 Pro) with ZERO AX IPC on every request.
+        self.springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        self.springboardOrigin = self.springboard.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
+        let sbSize = self.springboard.frame.size
+        let nativeScale = Double(UIScreen.main.nativeScale)
+        self.cachedScale = nativeScale > 0 ? nativeScale : max(1.0, Double(UIScreen.main.scale))
+        var pw = sbSize.width > 0 ? Double(sbSize.width) : Double(UIScreen.main.nativeBounds.size.width) / self.cachedScale
+        var ph = sbSize.height > 0 ? Double(sbSize.height) : Double(UIScreen.main.nativeBounds.size.height) / self.cachedScale
+        if pw > ph {
+            swap(&pw, &ph)
+        }
+        if pw >= 320.0 && ph >= 480.0 {
+            self.cachedPortraitWidthPt = pw
+            self.cachedPortraitHeightPt = ph
+        }
+
         let portNum: UInt16 = UInt16(ProcessInfo.processInfo.environment["MGO_RUNNER_PORT"] ?? "") ?? 8187
         guard let port = NWEndpoint.Port(rawValue: portNum) else {
             XCTFail("Invalid MGO_RUNNER_PORT")
@@ -74,6 +101,9 @@ final class MgoRunnerServerTests: XCTestCase {
         // macOS connects over USB via /var/run/usbmuxd, which forwards directly to device loopback.
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
+        if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
+            tcp.noDelay = true
+        }
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: port)
         let nwListener = try NWListener(using: params)
         self.listener = nwListener
@@ -97,7 +127,7 @@ final class MgoRunnerServerTests: XCTestCase {
         // Pump main RunLoop so main-thread XCTest API calls execute promptly without blocking.
         while keepRunning {
             autoreleasepool {
-                RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+                RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
             }
         }
         nwListener.cancel()
@@ -136,94 +166,190 @@ final class MgoRunnerServerTests: XCTestCase {
             return
         }
         conn.start(queue: netQueue)
+        beginNextRequest(conn: conn, buffer: Data(), isReused: false)
+    }
+
+    /// Per-request read & timeout state confined strictly to the serial `netQueue`.
+    private final class RequestReadState {
         var finished = false
-        let timeoutWork = DispatchWorkItem { [weak self] in
-            guard !finished else { return }
-            finished = true
-            self?.sendResponse(
-                conn: conn,
-                status: "408 Request Timeout",
-                contentType: "application/json",
-                body: Data("{\"ok\":false,\"error\":\"read_timeout\"}".utf8)
-            )
+        var waitingIdleKeepAlive: Bool
+        var activeTimer: DispatchWorkItem?
+
+        init(waitingIdleKeepAlive: Bool) {
+            self.waitingIdleKeepAlive = waitingIdleKeepAlive
         }
-        netQueue.asyncAfter(deadline: .now() + Self.readTimeoutSec, execute: timeoutWork)
-        receiveRequest(conn: conn, buffer: Data(), timeoutWork: timeoutWork) {
-            finished = true
-            timeoutWork.cancel()
+
+        func cancelTimer() {
+            activeTimer?.cancel()
+            activeTimer = nil
         }
+
+        func finish() {
+            finished = true
+            cancelTimer()
+        }
+    }
+
+    private func armTimeout(conn: NWConnection, state: RequestReadState, timeoutSec: TimeInterval, isIdle: Bool) {
+        state.cancelTimer()
+        let work = DispatchWorkItem { [weak self, weak state] in
+            guard let state = state, !state.finished else { return }
+            state.finish()
+            if isIdle {
+                conn.cancel()
+            } else {
+                self?.sendResponse(
+                    conn: conn,
+                    status: "408 Request Timeout",
+                    contentType: "application/json",
+                    body: Data("{\"ok\":false,\"error\":\"read_timeout\"}".utf8),
+                    keepAlive: false,
+                    leftover: Data()
+                )
+            }
+        }
+        state.activeTimer = work
+        netQueue.asyncAfter(deadline: .now() + timeoutSec, execute: work)
+    }
+
+    private func beginNextRequest(conn: NWConnection, buffer: Data, isReused: Bool) {
+        // If leftover bytes already contain a complete pipelined HTTP request, dispatch immediately.
+        if !buffer.isEmpty {
+            switch Self.tryParseHttpRequest(buffer) {
+            case .parsed(let parsed, let leftover):
+                dispatchRequest(parsed, conn: conn, leftover: leftover)
+                return
+            case .badRequest(let err):
+                sendResponse(
+                    conn: conn,
+                    status: "400 Bad Request",
+                    contentType: "application/json",
+                    body: Data("{\"ok\":false,\"error\":\"\(err)\"}".utf8),
+                    keepAlive: false,
+                    leftover: Data()
+                )
+                return
+            case .payloadTooLarge:
+                sendResponse(
+                    conn: conn,
+                    status: "413 Payload Too Large",
+                    contentType: "application/json",
+                    body: Data("{\"ok\":false,\"error\":\"payload_too_large\"}".utf8),
+                    keepAlive: false,
+                    leftover: Data()
+                )
+                return
+            case .incomplete:
+                break
+            }
+        }
+
+        // Only use the 60s idle keep-alive timer while 0 bytes of the next request have arrived.
+        // As soon as the first byte arrives (or if partial pipelined bytes already exist), enforce
+        // the strict 5s `readTimeoutSec` request timer.
+        let isIdleKeepAlive = isReused && buffer.isEmpty
+        let state = RequestReadState(waitingIdleKeepAlive: isIdleKeepAlive)
+        let timeoutSec = isIdleKeepAlive ? Self.keepAliveIdleTimeoutSec : Self.readTimeoutSec
+        armTimeout(conn: conn, state: state, timeoutSec: timeoutSec, isIdle: isIdleKeepAlive)
+        receiveRequest(conn: conn, buffer: buffer, state: state)
     }
 
     private func receiveRequest(
         conn: NWConnection,
         buffer: Data,
-        timeoutWork: DispatchWorkItem,
-        markFinished: @escaping () -> Void
+        state: RequestReadState
     ) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             guard let self = self else {
-                markFinished()
+                state.finish()
                 conn.cancel()
                 return
             }
-            if timeoutWork.isCancelled {
+            // Checked strictly on serial `netQueue`: if the timeout timer already fired, ignore
+            // any already-enqueued `conn.receive` callback so we never dispatch twice.
+            guard !state.finished else {
                 return
             }
             if error != nil {
-                markFinished()
+                state.finish()
                 conn.cancel()
                 return
             }
             var acc = buffer
-            if let chunk = data {
+            if let chunk = data, !chunk.isEmpty {
+                if state.waitingIdleKeepAlive {
+                    // First byte of the next request arrived on a reused keep-alive connection:
+                    // cancel the 60s idle timer and switch to the 5s per-request read timeout.
+                    state.waitingIdleKeepAlive = false
+                    self.armTimeout(conn: conn, state: state, timeoutSec: Self.readTimeoutSec, isIdle: false)
+                }
                 if acc.count + chunk.count > Self.maxHeaderBytes + Self.maxBodyBytes + 4 {
-                    markFinished()
+                    state.finish()
                     self.sendResponse(
                         conn: conn,
                         status: "413 Payload Too Large",
                         contentType: "application/json",
-                        body: Data("{\"ok\":false,\"error\":\"payload_too_large\"}".utf8)
+                        body: Data("{\"ok\":false,\"error\":\"payload_too_large\"}".utf8),
+                        keepAlive: false,
+                        leftover: Data()
                     )
                     return
                 }
                 acc.append(chunk)
             }
 
+            if acc.isEmpty && isComplete {
+                // Clean peer EOF between keep-alive requests.
+                state.finish()
+                conn.cancel()
+                return
+            }
+
             switch Self.tryParseHttpRequest(acc) {
-            case .parsed(let parsed):
-                markFinished()
-                self.dispatchRequest(parsed, conn: conn)
+            case .parsed(let parsed, let leftover):
+                state.finish()
+                self.dispatchRequest(parsed, conn: conn, leftover: leftover)
                 return
             case .badRequest(let err):
-                markFinished()
+                state.finish()
                 self.sendResponse(
                     conn: conn,
                     status: "400 Bad Request",
                     contentType: "application/json",
-                    body: Data("{\"ok\":false,\"error\":\"\(err)\"}".utf8)
+                    body: Data("{\"ok\":false,\"error\":\"\(err)\"}".utf8),
+                    keepAlive: false,
+                    leftover: Data()
                 )
                 return
             case .payloadTooLarge:
-                markFinished()
+                state.finish()
                 self.sendResponse(
                     conn: conn,
                     status: "413 Payload Too Large",
                     contentType: "application/json",
-                    body: Data("{\"ok\":false,\"error\":\"payload_too_large\"}".utf8)
+                    body: Data("{\"ok\":false,\"error\":\"payload_too_large\"}".utf8),
+                    keepAlive: false,
+                    leftover: Data()
                 )
                 return
             case .incomplete:
                 if isComplete {
-                    markFinished()
-                    self.sendResponse(
-                        conn: conn,
-                        status: "400 Bad Request",
-                        contentType: "application/json",
-                        body: Data("{\"ok\":false,\"error\":\"malformed_http\"}".utf8)
-                    )
+                    state.finish()
+                    if state.waitingIdleKeepAlive && acc.isEmpty {
+                        conn.cancel()
+                    } else {
+                        self.sendResponse(
+                            conn: conn,
+                            status: "400 Bad Request",
+                            contentType: "application/json",
+                            body: Data("{\"ok\":false,\"error\":\"malformed_http\"}".utf8),
+                            keepAlive: false,
+                            leftover: Data()
+                        )
+                    }
                     return
                 }
-                self.receiveRequest(conn: conn, buffer: acc, timeoutWork: timeoutWork, markFinished: markFinished)
+                self.receiveRequest(conn: conn, buffer: acc, state: state)
             }
         }
     }
@@ -232,11 +358,12 @@ final class MgoRunnerServerTests: XCTestCase {
         let method: String
         let path: String
         let body: Data
+        let keepAlive: Bool
     }
 
     private enum HttpParseResult {
         case incomplete
-        case parsed(HttpRequest)
+        case parsed(HttpRequest, Data)
         case badRequest(String)
         case payloadTooLarge
     }
@@ -263,6 +390,8 @@ final class MgoRunnerServerTests: XCTestCase {
         guard parts.count >= 2 else {
             return .badRequest("malformed_request_line")
         }
+        let httpVersion = parts.count >= 3 ? String(parts[2]).uppercased() : "HTTP/1.1"
+        var keepAlive = httpVersion != "HTTP/1.0"
 
         var parsedContentLength: Int? = nil
         for line in lines.dropFirst() {
@@ -271,6 +400,14 @@ final class MgoRunnerServerTests: XCTestCase {
                 let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                 if key == "transfer-encoding" {
                     return .badRequest("unsupported_transfer_encoding")
+                }
+                if key == "connection" {
+                    let lower = val.lowercased()
+                    if lower.contains("close") {
+                        keepAlive = false
+                    } else if lower.contains("keep-alive") {
+                        keepAlive = true
+                    }
                 }
                 if key == "content-length" {
                     guard !val.isEmpty, val.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }) else {
@@ -294,10 +431,19 @@ final class MgoRunnerServerTests: XCTestCase {
             return .incomplete
         }
         let body = data[bodyStart..<neededTotal]
-        return .parsed(HttpRequest(method: String(parts[0]), path: String(parts[1]), body: Data(body)))
+        let leftover = data.count > neededTotal ? Data(data[neededTotal...]) : Data()
+        return .parsed(
+            HttpRequest(
+                method: String(parts[0]),
+                path: String(parts[1]),
+                body: Data(body),
+                keepAlive: keepAlive
+            ),
+            leftover
+        )
     }
 
-    private func dispatchRequest(_ req: HttpRequest, conn: NWConnection) {
+    private func dispatchRequest(_ req: HttpRequest, conn: NWConnection, leftover: Data) {
         let cleanPath = req.path.split(separator: "?").first.map(String.init) ?? req.path
         DispatchQueue.main.async { [weak self] in
             guard let self = self else {
@@ -305,29 +451,174 @@ final class MgoRunnerServerTests: XCTestCase {
                 return
             }
             let (status, contentType, body) = self.executeOnMain(method: req.method, path: cleanPath, body: req.body)
-            self.sendResponse(conn: conn, status: status, contentType: contentType, body: body)
+            let shouldKeepAlive = req.keepAlive && self.keepRunning && cleanPath != "/shutdown"
+            self.sendResponse(
+                conn: conn,
+                status: status,
+                contentType: contentType,
+                body: body,
+                keepAlive: shouldKeepAlive,
+                leftover: leftover
+            )
         }
     }
 
-    private func screenMetrics() -> (widthPt: Double, heightPt: Double, scale: Double) {
-        let sb = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        let frame = sb.frame
-        let scale = Double(UIScreen.main.scale)
-        let w = frame.size.width > 0 ? Double(frame.size.width) : Double(UIScreen.main.bounds.size.width)
-        let h = frame.size.height > 0 ? Double(frame.size.height) : Double(UIScreen.main.bounds.size.height)
-        return (w, h, scale > 0 ? scale : 1.0)
+    private func screenMetrics(frameWidth: Double? = nil, frameHeight: Double? = nil) -> (widthPt: Double, heightPt: Double, scale: Double) {
+        // Instant 0.001ms in-memory lookup using true logical portrait dimensions cached once at startup.
+        let isLandscape: Bool
+        if let fw = frameWidth, let fh = frameHeight, fw > 0, fh > 0 {
+            isLandscape = fw > fh
+        } else {
+            isLandscape = XCUIDevice.shared.orientation.isLandscape
+        }
+        let w = isLandscape ? cachedPortraitHeightPt : cachedPortraitWidthPt
+        let h = isLandscape ? cachedPortraitWidthPt : cachedPortraitHeightPt
+        return (w, h, cachedScale)
     }
 
-    private func mapToPoints(x: Double, y: Double, frameWidth: Double?, frameHeight: Double?) -> CGVector {
-        let m = screenMetrics()
+    private func currentInterfaceOrientation(frameWidth: Double?, frameHeight: Double?) -> Int {
+        switch XCUIDevice.shared.orientation {
+        case .portraitUpsideDown:
+            return UIInterfaceOrientation.portraitUpsideDown.rawValue
+        case .landscapeLeft:
+            return UIInterfaceOrientation.landscapeRight.rawValue
+        case .landscapeRight:
+            return UIInterfaceOrientation.landscapeLeft.rawValue
+        case .portrait:
+            return UIInterfaceOrientation.portrait.rawValue
+        default:
+            if let fw = frameWidth, let fh = frameHeight, fw > fh {
+                return UIInterfaceOrientation.landscapeRight.rawValue
+            }
+            return UIInterfaceOrientation.portrait.rawValue
+        }
+    }
+
+    /// Fast non-quiescence touch synthesis via XCTest's on-device `XCUIDevice.eventSynthesizer`
+    /// (`XCSynthesizedEventRecord` + `XCPointerEventPath`), completely bypassing the 800-1300ms
+    /// `Find the Application` + `Wait for com.apple.springboard to idle` AX quiescence stalls.
+    /// Returns `true` if synthesized directly, or `false` to fall back cleanly to public `XCUICoordinate`.
+    private func synthesizeFastTouchPath(
+        name: String,
+        start: CGPoint,
+        end: CGPoint?,
+        durationSec: Double,
+        orientationRaw: Int
+    ) -> Bool {
+        guard
+            let recordCls = NSClassFromString("XCSynthesizedEventRecord") as? NSObject.Type,
+            let pathCls = NSClassFromString("XCPointerEventPath") as? NSObject.Type
+        else {
+            return false
+        }
+
+        let synthSel = Selector(("eventSynthesizer"))
+        guard XCUIDevice.shared.responds(to: synthSel),
+              let synthObj = XCUIDevice.shared.perform(synthSel)?.takeUnretainedValue()
+        else {
+            return false
+        }
+
+        let allocSel = Selector(("alloc"))
+        let initRecordSel = Selector(("initWithName:interfaceOrientation:"))
+        let addPathSel = Selector(("addPointerEventPath:"))
+        let initTouchSel = Selector(("initForTouchAtPoint:offset:"))
+        let moveSel = Selector(("moveToPoint:atOffset:"))
+        let liftSel = Selector(("liftUpAtOffset:"))
+        let execSel = Selector(("synthesizeEvent:completion:"))
+
+        guard
+            let initRecordMethod = class_getInstanceMethod(recordCls, initRecordSel),
+            let addPathMethod = class_getInstanceMethod(recordCls, addPathSel),
+            let initTouchMethod = class_getInstanceMethod(pathCls, initTouchSel),
+            let moveMethod = class_getInstanceMethod(pathCls, moveSel),
+            let liftMethod = class_getInstanceMethod(pathCls, liftSel),
+            let synthClass: AnyClass = object_getClass(synthObj),
+            let execMethod = class_getInstanceMethod(synthClass, execSel)
+        else {
+            return false
+        }
+
+        typealias AllocFn = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>
+        typealias InitRecordFn = @convention(c) (Unmanaged<AnyObject>, Selector, NSString, Int) -> Unmanaged<AnyObject>?
+        typealias AddPathFn = @convention(c) (AnyObject, Selector, AnyObject) -> Void
+        typealias InitTouchFn = @convention(c) (Unmanaged<AnyObject>, Selector, CGPoint, Double) -> Unmanaged<AnyObject>?
+        typealias MoveFn = @convention(c) (AnyObject, Selector, CGPoint, Double) -> Void
+        typealias LiftFn = @convention(c) (AnyObject, Selector, Double) -> Void
+        typealias CompletionBlock = @convention(block) (UInt, Unmanaged<AnyObject>?) -> Void
+        typealias ExecFn = @convention(c) (AnyObject, Selector, AnyObject, CompletionBlock) -> Unmanaged<AnyObject>?
+
+        guard
+            let recordAllocMethod = class_getClassMethod(recordCls, allocSel),
+            let pathAllocMethod = class_getClassMethod(pathCls, allocSel)
+        else {
+            return false
+        }
+
+        let allocRecord = unsafeBitCast(method_getImplementation(recordAllocMethod), to: AllocFn.self)
+        let allocPath = unsafeBitCast(method_getImplementation(pathAllocMethod), to: AllocFn.self)
+        let initRecord = unsafeBitCast(method_getImplementation(initRecordMethod), to: InitRecordFn.self)
+        let addPath = unsafeBitCast(method_getImplementation(addPathMethod), to: AddPathFn.self)
+        let initTouch = unsafeBitCast(method_getImplementation(initTouchMethod), to: InitTouchFn.self)
+        let moveTouch = unsafeBitCast(method_getImplementation(moveMethod), to: MoveFn.self)
+        let liftTouch = unsafeBitCast(method_getImplementation(liftMethod), to: LiftFn.self)
+        let execEvent = unsafeBitCast(method_getImplementation(execMethod), to: ExecFn.self)
+
+        let rawPath = allocPath(pathCls, allocSel)
+        guard let pathObj = initTouch(rawPath, initTouchSel, start, 0.0)?.takeRetainedValue() else {
+            return false
+        }
+
+        if let endPt = end {
+            // Smooth multi-step path + 35ms settle-hold at endPt before liftUp to cancel
+            // SpringBoard's multi-page ballistic fling inertia (flips cleanly 1 page at a time).
+            let dur = max(0.08, durationSec)
+            let holdSec = 0.035
+            let steps = 6
+            for s in 1...steps {
+                let frac = Double(s) / Double(steps)
+                let pt = CGPoint(
+                    x: start.x + (endPt.x - start.x) * frac,
+                    y: start.y + (endPt.y - start.y) * frac
+                )
+                moveTouch(pathObj, moveSel, pt, 0.004 + dur * frac)
+            }
+            moveTouch(pathObj, moveSel, endPt, 0.004 + dur + holdSec)
+            liftTouch(pathObj, liftSel, 0.004 + dur + holdSec)
+        } else {
+            liftTouch(pathObj, liftSel, max(0.015, durationSec))
+        }
+
+        let rawRecord = allocRecord(recordCls, allocSel)
+        guard let recordObj = initRecord(rawRecord, initRecordSel, name as NSString, orientationRaw)?.takeRetainedValue() else {
+            return false
+        }
+        addPath(recordObj, addPathSel, pathObj)
+
+        let sema = DispatchSemaphore(value: 0)
+        let block: CompletionBlock = { _, _ in
+            sema.signal()
+        }
+        _ = execEvent(synthObj, execSel, recordObj, block)
+        let waitSec = max(1.5, durationSec + 1.5)
+        return sema.wait(timeout: .now() + waitSec) == .success
+    }
+
+    private func mapToPoints(
+        x: Double,
+        y: Double,
+        metrics: (widthPt: Double, heightPt: Double, scale: Double),
+        frameWidth: Double?,
+        frameHeight: Double?
+    ) -> CGVector {
         if let fw = frameWidth, let fh = frameHeight, fw > 0, fh > 0 {
-            let px = max(0.0, min(m.widthPt - 1.0, (x / fw) * m.widthPt))
-            let py = max(0.0, min(m.heightPt - 1.0, (y / fh) * m.heightPt))
+            let px = max(0.0, min(metrics.widthPt - 1.0, (x / fw) * metrics.widthPt))
+            let py = max(0.0, min(metrics.heightPt - 1.0, (y / fh) * metrics.heightPt))
             return CGVector(dx: px, dy: py)
         }
         return CGVector(
-            dx: max(0.0, min(m.widthPt - 1.0, x)),
-            dy: max(0.0, min(m.heightPt - 1.0, y))
+            dx: max(0.0, min(metrics.widthPt - 1.0, x)),
+            dy: max(0.0, min(metrics.heightPt - 1.0, y))
         )
     }
 
@@ -338,7 +629,8 @@ final class MgoRunnerServerTests: XCTestCase {
             let payload: [String: Any] = [
                 "ok": true,
                 "runner": "mgo-ios-xcuitest",
-                "version": "0.1.0",
+                "version": "0.2.0",
+                "keep_alive": true,
                 "screen_points": ["width": Int(m.widthPt.rounded()), "height": Int(m.heightPt.rounded())],
                 "screen_pixels": ["width": Int((m.widthPt * m.scale).rounded()), "height": Int((m.heightPt * m.scale).rounded())],
                 "scale": m.scale,
@@ -369,27 +661,70 @@ final class MgoRunnerServerTests: XCTestCase {
             guard let req = try? JSONDecoder().decode(TapRequest.self, from: body) else {
                 return jsonResponse(status: "400 Bad Request", object: ["ok": false, "error": "invalid_tap_json"])
             }
-            let pt = mapToPoints(x: req.x, y: req.y, frameWidth: req.frame_width, frameHeight: req.frame_height)
-            let sb = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-            let origin = sb.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
-            origin.withOffset(pt).tap()
-            return jsonResponse(status: "200 OK", object: ["ok": true, "action": "tap", "pt_x": pt.dx, "pt_y": pt.dy])
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            let m = screenMetrics(frameWidth: req.frame_width, frameHeight: req.frame_height)
+            let pt = mapToPoints(x: req.x, y: req.y, metrics: m, frameWidth: req.frame_width, frameHeight: req.frame_height)
+            let orient = currentInterfaceOrientation(frameWidth: req.frame_width, frameHeight: req.frame_height)
+            let fast = synthesizeFastTouchPath(
+                name: "mgo-tap",
+                start: CGPoint(x: pt.dx, y: pt.dy),
+                end: nil,
+                durationSec: 0.02,
+                orientationRaw: orient
+            )
+            if !fast {
+                springboardOrigin.withOffset(pt).tap()
+            }
+            let execMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
+            return jsonResponse(status: "200 OK", object: ["ok": true, "action": "tap", "pt_x": pt.dx, "pt_y": pt.dy, "fast_synth": fast, "exec_ms": execMs])
 
         case ("POST", "/swipe"):
             guard let req = try? JSONDecoder().decode(SwipeRequest.self, from: body) else {
                 return jsonResponse(status: "400 Bad Request", object: ["ok": false, "error": "invalid_swipe_json"])
             }
-            let p1 = mapToPoints(x: req.x1, y: req.y1, frameWidth: req.frame_width, frameHeight: req.frame_height)
-            let p2 = mapToPoints(x: req.x2, y: req.y2, frameWidth: req.frame_width, frameHeight: req.frame_height)
-            let sb = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-            let origin = sb.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
-            let start = origin.withOffset(p1)
-            let end = origin.withOffset(p2)
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            let m = screenMetrics(frameWidth: req.frame_width, frameHeight: req.frame_height)
+            let p1 = mapToPoints(x: req.x1, y: req.y1, metrics: m, frameWidth: req.frame_width, frameHeight: req.frame_height)
+            let p2 = mapToPoints(x: req.x2, y: req.y2, metrics: m, frameWidth: req.frame_width, frameHeight: req.frame_height)
             let dist = hypot(p2.dx - p1.dx, p2.dy - p1.dy)
-            let durSec = max(0.05, min(3.0, (req.duration_ms ?? 300.0) / 1000.0))
-            let velocity = XCUIGestureVelocity(max(50.0, dist / durSec))
-            start.press(forDuration: 0.02, thenDragTo: end, withVelocity: velocity, thenHoldForDuration: 0.0)
-            return jsonResponse(status: "200 OK", object: ["ok": true, "action": "swipe"])
+            let isInteractive = req.interactive ?? (req.duration_ms == nil || (req.duration_ms ?? 180.0) <= 350.0)
+            let rawDurSec = (req.duration_ms ?? 180.0) / 1000.0
+            // Faithful velocity clamped gently to 220..550 pt/s for interactive swipes so a gentle
+            // swipe responds immediately without triggering SpringBoard multi-page ballistic flings.
+            let velocityPtPerSec: Double
+            let durSec: Double
+            if isInteractive {
+                let clampedDur = max(0.09, min(0.35, rawDurSec))
+                let rawVel = dist / clampedDur
+                velocityPtPerSec = max(220.0, min(550.0, rawVel))
+                durSec = dist > 1.0 ? max(0.09, min(0.45, dist / velocityPtPerSec)) : clampedDur
+            } else {
+                durSec = max(0.05, min(3.0, rawDurSec))
+                velocityPtPerSec = max(120.0, dist / durSec)
+            }
+            let orient = currentInterfaceOrientation(frameWidth: req.frame_width, frameHeight: req.frame_height)
+            let fast = synthesizeFastTouchPath(
+                name: "mgo-swipe",
+                start: CGPoint(x: p1.dx, y: p1.dy),
+                end: CGPoint(x: p2.dx, y: p2.dy),
+                durationSec: durSec,
+                orientationRaw: orient
+            )
+            if !fast {
+                let start = springboardOrigin.withOffset(p1)
+                let end = springboardOrigin.withOffset(p2)
+                let velocity = XCUIGestureVelocity(velocityPtPerSec)
+                start.press(forDuration: 0.005, thenDragTo: end, withVelocity: velocity, thenHoldForDuration: 0.035)
+            }
+            let execMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
+            return jsonResponse(status: "200 OK", object: [
+                "ok": true,
+                "action": "swipe",
+                "fast_synth": fast,
+                "velocity_pt_s": velocityPtPerSec,
+                "duration_ms": durSec * 1000.0,
+                "exec_ms": execMs,
+            ])
 
         case ("POST", "/key"):
             guard let req = try? JSONDecoder().decode(KeyRequest.self, from: body) else {
@@ -408,12 +743,20 @@ final class MgoRunnerServerTests: XCTestCase {
                 return jsonResponse(status: "200 OK", object: ["ok": true, "key": "volume_down"])
             case "back":
                 let m = screenMetrics()
-                let sb = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-                let origin = sb.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
-                let start = origin.withOffset(CGVector(dx: 6.0, dy: m.heightPt * 0.5))
-                let end = origin.withOffset(CGVector(dx: m.widthPt * 0.65, dy: m.heightPt * 0.5))
-                start.press(forDuration: 0.02, thenDragTo: end, withVelocity: .default, thenHoldForDuration: 0.0)
-                return jsonResponse(status: "200 OK", object: ["ok": true, "key": "back"])
+                let orient = currentInterfaceOrientation(frameWidth: nil, frameHeight: nil)
+                let fast = synthesizeFastTouchPath(
+                    name: "mgo-back",
+                    start: CGPoint(x: 6.0, y: m.heightPt * 0.5),
+                    end: CGPoint(x: m.widthPt * 0.65, y: m.heightPt * 0.5),
+                    durationSec: 0.12,
+                    orientationRaw: orient
+                )
+                if !fast {
+                    let start = springboardOrigin.withOffset(CGVector(dx: 6.0, dy: m.heightPt * 0.5))
+                    let end = springboardOrigin.withOffset(CGVector(dx: m.widthPt * 0.65, dy: m.heightPt * 0.5))
+                    start.press(forDuration: 0.005, thenDragTo: end, withVelocity: XCUIGestureVelocity(1400.0), thenHoldForDuration: 0.0)
+                }
+                return jsonResponse(status: "200 OK", object: ["ok": true, "key": "back", "fast_synth": fast])
             default:
                 return jsonResponse(status: "400 Bad Request", object: ["ok": false, "error": "unsupported_key"])
             }
@@ -497,12 +840,26 @@ final class MgoRunnerServerTests: XCTestCase {
         return (status, "application/json", data)
     }
 
-    private func sendResponse(conn: NWConnection, status: String, contentType: String, body: Data) {
-        let header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+    private func sendResponse(
+        conn: NWConnection,
+        status: String,
+        contentType: String,
+        body: Data,
+        keepAlive: Bool,
+        leftover: Data
+    ) {
+        let connHeader = keepAlive ? "Connection: keep-alive\r\nKeep-Alive: timeout=60" : "Connection: close"
+        let header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\n\(connHeader)\r\n\r\n"
         var resp = Data(header.utf8)
         resp.append(body)
-        conn.send(content: resp, completion: .contentProcessed { _ in
-            conn.cancel()
+        conn.send(content: resp, completion: .contentProcessed { [weak self] err in
+            if keepAlive && err == nil {
+                self?.netQueue.async {
+                    self?.beginNextRequest(conn: conn, buffer: leftover, isReused: true)
+                }
+            } else {
+                conn.cancel()
+            }
         })
     }
 }
