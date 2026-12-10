@@ -51,6 +51,65 @@ pub struct TileLayout {
     pub is_desktop: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PillAction {
+    Close,
+    ToggleControl,
+    DragWindow,
+    Home,
+}
+
+impl TileLayout {
+    /// Returns true if `(px, py)` falls inside this tile's visible rounded bezel silhouette.
+    pub fn contains_rounded_bezel(&self, px: f32, py: f32) -> bool {
+        point_in_rounded_rect(self.bezel_rect, self.bezel_radius, px, py)
+    }
+
+    /// Returns true if `(px, py)` falls inside this tile's visible rounded phone screen.
+    pub fn contains_rounded_screen(&self, px: f32, py: f32) -> bool {
+        point_in_rounded_rect(self.screen_rect, self.screen_radius, px, py)
+    }
+
+    /// Hit-tests the floating top hover control pill when visible.
+    ///
+    /// Icon centers mirror `QUAD_WGSL` mode 3:
+    /// - Left red close dot: `[x, x + h]`
+    /// - Control status dot: `(x + h, x + h + 18pt]`
+    /// - Right Home icon:    `[right - h, right]`
+    /// - Center grab bar:    everything in between
+    pub fn hit_test_pill(&self, lx: f32, ly: f32) -> Option<PillAction> {
+        if !self.pill_rect.contains(lx, ly) {
+            return None;
+        }
+        let h = self.pill_rect.h;
+        let rel_x = lx - self.pill_rect.x;
+        if rel_x <= h {
+            Some(PillAction::Close)
+        } else if rel_x >= self.pill_rect.w - h {
+            Some(PillAction::Home)
+        } else if rel_x <= h + 18.0 {
+            Some(PillAction::ToggleControl)
+        } else {
+            Some(PillAction::DragWindow)
+        }
+    }
+}
+
+/// Signed-distance rounded-rectangle containment check matching `sd_rounded_box` in `renderer.rs`.
+pub fn point_in_rounded_rect(r: Rect, radius: f32, px: f32, py: f32) -> bool {
+    if !r.contains(px, py) {
+        return false;
+    }
+    let half_w = r.w * 0.5;
+    let half_h = r.h * 0.5;
+    let rad = radius.clamp(0.0, half_w.min(half_h));
+    let lx = (px - (r.x + half_w)).abs();
+    let ly = (py - (r.y + half_h)).abs();
+    let qx = (lx - (half_w - rad)).max(0.0);
+    let qy = (ly - (half_h - rad)).max(0.0);
+    qx * qx + qy * qy <= rad * rad
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TileHit {
     pub device_id: String,
@@ -59,12 +118,12 @@ pub struct TileHit {
     pub in_screen: bool,
 }
 
-const SINGLE_OUTER_PAD: f32 = 3.0;
-const MULTI_OUTER_PAD: f32 = 10.0;
+const SINGLE_OUTER_PAD: f32 = 2.0;
+const MULTI_OUTER_PAD: f32 = 8.0;
 const TILE_GAP: f32 = 14.0;
 const SINGLE_BEZEL_PAD: f32 = 6.0;
 const MULTI_BEZEL_PAD: f32 = 6.0;
-const HOVER_BAND_HEIGHT: f32 = 34.0;
+const HOVER_BAND_HEIGHT: f32 = 28.0;
 const PILL_HEIGHT: f32 = 22.0;
 
 /// Computes the ideal tight native window logical size `(width, height)` for the active devices,
@@ -269,11 +328,13 @@ pub fn compute_grid_layout(
             h: HOVER_BAND_HEIGHT.min(bezel_rect.h * 0.25),
         };
 
-        let pill_w = (screen_w * 0.34).clamp(64.0, 112.0).min(screen_w - 16.0);
-        let pill_h = PILL_HEIGHT.min((screen_h * 0.12).max(16.0));
+        let pill_w = (screen_w * 0.44)
+            .clamp(96.0, 132.0)
+            .min((screen_w - 16.0).max(64.0));
+        let pill_h = PILL_HEIGHT.min((hover_zone.h - 4.0).max(16.0));
         let pill_rect = Rect {
-            x: screen_rect.x + (screen_w - pill_w) * 0.5,
-            y: screen_rect.y + 8.0,
+            x: bezel_rect.x + (bezel_rect.w - pill_w) * 0.5,
+            y: bezel_rect.y + ((hover_zone.h - pill_h) * 0.5).max(3.0),
             w: pill_w,
             h: pill_h,
         };

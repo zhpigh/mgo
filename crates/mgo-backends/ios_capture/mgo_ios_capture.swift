@@ -157,6 +157,7 @@ private func encodePixelBufferToPng(_ pixelBuffer: CVPixelBuffer, ciContext: CIC
 }
 
 private final class H264Encoder {
+    private let targetFps: Int32
     private var session: VTCompressionSession?
     private var configuredWidth: Int32 = 0
     private var configuredHeight: Int32 = 0
@@ -168,6 +169,10 @@ private final class H264Encoder {
     private let configLock = NSLock()
     private var lastConfig: Data?
     private var forceNextConfig = false
+
+    init(targetFps: Double) {
+        self.targetFps = max(1, min(60, Int32(targetFps.rounded())))
+    }
 
     func encode(
         pixelBuffer: CVPixelBuffer,
@@ -187,7 +192,8 @@ private final class H264Encoder {
         lastPtsMs = safePtsMs
         let safePts = CMTime(value: safePtsMs, timescale: 1000)
 
-        let shouldForceKey = forceKeyframe || (frameIndex % 30 == 0)
+        let keyframeInterval = Int64(max(30, targetFps))
+        let shouldForceKey = forceKeyframe || (frameIndex % keyframeInterval == 0)
         if forceEmitConfig {
             configLock.lock()
             forceNextConfig = true
@@ -258,10 +264,11 @@ private final class H264Encoder {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 30 as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: targetFps as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 1.0 as CFNumber)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: 30 as CFNumber)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: 6_000_000 as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: targetFps as CFNumber)
+        let avgBitrate: Int = targetFps >= 50 ? 8_000_000 : 6_000_000
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: avgBitrate as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
@@ -364,7 +371,7 @@ private final class CaptureRunner: NSObject, AVCaptureVideoDataOutputSampleBuffe
     private let oncePng: Bool
     private let minIntervalSec: Double
     private let ciContext = CIContext(options: nil)
-    private let encoder = H264Encoder()
+    private let encoder: H264Encoder
     private let encodeQueue = DispatchQueue(label: "com.mgo.ioscapture.encode", qos: .userInteractive)
     private let stateLock = NSLock()
     private var lastFrameTime: Double = 0
@@ -379,6 +386,7 @@ private final class CaptureRunner: NSObject, AVCaptureVideoDataOutputSampleBuffe
     init(oncePng: Bool, maxFps: Double) {
         self.oncePng = oncePng
         self.minIntervalSec = maxFps > 0 ? (1.0 / maxFps) : 0.0
+        self.encoder = H264Encoder(targetFps: maxFps)
         super.init()
         if !oncePng {
             startStaticScreenKeepalive()
@@ -546,9 +554,9 @@ private let sigIntSource = DispatchSource.makeSignalSource(signal: SIGINT, queue
 sigIntSource.setEventHandler { cleanShutdown(code: 0) }
 sigIntSource.resume()
 
-// Parse CLI args: --udid <UDID> [--max-fps 30] [--once-png]
+// Parse CLI args: --udid <UDID> [--max-fps 60] [--once-png]
 var udid: String? = nil
-var maxFps: Double = 30.0
+var maxFps: Double = 60.0
 var oncePng = false
 var args = Array(CommandLine.arguments.dropFirst())
 var i = 0
@@ -566,7 +574,7 @@ while i < args.count {
 }
 
 guard let targetUdid = udid, !targetUdid.isEmpty else {
-    fputs("usage: mgo-ios-capture --udid <UDID> [--max-fps 30] [--once-png]\n", stderr)
+    fputs("usage: mgo-ios-capture --udid <UDID> [--max-fps 60] [--once-png]\n", stderr)
     exit(2)
 }
 
