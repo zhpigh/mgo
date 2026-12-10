@@ -60,6 +60,8 @@ final class MgoRunnerServerTests: XCTestCase {
     private var cachedPortraitWidthPt: Double = 390.0
     private var cachedPortraitHeightPt: Double = 844.0
     private var cachedScale: Double = 3.0
+    private var cachedDeviceOrientation: UIDeviceOrientation = .portrait
+    private var orientationObserver: NSObjectProtocol?
 
     private static let maxHeaderBytes = 16 * 1024
     private static let maxBodyBytes = 1_048_576
@@ -89,6 +91,27 @@ final class MgoRunnerServerTests: XCTestCase {
         if pw >= 320.0 && ph >= 480.0 {
             self.cachedPortraitWidthPt = pw
             self.cachedPortraitHeightPt = ph
+        }
+
+        // Track orientation passively via UIKit notification + UIScreen.main.bounds geometry
+        // so `/health` and input requests perform ZERO XCTest AX IPCs.
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        let initialOrient = UIDevice.current.orientation
+        if initialOrient.isPortrait || initialOrient.isLandscape {
+            self.cachedDeviceOrientation = initialOrient
+        } else {
+            let boundsSize = UIScreen.main.bounds.size
+            self.cachedDeviceOrientation = boundsSize.width > boundsSize.height ? .landscapeLeft : .portrait
+        }
+        self.orientationObserver = NotificationCenter.default.addObserver(
+            forName: UIDevice.orientationDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            let orient = UIDevice.current.orientation
+            if orient.isPortrait || orient.isLandscape {
+                self?.cachedDeviceOrientation = orient
+            }
         }
 
         let portNum: UInt16 = UInt16(ProcessInfo.processInfo.environment["MGO_RUNNER_PORT"] ?? "") ?? 8187
@@ -130,6 +153,11 @@ final class MgoRunnerServerTests: XCTestCase {
                 RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
             }
         }
+        if let obs = self.orientationObserver {
+            NotificationCenter.default.removeObserver(obs)
+            self.orientationObserver = nil
+        }
+        UIDevice.current.endGeneratingDeviceOrientationNotifications()
         nwListener.cancel()
     }
 
@@ -463,13 +491,44 @@ final class MgoRunnerServerTests: XCTestCase {
         }
     }
 
+    /// Zero-AX orientation check using `UIScreen.main.bounds` geometry and passive cached
+    /// `UIDevice.orientationDidChangeNotification` state (zero `XCUIDevice.shared.orientation` AX IPC).
+    private func zeroAxIsLandscape() -> Bool {
+        let bounds = UIScreen.main.bounds.size
+        if bounds.width > 0 && bounds.height > 0 && bounds.width != bounds.height {
+            if bounds.width > bounds.height {
+                return true
+            }
+            if cachedDeviceOrientation.isLandscape {
+                return true
+            }
+            return false
+        }
+        return cachedDeviceOrientation.isLandscape
+    }
+
+    /// Zero-AX geometry for `/health` polls: derives portrait/landscape from `UIScreen.main.bounds`
+    /// and passive cached orientation state without triggering XCTest AX queries.
+    private func healthScreenMetrics() -> (widthPt: Double, heightPt: Double, scale: Double, isLandscape: Bool) {
+        let isLandscape = zeroAxIsLandscape()
+        let screenBounds = UIScreen.main.bounds.size
+        let screenScale = max(1.0, Double(UIScreen.main.nativeScale > 0 ? UIScreen.main.nativeScale : UIScreen.main.scale))
+        let scale = cachedScale > 0 ? cachedScale : screenScale
+        let basePortraitW = cachedPortraitWidthPt > 0 ? cachedPortraitWidthPt : Double(min(screenBounds.width, screenBounds.height))
+        let basePortraitH = cachedPortraitHeightPt > 0 ? cachedPortraitHeightPt : Double(max(screenBounds.width, screenBounds.height))
+        let w = isLandscape ? basePortraitH : basePortraitW
+        let h = isLandscape ? basePortraitW : basePortraitH
+        return (w, h, scale, isLandscape)
+    }
+
     private func screenMetrics(frameWidth: Double? = nil, frameHeight: Double? = nil) -> (widthPt: Double, heightPt: Double, scale: Double) {
-        // Instant 0.001ms in-memory lookup using true logical portrait dimensions cached once at startup.
+        // Instant 0.001ms in-memory lookup using true logical portrait dimensions cached once at startup
+        // and zero-AX orientation geometry (never invokes `XCUIDevice.shared.orientation`).
         let isLandscape: Bool
         if let fw = frameWidth, let fh = frameHeight, fw > 0, fh > 0 {
             isLandscape = fw > fh
         } else {
-            isLandscape = XCUIDevice.shared.orientation.isLandscape
+            isLandscape = zeroAxIsLandscape()
         }
         let w = isLandscape ? cachedPortraitHeightPt : cachedPortraitWidthPt
         let h = isLandscape ? cachedPortraitWidthPt : cachedPortraitHeightPt
@@ -477,7 +536,17 @@ final class MgoRunnerServerTests: XCTestCase {
     }
 
     private func currentInterfaceOrientation(frameWidth: Double?, frameHeight: Double?) -> Int {
-        switch XCUIDevice.shared.orientation {
+        if let fw = frameWidth, let fh = frameHeight, fw > 0, fh > 0 {
+            if fw > fh {
+                return cachedDeviceOrientation == .landscapeRight
+                    ? UIInterfaceOrientation.landscapeLeft.rawValue
+                    : UIInterfaceOrientation.landscapeRight.rawValue
+            }
+            return cachedDeviceOrientation == .portraitUpsideDown
+                ? UIInterfaceOrientation.portraitUpsideDown.rawValue
+                : UIInterfaceOrientation.portrait.rawValue
+        }
+        switch cachedDeviceOrientation {
         case .portraitUpsideDown:
             return UIInterfaceOrientation.portraitUpsideDown.rawValue
         case .landscapeLeft:
@@ -487,10 +556,9 @@ final class MgoRunnerServerTests: XCTestCase {
         case .portrait:
             return UIInterfaceOrientation.portrait.rawValue
         default:
-            if let fw = frameWidth, let fh = frameHeight, fw > fh {
-                return UIInterfaceOrientation.landscapeRight.rawValue
-            }
-            return UIInterfaceOrientation.portrait.rawValue
+            return zeroAxIsLandscape()
+                ? UIInterfaceOrientation.landscapeRight.rawValue
+                : UIInterfaceOrientation.portrait.rawValue
         }
     }
 
@@ -625,12 +693,14 @@ final class MgoRunnerServerTests: XCTestCase {
     private func executeOnMain(method: String, path: String, body: Data) -> (String, String, Data) {
         switch (method, path) {
         case ("GET", "/health"):
-            let m = screenMetrics()
+            let m = healthScreenMetrics()
             let payload: [String: Any] = [
                 "ok": true,
                 "runner": "mgo-ios-xcuitest",
                 "version": "0.2.0",
                 "keep_alive": true,
+                "zero_ax_health": true,
+                "orientation": m.isLandscape ? "landscape" : "portrait",
                 "screen_points": ["width": Int(m.widthPt.rounded()), "height": Int(m.heightPt.rounded())],
                 "screen_pixels": ["width": Int((m.widthPt * m.scale).rounded()), "height": Int((m.heightPt * m.scale).rounded())],
                 "scale": m.scale,

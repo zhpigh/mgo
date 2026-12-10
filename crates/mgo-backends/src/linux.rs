@@ -1,25 +1,33 @@
 use async_trait::async_trait;
-#[cfg(target_os = "linux")]
 use bytes::Bytes;
+#[cfg(any(target_os = "linux", test))]
+use mgo_core::encode_rgba_to_png;
 use mgo_core::{
-    Action, ActionExecResult, BackendError, ControlBackend, DeviceDescriptor, HumanInputEvent,
-    LatencyStats, RgbaFrame, StreamHandle, UiNode,
+    Action, ActionExecResult, BackendError, ConnectionState, ControlBackend, DeviceCapabilities,
+    DeviceDescriptor, FramePacket, HumanInputEvent, LatencyStats, LatencyTracker, Platform,
+    RgbaFrame, StreamHandle, TargetKind, UiNode, VideoCodecKind, decode_png_to_rgba, now_ms,
+    validate_app_id,
 };
-#[cfg(target_os = "linux")]
-use mgo_core::{
-    ConnectionState, DeviceCapabilities, FramePacket, LatencyTracker, Platform, TargetKind,
-    VideoCodecKind, encode_rgba_to_png, now_ms, validate_app_id,
-};
-#[cfg(target_os = "linux")]
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicU32, Ordering};
-#[cfg(target_os = "linux")]
+use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex, RwLock, broadcast, oneshot};
-#[cfg(target_os = "linux")]
-use tokio::time::{Duration, sleep};
+use tokio::time::{Duration, sleep, timeout};
 
 pub const LINUX_LOCAL_DEVICE_ID: &str = "desktop:linux-local";
+
+/// Maximum PNG screenshot payload accepted from `xdg-desktop-portal` Screenshot or `grim` (16 MiB).
+pub const MAX_WAYLAND_SCREENSHOT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum D-Bus introspection output read from `gdbus` / `busctl` (256 KiB).
+const MAX_PORTAL_INTROSPECT_BYTES: usize = 256 * 1024;
+/// Maximum stderr bytes captured for redacted error diagnostics (16 KiB).
+const MAX_SUBPROCESS_STDERR_BYTES: usize = 16 * 1024;
+/// Bounded timeout for `xdg-desktop-portal` D-Bus capability probing.
+pub const WAYLAND_PORTAL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounded timeout for non-invasive Wayland screenshot capture (`grim` or portal `Screenshot`).
+pub const WAYLAND_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Optional session environment override used for deterministic unit/integration testing
 /// without mutating global process environment variables.
@@ -30,6 +38,51 @@ pub struct LinuxSessionEnvOverride {
     pub xdg_session_type: Option<String>,
 }
 
+/// Resolved Linux display session classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinuxDisplaySession {
+    X11 {
+        display: String,
+    },
+    Wayland {
+        wayland_display: String,
+        x11_display: Option<String>,
+    },
+    Headless {
+        reason: String,
+    },
+}
+
+/// Classifies the active Linux desktop session from `DISPLAY`, `WAYLAND_DISPLAY`, and
+/// `XDG_SESSION_TYPE`.
+pub fn detect_linux_display_session(
+    display: Option<&str>,
+    wayland_display: Option<&str>,
+    xdg_session_type: Option<&str>,
+) -> LinuxDisplaySession {
+    let wd = wayland_display.map(str::trim).filter(|v| !v.is_empty());
+    let disp = display
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string);
+    let is_wayland_type =
+        xdg_session_type.is_some_and(|v| v.trim().eq_ignore_ascii_case("wayland"));
+
+    if wd.is_some() || is_wayland_type {
+        return LinuxDisplaySession::Wayland {
+            wayland_display: wd.unwrap_or("wayland-0").to_string(),
+            x11_display: disp,
+        };
+    }
+
+    match disp {
+        Some(d) => LinuxDisplaySession::X11 { display: d },
+        None => LinuxDisplaySession::Headless {
+            reason: "DISPLAY not set; headless Linux desktop fails closed".into(),
+        },
+    }
+}
+
 /// Evaluates X11 vs Wayland/headless environment variables and returns the validated `DISPLAY`
 /// string or an explicit fail-closed reason (`WaylandSessionUnsupported` on Wayland).
 pub fn evaluate_linux_session_env(
@@ -37,16 +90,815 @@ pub fn evaluate_linux_session_env(
     wayland_display: Option<&str>,
     xdg_session_type: Option<&str>,
 ) -> Result<String, String> {
-    if wayland_display.is_some_and(|v| !v.trim().is_empty())
-        || xdg_session_type.is_some_and(|v| v.trim().eq_ignore_ascii_case("wayland"))
-    {
-        return Err(
+    match detect_linux_display_session(display, wayland_display, xdg_session_type) {
+        LinuxDisplaySession::X11 { display } => Ok(display),
+        LinuxDisplaySession::Wayland { .. } => Err(
             "WaylandSessionUnsupported: Wayland session detected; Linux X11 backend fails closed without XWayland/portal".into(),
-        );
+        ),
+        LinuxDisplaySession::Headless { reason } => Err(reason),
     }
-    match display.map(str::trim).filter(|v| !v.is_empty()) {
-        Some(d) => Ok(d.to_string()),
-        None => Err("DISPLAY not set; headless Linux desktop fails closed".into()),
+}
+
+/// Probed `xdg-desktop-portal` and wlroots screenshot capabilities for a Linux Wayland session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WaylandPortalCapabilities {
+    /// `org.freedesktop.portal.Desktop` is reachable on the session D-Bus.
+    pub desktop_portal_available: bool,
+    /// `org.freedesktop.portal.ScreenCast` interface is advertised by the desktop portal.
+    pub screencast_portal: bool,
+    /// `org.freedesktop.portal.RemoteDesktop` interface is advertised by the desktop portal.
+    pub remote_desktop_portal: bool,
+    /// `org.freedesktop.portal.Screenshot` interface is advertised by the desktop portal.
+    pub screenshot_portal: bool,
+    /// Non-invasive `grim` wlroots screenshot binary is available for the active Wayland socket.
+    pub grim_available: bool,
+    /// Explicit user authorization state for `org.freedesktop.portal.RemoteDesktop` input control.
+    /// Always `false` unless a user-approved portal input session is active.
+    pub remote_desktop_session_authorized: bool,
+    /// Optional probe summary (redacted; never contains frame or free-text content).
+    pub probe_detail: Option<String>,
+}
+
+impl WaylandPortalCapabilities {
+    pub fn can_screenshot(&self) -> bool {
+        self.screenshot_portal || self.grim_available
+    }
+
+    pub fn can_video_stream(&self) -> bool {
+        // Only advertise live streaming when silent frame capture (`grim`) is available.
+        // `org.freedesktop.portal.ScreenCast` requires interactive PipeWire consent first.
+        self.grim_available
+    }
+
+    pub fn can_input_control(&self) -> bool {
+        self.desktop_portal_available
+            && self.remote_desktop_portal
+            && self.remote_desktop_session_authorized
+    }
+
+    pub fn has_any_wayland_surface(&self) -> bool {
+        self.desktop_portal_available || self.grim_available
+    }
+}
+
+fn has_portal_interface(introspection: &str, interface_name: &str) -> bool {
+    let gdbus_pat = format!("interface {interface_name}");
+    let xml_double = format!("name=\"{interface_name}\"");
+    let xml_single = format!("name='{interface_name}'");
+    introspection.lines().any(|line| {
+        let trimmed = line.trim();
+        if trimmed.contains(&gdbus_pat)
+            || trimmed.contains(&xml_double)
+            || trimmed.contains(&xml_single)
+        {
+            return true;
+        }
+        // `busctl --user introspect` table format: `<interface_name>  interface  -  -  -`
+        let mut parts = trimmed.split_whitespace();
+        matches!(
+            (parts.next(), parts.next()),
+            (Some(name), Some("interface")) if name == interface_name
+        )
+    })
+}
+
+/// Parses `gdbus introspect`, `busctl --user introspect`, or raw D-Bus XML introspection output
+/// for `org.freedesktop.portal.Desktop` into honest `WaylandPortalCapabilities`.
+pub fn parse_portal_introspection(output: &str) -> WaylandPortalCapabilities {
+    let screencast_portal = has_portal_interface(output, "org.freedesktop.portal.ScreenCast");
+    let remote_desktop_portal =
+        has_portal_interface(output, "org.freedesktop.portal.RemoteDesktop");
+    let screenshot_portal = has_portal_interface(output, "org.freedesktop.portal.Screenshot");
+    let desktop_portal_available = screencast_portal
+        || remote_desktop_portal
+        || screenshot_portal
+        || output.contains("org.freedesktop.portal.");
+
+    WaylandPortalCapabilities {
+        desktop_portal_available,
+        screencast_portal,
+        remote_desktop_portal,
+        screenshot_portal,
+        grim_available: false,
+        remote_desktop_session_authorized: false,
+        probe_detail: None,
+    }
+}
+
+fn percent_decode_file_uri(uri: &str) -> Result<PathBuf, BackendError> {
+    let raw_path = uri.strip_prefix("file://").ok_or_else(|| {
+        BackendError::InvalidInput("portal screenshot URI must use file:// scheme".into())
+    })?;
+    if !raw_path.starts_with('/') {
+        return Err(BackendError::InvalidInput(
+            "portal screenshot URI must be a local absolute file:/// path".into(),
+        ));
+    }
+    let bytes = raw_path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(BackendError::InvalidInput(
+                    "malformed percent-encoding in portal screenshot URI".into(),
+                ));
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| {
+                BackendError::InvalidInput("invalid UTF-8 in portal screenshot URI".into())
+            })?;
+            let val = u8::from_str_radix(hex, 16).map_err(|_| {
+                BackendError::InvalidInput("invalid hex escape in portal screenshot URI".into())
+            })?;
+            if val == 0 {
+                return Err(BackendError::InvalidInput(
+                    "NUL byte rejected in portal screenshot URI".into(),
+                ));
+            }
+            decoded.push(val);
+            i += 3;
+        } else {
+            if bytes[i] == 0 {
+                return Err(BackendError::InvalidInput(
+                    "NUL byte rejected in portal screenshot URI".into(),
+                ));
+            }
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let path_str = String::from_utf8(decoded)
+        .map_err(|_| BackendError::InvalidInput("non-UTF8 portal screenshot path".into()))?;
+    if !path_str.starts_with('/') || path_str.split('/').any(|seg| seg == "..") {
+        return Err(BackendError::InvalidInput(
+            "portal screenshot path rejected (must be normalized absolute POSIX path)".into(),
+        ));
+    }
+    let path = PathBuf::from(path_str);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(BackendError::InvalidInput(
+            "portal screenshot path rejected (must be normalized absolute POSIX path)".into(),
+        ));
+    }
+    Ok(path)
+}
+
+/// Parses `org.freedesktop.portal.Screenshot` D-Bus response output and extracts the local
+/// `file:///` path when authorized, or returns an actionable fail-closed error.
+pub fn parse_portal_screenshot_response(output: &str) -> Result<PathBuf, BackendError> {
+    let trimmed = output.trim();
+    if trimmed.contains("uint32 1")
+        || trimmed.contains("AccessDenied")
+        || trimmed.contains("Cancelled")
+    {
+        return Err(BackendError::Unauthorized(
+            "xdg-desktop-portal Screenshot authorization was denied or cancelled by the user"
+                .into(),
+        ));
+    }
+    if trimmed.contains("uint32 2") {
+        return Err(BackendError::Unavailable(
+            "xdg-desktop-portal Screenshot returned failure code 2".into(),
+        ));
+    }
+    if let Some(start) = trimmed.find("file:///") {
+        let rest = &trimmed[start..];
+        let end = rest
+            .find(['\'', '"', '>', ')', '}', ',', '\n', '\r'])
+            .unwrap_or(rest.len());
+        return percent_decode_file_uri(&rest[..end]);
+    }
+    if trimmed.contains("objectpath '/org/freedesktop/portal/desktop/request/")
+        || trimmed.contains("/org/freedesktop/portal/desktop/request/")
+    {
+        return Err(BackendError::Unauthorized(
+            "xdg-desktop-portal Screenshot requires interactive portal consent / D-Bus Request.Response authorization; grant screenshot permission in your desktop portal or install grim on wlroots compositors".into(),
+        ));
+    }
+    Err(BackendError::Unavailable(
+        "xdg-desktop-portal Screenshot did not return an authorized file:/// URI".into(),
+    ))
+}
+
+/// Validates size cap and genuine capture timestamp, then decodes a Wayland PNG screenshot
+/// into an `RgbaFrame`.
+pub fn decode_wayland_screenshot_png(
+    png_bytes: &[u8],
+    captured_at_ms: u64,
+    max_bytes: usize,
+) -> Result<RgbaFrame, BackendError> {
+    if captured_at_ms == 0 {
+        return Err(BackendError::Internal(
+            "Wayland screenshot rejected: missing genuine capture timestamp".into(),
+        ));
+    }
+    if png_bytes.is_empty() {
+        return Err(BackendError::Unavailable(
+            "Wayland screenshot returned empty payload".into(),
+        ));
+    }
+    if png_bytes.len() > max_bytes {
+        return Err(BackendError::Internal(format!(
+            "Wayland screenshot payload ({} bytes) exceeded {max_bytes}-byte limit",
+            png_bytes.len()
+        )));
+    }
+    const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    if png_bytes.len() < PNG_SIG.len() || png_bytes[..8] != PNG_SIG {
+        return Err(BackendError::Internal(
+            "Wayland screenshot payload is not a valid PNG".into(),
+        ));
+    }
+    decode_png_to_rgba(png_bytes, captured_at_ms).map_err(BackendError::Internal)
+}
+
+/// Builds an honest `DeviceDescriptor` for a Linux Wayland session from probed portal capabilities.
+pub fn build_wayland_device_descriptor(
+    node_id: &str,
+    wayland_display: &str,
+    caps: &WaylandPortalCapabilities,
+    last_dims: (u32, u32),
+) -> DeviceDescriptor {
+    if !caps.has_any_wayland_surface() {
+        return DeviceDescriptor {
+            id: LINUX_LOCAL_DEVICE_ID.to_string(),
+            name: "Linux Local Desktop".to_string(),
+            platform: Platform::Linux,
+            target_kind: TargetKind::LocalDesktop,
+            state: ConnectionState::Unavailable,
+            is_mock: false,
+            width: 0,
+            height: 0,
+            node_id: node_id.to_string(),
+            remote_peer_id: None,
+            capabilities: DeviceCapabilities {
+                video_stream: false,
+                screenshot_rgba: false,
+                ui_tree: false,
+                touch: false,
+                pointer: false,
+                keyboard: false,
+                text_input: false,
+                launch_app: false,
+                clipboard_readback: false,
+                human_preemption: true,
+            },
+            detail: Some(format!(
+                "WaylandSessionUnsupported: Wayland session ({wayland_display}) detected, but xdg-desktop-portal (org.freedesktop.portal.Desktop) and grim are unavailable; failing closed"
+            )),
+        };
+    }
+
+    let can_screenshot = caps.can_screenshot();
+    let can_stream = caps.can_video_stream();
+    let can_input = caps.can_input_control();
+    let state = if can_screenshot || can_input {
+        ConnectionState::Ready
+    } else {
+        ConnectionState::Unavailable
+    };
+
+    let mut ifaces = Vec::new();
+    if caps.screenshot_portal {
+        ifaces.push("Screenshot");
+    }
+    if caps.screencast_portal {
+        ifaces.push("ScreenCast");
+    }
+    if caps.remote_desktop_portal {
+        ifaces.push("RemoteDesktop");
+    }
+    if caps.grim_available {
+        ifaces.push("grim");
+    }
+    let iface_summary = if ifaces.is_empty() {
+        "DesktopPortal(no observation/control interfaces)".to_string()
+    } else {
+        ifaces.join(", ")
+    };
+
+    let input_note = if can_input {
+        "RemoteDesktop session authorized"
+    } else if caps.remote_desktop_portal {
+        "RemoteDesktop portal detected but session not authorized (input fails closed)"
+    } else {
+        "RemoteDesktop portal unavailable (input fails closed)"
+    };
+    let stream_note = if can_stream {
+        "grim PNG stream ready"
+    } else if caps.screencast_portal {
+        "ScreenCast portal detected (PipeWire stream requires portal consent)"
+    } else {
+        "video stream unavailable"
+    };
+
+    DeviceDescriptor {
+        id: LINUX_LOCAL_DEVICE_ID.to_string(),
+        name: "Linux Local Desktop".to_string(),
+        platform: Platform::Linux,
+        target_kind: TargetKind::LocalDesktop,
+        state,
+        is_mock: false,
+        width: last_dims.0,
+        height: last_dims.1,
+        node_id: node_id.to_string(),
+        remote_peer_id: None,
+        capabilities: DeviceCapabilities {
+            video_stream: can_stream,
+            screenshot_rgba: can_screenshot,
+            ui_tree: false,
+            touch: false,
+            pointer: can_input,
+            keyboard: can_input,
+            text_input: can_input,
+            launch_app: true,
+            clipboard_readback: false,
+            human_preemption: true,
+        },
+        detail: Some(format!(
+            "Wayland ({wayland_display}) xdg-desktop-portal [{iface_summary}]; {stream_note}; {input_note}"
+        )),
+    }
+}
+
+/// Returns the fail-closed error for Wayland input injection/actions when `RemoteDesktop`
+/// portal authorization has not been granted.
+pub fn wayland_input_fail_closed_error(
+    wayland_display: &str,
+    caps: &WaylandPortalCapabilities,
+) -> BackendError {
+    if !caps.has_any_wayland_surface() {
+        return BackendError::Unavailable(format!(
+            "WaylandSessionUnsupported: Wayland session ({wayland_display}) has no reachable xdg-desktop-portal; input control fails closed"
+        ));
+    }
+    if caps.remote_desktop_portal && !caps.remote_desktop_session_authorized {
+        return BackendError::Unauthorized(format!(
+            "Wayland input control on {wayland_display} requires user authorization via org.freedesktop.portal.RemoteDesktop: approve the desktop portal RemoteDesktop session consent prompt (or switch to an X11 session) before sending pointer/keyboard actions"
+        ));
+    }
+    BackendError::Unavailable(format!(
+        "WaylandSessionUnsupported: org.freedesktop.portal.RemoteDesktop is unavailable on {wayland_display}; input control fails closed (switch to a portal-enabled compositor or X11 session)"
+    ))
+}
+
+/// Injectable Wayland portal probe & screenshot adapter enabling deterministic unit tests
+/// (mock adapters or fake `gdbus`/`grim` stubs) without requiring a real Wayland compositor.
+#[async_trait]
+pub trait WaylandPortalAdapter: Send + Sync {
+    async fn probe(&self, wayland_display: &str) -> WaylandPortalCapabilities;
+
+    async fn capture_screenshot_png(
+        &self,
+        wayland_display: &str,
+        caps: &WaylandPortalCapabilities,
+    ) -> Result<(Vec<u8>, u64), BackendError>;
+}
+
+fn find_binary_in_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|pv| {
+        std::env::split_paths(&pv)
+            .map(|d| d.join(name))
+            .find(|p| p.is_file())
+    })
+}
+
+async fn run_argv_bounded(
+    program: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    cmd_timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Result<(bool, Vec<u8>, String), BackendError> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        BackendError::Unavailable(format!("spawn {} failed: {e}", program.display()))
+    })?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| BackendError::Internal("failed to capture subprocess stdout".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| BackendError::Internal("failed to capture subprocess stderr".into()))?;
+
+    let io_fut = async move {
+        let out_limit = (max_stdout_bytes as u64).saturating_add(1);
+        let err_limit = MAX_SUBPROCESS_STDERR_BYTES as u64;
+
+        let read_out = async {
+            let mut buf = Vec::new();
+            stdout
+                .take(out_limit)
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| BackendError::Unavailable(format!("subprocess stdout read: {e}")))?;
+            Ok::<Vec<u8>, BackendError>(buf)
+        };
+        let read_err = async {
+            let mut buf = Vec::new();
+            let _ = stderr.take(err_limit).read_to_end(&mut buf).await;
+            Ok::<Vec<u8>, BackendError>(buf)
+        };
+
+        let (out_buf, err_buf) = tokio::try_join!(read_out, read_err)?;
+        if out_buf.len() > max_stdout_bytes {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(BackendError::Internal(format!(
+                "subprocess {} stdout exceeded {max_stdout_bytes}-byte limit",
+                program.display()
+            )));
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| BackendError::Unavailable(format!("subprocess wait failed: {e}")))?;
+        let err_str = String::from_utf8_lossy(&err_buf).trim().to_string();
+        Ok((status.success(), out_buf, err_str))
+    };
+
+    timeout(cmd_timeout, io_fut).await.map_err(|_| {
+        BackendError::Unavailable(format!(
+            "subprocess {} timed out after {}ms",
+            program.display(),
+            cmd_timeout.as_millis()
+        ))
+    })?
+}
+
+/// Returns the default set of local directories where `xdg-desktop-portal` `Screenshot` is
+/// permitted to write screenshot files. Filesystem root (`/`) is never allowed.
+pub fn default_portal_screenshot_allowed_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for env_key in ["XDG_PICTURES_DIR", "XDG_RUNTIME_DIR"] {
+        if let Some(val) = std::env::var_os(env_key)
+            && !val.is_empty()
+        {
+            roots.push(PathBuf::from(val));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        let home_path = PathBuf::from(home);
+        roots.push(home_path.join("Pictures"));
+        roots.push(home_path);
+    }
+    roots.push(std::env::temp_dir());
+    #[cfg(unix)]
+    {
+        roots.push(PathBuf::from("/tmp"));
+        roots.push(PathBuf::from("/var/tmp"));
+    }
+    roots
+}
+
+/// Reads a portal screenshot file with strict security enforcement:
+/// - Rejects symlinks (`symlink_metadata`) and non-regular files fail-closed.
+/// - Canonicalizes allowed root directories, target parent, and target path, requiring strict
+///   containment inside an allowed root (rejecting `/etc/passwd`, parent-dir symlink escapes,
+///   and any path outside allowed screenshot roots).
+/// - Verifies opened file metadata (including `dev`/`ino` match on Unix) and caps read bytes
+///   strictly at `max_bytes`.
+pub async fn read_bounded_portal_screenshot_file(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+    max_bytes: usize,
+) -> Result<Vec<u8>, BackendError> {
+    let sym_meta = tokio::fs::symlink_metadata(path).await.map_err(|e| {
+        BackendError::Unavailable(format!(
+            "portal screenshot file unreadable ({}): {e}",
+            path.display()
+        ))
+    })?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(BackendError::InvalidInput(
+            "portal screenshot symlink target rejected fail-closed".into(),
+        ));
+    }
+    if !sym_meta.file_type().is_file() {
+        return Err(BackendError::InvalidInput(
+            "portal screenshot target is not a regular file".into(),
+        ));
+    }
+
+    let canonical_roots: Vec<PathBuf> = allowed_roots
+        .iter()
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .filter(|r| r.is_dir() && r.parent().is_some())
+        .collect();
+    if canonical_roots.is_empty() {
+        return Err(BackendError::Unavailable(
+            "no valid canonical portal screenshot root directories available".into(),
+        ));
+    }
+
+    let parent = path.parent().ok_or_else(|| {
+        BackendError::InvalidInput("portal screenshot path missing parent directory".into())
+    })?;
+    let canonical_parent = tokio::fs::canonicalize(parent).await.map_err(|e| {
+        BackendError::Unavailable(format!(
+            "portal screenshot parent directory canonicalize failed: {e}"
+        ))
+    })?;
+    let canonical_target = tokio::fs::canonicalize(path).await.map_err(|e| {
+        BackendError::Unavailable(format!("portal screenshot path canonicalize failed: {e}"))
+    })?;
+    if canonical_target.parent() != Some(canonical_parent.as_path()) {
+        return Err(BackendError::InvalidInput(
+            "portal screenshot target escaped its parent directory (symlink rejected)".into(),
+        ));
+    }
+
+    let contained = canonical_roots
+        .iter()
+        .any(|root| canonical_parent.starts_with(root) && canonical_target.starts_with(root));
+    if !contained {
+        return Err(BackendError::InvalidInput(format!(
+            "portal screenshot path rejected: outside allowed screenshot directories ({})",
+            canonical_target.display()
+        )));
+    }
+
+    if sym_meta.len() > max_bytes as u64 {
+        return Err(BackendError::Internal(format!(
+            "portal screenshot file ({} bytes) exceeded {max_bytes}-byte limit",
+            sym_meta.len()
+        )));
+    }
+
+    let file = tokio::fs::File::open(&canonical_target)
+        .await
+        .map_err(|e| {
+            BackendError::Unavailable(format!("open portal screenshot file failed: {e}"))
+        })?;
+    let opened_meta = file.metadata().await.map_err(|e| {
+        BackendError::Unavailable(format!("stat opened portal screenshot file failed: {e}"))
+    })?;
+    if !opened_meta.is_file() {
+        return Err(BackendError::InvalidInput(
+            "opened portal screenshot target is not a regular file".into(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened_meta.dev() != sym_meta.dev() || opened_meta.ino() != sym_meta.ino() {
+            return Err(BackendError::InvalidInput(
+                "portal screenshot file identity changed during open (TOCTOU symlink rejected)"
+                    .into(),
+            ));
+        }
+    }
+    if opened_meta.len() > max_bytes as u64 {
+        return Err(BackendError::Internal(format!(
+            "portal screenshot file ({} bytes) exceeded {max_bytes}-byte limit",
+            opened_meta.len()
+        )));
+    }
+
+    let mut buf = Vec::with_capacity(opened_meta.len().min(max_bytes as u64) as usize);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| {
+            BackendError::Unavailable(format!("read portal screenshot file failed: {e}"))
+        })?;
+    if buf.len() > max_bytes {
+        return Err(BackendError::Internal(format!(
+            "portal screenshot file exceeded {max_bytes}-byte limit"
+        )));
+    }
+    Ok(buf)
+}
+
+/// Real argv-only `xdg-desktop-portal` + `grim` adapter using bounded timeouts and zero shell
+/// interpolation. Supports custom binary paths for deterministic stub testing.
+#[derive(Debug, Clone)]
+pub struct CommandWaylandPortalAdapter {
+    pub gdbus_bin: Option<PathBuf>,
+    pub busctl_bin: Option<PathBuf>,
+    pub grim_bin: Option<PathBuf>,
+    pub probe_timeout: Duration,
+    pub screenshot_timeout: Duration,
+    pub max_screenshot_bytes: usize,
+    pub require_dbus_session: bool,
+    pub require_wayland_socket: bool,
+    pub allowed_screenshot_roots: Option<Vec<PathBuf>>,
+}
+
+impl CommandWaylandPortalAdapter {
+    pub fn system() -> Self {
+        Self {
+            gdbus_bin: find_binary_in_path("gdbus"),
+            busctl_bin: find_binary_in_path("busctl"),
+            grim_bin: find_binary_in_path("grim"),
+            probe_timeout: WAYLAND_PORTAL_PROBE_TIMEOUT,
+            screenshot_timeout: WAYLAND_SCREENSHOT_TIMEOUT,
+            max_screenshot_bytes: MAX_WAYLAND_SCREENSHOT_BYTES,
+            require_dbus_session: true,
+            require_wayland_socket: true,
+            allowed_screenshot_roots: None,
+        }
+    }
+
+    fn has_dbus_session(&self) -> bool {
+        if !self.require_dbus_session {
+            return true;
+        }
+        if std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return true;
+        }
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .is_some_and(|dir| dir.join("bus").exists())
+    }
+
+    fn has_wayland_socket(&self, wayland_display: &str) -> bool {
+        if !self.require_wayland_socket {
+            return true;
+        }
+        let wd = Path::new(wayland_display);
+        if wd.is_absolute() {
+            return wd.exists();
+        }
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .is_some_and(|dir| dir.join(wd).exists())
+    }
+}
+
+#[async_trait]
+impl WaylandPortalAdapter for CommandWaylandPortalAdapter {
+    async fn probe(&self, wayland_display: &str) -> WaylandPortalCapabilities {
+        let mut caps = WaylandPortalCapabilities::default();
+
+        if self.has_dbus_session() {
+            if let Some(ref gdbus) = self.gdbus_bin
+                && let Ok((true, out, _)) = run_argv_bounded(
+                    gdbus,
+                    &[
+                        "introspect",
+                        "--session",
+                        "--dest",
+                        "org.freedesktop.portal.Desktop",
+                        "--object-path",
+                        "/org/freedesktop/portal/desktop",
+                    ],
+                    &[],
+                    self.probe_timeout,
+                    MAX_PORTAL_INTROSPECT_BYTES,
+                )
+                .await
+            {
+                let text = String::from_utf8_lossy(&out);
+                caps = parse_portal_introspection(&text);
+                if caps.desktop_portal_available {
+                    caps.probe_detail = Some("probed via gdbus".into());
+                }
+            }
+
+            if !caps.desktop_portal_available
+                && let Some(ref busctl) = self.busctl_bin
+                && let Ok((true, out, _)) = run_argv_bounded(
+                    busctl,
+                    &[
+                        "--user",
+                        "introspect",
+                        "org.freedesktop.portal.Desktop",
+                        "/org/freedesktop/portal/desktop",
+                    ],
+                    &[],
+                    self.probe_timeout,
+                    MAX_PORTAL_INTROSPECT_BYTES,
+                )
+                .await
+            {
+                let text = String::from_utf8_lossy(&out);
+                caps = parse_portal_introspection(&text);
+                if caps.desktop_portal_available {
+                    caps.probe_detail = Some("probed via busctl".into());
+                }
+            }
+        }
+
+        if self.grim_bin.is_some() && self.has_wayland_socket(wayland_display) {
+            caps.grim_available = true;
+        }
+
+        caps
+    }
+
+    async fn capture_screenshot_png(
+        &self,
+        wayland_display: &str,
+        caps: &WaylandPortalCapabilities,
+    ) -> Result<(Vec<u8>, u64), BackendError> {
+        // Priority 1: Non-invasive `grim -t png -` streaming PNG directly to stdout (zero disk writes).
+        if caps.grim_available
+            && let Some(ref grim) = self.grim_bin
+        {
+            let (ok, stdout, stderr) = run_argv_bounded(
+                grim,
+                &["-t", "png", "-"],
+                &[("WAYLAND_DISPLAY", wayland_display)],
+                self.screenshot_timeout,
+                self.max_screenshot_bytes,
+            )
+            .await?;
+            let captured_at_ms = now_ms();
+            if ok && !stdout.is_empty() {
+                return Ok((stdout, captured_at_ms));
+            }
+            if !caps.screenshot_portal {
+                return Err(BackendError::Unavailable(format!(
+                    "grim screenshot failed on {wayland_display}: {}",
+                    if stderr.is_empty() {
+                        "non-zero exit"
+                    } else {
+                        &stderr
+                    }
+                )));
+            }
+        }
+
+        // Priority 2: Non-interactive `org.freedesktop.portal.Screenshot` via argv-only `gdbus`.
+        if caps.screenshot_portal
+            && let Some(ref gdbus) = self.gdbus_bin
+        {
+            let (ok, stdout, stderr) = run_argv_bounded(
+                gdbus,
+                &[
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.freedesktop.portal.Desktop",
+                    "--object-path",
+                    "/org/freedesktop/portal/desktop",
+                    "--method",
+                    "org.freedesktop.portal.Screenshot.Screenshot",
+                    "",
+                    "{'interactive': <false>}",
+                ],
+                &[("WAYLAND_DISPLAY", wayland_display)],
+                self.screenshot_timeout,
+                MAX_PORTAL_INTROSPECT_BYTES,
+            )
+            .await?;
+            let text = String::from_utf8_lossy(&stdout);
+            if !ok {
+                if stderr.contains("AccessDenied") || stderr.contains("NotAllowed") {
+                    return Err(BackendError::Unauthorized(format!(
+                        "xdg-desktop-portal Screenshot permission denied on {wayland_display}: {stderr}"
+                    )));
+                }
+                return Err(BackendError::Unavailable(format!(
+                    "xdg-desktop-portal Screenshot call failed on {wayland_display}: {}",
+                    if stderr.is_empty() {
+                        "non-zero exit"
+                    } else {
+                        &stderr
+                    }
+                )));
+            }
+            let uri_path = parse_portal_screenshot_response(&text)?;
+            let captured_at_ms = now_ms();
+            let allowed_roots = self
+                .allowed_screenshot_roots
+                .clone()
+                .unwrap_or_else(default_portal_screenshot_allowed_roots);
+            let bytes = read_bounded_portal_screenshot_file(
+                &uri_path,
+                &allowed_roots,
+                self.max_screenshot_bytes,
+            )
+            .await?;
+            return Ok((bytes, captured_at_ms));
+        }
+
+        if !caps.has_any_wayland_surface() {
+            return Err(BackendError::Unavailable(format!(
+                "WaylandSessionUnsupported: Wayland session ({wayland_display}) has no reachable xdg-desktop-portal or grim for screenshot capture"
+            )));
+        }
+
+        Err(BackendError::Unauthorized(format!(
+            "Wayland screenshot capture on {wayland_display} is unavailable or unauthorized; enable org.freedesktop.portal.Screenshot or install grim on wlroots compositors"
+        )))
     }
 }
 
@@ -541,14 +1393,6 @@ mod native {
         }
         xtest_keysyms(cache, display, &syms)
     }
-
-    pub fn find_binary_in_path(name: &str) -> Option<std::path::PathBuf> {
-        std::env::var_os("PATH").and_then(|pv| {
-            std::env::split_paths(&pv)
-                .map(|d| d.join(name))
-                .find(|p| p.is_file())
-        })
-    }
 }
 
 /// Queries the current X11 root pointer coordinates on Linux (used by Xvfb integration tests).
@@ -579,7 +1423,23 @@ async fn capture_screen_frame(
     Ok((frame, png_bytes, elapsed_ms))
 }
 
-#[cfg(target_os = "linux")]
+async fn capture_wayland_frame(
+    adapter: Arc<dyn WaylandPortalAdapter>,
+    wayland_display: String,
+    caps: WaylandPortalCapabilities,
+    last_dims: Arc<RwLock<(u32, u32)>>,
+) -> Result<(RgbaFrame, Vec<u8>, u64), BackendError> {
+    let t0 = now_ms();
+    let (png_bytes, captured_at_ms) = adapter
+        .capture_screenshot_png(&wayland_display, &caps)
+        .await?;
+    let frame =
+        decode_wayland_screenshot_png(&png_bytes, captured_at_ms, MAX_WAYLAND_SCREENSHOT_BYTES)?;
+    *last_dims.write().await = (frame.width, frame.height);
+    let elapsed_ms = now_ms().saturating_sub(t0);
+    Ok((frame, png_bytes, elapsed_ms))
+}
+
 struct LinuxStreamState {
     tx: broadcast::Sender<FramePacket>,
     width: u32,
@@ -591,7 +1451,6 @@ struct LinuxStreamState {
     task: tokio::task::JoinHandle<()>,
 }
 
-#[cfg(target_os = "linux")]
 impl Drop for LinuxStreamState {
     fn drop(&mut self) {
         if let Some(stop) = self.stop_tx.take() {
@@ -602,31 +1461,42 @@ impl Drop for LinuxStreamState {
 }
 
 /// Native Linux desktop backend (Direction A3 / D):
-/// - Pure-Rust MIT/Apache-2.0 `x11rb` root window capture (`GetImage` -> RGBA + PNG mirror stream)
-/// - Pure-Rust `x11rb` `xtest` extension input injection (pointer, drag, keysyms, text) — zero shell tools
-/// - Validated `gtk-launch` / direct `exec` generic app launch (no shell metacharacters)
-/// - Explicit Wayland (`WaylandSessionUnsupported`) and headless fail-closed behavior.
+/// - X11: pure-Rust MIT/Apache-2.0 `x11rb` root window capture (`GetImage` -> RGBA + PNG mirror
+///   stream) + `xtest` extension input injection (pointer, drag, keysyms, text) — zero shell tools.
+/// - Wayland: `xdg-desktop-portal` capability detection (`ScreenCast`, `RemoteDesktop`,
+///   `Screenshot` via bounded argv-only `gdbus`/`busctl`), non-invasive screenshot fallback via
+///   `grim` / portal `Screenshot` with strict size caps & genuine timestamps, and fail-closed
+///   input control (`BackendError::Unauthorized` / `Unavailable`) until `RemoteDesktop` portal
+///   session authorization is granted.
+/// - Validated `gtk-launch` / direct `exec` generic app launch (no shell metacharacters).
+/// - Explicit headless fail-closed behavior when neither X11 nor Wayland is available.
 pub struct LinuxDesktopBackend {
     node_id: String,
     env_override: Option<LinuxSessionEnvOverride>,
+    wayland_adapter: Option<Arc<dyn WaylandPortalAdapter>>,
+    wayland_last_dims: Arc<RwLock<(u32, u32)>>,
     #[cfg(target_os = "linux")]
     x11: native::SharedX11,
-    #[cfg(target_os = "linux")]
     stream: Arc<Mutex<Option<LinuxStreamState>>>,
-    #[cfg(target_os = "linux")]
     latency: Arc<Mutex<LatencyTracker>>,
 }
 
 impl LinuxDesktopBackend {
     pub fn new(node_id: impl Into<String>) -> Self {
+        #[cfg(target_os = "linux")]
+        let wayland_adapter: Option<Arc<dyn WaylandPortalAdapter>> =
+            Some(Arc::new(CommandWaylandPortalAdapter::system()));
+        #[cfg(not(target_os = "linux"))]
+        let wayland_adapter: Option<Arc<dyn WaylandPortalAdapter>> = None;
+
         Self {
             node_id: node_id.into(),
             env_override: None,
+            wayland_adapter,
+            wayland_last_dims: Arc::new(RwLock::new((0, 0))),
             #[cfg(target_os = "linux")]
             x11: Arc::new(std::sync::Mutex::new(None)),
-            #[cfg(target_os = "linux")]
             stream: Arc::new(Mutex::new(None)),
-            #[cfg(target_os = "linux")]
             latency: Arc::new(Mutex::new(LatencyTracker::new(128))),
         }
     }
@@ -637,14 +1507,40 @@ impl LinuxDesktopBackend {
         node_id: impl Into<String>,
         env_override: LinuxSessionEnvOverride,
     ) -> Self {
+        #[cfg(target_os = "linux")]
+        let wayland_adapter: Option<Arc<dyn WaylandPortalAdapter>> =
+            Some(Arc::new(CommandWaylandPortalAdapter::system()));
+        #[cfg(not(target_os = "linux"))]
+        let wayland_adapter: Option<Arc<dyn WaylandPortalAdapter>> = None;
+
         Self {
             node_id: node_id.into(),
             env_override: Some(env_override),
+            wayland_adapter,
+            wayland_last_dims: Arc::new(RwLock::new((0, 0))),
             #[cfg(target_os = "linux")]
             x11: Arc::new(std::sync::Mutex::new(None)),
-            #[cfg(target_os = "linux")]
             stream: Arc::new(Mutex::new(None)),
+            latency: Arc::new(Mutex::new(LatencyTracker::new(128))),
+        }
+    }
+
+    /// Constructs a backend with both a session environment override and an injected
+    /// `WaylandPortalAdapter` (used for deterministic cross-platform unit testing without
+    /// requiring a live Wayland compositor or host D-Bus session).
+    pub fn with_session_and_portal(
+        node_id: impl Into<String>,
+        env_override: LinuxSessionEnvOverride,
+        adapter: Arc<dyn WaylandPortalAdapter>,
+    ) -> Self {
+        Self {
+            node_id: node_id.into(),
+            env_override: Some(env_override),
+            wayland_adapter: Some(adapter),
+            wayland_last_dims: Arc::new(RwLock::new((0, 0))),
             #[cfg(target_os = "linux")]
+            x11: Arc::new(std::sync::Mutex::new(None)),
+            stream: Arc::new(Mutex::new(None)),
             latency: Arc::new(Mutex::new(LatencyTracker::new(128))),
         }
     }
@@ -656,29 +1552,78 @@ impl LinuxDesktopBackend {
         evaluate_linux_session_env(display, wayland_display, None).map(|_| ())
     }
 
-    #[cfg(target_os = "linux")]
-    fn resolve_display(&self) -> Result<String, BackendError> {
+    fn resolve_session(&self) -> LinuxDisplaySession {
         if let Some(ov) = &self.env_override {
-            return evaluate_linux_session_env(
+            return detect_linux_display_session(
                 ov.display.as_deref(),
                 ov.wayland_display.as_deref(),
                 ov.xdg_session_type.as_deref(),
-            )
-            .map_err(BackendError::Unavailable);
+            );
         }
         let disp = std::env::var("DISPLAY").ok();
         let wayland = std::env::var("WAYLAND_DISPLAY").ok();
         let session_type = std::env::var("XDG_SESSION_TYPE").ok();
-        evaluate_linux_session_env(disp.as_deref(), wayland.as_deref(), session_type.as_deref())
-            .map_err(BackendError::Unavailable)
+        detect_linux_display_session(disp.as_deref(), wayland.as_deref(), session_type.as_deref())
     }
 
-    #[cfg(target_os = "linux")]
     fn check_device_id(device_id: &str) -> Result<(), BackendError> {
         if device_id != LINUX_LOCAL_DEVICE_ID {
             return Err(BackendError::DeviceNotFound(device_id.to_string()));
         }
         Ok(())
+    }
+
+    async fn wayland_session_and_adapter(
+        &self,
+    ) -> Option<(
+        String,
+        Arc<dyn WaylandPortalAdapter>,
+        WaylandPortalCapabilities,
+    )> {
+        let adapter = self.wayland_adapter.as_ref().cloned()?;
+        match self.resolve_session() {
+            LinuxDisplaySession::Wayland {
+                wayland_display, ..
+            } => {
+                let caps = adapter.probe(&wayland_display).await;
+                Some((wayland_display, adapter, caps))
+            }
+            _ => None,
+        }
+    }
+
+    async fn launch_app_argv(
+        app_id: &str,
+        display_env: (&str, &str),
+        simulate_unknown: bool,
+    ) -> Result<ActionExecResult, BackendError> {
+        if !validate_app_id(app_id) {
+            return Err(BackendError::InvalidInput(format!(
+                "invalid Linux app_id: {app_id}"
+            )));
+        }
+        if simulate_unknown {
+            return Ok(ActionExecResult::unknown(
+                "simulated transport disconnect after dispatch (outcome unknown; sealed)",
+            ));
+        }
+        if let Some(gtk_launch) = find_binary_in_path("gtk-launch") {
+            let status = tokio::process::Command::new(gtk_launch)
+                .arg(app_id)
+                .env(display_env.0, display_env.1)
+                .status()
+                .await
+                .map_err(|e| BackendError::Unavailable(format!("gtk-launch failed: {e}")))?;
+            if status.success() {
+                return Ok(ActionExecResult::ok(format!("launched {app_id}")));
+            }
+        }
+        // Direct exec fallback (no shell interpolation, strictly validated app_id)
+        tokio::process::Command::new(app_id)
+            .env(display_env.0, display_env.1)
+            .spawn()
+            .map_err(|e| BackendError::Unavailable(format!("launch {app_id} failed: {e}")))?;
+        Ok(ActionExecResult::ok(format!("launched {app_id}")))
     }
 }
 
@@ -689,10 +1634,20 @@ impl ControlBackend for LinuxDesktopBackend {
     }
 
     async fn discover(&self) -> Vec<DeviceDescriptor> {
+        if let Some((wayland_display, _adapter, caps)) = self.wayland_session_and_adapter().await {
+            let dims = *self.wayland_last_dims.read().await;
+            return vec![build_wayland_device_descriptor(
+                &self.node_id,
+                &wayland_display,
+                &caps,
+                dims,
+            )];
+        }
+
         #[cfg(target_os = "linux")]
         {
-            match self.resolve_display() {
-                Err(reason) => vec![DeviceDescriptor {
+            match self.resolve_session() {
+                LinuxDisplaySession::Headless { reason } => vec![DeviceDescriptor {
                     id: LINUX_LOCAL_DEVICE_ID.to_string(),
                     name: "Linux Local Desktop".to_string(),
                     platform: Platform::Linux,
@@ -715,9 +1670,17 @@ impl ControlBackend for LinuxDesktopBackend {
                         clipboard_readback: false,
                         human_preemption: true,
                     },
-                    detail: Some(reason.to_string()),
+                    detail: Some(reason),
                 }],
-                Ok(disp) => {
+                LinuxDisplaySession::Wayland {
+                    wayland_display, ..
+                } => vec![build_wayland_device_descriptor(
+                    &self.node_id,
+                    &wayland_display,
+                    &WaylandPortalCapabilities::default(),
+                    (0, 0),
+                )],
+                LinuxDisplaySession::X11 { display: disp } => {
                     let disp_c = disp.clone();
                     let x11_c = Arc::clone(&self.x11);
                     let probe =
@@ -793,16 +1756,154 @@ impl ControlBackend for LinuxDesktopBackend {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (&self.node_id, &self.env_override);
             Vec::new()
         }
     }
 
     async fn start_stream(&self, device_id: &str) -> Result<StreamHandle, BackendError> {
+        if let Some((wayland_display, adapter, caps)) = self.wayland_session_and_adapter().await {
+            Self::check_device_id(device_id)?;
+            if !caps.can_video_stream() {
+                if !caps.has_any_wayland_surface() {
+                    return Err(BackendError::Unavailable(format!(
+                        "WaylandSessionUnsupported: Wayland session ({wayland_display}) has no reachable xdg-desktop-portal or grim; stream fails closed"
+                    )));
+                }
+                return Err(BackendError::Unauthorized(format!(
+                    "Wayland live video stream on {wayland_display} requires an authorized org.freedesktop.portal.ScreenCast PipeWire session (or grim on wlroots compositors); failing closed"
+                )));
+            }
+            {
+                let guard = self.stream.lock().await;
+                if let Some(st) = guard.as_ref()
+                    && !st.task.is_finished()
+                {
+                    return Ok(StreamHandle {
+                        rx: st.tx.subscribe(),
+                        width: st.width,
+                        height: st.height,
+                        codec: VideoCodecKind::Png,
+                        initial_config: st.latest_packet.read().await.clone(),
+                        initial_keyframe: None,
+                    });
+                }
+            }
+
+            let (frame, png_bytes, elapsed_ms) = capture_wayland_frame(
+                Arc::clone(&adapter),
+                wayland_display.clone(),
+                caps.clone(),
+                Arc::clone(&self.wayland_last_dims),
+            )
+            .await?;
+            self.latency.lock().await.record(elapsed_ms);
+
+            let width = frame.width;
+            let height = frame.height;
+            let initial_pkt = FramePacket {
+                seq: 1,
+                timestamp_ms: frame.captured_at_ms,
+                codec: VideoCodecKind::Png,
+                is_config: false,
+                is_keyframe: true,
+                width,
+                height,
+                payload: Bytes::from(png_bytes),
+            };
+
+            let (tx, rx) = broadcast::channel(8);
+            let seq_counter = Arc::new(AtomicU32::new(2));
+            let latest_frame = Arc::new(RwLock::new(Some(frame)));
+            let latest_packet = Arc::new(RwLock::new(Some(initial_pkt.clone())));
+            let (stop_tx, mut stop_rx) = oneshot::channel();
+
+            let tx_c = tx.clone();
+            let seq_c = Arc::clone(&seq_counter);
+            let lf_c = Arc::clone(&latest_frame);
+            let lp_c = Arc::clone(&latest_packet);
+            let lat_c = Arc::clone(&self.latency);
+            let dims_c = Arc::clone(&self.wayland_last_dims);
+
+            let task = tokio::spawn(async move {
+                let mut idle_ticks: u8 = 0;
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        _ = sleep(Duration::from_millis(250)) => {}
+                    }
+                    if tx_c.receiver_count() == 0 {
+                        idle_ticks = idle_ticks.saturating_add(1);
+                        if idle_ticks >= 2 {
+                            break;
+                        }
+                        continue;
+                    }
+                    idle_ticks = 0;
+                    if let Ok((f, png, elapsed)) = capture_wayland_frame(
+                        Arc::clone(&adapter),
+                        wayland_display.clone(),
+                        caps.clone(),
+                        Arc::clone(&dims_c),
+                    )
+                    .await
+                    {
+                        lat_c.lock().await.record(elapsed);
+                        let seq = seq_c.fetch_add(1, Ordering::SeqCst);
+                        let pkt = FramePacket {
+                            seq,
+                            timestamp_ms: f.captured_at_ms,
+                            codec: VideoCodecKind::Png,
+                            is_config: false,
+                            is_keyframe: true,
+                            width: f.width,
+                            height: f.height,
+                            payload: Bytes::from(png),
+                        };
+                        *lf_c.write().await = Some(f);
+                        *lp_c.write().await = Some(pkt.clone());
+                        let _ = tx_c.send(pkt);
+                    }
+                }
+            });
+
+            let mut guard = self.stream.lock().await;
+            *guard = Some(LinuxStreamState {
+                tx,
+                width,
+                height,
+                seq: seq_counter,
+                latest_frame,
+                latest_packet,
+                stop_tx: Some(stop_tx),
+                task,
+            });
+
+            return Ok(StreamHandle {
+                rx,
+                width,
+                height,
+                codec: VideoCodecKind::Png,
+                initial_config: Some(initial_pkt),
+                initial_keyframe: None,
+            });
+        }
+
         #[cfg(target_os = "linux")]
         {
             Self::check_device_id(device_id)?;
-            let disp = self.resolve_display()?;
+            let disp = match self.resolve_session() {
+                LinuxDisplaySession::X11 { display } => display,
+                LinuxDisplaySession::Headless { reason } => {
+                    return Err(BackendError::Unavailable(reason));
+                }
+                LinuxDisplaySession::Wayland {
+                    wayland_display, ..
+                } => {
+                    return Err(BackendError::Unavailable(format!(
+                        "WaylandSessionUnsupported: Wayland session ({wayland_display}) has no portal adapter"
+                    )));
+                }
+            };
             {
                 let guard = self.stream.lock().await;
                 if let Some(st) = guard.as_ref()
@@ -917,19 +2018,61 @@ impl ControlBackend for LinuxDesktopBackend {
     }
 
     async fn stop_stream(&self, _device_id: &str) -> Result<(), BackendError> {
-        #[cfg(target_os = "linux")]
-        {
-            let mut guard = self.stream.lock().await;
-            let _ = guard.take();
-        }
+        let mut guard = self.stream.lock().await;
+        let _ = guard.take();
         Ok(())
     }
 
     async fn latest_rgba(&self, device_id: &str) -> Result<RgbaFrame, BackendError> {
+        if let Some((wayland_display, adapter, caps)) = self.wayland_session_and_adapter().await {
+            Self::check_device_id(device_id)?;
+            if !caps.can_screenshot() {
+                if !caps.has_any_wayland_surface() {
+                    return Err(BackendError::Unavailable(format!(
+                        "WaylandSessionUnsupported: Wayland session ({wayland_display}) has no reachable xdg-desktop-portal or grim; screenshot fails closed"
+                    )));
+                }
+                return Err(BackendError::Unauthorized(format!(
+                    "Wayland screenshot on {wayland_display} is unavailable or unauthorized; enable org.freedesktop.portal.Screenshot or install grim on wlroots compositors"
+                )));
+            }
+            {
+                let guard = self.stream.lock().await;
+                if let Some(st) = guard.as_ref()
+                    && !st.task.is_finished()
+                    && let Some(cached) = st.latest_frame.read().await.clone()
+                    && now_ms().saturating_sub(cached.captured_at_ms) <= 400
+                {
+                    return Ok(cached);
+                }
+            }
+            let (frame, _png, elapsed_ms) = capture_wayland_frame(
+                adapter,
+                wayland_display,
+                caps,
+                Arc::clone(&self.wayland_last_dims),
+            )
+            .await?;
+            self.latency.lock().await.record(elapsed_ms);
+            return Ok(frame);
+        }
+
         #[cfg(target_os = "linux")]
         {
             Self::check_device_id(device_id)?;
-            let disp = self.resolve_display()?;
+            let disp = match self.resolve_session() {
+                LinuxDisplaySession::X11 { display } => display,
+                LinuxDisplaySession::Headless { reason } => {
+                    return Err(BackendError::Unavailable(reason));
+                }
+                LinuxDisplaySession::Wayland {
+                    wayland_display, ..
+                } => {
+                    return Err(BackendError::Unavailable(format!(
+                        "WaylandSessionUnsupported: Wayland session ({wayland_display}) has no portal adapter"
+                    )));
+                }
+            };
             {
                 let guard = self.stream.lock().await;
                 if let Some(st) = guard.as_ref()
@@ -968,10 +2111,69 @@ impl ControlBackend for LinuxDesktopBackend {
         device_id: &str,
         min_timestamp_ms: u64,
     ) -> Result<RgbaFrame, BackendError> {
+        if let Some((wayland_display, adapter, caps)) = self.wayland_session_and_adapter().await {
+            Self::check_device_id(device_id)?;
+            if !caps.can_screenshot() {
+                if !caps.has_any_wayland_surface() {
+                    return Err(BackendError::Unavailable(format!(
+                        "WaylandSessionUnsupported: Wayland session ({wayland_display}) has no reachable xdg-desktop-portal or grim; screenshot fails closed"
+                    )));
+                }
+                return Err(BackendError::Unauthorized(format!(
+                    "Wayland screenshot on {wayland_display} is unavailable or unauthorized; enable org.freedesktop.portal.Screenshot or install grim on wlroots compositors"
+                )));
+            }
+            let target_ms = min_timestamp_ms.saturating_add(80);
+            let now = now_ms();
+            if now < target_ms {
+                sleep(Duration::from_millis((target_ms - now).min(500))).await;
+            }
+            let (frame, png_bytes, elapsed_ms) = capture_wayland_frame(
+                adapter,
+                wayland_display,
+                caps,
+                Arc::clone(&self.wayland_last_dims),
+            )
+            .await?;
+            self.latency.lock().await.record(elapsed_ms);
+            {
+                let guard = self.stream.lock().await;
+                if let Some(st) = guard.as_ref() {
+                    let seq = st.seq.fetch_add(1, Ordering::SeqCst);
+                    let pkt = FramePacket {
+                        seq,
+                        timestamp_ms: frame.captured_at_ms,
+                        codec: VideoCodecKind::Png,
+                        is_config: false,
+                        is_keyframe: true,
+                        width: frame.width,
+                        height: frame.height,
+                        payload: Bytes::from(png_bytes),
+                    };
+                    *st.latest_frame.write().await = Some(frame.clone());
+                    *st.latest_packet.write().await = Some(pkt.clone());
+                    let _ = st.tx.send(pkt);
+                }
+            }
+            return Ok(frame);
+        }
+
         #[cfg(target_os = "linux")]
         {
             Self::check_device_id(device_id)?;
-            let disp = self.resolve_display()?;
+            let disp = match self.resolve_session() {
+                LinuxDisplaySession::X11 { display } => display,
+                LinuxDisplaySession::Headless { reason } => {
+                    return Err(BackendError::Unavailable(reason));
+                }
+                LinuxDisplaySession::Wayland {
+                    wayland_display, ..
+                } => {
+                    return Err(BackendError::Unavailable(format!(
+                        "WaylandSessionUnsupported: Wayland session ({wayland_display}) has no portal adapter"
+                    )));
+                }
+            };
             let target_ms = min_timestamp_ms.saturating_add(80);
             let now = now_ms();
             if now < target_ms {
@@ -1019,10 +2221,29 @@ impl ControlBackend for LinuxDesktopBackend {
         device_id: &str,
         event: &HumanInputEvent,
     ) -> Result<(), BackendError> {
+        if let Some((wayland_display, _adapter, caps)) = self.wayland_session_and_adapter().await {
+            Self::check_device_id(device_id)?;
+            let _ = event;
+            return Err(wayland_input_fail_closed_error(&wayland_display, &caps));
+        }
+
         #[cfg(target_os = "linux")]
         {
             Self::check_device_id(device_id)?;
-            let disp = self.resolve_display()?;
+            let disp = match self.resolve_session() {
+                LinuxDisplaySession::X11 { display } => display,
+                LinuxDisplaySession::Headless { reason } => {
+                    return Err(BackendError::Unavailable(reason));
+                }
+                LinuxDisplaySession::Wayland {
+                    wayland_display, ..
+                } => {
+                    return Err(wayland_input_fail_closed_error(
+                        &wayland_display,
+                        &WaylandPortalCapabilities::default(),
+                    ));
+                }
+            };
             let ev = event.clone();
             let x11_c = Arc::clone(&self.x11);
             tokio::task::spawn_blocking(move || match ev {
@@ -1053,43 +2274,42 @@ impl ControlBackend for LinuxDesktopBackend {
         action: &Action,
         simulate_unknown: bool,
     ) -> Result<ActionExecResult, BackendError> {
+        if let Some((wayland_display, _adapter, caps)) = self.wayland_session_and_adapter().await {
+            Self::check_device_id(device_id)?;
+            if let Action::LaunchApp { app_id } = action {
+                if !caps.has_any_wayland_surface() {
+                    return Err(wayland_input_fail_closed_error(&wayland_display, &caps));
+                }
+                return Self::launch_app_argv(
+                    app_id,
+                    ("WAYLAND_DISPLAY", &wayland_display),
+                    simulate_unknown,
+                )
+                .await;
+            }
+            return Err(wayland_input_fail_closed_error(&wayland_display, &caps));
+        }
+
         #[cfg(target_os = "linux")]
         {
             Self::check_device_id(device_id)?;
-            let disp = self.resolve_display()?;
-
-            if let Action::LaunchApp { app_id } = action {
-                if !validate_app_id(app_id) {
-                    return Err(BackendError::InvalidInput(format!(
-                        "invalid Linux app_id: {app_id}"
-                    )));
+            let disp = match self.resolve_session() {
+                LinuxDisplaySession::X11 { display } => display,
+                LinuxDisplaySession::Headless { reason } => {
+                    return Err(BackendError::Unavailable(reason));
                 }
-                if simulate_unknown {
-                    return Ok(ActionExecResult::unknown(
-                        "simulated transport disconnect after dispatch (outcome unknown; sealed)",
+                LinuxDisplaySession::Wayland {
+                    wayland_display, ..
+                } => {
+                    return Err(wayland_input_fail_closed_error(
+                        &wayland_display,
+                        &WaylandPortalCapabilities::default(),
                     ));
                 }
-                if let Some(gtk_launch) = native::find_binary_in_path("gtk-launch") {
-                    let status = tokio::process::Command::new(gtk_launch)
-                        .arg(app_id)
-                        .env("DISPLAY", &disp)
-                        .status()
-                        .await
-                        .map_err(|e| {
-                            BackendError::Unavailable(format!("gtk-launch failed: {e}"))
-                        })?;
-                    if status.success() {
-                        return Ok(ActionExecResult::ok(format!("launched {app_id}")));
-                    }
-                }
-                // Direct exec fallback (no shell interpolation, strictly validated app_id)
-                tokio::process::Command::new(app_id)
-                    .env("DISPLAY", &disp)
-                    .spawn()
-                    .map_err(|e| {
-                        BackendError::Unavailable(format!("launch {app_id} failed: {e}"))
-                    })?;
-                return Ok(ActionExecResult::ok(format!("launched {app_id}")));
+            };
+
+            if let Action::LaunchApp { app_id } = action {
+                return Self::launch_app_argv(app_id, ("DISPLAY", &disp), simulate_unknown).await;
             }
 
             if simulate_unknown {
@@ -1206,20 +2426,56 @@ impl ControlBackend for LinuxDesktopBackend {
     }
 
     async fn latency_stats(&self, _device_id: &str) -> LatencyStats {
-        #[cfg(target_os = "linux")]
-        {
-            self.latency.lock().await.stats()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            LatencyStats::default()
-        }
+        self.latency.lock().await.stats()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FakePortalAdapter {
+        caps: WaylandPortalCapabilities,
+        png_bytes: Option<Vec<u8>>,
+        forced_timestamp_ms: Option<u64>,
+    }
+
+    #[async_trait]
+    impl WaylandPortalAdapter for FakePortalAdapter {
+        async fn probe(&self, _wayland_display: &str) -> WaylandPortalCapabilities {
+            self.caps.clone()
+        }
+
+        async fn capture_screenshot_png(
+            &self,
+            _wayland_display: &str,
+            _caps: &WaylandPortalCapabilities,
+        ) -> Result<(Vec<u8>, u64), BackendError> {
+            match &self.png_bytes {
+                Some(bytes) => Ok((
+                    bytes.clone(),
+                    self.forced_timestamp_ms.unwrap_or_else(now_ms),
+                )),
+                None => Err(BackendError::Unauthorized(
+                    "xdg-desktop-portal Screenshot permission not granted".into(),
+                )),
+            }
+        }
+    }
+
+    fn make_synthetic_png(width: u32, height: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..(width * height) {
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+        let frame = RgbaFrame {
+            width,
+            height,
+            captured_at_ms: now_ms().max(1),
+            rgba,
+        };
+        encode_rgba_to_png(&frame).expect("encode synthetic PNG")
+    }
 
     #[test]
     fn wayland_and_headless_fail_closed() {
@@ -1238,6 +2494,496 @@ mod tests {
 
         assert!(LinuxDesktopBackend::evaluate_session_env(None, None).is_err());
         assert!(LinuxDesktopBackend::evaluate_session_env(Some("  "), None).is_err());
+
+        // Session classifier preserves X11 path cleanly
+        assert_eq!(
+            detect_linux_display_session(Some(":99"), None, Some("x11")),
+            LinuxDisplaySession::X11 {
+                display: ":99".into()
+            }
+        );
+        assert_eq!(
+            detect_linux_display_session(Some(":99"), Some("wayland-1"), Some("wayland")),
+            LinuxDisplaySession::Wayland {
+                wayland_display: "wayland-1".into(),
+                x11_display: Some(":99".into())
+            }
+        );
+    }
+
+    #[test]
+    fn parses_gdbus_busctl_and_xml_portal_introspection_outputs() {
+        let gdbus_out = r#"
+node /org/freedesktop/portal/desktop {
+  interface org.freedesktop.portal.Screenshot {
+    methods:
+      Screenshot(in s parent_window, in a{sv} options, out o handle);
+  };
+  interface org.freedesktop.portal.ScreenCast {
+    methods:
+      CreateSession(in a{sv} options, out o request_handle);
+  };
+  interface org.freedesktop.portal.RemoteDesktop {
+    methods:
+      CreateSession(in a{sv} options, out o request_handle);
+  };
+};
+"#;
+        let caps = parse_portal_introspection(gdbus_out);
+        assert!(caps.desktop_portal_available);
+        assert!(caps.screenshot_portal);
+        assert!(caps.screencast_portal);
+        assert!(caps.remote_desktop_portal);
+        assert!(!caps.remote_desktop_session_authorized);
+        assert!(caps.can_screenshot());
+        assert!(!caps.can_input_control());
+
+        let busctl_out = r#"
+NAME                                  TYPE      SIGNATURE RESULT/VALUE FLAGS
+org.freedesktop.portal.Screenshot     interface -         -            -
+.Screenshot                           method    sa{sv}    o            -
+org.freedesktop.portal.ScreenCast     interface -         -            -
+"#;
+        let caps_busctl = parse_portal_introspection(busctl_out);
+        assert!(caps_busctl.desktop_portal_available);
+        assert!(caps_busctl.screenshot_portal);
+        assert!(caps_busctl.screencast_portal);
+        assert!(!caps_busctl.remote_desktop_portal);
+
+        let xml_out = r#"<node><interface name="org.freedesktop.portal.RemoteDesktop"/></node>"#;
+        let caps_xml = parse_portal_introspection(xml_out);
+        assert!(caps_xml.desktop_portal_available);
+        assert!(caps_xml.remote_desktop_portal);
+        assert!(!caps_xml.screenshot_portal);
+
+        let empty_caps = parse_portal_introspection("Error: service not found");
+        assert!(!empty_caps.desktop_portal_available);
+        assert!(!empty_caps.has_any_wayland_surface());
+    }
+
+    #[test]
+    fn portal_screenshot_response_parser_and_png_decoder_enforce_security_and_size_caps() {
+        // Authorized file:/// URI with percent-encoded space
+        let ok =
+            parse_portal_screenshot_response("(uint32 0, {'uri': <'file:///tmp/mgo%20shot.png'>})")
+                .unwrap();
+        assert_eq!(ok, PathBuf::from("/tmp/mgo shot.png"));
+
+        // Cancelled / denied by user -> Unauthorized
+        assert!(matches!(
+            parse_portal_screenshot_response("(uint32 1, @a{sv} {})"),
+            Err(BackendError::Unauthorized(_))
+        ));
+
+        // Async handle without authorized URI -> Unauthorized (fail closed)
+        assert!(matches!(
+            parse_portal_screenshot_response(
+                "(objectpath '/org/freedesktop/portal/desktop/request/1_42/t',)"
+            ),
+            Err(BackendError::Unauthorized(_))
+        ));
+
+        // Path traversal rejected fail-closed
+        assert!(matches!(
+            parse_portal_screenshot_response("{'uri': <'file:///tmp/../etc/passwd'>}"),
+            Err(BackendError::InvalidInput(_))
+        ));
+
+        // Valid PNG decoded with genuine timestamp and exact pixel values
+        let png = make_synthetic_png(4, 2, 0x12, 0x34, 0x56);
+        let ts = now_ms().max(1);
+        let frame = decode_wayland_screenshot_png(&png, ts, MAX_WAYLAND_SCREENSHOT_BYTES).unwrap();
+        assert_eq!(frame.width, 4);
+        assert_eq!(frame.height, 2);
+        assert_eq!(frame.captured_at_ms, ts);
+        assert_eq!(&frame.rgba[..4], &[0x12, 0x34, 0x56, 0xff]);
+
+        // Zero timestamp rejected
+        assert!(matches!(
+            decode_wayland_screenshot_png(&png, 0, MAX_WAYLAND_SCREENSHOT_BYTES),
+            Err(BackendError::Internal(_))
+        ));
+
+        // Oversized payload rejected by size cap
+        let err = decode_wayland_screenshot_png(&png, ts, png.len().saturating_sub(1)).unwrap_err();
+        assert!(
+            matches!(err, BackendError::Internal(_)) && err.to_string().contains("exceeded"),
+            "expected size cap error, got: {err}"
+        );
+
+        // Non-PNG payload rejected
+        assert!(matches!(
+            decode_wayland_screenshot_png(b"not-a-png-header", ts, 1024),
+            Err(BackendError::Internal(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn wayland_portal_available_vs_unavailable_capabilities_and_fail_closed_input() {
+        let env = LinuxSessionEnvOverride {
+            display: Some(":99".into()),
+            wayland_display: Some("wayland-0".into()),
+            xdg_session_type: Some("wayland".into()),
+        };
+
+        // 1. Portal unavailable -> Unavailable state, all capabilities false, WaylandSessionUnsupported
+        let unavailable_backend = LinuxDesktopBackend::with_session_and_portal(
+            "node-wl-unavail",
+            env.clone(),
+            Arc::new(FakePortalAdapter {
+                caps: WaylandPortalCapabilities::default(),
+                png_bytes: None,
+                forced_timestamp_ms: None,
+            }),
+        );
+        let devs = unavailable_backend.discover().await;
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].state, ConnectionState::Unavailable);
+        assert!(!devs[0].capabilities.screenshot_rgba);
+        assert!(!devs[0].capabilities.video_stream);
+        assert!(!devs[0].capabilities.pointer);
+        assert!(!devs[0].capabilities.keyboard);
+        assert!(!devs[0].capabilities.launch_app);
+        assert!(
+            devs[0]
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("WaylandSessionUnsupported")
+        );
+        assert!(matches!(
+            unavailable_backend
+                .execute_action(LINUX_LOCAL_DEVICE_ID, &Action::Tap { x: 10, y: 10 }, false)
+                .await,
+            Err(BackendError::Unavailable(_))
+        ));
+
+        // 2. Portal available (Screenshot + ScreenCast + RemoteDesktop), RemoteDesktop NOT authorized:
+        //    - screenshot_rgba = true, launch_app = true
+        //    - pointer / keyboard / text_input / video_stream = false (never lie!)
+        //    - Tap / Key / PointerMove fail closed with BackendError::Unauthorized explaining portal consent!
+        let png = make_synthetic_png(8, 6, 0xaa, 0xbb, 0xcc);
+        let before_ms = now_ms();
+        let portal_backend = LinuxDesktopBackend::with_session_and_portal(
+            "node-wl-portal",
+            env.clone(),
+            Arc::new(FakePortalAdapter {
+                caps: WaylandPortalCapabilities {
+                    desktop_portal_available: true,
+                    screencast_portal: true,
+                    remote_desktop_portal: true,
+                    screenshot_portal: true,
+                    grim_available: false,
+                    remote_desktop_session_authorized: false,
+                    probe_detail: Some("fake-portal".into()),
+                },
+                png_bytes: Some(png),
+                forced_timestamp_ms: None,
+            }),
+        );
+        let devs2 = portal_backend.discover().await;
+        assert_eq!(devs2.len(), 1);
+        let d2 = &devs2[0];
+        assert_eq!(d2.state, ConnectionState::Ready);
+        assert!(d2.capabilities.screenshot_rgba);
+        assert!(!d2.capabilities.video_stream);
+        assert!(!d2.capabilities.pointer);
+        assert!(!d2.capabilities.keyboard);
+        assert!(!d2.capabilities.text_input);
+        assert!(d2.capabilities.launch_app);
+
+        // Screenshot works with genuine timestamp and updates cached dimensions
+        let shot = portal_backend
+            .latest_rgba(LINUX_LOCAL_DEVICE_ID)
+            .await
+            .unwrap();
+        assert_eq!(shot.width, 8);
+        assert_eq!(shot.height, 6);
+        assert!(shot.captured_at_ms >= before_ms);
+        assert_eq!(&shot.rgba[..4], &[0xaa, 0xbb, 0xcc, 0xff]);
+
+        // Input fails closed with actionable Unauthorized error
+        let tap_err = portal_backend
+            .execute_action(LINUX_LOCAL_DEVICE_ID, &Action::Tap { x: 4, y: 3 }, false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(tap_err, BackendError::Unauthorized(_))
+                && tap_err
+                    .to_string()
+                    .contains("org.freedesktop.portal.RemoteDesktop"),
+            "expected Unauthorized RemoteDesktop error, got: {tap_err}"
+        );
+
+        let human_err = portal_backend
+            .inject_human_input(
+                LINUX_LOCAL_DEVICE_ID,
+                &HumanInputEvent::PointerDown { x: 4, y: 3 },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(human_err, BackendError::Unauthorized(_)));
+
+        // ScreenCast stream without PipeWire authorization fails closed with Unauthorized
+        let stream_err = portal_backend
+            .start_stream(LINUX_LOCAL_DEVICE_ID)
+            .await
+            .err()
+            .expect("expected ScreenCast unauthorized error");
+        assert!(matches!(stream_err, BackendError::Unauthorized(_)));
+
+        // Invalid app_id still fails closed with InvalidInput
+        assert!(matches!(
+            portal_backend
+                .execute_action(
+                    LINUX_LOCAL_DEVICE_ID,
+                    &Action::LaunchApp {
+                        app_id: "bad; rm -rf /".into()
+                    },
+                    false
+                )
+                .await,
+            Err(BackendError::InvalidInput(_))
+        ));
+
+        // 3. wlroots grim available -> screenshot_rgba = true, video_stream = true, input still fail-closed
+        let grim_png = make_synthetic_png(10, 4, 0x10, 0x20, 0x30);
+        let grim_backend = LinuxDesktopBackend::with_session_and_portal(
+            "node-wl-grim",
+            env,
+            Arc::new(FakePortalAdapter {
+                caps: WaylandPortalCapabilities {
+                    desktop_portal_available: true,
+                    screencast_portal: false,
+                    remote_desktop_portal: true,
+                    screenshot_portal: false,
+                    grim_available: true,
+                    remote_desktop_session_authorized: false,
+                    probe_detail: None,
+                },
+                png_bytes: Some(grim_png),
+                forced_timestamp_ms: None,
+            }),
+        );
+        let d3 = &grim_backend.discover().await[0];
+        assert_eq!(d3.state, ConnectionState::Ready);
+        assert!(d3.capabilities.screenshot_rgba);
+        assert!(d3.capabilities.video_stream);
+        assert!(!d3.capabilities.pointer);
+        assert!(!d3.capabilities.keyboard);
+
+        let stream = grim_backend
+            .start_stream(LINUX_LOCAL_DEVICE_ID)
+            .await
+            .unwrap();
+        assert_eq!(stream.width, 10);
+        assert_eq!(stream.height, 4);
+        assert_eq!(stream.codec, VideoCodecKind::Png);
+        assert!(
+            stream
+                .initial_config
+                .expect("initial PNG packet")
+                .payload
+                .starts_with(b"\x89PNG\r\n\x1a\n")
+        );
+        grim_backend
+            .stop_stream(LINUX_LOCAL_DEVICE_ID)
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_wayland_portal_adapter_probes_fake_gdbus_and_captures_fake_grim() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let uniq = format!(
+            "mgo-wl-stub-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        );
+        let dir = std::env::temp_dir().join(uniq);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let png = make_synthetic_png(6, 4, 0x44, 0x88, 0xcc);
+        let png_file = dir.join("frame.png");
+        std::fs::write(&png_file, &png).unwrap();
+
+        let gdbus_stub = dir.join("fake-gdbus");
+        std::fs::write(
+            &gdbus_stub,
+            "#!/bin/sh\necho 'node /org/freedesktop/portal/desktop {'\necho '  interface org.freedesktop.portal.Screenshot {};'\necho '  interface org.freedesktop.portal.RemoteDesktop {};'\necho '};'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&gdbus_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let grim_stub = dir.join("fake-grim");
+        std::fs::write(
+            &grim_stub,
+            format!("#!/bin/sh\ncat '{}'\n", png_file.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&grim_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let adapter = CommandWaylandPortalAdapter {
+            gdbus_bin: Some(gdbus_stub),
+            busctl_bin: None,
+            grim_bin: Some(grim_stub),
+            probe_timeout: Duration::from_secs(2),
+            screenshot_timeout: Duration::from_secs(2),
+            max_screenshot_bytes: MAX_WAYLAND_SCREENSHOT_BYTES,
+            require_dbus_session: false,
+            require_wayland_socket: false,
+            allowed_screenshot_roots: Some(vec![dir.clone()]),
+        };
+
+        let caps = adapter.probe("wayland-stub-0").await;
+        assert!(caps.desktop_portal_available);
+        assert!(caps.screenshot_portal);
+        assert!(caps.remote_desktop_portal);
+        assert!(caps.grim_available);
+        assert!(!caps.remote_desktop_session_authorized);
+
+        let before = now_ms();
+        let (bytes, ts) = adapter
+            .capture_screenshot_png("wayland-stub-0", &caps)
+            .await
+            .unwrap();
+        assert!(ts >= before);
+        let frame =
+            decode_wayland_screenshot_png(&bytes, ts, MAX_WAYLAND_SCREENSHOT_BYTES).unwrap();
+        assert_eq!(frame.width, 6);
+        assert_eq!(frame.height, 4);
+        assert_eq!(&frame.rgba[..4], &[0x44, 0x88, 0xcc, 0xff]);
+
+        // Enforce strict max_screenshot_bytes cap on subprocess stdout
+        let capped_adapter = CommandWaylandPortalAdapter {
+            max_screenshot_bytes: 16,
+            ..adapter
+        };
+        let cap_err = capped_adapter
+            .capture_screenshot_png("wayland-stub-0", &caps)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(cap_err, BackendError::Internal(_))
+                && cap_err.to_string().contains("exceeded 16-byte limit"),
+            "expected stdout size cap error, got: {cap_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn portal_screenshot_file_reader_enforces_symlink_rejection_and_root_containment() {
+        let uniq = format!(
+            "mgo-portal-sec-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        );
+        let base = std::env::temp_dir().join(uniq);
+        let allowed_dir = base.join("allowed_pictures");
+        let outside_dir = base.join("outside_secrets");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let png = make_synthetic_png(4, 4, 0x22, 0x66, 0xaa);
+        let valid_png = allowed_dir.join("shot.png");
+        std::fs::write(&valid_png, &png).unwrap();
+
+        let outside_file = outside_dir.join("secret.png");
+        std::fs::write(&outside_file, &png).unwrap();
+
+        let roots = vec![allowed_dir.clone()];
+
+        // 1. Genuine regular PNG inside allowed root succeeds and decodes cleanly
+        let read_ok = read_bounded_portal_screenshot_file(&valid_png, &roots, 1024 * 1024)
+            .await
+            .expect("genuine regular PNG inside allowed dir must succeed");
+        let frame = decode_wayland_screenshot_png(&read_ok, now_ms().max(1), 1024 * 1024).unwrap();
+        assert_eq!(frame.width, 4);
+        assert_eq!(frame.height, 4);
+        assert_eq!(&frame.rgba[..4], &[0x22, 0x66, 0xaa, 0xff]);
+
+        // 2. File outside allowed roots is rejected fail-closed
+        let outside_err = read_bounded_portal_screenshot_file(&outside_file, &roots, 1024 * 1024)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(outside_err, BackendError::InvalidInput(_))
+                && outside_err
+                    .to_string()
+                    .contains("outside allowed screenshot directories"),
+            "expected outside-root InvalidInput rejection, got: {outside_err}"
+        );
+
+        // 3. Directory (non-regular file) is rejected fail-closed
+        let dir_err = read_bounded_portal_screenshot_file(&allowed_dir, &roots, 1024 * 1024)
+            .await
+            .unwrap_err();
+        assert!(matches!(dir_err, BackendError::InvalidInput(_)));
+
+        // 4. Unix-specific: /etc/passwd and symlinks (both in-root and escaping) rejected fail-closed
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // System file `/etc/passwd` rejected fail-closed
+            let etc_passwd = Path::new("/etc/passwd");
+            if etc_passwd.exists() {
+                let etc_err = read_bounded_portal_screenshot_file(etc_passwd, &roots, 1024 * 1024)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(etc_err, BackendError::InvalidInput(_)),
+                    "expected /etc/passwd rejected with InvalidInput, got: {etc_err}"
+                );
+            }
+
+            // Symlink inside allowed dir pointing to a valid file inside allowed dir -> rejected
+            let sym_inside = allowed_dir.join("link_to_valid.png");
+            symlink(&valid_png, &sym_inside).unwrap();
+            let sym_err = read_bounded_portal_screenshot_file(&sym_inside, &roots, 1024 * 1024)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(sym_err, BackendError::InvalidInput(_))
+                    && sym_err.to_string().contains("symlink"),
+                "expected symlink rejection, got: {sym_err}"
+            );
+
+            // Symlink inside allowed dir pointing outside -> rejected
+            let sym_escape = allowed_dir.join("link_escape.png");
+            symlink(&outside_file, &sym_escape).unwrap();
+            let esc_err = read_bounded_portal_screenshot_file(&sym_escape, &roots, 1024 * 1024)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(esc_err, BackendError::InvalidInput(_))
+                    && esc_err.to_string().contains("symlink"),
+                "expected escaping symlink rejection, got: {esc_err}"
+            );
+
+            // Symlinked subdirectory inside allowed dir escaping to outside_dir -> rejected
+            let sym_dir = allowed_dir.join("escape_subdir");
+            symlink(&outside_dir, &sym_dir).unwrap();
+            let dir_esc_err = read_bounded_portal_screenshot_file(
+                &sym_dir.join("secret.png"),
+                &roots,
+                1024 * 1024,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(dir_esc_err, BackendError::InvalidInput(_))
+                    && dir_esc_err
+                        .to_string()
+                        .contains("outside allowed screenshot directories"),
+                "expected symlinked-parent escape rejection, got: {dir_esc_err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
