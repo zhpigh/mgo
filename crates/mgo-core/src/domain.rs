@@ -76,6 +76,8 @@ pub enum Platform {
     Android,
     Ios,
     HarmonyOs,
+    #[serde(rename = "harmonyos-desktop", alias = "harmony_os_desktop")]
+    HarmonyOsDesktop,
 }
 
 impl Platform {
@@ -461,5 +463,25 @@ mod tests {
         assert_eq!(s.p50_ms, 50);
         assert_eq!(s.p95_ms, 95);
         assert_eq!(s.max_ms, 100);
+    }
+
+    #[test]
+    fn platform_serializes_all_seven_os_variants() {
+        assert_eq!(
+            serde_json::to_string(&Platform::HarmonyOs).unwrap(),
+            "\"harmony_os\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Platform::HarmonyOsDesktop).unwrap(),
+            "\"harmonyos-desktop\""
+        );
+        assert_eq!(
+            serde_json::from_str::<Platform>("\"harmonyos-desktop\"").unwrap(),
+            Platform::HarmonyOsDesktop
+        );
+        assert_eq!(
+            serde_json::from_str::<Platform>("\"harmony_os_desktop\"").unwrap(),
+            Platform::HarmonyOsDesktop
+        );
     }
 }
