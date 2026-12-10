@@ -3,7 +3,7 @@
 """Unified multi-phone AI Harness MCP demo script (zero external dependencies).
 
 Demonstrates an end-to-end multi-device AI Harness workflow strictly through
-`mgo mcp` (stdio JSON-RPC 2.0 12-tool interface):
+`mgo mcp` (stdio JSON-RPC 2.0 14-tool interface):
   1. Runs `mgo doctor --json` preflight check.
   2. Spawns an isolated loopback `mgo daemon --mock --mock-devices 3` (with `--mock`)
      or connects to a running daemon (`--daemon-url` for real USB/Wi-Fi/paired devices).
@@ -309,10 +309,10 @@ def main() -> int:
         else:
             wait_for_daemon_health(daemon_url, timeout_s=5.0)
 
-        # Step 3: Drive everything strictly via `mgo mcp` (stdio JSON-RPC 2.0 12 tools)
+        # Step 3: Drive everything strictly via `mgo mcp` (stdio JSON-RPC 2.0 14 tools)
         with McpClient(mgo_bin, daemon_url) as mcp:
             tools = mcp.rpc("tools/list", {})["result"]["tools"]
-            assert len(tools) == 12, f"expected 12 MCP tools, got {len(tools)}"
+            assert len(tools) == 14, f"expected 14 MCP tools, got {len(tools)}"
             tool_names = [t["name"] for t in tools]
 
             # Discover devices & open 3 independent sessions

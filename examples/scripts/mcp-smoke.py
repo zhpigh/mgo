@@ -2,7 +2,7 @@
 """Zero-dependency Python 3 smoke client for `mgo mcp` (stdio JSON-RPC 2.0).
 
 Drives any discovered target (attached phone, local desktop, or paired remote)
-through the exact same 12-tool MCP interface.
+through the exact same 14-tool MCP interface.
 
 Usage:
   python3 examples/scripts/mcp-smoke.py [device_id] [daemon_url]
@@ -49,7 +49,7 @@ try:
     assert init["result"]["serverInfo"]["name"] == "mgo-mcp"
 
     tools = rpc(2, "tools/list", {})["result"]["tools"]
-    assert len(tools) == 12, f"expected 12 MCP tools, got {len(tools)}"
+    assert len(tools) == 14, f"expected 14 MCP tools, got {len(tools)}"
 
     devs = call_tool(3, "mgo_devices", {})["devices"]
     assert any(d["id"] == DEVICE_ID for d in devs), f"{DEVICE_ID} not found in {[d['id'] for d in devs]}"
@@ -79,8 +79,11 @@ try:
     audit = call_tool(10, "mgo_audit", {"session_id": sid, "limit": 20})
     assert audit["coverage_complete"] is True
 
+    metrics = call_tool(11, "mgo_metrics", {})
+    assert metrics["active_sessions"] >= 1 and isinstance(metrics["uptime_ms"], int)
+
     print(
-        f"OK: mcp-smoke.py drove {DEVICE_ID} via 12-tool mgo mcp "
+        f"OK: mcp-smoke.py drove {DEVICE_ID} via 14-tool mgo mcp "
         f"(effect={act['outcome']['verified_effect']}, audit_entries={audit['total_entries']})"
     )
 finally:

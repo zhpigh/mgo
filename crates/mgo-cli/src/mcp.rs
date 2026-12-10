@@ -257,6 +257,16 @@ pub fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "mgo_metrics",
+            "description": "Query real-time redacted daemon telemetry from GET /api/v2/metrics (uptime, active sessions, frames sent/dropped, WS p50/p95 ms, pending approvals, audit bytes; zero secrets/tokens)",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "mgo_doctor",
+            "description": "Run bounded read-only cross-platform environment readiness diagnostics (host, android, ios, harmonyos, runtime) with structured checks and fix hints",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
     ]
 }
 
@@ -468,6 +478,11 @@ async fn dispatch_tool(
             }
             get_value(http, &url).await
         }
+        "mgo_metrics" => get_value(http, &format!("{base}/api/v2/metrics")).await,
+        "mgo_doctor" => {
+            let report = crate::doctor::run_doctor(base).await;
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -523,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn exposes_all_12_unified_mcp_tools() {
+    fn exposes_all_14_unified_mcp_tools() {
         let tools = tool_definitions();
         let names: Vec<&str> = tools
             .iter()
@@ -542,10 +557,12 @@ mod tests {
             "mgo_peer_list",
             "mgo_peer_pair",
             "mgo_audit",
+            "mgo_metrics",
+            "mgo_doctor",
         ] {
             assert!(names.contains(&expected), "missing MCP tool {expected}");
         }
-        assert_eq!(names.len(), 12);
+        assert_eq!(names.len(), 14);
     }
 
     #[tokio::test]
@@ -591,7 +608,7 @@ mod tests {
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
         )
         .await;
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
 
         // 2. Pair + authorize remote node via mgo_peer_pair on remote & register on primary
         let ch = call_rpc(&http, &rbase, json!({
@@ -744,8 +761,120 @@ mod tests {
             true
         );
 
+        // 4. mgo_metrics returns live redacted telemetry (zero secrets/tokens)
+        let metrics = call_rpc(
+            &http,
+            &base,
+            json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"mgo_metrics","arguments":{}}}),
+        )
+        .await;
+        assert!(metrics["result"].get("isError").is_none());
+        let metrics_sc = &metrics["result"]["structuredContent"];
+        assert!(metrics_sc["uptime_ms"].is_u64());
+        assert_eq!(metrics_sc["is_mock"], true);
+        assert!(metrics_sc["active_sessions"].as_u64().unwrap() >= 3);
+        assert!(metrics_sc["pending_approvals"].is_u64());
+        assert!(metrics_sc["audit"]["current_file_bytes"].is_u64());
+        assert!(metrics_sc["audit"]["total_entries"].as_u64().unwrap() > 0);
+        let sess_metrics = metrics_sc["sessions"].as_array().unwrap();
+        assert!(sess_metrics.len() >= 3);
+        assert!(sess_metrics[0]["frames_sent"].is_u64());
+        assert!(sess_metrics[0]["frames_dropped"].is_u64());
+        assert!(sess_metrics[0]["ws_latency_p50_ms"].is_u64());
+        assert!(sess_metrics[0]["ws_latency_p95_ms"].is_u64());
+        if let Some(secret_hex) = ch_data["shared_key_hex"].as_str() {
+            let serialized_metrics = metrics.to_string();
+            assert!(
+                !serialized_metrics.contains(secret_hex),
+                "mgo_metrics must never leak peer shared_key_hex"
+            );
+        }
+
+        // 5. mgo_doctor returns bounded cross-platform readiness checks & fix hints
+        let doc = call_rpc(
+            &http,
+            &base,
+            json!({"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"mgo_doctor","arguments":{}}}),
+        )
+        .await;
+        assert!(doc["result"].get("isError").is_none());
+        let doc_sc = &doc["result"]["structuredContent"];
+        assert!(doc_sc["host"]["os"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(doc_sc["runtime"]["daemon_reachable"], true);
+        assert_eq!(doc_sc["runtime"]["daemon_url"], base);
+        let checks = doc_sc["checks"].as_array().unwrap();
+        assert!(!checks.is_empty());
+        assert!(checks.iter().all(|c| {
+            c["component"].is_string()
+                && c["status"].is_string()
+                && c["summary"].is_string()
+                && c.get("fix_hint").is_some()
+        }));
+
         remote.shutdown().await;
         primary.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mcp_metrics_propagates_non_2xx_as_is_error_and_doctor_reports_unreachable_daemon() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        // Spin up a minimal loopback HTTP server that always responds 503 to /api/v2/metrics
+        let err_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_addr = err_listener.local_addr().unwrap();
+        let err_server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = err_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"error\":\"metrics unavailable\"}";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let err_base = format!("http://{err_addr}");
+        let res = call_rpc(
+            &http,
+            &err_base,
+            json!({"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"mgo_metrics","arguments":{}}}),
+        )
+        .await;
+        assert_eq!(res["result"]["isError"], true);
+        assert!(
+            res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("503")
+        );
+        let _ = err_server.await;
+
+        // Allocate and drop an ephemeral port so loopback connect fails fast for mgo_doctor
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let dead_base = format!("http://{dead_addr}");
+        let doc = call_rpc(
+            &http,
+            &dead_base,
+            json!({"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"name":"mgo_doctor","arguments":{}}}),
+        )
+        .await;
+        assert!(doc["result"].get("isError").is_none());
+        let doc_sc = &doc["result"]["structuredContent"];
+        assert_eq!(doc_sc["runtime"]["daemon_reachable"], false);
+        let daemon_check = doc_sc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["component"] == "runtime.daemon")
+            .expect("runtime.daemon check present");
+        assert!(
+            daemon_check["fix_hint"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
     }
 
     #[tokio::test]

@@ -103,6 +103,63 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Native desktop headless smoke (WS + decode + 0ms preemption)
         run: cargo run -p mgo-desktop -- --smoke-mock
+      - name: Windows desktop packager smoke (ICO + zip + DirOnly + install/uninstall + strict validation)
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkgOut = Join-Path $env:RUNNER_TEMP "mgo-win-pkg-smoke"
+          $installDir = Join-Path $env:RUNNER_TEMP "mgo-win-install-smoke"
+          $startMenuDir = Join-Path $env:RUNNER_TEMP "mgo-win-startmenu-smoke"
+          & .\scripts\package-windows-desktop.ps1 -BinDir .\target\debug -OutDir $pkgOut -Version "2.0.0-alpha.1" -Arch "x86_64"
+          & .\scripts\package-windows-desktop.ps1 -BinDir .\target\debug -OutDir $pkgOut -Version "2.0.0-alpha.1" -Arch "x86_64" -DirOnly
+          $zipPath = Join-Path $pkgOut "mgo-2.0.0-alpha.1-windows-x86_64-desktop.zip"
+          $dirPath = Join-Path $pkgOut "mgo-2.0.0-alpha.1-windows-x86_64-desktop"
+          if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) { throw "missing zip $zipPath" }
+          $icoPath = Join-Path $dirPath "mgo.ico"
+          if (-not (Test-Path -LiteralPath $icoPath -PathType Leaf)) { throw "missing mgo.ico" }
+          $icoCheckScript = @'
+          import pathlib, struct, sys, zlib
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          res, typ, cnt = struct.unpack_from("<HHH", data, 0)
+          assert (res, typ) == (0, 1) and cnt >= 2, (res, typ, cnt)
+          for i in range(cnt):
+              w, h, cc, rsv, pl, bpp, sz, off = struct.unpack_from("<BBBBHHII", data, 6 + i * 16)
+              png = data[off:off+sz]
+              assert png.startswith(b"\x89PNG\r\n\x1a\n"), f"entry {i} not PNG"
+              pos = 8
+              iw = ih = 0
+              idat = b""
+              while pos < len(png):
+                  clen, = struct.unpack_from(">I", png, pos)
+                  ctype = png[pos+4:pos+8]
+                  cdata = png[pos+8:pos+8+clen]
+                  ccrc, = struct.unpack_from(">I", png, pos+8+clen)
+                  assert (zlib.crc32(ctype + cdata) & 0xFFFFFFFF) == ccrc, f"bad CRC in {ctype}"
+                  if ctype == b"IHDR":
+                      iw, ih = struct.unpack_from(">II", cdata, 0)
+                  elif ctype == b"IDAT":
+                      idat += cdata
+                  pos += 12 + clen
+              raw = zlib.decompress(idat)
+              assert len(raw) == ih * (1 + iw * 4), (iw, ih, len(raw))
+          print("mgo.ico verified OK:", cnt, "PNG-in-ICO entries")
+          '@
+          $icoCheckScript | python - $icoPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $dirPath "install-desktop.ps1") -InstallDir $installDir -StartMenuDir $startMenuDir -NoPathUpdate
+          $lnk = Join-Path $startMenuDir "mgo.lnk"
+          if (-not (Test-Path -LiteralPath $lnk -PathType Leaf)) { throw "missing shortcut $lnk" }
+          $wsh = New-Object -ComObject WScript.Shell
+          $sc = $wsh.CreateShortcut($lnk)
+          if ($sc.Arguments -ne "ui") { throw "unexpected shortcut arguments: $($sc.Arguments)" }
+          if (-not $sc.TargetPath.EndsWith("mgo.exe")) { throw "unexpected shortcut target: $($sc.TargetPath)" }
+          & (Join-Path $dirPath "uninstall-desktop.ps1") -InstallDir $installDir -StartMenuDir $startMenuDir -NoPathUpdate
+          if (Test-Path -LiteralPath $lnk) { throw "shortcut not removed: $lnk" }
+          $rejectedVer = $false
+          try { & .\scripts\package-windows-desktop.ps1 -BinDir .\target\debug -OutDir $pkgOut -Version "1.0`n2.0" -Arch "x86_64" } catch { $rejectedVer = $true }
+          if (-not $rejectedVer) { throw "expected newline -Version to be rejected" }
+          $rejectedArch = $false
+          try { & .\scripts\package-windows-desktop.ps1 -BinDir .\target\debug -OutDir $pkgOut -Version "2.0.0-alpha.1" -Arch "i386" } catch { $rejectedArch = $true }
+          if (-not $rejectedArch) { throw "expected invalid -Arch to be rejected" }
 
   macos:
     name: check (macos-latest)
