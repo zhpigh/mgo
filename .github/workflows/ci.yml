@@ -37,7 +37,7 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends xvfb
           fi
-          MGO_REQUIRE_XVFB=1 xvfb-run -a -s "-screen 0 1280x720x24" \
+          MGO_REQUIRE_XVFB=1 xvfb-run -a -s "-screen 0 1280x720x24 -noreset" \
             cargo test -p mgo-backends --test linux_x11_xvfb -- --nocapture
       - name: Native desktop headless smoke (WS + decode + 0ms preemption)
         run: cargo run -p mgo-desktop -- --smoke-mock

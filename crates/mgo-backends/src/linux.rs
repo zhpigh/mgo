@@ -244,6 +244,7 @@ pub fn lookup_x11_keycode(
 mod native {
     use super::{lookup_x11_keycode, map_x11_keysym, x11_zpixmap_to_rgba};
     use mgo_core::{BackendError, RgbaFrame, now_ms};
+    use std::sync::{Arc, Mutex};
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{
         self, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ImageFormat, ImageOrder, KEY_PRESS_EVENT,
@@ -260,9 +261,47 @@ mod native {
         pub xtest_available: bool,
     }
 
+    pub struct CachedX11 {
+        display: String,
+        conn: RustConnection,
+        screen_num: usize,
+    }
+
+    pub type SharedX11 = Arc<Mutex<Option<CachedX11>>>;
+
     fn open_x11(display: &str) -> Result<(RustConnection, usize), BackendError> {
         x11rb::connect(Some(display))
             .map_err(|e| BackendError::Unavailable(format!("X11 connect({display}) failed: {e}")))
+    }
+
+    /// Runs `f` against a persistent cached X11 connection for `display`, avoiding repeated
+    /// connect overhead and preventing Xvfb single-client server resets between operations.
+    pub fn with_x11<F, R>(cache: &SharedX11, display: &str, f: F) -> Result<R, BackendError>
+    where
+        F: FnOnce(&RustConnection, usize) -> Result<R, BackendError>,
+    {
+        let mut guard = cache
+            .lock()
+            .map_err(|_| BackendError::Internal("X11 connection lock poisoned".into()))?;
+        let needs_connect = guard
+            .as_ref()
+            .is_none_or(|cached| cached.display != display);
+        if needs_connect {
+            let (conn, screen_num) = open_x11(display)?;
+            *guard = Some(CachedX11 {
+                display: display.to_string(),
+                conn,
+                screen_num,
+            });
+        }
+        let res = {
+            let cached = guard.as_ref().expect("X11 connection just initialized");
+            f(&cached.conn, cached.screen_num)
+        };
+        if matches!(res, Err(BackendError::Unavailable(_))) {
+            *guard = None;
+        }
+        res
     }
 
     fn root_visual_masks(screen: &Screen) -> (u32, u32, u32) {
@@ -285,16 +324,6 @@ mod native {
             .unwrap_or(32)
     }
 
-    fn sync_x11(conn: &RustConnection) -> Result<(), BackendError> {
-        conn.flush()
-            .map_err(|e| BackendError::Unavailable(format!("X11 flush failed: {e}")))?;
-        let _ = xproto::get_input_focus(conn)
-            .map_err(|e| BackendError::Unavailable(format!("X11 sync failed: {e}")))?
-            .reply()
-            .map_err(|e| BackendError::Unavailable(format!("X11 sync reply failed: {e}")))?;
-        Ok(())
-    }
-
     fn ensure_xtest(conn: &RustConnection) -> Result<(), BackendError> {
         xtest::get_version(conn, 2, 2)
             .map_err(|e| BackendError::Unavailable(format!("XTEST extension unavailable: {e}")))?
@@ -303,60 +332,65 @@ mod native {
         Ok(())
     }
 
-    pub fn probe_x11(display: &str) -> Result<X11ProbeInfo, BackendError> {
-        let (conn, screen_num) = open_x11(display)?;
-        let screen = &conn.setup().roots[screen_num];
-        let xtest_available = ensure_xtest(&conn).is_ok();
-        Ok(X11ProbeInfo {
-            width: screen.width_in_pixels as u32,
-            height: screen.height_in_pixels as u32,
-            xtest_available,
+    pub fn probe_x11(cache: &SharedX11, display: &str) -> Result<X11ProbeInfo, BackendError> {
+        with_x11(cache, display, |conn, screen_num| {
+            let screen = &conn.setup().roots[screen_num];
+            let xtest_available = ensure_xtest(conn).is_ok();
+            Ok(X11ProbeInfo {
+                width: screen.width_in_pixels as u32,
+                height: screen.height_in_pixels as u32,
+                xtest_available,
+            })
         })
     }
 
-    pub fn capture_screen_rgba(display: &str) -> Result<RgbaFrame, BackendError> {
-        let (conn, screen_num) = open_x11(display)?;
-        let screen = &conn.setup().roots[screen_num];
-        let width = screen.width_in_pixels;
-        let height = screen.height_in_pixels;
-        if width == 0 || height == 0 {
-            return Err(BackendError::Unavailable(
-                "X11 root screen has zero dimensions".into(),
-            ));
-        }
-        let (r_mask, g_mask, b_mask) = root_visual_masks(screen);
-        let reply = xproto::get_image(
-            &conn,
-            ImageFormat::Z_PIXMAP,
-            screen.root,
-            0,
-            0,
-            width,
-            height,
-            u32::MAX,
-        )
-        .map_err(|e| BackendError::Unavailable(format!("X11 GetImage send failed: {e}")))?
-        .reply()
-        .map_err(|e| BackendError::Unavailable(format!("X11 GetImage reply failed: {e}")))?;
-        let captured_at_ms = now_ms();
-        let bpp = bits_per_pixel_for_depth(&conn, reply.depth);
-        let msb_first = conn.setup().image_byte_order == ImageOrder::MSB_FIRST;
-        let rgba = x11_zpixmap_to_rgba(
-            &reply.data,
-            width as u32,
-            height as u32,
-            bpp,
-            msb_first,
-            r_mask,
-            g_mask,
-            b_mask,
-        )
-        .map_err(BackendError::Internal)?;
-        Ok(RgbaFrame {
-            width: width as u32,
-            height: height as u32,
-            captured_at_ms,
-            rgba,
+    pub fn capture_screen_rgba(
+        cache: &SharedX11,
+        display: &str,
+    ) -> Result<RgbaFrame, BackendError> {
+        with_x11(cache, display, |conn, screen_num| {
+            let screen = &conn.setup().roots[screen_num];
+            let width = screen.width_in_pixels;
+            let height = screen.height_in_pixels;
+            if width == 0 || height == 0 {
+                return Err(BackendError::Unavailable(
+                    "X11 root screen has zero dimensions".into(),
+                ));
+            }
+            let (r_mask, g_mask, b_mask) = root_visual_masks(screen);
+            let reply = xproto::get_image(
+                conn,
+                ImageFormat::Z_PIXMAP,
+                screen.root,
+                0,
+                0,
+                width,
+                height,
+                u32::MAX,
+            )
+            .map_err(|e| BackendError::Unavailable(format!("X11 GetImage send failed: {e}")))?
+            .reply()
+            .map_err(|e| BackendError::Unavailable(format!("X11 GetImage reply failed: {e}")))?;
+            let captured_at_ms = now_ms();
+            let bpp = bits_per_pixel_for_depth(conn, reply.depth);
+            let msb_first = conn.setup().image_byte_order == ImageOrder::MSB_FIRST;
+            let rgba = x11_zpixmap_to_rgba(
+                &reply.data,
+                width as u32,
+                height as u32,
+                bpp,
+                msb_first,
+                r_mask,
+                g_mask,
+                b_mask,
+            )
+            .map_err(BackendError::Internal)?;
+            Ok(RgbaFrame {
+                width: width as u32,
+                height: height as u32,
+                captured_at_ms,
+                rgba,
+            })
         })
     }
 
@@ -372,91 +406,127 @@ mod native {
         Ok((reply.root_x, reply.root_y))
     }
 
-    pub fn xtest_motion(display: &str, x: i32, y: i32) -> Result<(), BackendError> {
-        let (conn, screen_num) = open_x11(display)?;
-        ensure_xtest(&conn)?;
-        let root = conn.setup().roots[screen_num].root;
-        let rx = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        let ry = y.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        xtest::fake_input(&conn, MOTION_NOTIFY_EVENT, 0, 0, root, rx, ry, 0)
-            .map_err(|e| BackendError::Unavailable(format!("XTEST MotionNotify failed: {e}")))?;
-        sync_x11(&conn)
+    pub fn xtest_motion(
+        cache: &SharedX11,
+        display: &str,
+        x: i32,
+        y: i32,
+    ) -> Result<(), BackendError> {
+        with_x11(cache, display, |conn, screen_num| {
+            ensure_xtest(conn)?;
+            let root = conn.setup().roots[screen_num].root;
+            let rx = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let ry = y.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            xtest::fake_input(conn, MOTION_NOTIFY_EVENT, 0, 0, root, rx, ry, 0)
+                .map_err(|e| BackendError::Unavailable(format!("XTEST MotionNotify send: {e}")))?
+                .check()
+                .map_err(|e| BackendError::Unavailable(format!("XTEST MotionNotify rejected: {e}")))
+        })
     }
 
     pub fn xtest_button(
+        cache: &SharedX11,
         display: &str,
         x: i32,
         y: i32,
         button: u8,
         pressed: bool,
     ) -> Result<(), BackendError> {
-        let (conn, screen_num) = open_x11(display)?;
-        ensure_xtest(&conn)?;
-        let root = conn.setup().roots[screen_num].root;
-        let rx = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        let ry = y.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        xtest::fake_input(&conn, MOTION_NOTIFY_EVENT, 0, 0, root, rx, ry, 0)
-            .map_err(|e| BackendError::Unavailable(format!("XTEST MotionNotify failed: {e}")))?;
-        let ev = if pressed {
-            BUTTON_PRESS_EVENT
-        } else {
-            BUTTON_RELEASE_EVENT
-        };
-        xtest::fake_input(&conn, ev, button, 0, root, 0, 0, 0)
-            .map_err(|e| BackendError::Unavailable(format!("XTEST button event failed: {e}")))?;
-        sync_x11(&conn)
+        with_x11(cache, display, |conn, screen_num| {
+            ensure_xtest(conn)?;
+            let root = conn.setup().roots[screen_num].root;
+            let rx = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let ry = y.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            xtest::fake_input(conn, MOTION_NOTIFY_EVENT, 0, 0, root, rx, ry, 0)
+                .map_err(|e| BackendError::Unavailable(format!("XTEST MotionNotify send: {e}")))?
+                .check()
+                .map_err(|e| {
+                    BackendError::Unavailable(format!("XTEST MotionNotify rejected: {e}"))
+                })?;
+            let ev = if pressed {
+                BUTTON_PRESS_EVENT
+            } else {
+                BUTTON_RELEASE_EVENT
+            };
+            // Per XTEST spec, ButtonPress/ButtonRelease MUST pass root = NONE (0).
+            xtest::fake_input(conn, ev, button, 0, x11rb::NONE, 0, 0, 0)
+                .map_err(|e| BackendError::Unavailable(format!("XTEST button send: {e}")))?
+                .check()
+                .map_err(|e| BackendError::Unavailable(format!("XTEST button rejected: {e}")))
+        })
     }
 
-    pub fn xtest_keysyms(display: &str, keys: &[u32]) -> Result<(), BackendError> {
-        let (conn, screen_num) = open_x11(display)?;
-        ensure_xtest(&conn)?;
-        let root = conn.setup().roots[screen_num].root;
-        let min_kc = conn.setup().min_keycode;
-        let max_kc = conn.setup().max_keycode;
-        let count = max_kc.saturating_sub(min_kc).saturating_add(1);
-        let map = xproto::get_keyboard_mapping(&conn, min_kc, count)
-            .map_err(|e| BackendError::Unavailable(format!("X11 GetKeyboardMapping failed: {e}")))?
-            .reply()
-            .map_err(|e| {
-                BackendError::Unavailable(format!("X11 GetKeyboardMapping reply failed: {e}"))
-            })?;
+    pub fn xtest_keysyms(
+        cache: &SharedX11,
+        display: &str,
+        keys: &[u32],
+    ) -> Result<(), BackendError> {
+        with_x11(cache, display, |conn, _screen_num| {
+            ensure_xtest(conn)?;
+            let min_kc = conn.setup().min_keycode;
+            let max_kc = conn.setup().max_keycode;
+            let count = max_kc.saturating_sub(min_kc).saturating_add(1);
+            let map = xproto::get_keyboard_mapping(conn, min_kc, count)
+                .map_err(|e| {
+                    BackendError::Unavailable(format!("X11 GetKeyboardMapping failed: {e}"))
+                })?
+                .reply()
+                .map_err(|e| {
+                    BackendError::Unavailable(format!("X11 GetKeyboardMapping reply failed: {e}"))
+                })?;
 
-        let shift_kc =
-            lookup_x11_keycode(min_kc, map.keysyms_per_keycode, &map.keysyms, XK_SHIFT_L)
-                .map(|(kc, _)| kc);
+            let shift_kc =
+                lookup_x11_keycode(min_kc, map.keysyms_per_keycode, &map.keysyms, XK_SHIFT_L)
+                    .map(|(kc, _)| kc);
 
-        for &sym in keys {
-            let (kc, needs_shift) =
-                lookup_x11_keycode(min_kc, map.keysyms_per_keycode, &map.keysyms, sym).ok_or_else(
-                    || {
-                        BackendError::InvalidInput(format!(
-                            "X11 keymap has no keycode for keysym 0x{sym:x}"
-                        ))
-                    },
-                )?;
-            if needs_shift && let Some(skc) = shift_kc {
-                xtest::fake_input(&conn, KEY_PRESS_EVENT, skc, 0, root, 0, 0, 0)
-                    .map_err(|e| BackendError::Unavailable(format!("XTEST shift down: {e}")))?;
+            for &sym in keys {
+                let (kc, needs_shift) =
+                    lookup_x11_keycode(min_kc, map.keysyms_per_keycode, &map.keysyms, sym)
+                        .ok_or_else(|| {
+                            BackendError::InvalidInput(format!(
+                                "X11 keymap has no keycode for keysym 0x{sym:x}"
+                            ))
+                        })?;
+                if needs_shift && let Some(skc) = shift_kc {
+                    xtest::fake_input(conn, KEY_PRESS_EVENT, skc, 0, x11rb::NONE, 0, 0, 0)
+                        .map_err(|e| BackendError::Unavailable(format!("XTEST shift down: {e}")))?
+                        .check()
+                        .map_err(|e| {
+                            BackendError::Unavailable(format!("XTEST shift down rejected: {e}"))
+                        })?;
+                }
+                xtest::fake_input(conn, KEY_PRESS_EVENT, kc, 0, x11rb::NONE, 0, 0, 0)
+                    .map_err(|e| BackendError::Unavailable(format!("XTEST key down: {e}")))?
+                    .check()
+                    .map_err(|e| {
+                        BackendError::Unavailable(format!("XTEST key down rejected: {e}"))
+                    })?;
+                xtest::fake_input(conn, KEY_RELEASE_EVENT, kc, 0, x11rb::NONE, 0, 0, 0)
+                    .map_err(|e| BackendError::Unavailable(format!("XTEST key up: {e}")))?
+                    .check()
+                    .map_err(|e| {
+                        BackendError::Unavailable(format!("XTEST key up rejected: {e}"))
+                    })?;
+                if needs_shift && let Some(skc) = shift_kc {
+                    xtest::fake_input(conn, KEY_RELEASE_EVENT, skc, 0, x11rb::NONE, 0, 0, 0)
+                        .map_err(|e| BackendError::Unavailable(format!("XTEST shift up: {e}")))?
+                        .check()
+                        .map_err(|e| {
+                            BackendError::Unavailable(format!("XTEST shift up rejected: {e}"))
+                        })?;
+                }
             }
-            xtest::fake_input(&conn, KEY_PRESS_EVENT, kc, 0, root, 0, 0, 0)
-                .map_err(|e| BackendError::Unavailable(format!("XTEST key down: {e}")))?;
-            xtest::fake_input(&conn, KEY_RELEASE_EVENT, kc, 0, root, 0, 0, 0)
-                .map_err(|e| BackendError::Unavailable(format!("XTEST key up: {e}")))?;
-            if needs_shift && let Some(skc) = shift_kc {
-                xtest::fake_input(&conn, KEY_RELEASE_EVENT, skc, 0, root, 0, 0, 0)
-                    .map_err(|e| BackendError::Unavailable(format!("XTEST shift up: {e}")))?;
-            }
-        }
-        sync_x11(&conn)
+            Ok(())
+        })
     }
 
-    pub fn xtest_key_name(display: &str, key: &str) -> Result<(), BackendError> {
+    pub fn xtest_key_name(cache: &SharedX11, display: &str, key: &str) -> Result<(), BackendError> {
         let sym = map_x11_keysym(key)
             .ok_or_else(|| BackendError::InvalidInput(format!("unrecognized X11 key: {key}")))?;
-        xtest_keysyms(display, &[sym])
+        xtest_keysyms(cache, display, &[sym])
     }
 
-    pub fn xtest_text(display: &str, text: &str) -> Result<(), BackendError> {
+    pub fn xtest_text(cache: &SharedX11, display: &str, text: &str) -> Result<(), BackendError> {
         if text.is_empty() {
             return Ok(());
         }
@@ -469,7 +539,7 @@ mod native {
             })?;
             syms.push(sym);
         }
-        xtest_keysyms(display, &syms)
+        xtest_keysyms(cache, display, &syms)
     }
 
     pub fn find_binary_in_path(name: &str) -> Option<std::path::PathBuf> {
@@ -493,10 +563,13 @@ pub fn query_x11_pointer_position(display: Option<&str>) -> Result<(i16, i16), B
 }
 
 #[cfg(target_os = "linux")]
-async fn capture_screen_frame(display: String) -> Result<(RgbaFrame, Vec<u8>, u64), BackendError> {
+async fn capture_screen_frame(
+    x11: native::SharedX11,
+    display: String,
+) -> Result<(RgbaFrame, Vec<u8>, u64), BackendError> {
     let t0 = now_ms();
     let (frame, png_bytes) = tokio::task::spawn_blocking(move || {
-        let frame = native::capture_screen_rgba(&display)?;
+        let frame = native::capture_screen_rgba(&x11, &display)?;
         let png = encode_rgba_to_png(&frame).map_err(BackendError::Internal)?;
         Ok::<_, BackendError>((frame, png))
     })
@@ -537,6 +610,8 @@ pub struct LinuxDesktopBackend {
     node_id: String,
     env_override: Option<LinuxSessionEnvOverride>,
     #[cfg(target_os = "linux")]
+    x11: native::SharedX11,
+    #[cfg(target_os = "linux")]
     stream: Arc<Mutex<Option<LinuxStreamState>>>,
     #[cfg(target_os = "linux")]
     latency: Arc<Mutex<LatencyTracker>>,
@@ -547,6 +622,8 @@ impl LinuxDesktopBackend {
         Self {
             node_id: node_id.into(),
             env_override: None,
+            #[cfg(target_os = "linux")]
+            x11: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(target_os = "linux")]
             stream: Arc::new(Mutex::new(None)),
             #[cfg(target_os = "linux")]
@@ -563,6 +640,8 @@ impl LinuxDesktopBackend {
         Self {
             node_id: node_id.into(),
             env_override: Some(env_override),
+            #[cfg(target_os = "linux")]
+            x11: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(target_os = "linux")]
             stream: Arc::new(Mutex::new(None)),
             #[cfg(target_os = "linux")]
@@ -640,10 +719,12 @@ impl ControlBackend for LinuxDesktopBackend {
                 }],
                 Ok(disp) => {
                     let disp_c = disp.clone();
-                    let probe = tokio::task::spawn_blocking(move || native::probe_x11(&disp_c))
-                        .await
-                        .ok()
-                        .and_then(Result::ok);
+                    let x11_c = Arc::clone(&self.x11);
+                    let probe =
+                        tokio::task::spawn_blocking(move || native::probe_x11(&x11_c, &disp_c))
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
                     match probe {
                         Some(info) => {
                             let xtest_ok = info.xtest_available;
@@ -737,7 +818,8 @@ impl ControlBackend for LinuxDesktopBackend {
                 }
             }
 
-            let (frame, png_bytes, elapsed_ms) = capture_screen_frame(disp.clone()).await?;
+            let (frame, png_bytes, elapsed_ms) =
+                capture_screen_frame(Arc::clone(&self.x11), disp.clone()).await?;
             self.latency.lock().await.record(elapsed_ms);
 
             let width = frame.width;
@@ -764,6 +846,7 @@ impl ControlBackend for LinuxDesktopBackend {
             let lf_c = Arc::clone(&latest_frame);
             let lp_c = Arc::clone(&latest_packet);
             let lat_c = Arc::clone(&self.latency);
+            let x11_c = Arc::clone(&self.x11);
 
             let task = tokio::spawn(async move {
                 let mut idle_ticks: u8 = 0;
@@ -780,7 +863,9 @@ impl ControlBackend for LinuxDesktopBackend {
                         continue;
                     }
                     idle_ticks = 0;
-                    if let Ok((f, png, elapsed)) = capture_screen_frame(disp.clone()).await {
+                    if let Ok((f, png, elapsed)) =
+                        capture_screen_frame(Arc::clone(&x11_c), disp.clone()).await
+                    {
                         lat_c.lock().await.record(elapsed);
                         let seq = seq_c.fetch_add(1, Ordering::SeqCst);
                         let pkt = FramePacket {
@@ -854,11 +939,13 @@ impl ControlBackend for LinuxDesktopBackend {
                 }
             }
             let t0 = now_ms();
-            let frame = tokio::task::spawn_blocking(move || native::capture_screen_rgba(&disp))
-                .await
-                .map_err(|e| {
-                    BackendError::Internal(format!("linux X11 capture task join failed: {e}"))
-                })??;
+            let x11_c = Arc::clone(&self.x11);
+            let frame =
+                tokio::task::spawn_blocking(move || native::capture_screen_rgba(&x11_c, &disp))
+                    .await
+                    .map_err(|e| {
+                        BackendError::Internal(format!("linux X11 capture task join failed: {e}"))
+                    })??;
             self.latency
                 .lock()
                 .await
@@ -888,7 +975,8 @@ impl ControlBackend for LinuxDesktopBackend {
             if now < target_ms {
                 sleep(Duration::from_millis((target_ms - now).min(500))).await;
             }
-            let (frame, png_bytes, elapsed_ms) = capture_screen_frame(disp).await?;
+            let (frame, png_bytes, elapsed_ms) =
+                capture_screen_frame(Arc::clone(&self.x11), disp).await?;
             self.latency.lock().await.record(elapsed_ms);
             {
                 let guard = self.stream.lock().await;
@@ -934,11 +1022,16 @@ impl ControlBackend for LinuxDesktopBackend {
             Self::check_device_id(device_id)?;
             let disp = self.resolve_display()?;
             let ev = event.clone();
+            let x11_c = Arc::clone(&self.x11);
             tokio::task::spawn_blocking(move || match ev {
-                HumanInputEvent::PointerDown { x, y } => native::xtest_button(&disp, x, y, 1, true),
-                HumanInputEvent::PointerMove { x, y } => native::xtest_motion(&disp, x, y),
-                HumanInputEvent::PointerUp { x, y } => native::xtest_button(&disp, x, y, 1, false),
-                HumanInputEvent::KeyPress { key } => native::xtest_key_name(&disp, &key),
+                HumanInputEvent::PointerDown { x, y } => {
+                    native::xtest_button(&x11_c, &disp, x, y, 1, true)
+                }
+                HumanInputEvent::PointerMove { x, y } => native::xtest_motion(&x11_c, &disp, x, y),
+                HumanInputEvent::PointerUp { x, y } => {
+                    native::xtest_button(&x11_c, &disp, x, y, 1, false)
+                }
+                HumanInputEvent::KeyPress { key } => native::xtest_key_name(&x11_c, &disp, &key),
             })
             .await
             .map_err(|e| BackendError::Internal(format!("linux XTEST task join failed: {e}")))?
@@ -1007,12 +1100,16 @@ impl ControlBackend for LinuxDesktopBackend {
                 Action::Tap { x, y } => {
                     let (x, y) = (*x, *y);
                     let d1 = disp.clone();
-                    tokio::task::spawn_blocking(move || native::xtest_button(&d1, x, y, 1, true))
-                        .await
-                        .map_err(|e| BackendError::Internal(e.to_string()))??;
-                    sleep(Duration::from_millis(20)).await;
+                    let x11_1 = Arc::clone(&self.x11);
                     tokio::task::spawn_blocking(move || {
-                        native::xtest_button(&disp, x, y, 1, false)
+                        native::xtest_button(&x11_1, &d1, x, y, 1, true)
+                    })
+                    .await
+                    .map_err(|e| BackendError::Internal(e.to_string()))??;
+                    sleep(Duration::from_millis(20)).await;
+                    let x11_2 = Arc::clone(&self.x11);
+                    tokio::task::spawn_blocking(move || {
+                        native::xtest_button(&x11_2, &disp, x, y, 1, false)
                     })
                     .await
                     .map_err(|e| BackendError::Internal(e.to_string()))??;
@@ -1029,21 +1126,28 @@ impl ControlBackend for LinuxDesktopBackend {
                     let steps = ((dur / 25).clamp(3, 20)) as i32;
                     let step_delay = Duration::from_millis((dur as u64 / steps as u64).max(8));
                     let d0 = disp.clone();
-                    tokio::task::spawn_blocking(move || native::xtest_button(&d0, x1, y1, 1, true))
-                        .await
-                        .map_err(|e| BackendError::Internal(e.to_string()))??;
+                    let x11_0 = Arc::clone(&self.x11);
+                    tokio::task::spawn_blocking(move || {
+                        native::xtest_button(&x11_0, &d0, x1, y1, 1, true)
+                    })
+                    .await
+                    .map_err(|e| BackendError::Internal(e.to_string()))??;
                     for i in 1..=steps {
                         sleep(step_delay).await;
                         let nx = x1 + (x2 - x1) * i / steps;
                         let ny = y1 + (y2 - y1) * i / steps;
                         let di = disp.clone();
-                        tokio::task::spawn_blocking(move || native::xtest_motion(&di, nx, ny))
-                            .await
-                            .map_err(|e| BackendError::Internal(e.to_string()))??;
+                        let x11_i = Arc::clone(&self.x11);
+                        tokio::task::spawn_blocking(move || {
+                            native::xtest_motion(&x11_i, &di, nx, ny)
+                        })
+                        .await
+                        .map_err(|e| BackendError::Internal(e.to_string()))??;
                     }
                     sleep(Duration::from_millis(10)).await;
+                    let x11_end = Arc::clone(&self.x11);
                     tokio::task::spawn_blocking(move || {
-                        native::xtest_button(&disp, x2, y2, 1, false)
+                        native::xtest_button(&x11_end, &disp, x2, y2, 1, false)
                     })
                     .await
                     .map_err(|e| BackendError::Internal(e.to_string()))??;
@@ -1051,28 +1155,40 @@ impl ControlBackend for LinuxDesktopBackend {
                 }
                 Action::Key { key } => {
                     let key_owned = key.clone();
-                    tokio::task::spawn_blocking(move || native::xtest_key_name(&disp, &key_owned))
-                        .await
-                        .map_err(|e| BackendError::Internal(e.to_string()))??;
+                    let x11_c = Arc::clone(&self.x11);
+                    tokio::task::spawn_blocking(move || {
+                        native::xtest_key_name(&x11_c, &disp, &key_owned)
+                    })
+                    .await
+                    .map_err(|e| BackendError::Internal(e.to_string()))??;
                     Ok(ActionExecResult::ok("linux XTEST key posted"))
                 }
                 Action::Text { text } => {
                     let text_owned = text.clone();
-                    tokio::task::spawn_blocking(move || native::xtest_text(&disp, &text_owned))
-                        .await
-                        .map_err(|e| BackendError::Internal(e.to_string()))??;
+                    let x11_c = Arc::clone(&self.x11);
+                    tokio::task::spawn_blocking(move || {
+                        native::xtest_text(&x11_c, &disp, &text_owned)
+                    })
+                    .await
+                    .map_err(|e| BackendError::Internal(e.to_string()))??;
                     Ok(ActionExecResult::ok("linux XTEST text posted"))
                 }
                 Action::Home => {
-                    tokio::task::spawn_blocking(move || native::xtest_key_name(&disp, "Home"))
-                        .await
-                        .map_err(|e| BackendError::Internal(e.to_string()))??;
+                    let x11_c = Arc::clone(&self.x11);
+                    tokio::task::spawn_blocking(move || {
+                        native::xtest_key_name(&x11_c, &disp, "Home")
+                    })
+                    .await
+                    .map_err(|e| BackendError::Internal(e.to_string()))??;
                     Ok(ActionExecResult::ok("linux XTEST Home posted"))
                 }
                 Action::Back => {
-                    tokio::task::spawn_blocking(move || native::xtest_key_name(&disp, "Escape"))
-                        .await
-                        .map_err(|e| BackendError::Internal(e.to_string()))??;
+                    let x11_c = Arc::clone(&self.x11);
+                    tokio::task::spawn_blocking(move || {
+                        native::xtest_key_name(&x11_c, &disp, "Escape")
+                    })
+                    .await
+                    .map_err(|e| BackendError::Internal(e.to_string()))??;
                     Ok(ActionExecResult::ok("linux XTEST Escape posted"))
                 }
                 Action::LaunchApp { .. } => unreachable!(),
