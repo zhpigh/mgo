@@ -1,0 +1,308 @@
+//! Headless end-to-end smoke verification (`--smoke-mock` / `--headless-smoke`).
+//!
+//! Exercises the real `mgo-desktop` multi-device discovery, concurrent WS mirror streaming,
+//! frame decoding, HiDPI hit-testing, 0ms human preemption (`HUMAN_CONTROL_ACTIVE`),
+//! cross-device isolation, and clean session teardown — requiring zero GUI display server.
+
+use crate::client::DaemonClientHandle;
+use crate::layout::{TileSpec, compute_grid_layout, hit_test_physical};
+use mgo_core::{
+    Action, ActionOutcome, ControlOwner, ErrorCode, HumanInputEvent, LatencyStats, SessionView,
+    now_ms,
+};
+use mgo_daemon::{AiActionResponse, DaemonConfig, start_daemon};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::time::{Duration, Instant, sleep};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SmokeMetrics {
+    pub passed: bool,
+    pub is_mock: bool,
+    pub devices_rendered: usize,
+    pub frames_decoded: u64,
+    pub decode_latency_p50_ms: u64,
+    pub decode_latency_p95_ms: u64,
+    pub decode_latency_max_ms: u64,
+    pub preemption_verified: bool,
+    pub isolation_verified: bool,
+    pub sessions_cleaned_up: usize,
+    pub duration_ms: u64,
+}
+
+pub async fn run_smoke_mock(mock_devices: usize) -> Result<SmokeMetrics, String> {
+    let started = now_ms();
+    let device_count = mock_devices.max(2);
+
+    let daemon = start_daemon(DaemonConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        mock: true,
+        mock_devices: device_count,
+        node_id: Some("node-desktop-smoke".to_string()),
+        node_name: "desktop-smoke".to_string(),
+        audit_path: None,
+    })
+    .await?;
+    let base = daemon.base_url();
+
+    let rt = tokio::runtime::Handle::current();
+    let wake = Arc::new(|| {});
+    let client = DaemonClientHandle::spawn(&rt, base.clone(), Duration::from_millis(120), wake);
+
+    // 1. Wait for all mock devices to open sessions and decode >= 2 real WS frames each.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let ready_snaps = loop {
+        let snaps = client.snapshots();
+        let all_ready = snaps.len() == device_count
+            && snaps.iter().all(|s| {
+                s.session_id.is_some() && s.frames_decoded >= 2 && s.latest_frame.is_some()
+            });
+        if all_ready {
+            break snaps;
+        }
+        if Instant::now() >= deadline {
+            let _ = client.shutdown_async().await;
+            daemon.shutdown().await;
+            return Err(format!(
+                "timed out waiting for {device_count} devices to decode >=2 frames (got {})",
+                snaps.len()
+            ));
+        }
+        sleep(Duration::from_millis(30)).await;
+    };
+
+    // 2. Compute responsive multi-tile layout and HiDPI 2x Retina hit-test on device 0.
+    let specs: Vec<TileSpec> = ready_snaps
+        .iter()
+        .map(|s| TileSpec {
+            device_id: s.descriptor.id.clone(),
+            device_width: s.descriptor.width,
+            device_height: s.descriptor.height,
+            is_desktop: s.is_desktop(),
+        })
+        .collect();
+    let layouts = compute_grid_layout(1440.0, 900.0, &specs);
+    let tile0 = layouts
+        .first()
+        .ok_or_else(|| "expected at least one laid-out tile".to_string())?;
+    let dev0 = ready_snaps[0].descriptor.id.clone();
+    let dev1 = ready_snaps[1].descriptor.id.clone();
+
+    let hit0 = hit_test_physical(
+        &layouts,
+        (tile0.screen_rect.x + tile0.screen_rect.w * 0.5) as f64 * 2.0,
+        (tile0.screen_rect.y + tile0.screen_rect.h * 0.5) as f64 * 2.0,
+        2.0,
+    )
+    .ok_or_else(|| "HiDPI hit-test missed tile 0".to_string())?;
+    if hit0.device_id != dev0 || !hit0.in_screen {
+        return Err(format!("unexpected hit-test result: {hit0:?}"));
+    }
+
+    // 3. Acquire independent AI control sessions on BOTH device 0 and device 1.
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let (ai_s0, lease0, epoch0) = open_and_acquire_ai(&http, &base, &dev0, "ai-dev0").await?;
+    let (ai_s1, lease1, epoch1) = open_and_acquire_ai(&http, &base, &dev1, "ai-dev1").await?;
+
+    // 4. Inject human click directly via mgo-desktop's live WS on device 0 (0ms preemption!).
+    if !client.send_input(
+        &dev0,
+        HumanInputEvent::PointerDown {
+            x: hit0.device_x,
+            y: hit0.device_y,
+        },
+    ) {
+        return Err(format!("failed to send WS pointer_down to {dev0}"));
+    }
+    let _ = client.send_input(
+        &dev0,
+        HumanInputEvent::PointerUp {
+            x: hit0.device_x,
+            y: hit0.device_y,
+        },
+    );
+
+    // Wait briefly for daemon WS loop to reflect Human ownership back on device 0.
+    let preempt_deadline = Instant::now() + Duration::from_secs(3);
+    let mut preemption_verified = false;
+    while Instant::now() < preempt_deadline {
+        if client
+            .snapshots()
+            .iter()
+            .any(|s| s.descriptor.id == dev0 && matches!(s.owner, ControlOwner::Human { .. }))
+        {
+            preemption_verified = true;
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    // 5. Verify AI action on device 0 is rejected with HUMAN_CONTROL_ACTIVE.
+    let ai0_resp = http
+        .post(format!("{base}/api/v2/sessions/{ai_s0}/ai/action"))
+        .json(&json!({
+            "lease_id": lease0,
+            "expected_fence_epoch": epoch0,
+            "operation_id": Uuid::new_v4(),
+            "action": Action::Tap { x: 80, y: 120 },
+        }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let ai0_status = ai0_resp.status();
+    let ai0_body: Value = ai0_resp.json().await.map_err(|e| e.to_string())?;
+    let dev0_blocked = ai0_status == reqwest::StatusCode::CONFLICT
+        && ai0_body.get("code").and_then(Value::as_str) == Some("HUMAN_CONTROL_ACTIVE");
+    preemption_verified = preemption_verified && dev0_blocked;
+
+    // 6. Verify device 1 remains COMPLETELY untouched and AI-operable!
+    let ai1_resp = http
+        .post(format!("{base}/api/v2/sessions/{ai_s1}/ai/action"))
+        .json(&json!({
+            "lease_id": lease1,
+            "expected_fence_epoch": epoch1,
+            "operation_id": Uuid::new_v4(),
+            "action": Action::Tap { x: 90, y: 120 },
+        }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let ai1_ok = ai1_resp.status().is_success();
+    let ai1_parsed: AiActionResponse = ai1_resp.json().await.map_err(|e| e.to_string())?;
+    let isolation_verified = ai1_ok && matches!(ai1_parsed.outcome, ActionOutcome::Sent { .. });
+
+    // Collect aggregate metrics before clean teardown.
+    let final_snaps = client.snapshots();
+    let devices_rendered = final_snaps
+        .iter()
+        .filter(|s| s.latest_frame.is_some())
+        .count();
+    let frames_decoded: u64 = final_snaps.iter().map(|s| s.frames_decoded).sum();
+    let agg_latency = merge_latency_stats(&final_snaps);
+
+    // 7. Cleanly close desktop client sessions and auxiliary AI test sessions.
+    let sessions_cleaned_up = client.shutdown_async().await;
+    let _ = http
+        .delete(format!("{base}/api/v2/sessions/{ai_s0}"))
+        .send()
+        .await;
+    let _ = http
+        .delete(format!("{base}/api/v2/sessions/{ai_s1}"))
+        .send()
+        .await;
+
+    let remaining: Vec<SessionView> = http
+        .get(format!("{base}/api/v2/sessions"))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    daemon.shutdown().await;
+
+    let passed = devices_rendered == device_count
+        && frames_decoded >= (device_count as u64) * 2
+        && preemption_verified
+        && isolation_verified
+        && sessions_cleaned_up == device_count
+        && remaining.is_empty();
+
+    Ok(SmokeMetrics {
+        passed,
+        is_mock: true,
+        devices_rendered,
+        frames_decoded,
+        decode_latency_p50_ms: agg_latency.p50_ms,
+        decode_latency_p95_ms: agg_latency.p95_ms,
+        decode_latency_max_ms: agg_latency.max_ms,
+        preemption_verified,
+        isolation_verified,
+        sessions_cleaned_up,
+        duration_ms: now_ms().saturating_sub(started),
+    })
+}
+
+async fn open_and_acquire_ai(
+    http: &reqwest::Client,
+    base: &str,
+    device_id: &str,
+    actor: &str,
+) -> Result<(Uuid, Uuid, u64), String> {
+    let opened: SessionView = http
+        .post(format!("{base}/api/v2/sessions"))
+        .json(&json!({ "device_id": device_id }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    let acq: SessionView = http
+        .post(format!(
+            "{base}/api/v2/sessions/{}/ai/acquire",
+            opened.session_id
+        ))
+        .json(&json!({ "actor": actor }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    match acq.owner {
+        ControlOwner::Ai { lease_id, .. } => Ok((acq.session_id, lease_id, acq.fence_epoch)),
+        _ => Err(format!(
+            "failed to acquire AI lease on {device_id} (expected {:?})",
+            ErrorCode::HumanControlActive
+        )),
+    }
+}
+
+fn merge_latency_stats(snaps: &[crate::client::TileSnapshot]) -> LatencyStats {
+    if snaps.is_empty() {
+        return LatencyStats::default();
+    }
+    LatencyStats {
+        sample_count: snaps.iter().map(|s| s.latency.sample_count).sum(),
+        p50_ms: snaps.iter().map(|s| s.latency.p50_ms).max().unwrap_or(0),
+        p95_ms: snaps.iter().map(|s| s.latency.p95_ms).max().unwrap_or(0),
+        max_ms: snaps.iter().map(|s| s.latency.max_ms).max().unwrap_or(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn headless_smoke_multi_device_decode_and_zero_ms_preemption() {
+        let metrics = run_smoke_mock(2).await.expect("smoke mock 2 devices");
+        assert!(metrics.passed, "smoke metrics failed: {metrics:?}");
+        assert_eq!(metrics.devices_rendered, 2);
+        assert!(metrics.frames_decoded >= 4);
+        assert!(metrics.preemption_verified);
+        assert!(metrics.isolation_verified);
+        assert_eq!(metrics.sessions_cleaned_up, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn headless_smoke_five_concurrent_devices_without_drops() {
+        let metrics = run_smoke_mock(5).await.expect("smoke mock 5 devices");
+        assert!(metrics.passed, "smoke metrics failed: {metrics:?}");
+        assert_eq!(metrics.devices_rendered, 5);
+        assert!(metrics.frames_decoded >= 10);
+        assert!(metrics.preemption_verified);
+        assert!(metrics.isolation_verified);
+        assert_eq!(metrics.sessions_cleaned_up, 5);
+    }
+}

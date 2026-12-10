@@ -30,6 +30,8 @@ jobs:
         run: cargo test --workspace
       - name: End-to-end mock verification
         run: cargo run -p mgo-cli -- verify --mock --json
+      - name: Native desktop headless smoke (WS + decode + 0ms preemption)
+        run: cargo run -p mgo-desktop -- --smoke-mock
       - name: AI Harness script smoke (CLI --json + MCP stdio)
         run: |
           cargo build -p mgo-cli
