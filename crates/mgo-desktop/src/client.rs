@@ -13,7 +13,7 @@ use mgo_core::{
     SessionView, TargetKind,
 };
 use mgo_daemon::DevicesResponse;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -47,6 +47,28 @@ impl TileSnapshot {
     }
 }
 
+/// Outbound human input message sent over a device's mirror WebSocket (0ms preemption).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WsClientMessage {
+    PointerDown { x: i32, y: i32 },
+    PointerMove { x: i32, y: i32 },
+    PointerUp { x: i32, y: i32 },
+    KeyPress { key: String },
+    Text { text: String },
+}
+
+impl From<HumanInputEvent> for WsClientMessage {
+    fn from(ev: HumanInputEvent) -> Self {
+        match ev {
+            HumanInputEvent::PointerDown { x, y } => Self::PointerDown { x, y },
+            HumanInputEvent::PointerMove { x, y } => Self::PointerMove { x, y },
+            HumanInputEvent::PointerUp { x, y } => Self::PointerUp { x, y },
+            HumanInputEvent::KeyPress { key } => Self::KeyPress { key },
+        }
+    }
+}
+
 struct TileEntry {
     descriptor: DeviceDescriptor,
     session_id: Option<Uuid>,
@@ -58,7 +80,7 @@ struct TileEntry {
     frames_decoded: u64,
     last_backend: Option<DecoderBackendKind>,
     latency_ms: LatencyTracker,
-    input_tx: Option<mpsc::UnboundedSender<HumanInputEvent>>,
+    input_tx: Option<mpsc::UnboundedSender<WsClientMessage>>,
 }
 
 impl TileEntry {
@@ -110,10 +132,14 @@ impl TileStore {
     }
 
     pub fn send_input(&self, device_id: &str, event: HumanInputEvent) -> bool {
+        self.send_ws_message(device_id, event.into())
+    }
+
+    pub fn send_ws_message(&self, device_id: &str, msg: WsClientMessage) -> bool {
         self.tiles
             .get(device_id)
             .and_then(|t| t.input_tx.as_ref())
-            .is_some_and(|tx| tx.send(event).is_ok())
+            .is_some_and(|tx| tx.send(msg).is_ok())
     }
 
     pub fn session_id_for(&self, device_id: &str) -> Option<Uuid> {
@@ -128,6 +154,7 @@ impl TileStore {
 enum ClientCommand {
     Takeover { device_id: String, reason: String },
     Release { device_id: String },
+    Dismiss { device_id: String },
     Shutdown { done: oneshot::Sender<usize> },
 }
 
@@ -200,10 +227,24 @@ impl DaemonClientHandle {
 
     /// Sends a human pointer/key event directly over that device's WebSocket (0ms preemption).
     pub fn send_input(&self, device_id: &str, event: HumanInputEvent) -> bool {
+        self.send_ws_message(device_id, event.into())
+    }
+
+    /// Sends bounded UTF-8 text or clipboard paste directly over that device's WebSocket (0ms preemption).
+    pub fn send_text(&self, device_id: &str, text: impl Into<String>) -> bool {
+        let text = text.into();
+        if text.is_empty() {
+            return false;
+        }
+        self.send_ws_message(device_id, WsClientMessage::Text { text })
+    }
+
+    /// Sends a typed [`WsClientMessage`] over that device's mirror WebSocket.
+    pub fn send_ws_message(&self, device_id: &str, msg: WsClientMessage) -> bool {
         self.store
             .lock()
             .expect("tile store lock")
-            .send_input(device_id, event)
+            .send_ws_message(device_id, msg)
     }
 
     pub fn takeover(&self, device_id: impl Into<String>, reason: impl Into<String>) {
@@ -215,6 +256,13 @@ impl DaemonClientHandle {
 
     pub fn release(&self, device_id: impl Into<String>) {
         let _ = self.cmd_tx.send(ClientCommand::Release {
+            device_id: device_id.into(),
+        });
+    }
+
+    /// Closes ONLY the specified device's mirror stream and daemon session without affecting other tiles.
+    pub fn dismiss_device(&self, device_id: impl Into<String>) {
+        let _ = self.cmd_tx.send(ClientCommand::Dismiss {
             device_id: device_id.into(),
         });
     }
@@ -261,13 +309,23 @@ async fn run_orchestrator(
         .expect("reqwest client");
 
     let mut workers: HashMap<String, WorkerHandle> = HashMap::new();
+    let mut dismissed_devices: HashSet<String> = HashSet::new();
     let mut ticker = tokio::time::interval(poll_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                poll_devices(&http, &base_url, &store, &mut workers, include_local_desktop, &wake).await;
+                poll_devices(
+                    &http,
+                    &base_url,
+                    &store,
+                    &mut workers,
+                    &mut dismissed_devices,
+                    include_local_desktop,
+                    &wake,
+                )
+                .await;
             }
             cmd = cmd_rx.recv() => match cmd {
                 Some(ClientCommand::Takeover { device_id, reason }) => {
@@ -275,6 +333,11 @@ async fn run_orchestrator(
                 }
                 Some(ClientCommand::Release { device_id }) => {
                     handle_release(&http, &base_url, &store, &device_id, &wake).await;
+                }
+                Some(ClientCommand::Dismiss { device_id }) => {
+                    dismissed_devices.insert(device_id.clone());
+                    teardown_single_device(&http, &base_url, &store, &mut workers, &device_id).await;
+                    wake();
                 }
                 Some(ClientCommand::Shutdown { done }) => {
                     let cleaned = shutdown_all(&http, &base_url, &store, &mut workers).await;
@@ -290,11 +353,37 @@ async fn run_orchestrator(
     }
 }
 
+async fn teardown_single_device(
+    http: &reqwest::Client,
+    base_url: &str,
+    store: &Arc<Mutex<TileStore>>,
+    workers: &mut HashMap<String, WorkerHandle>,
+    device_id: &str,
+) {
+    if let Some(mut handle) = workers.remove(device_id) {
+        let _ = handle.cancel_tx.send(true);
+        if tokio::time::timeout(Duration::from_millis(500), &mut handle.join)
+            .await
+            .is_err()
+        {
+            handle.join.abort();
+        }
+    }
+    let sid = {
+        let mut guard = store.lock().expect("tile store lock");
+        guard.tiles.remove(device_id).and_then(|t| t.session_id)
+    };
+    if let Some(session_id) = sid {
+        delete_session_best_effort(http, base_url, session_id).await;
+    }
+}
+
 async fn poll_devices(
     http: &reqwest::Client,
     base_url: &str,
     store: &Arc<Mutex<TileStore>>,
     workers: &mut HashMap<String, WorkerHandle>,
+    dismissed_devices: &mut HashSet<String>,
     include_local_desktop: bool,
     wake: &WakeCallback,
 ) {
@@ -318,10 +407,18 @@ async fn poll_devices(
         return;
     };
 
-    let ready_devices: Vec<DeviceDescriptor> = payload
+    let all_ready: Vec<DeviceDescriptor> = payload
         .devices
         .into_iter()
         .filter(|d| should_mirror_device(d, include_local_desktop))
+        .collect();
+    let all_ready_ids: HashSet<String> = all_ready.iter().map(|d| d.id.clone()).collect();
+    // If a dismissed device was physically unplugged, forget the dismissal so replugging mirrors it again.
+    dismissed_devices.retain(|id| all_ready_ids.contains(id));
+
+    let ready_devices: Vec<DeviceDescriptor> = all_ready
+        .into_iter()
+        .filter(|d| !dismissed_devices.contains(&d.id))
         .collect();
     let live_ids: HashSet<String> = ready_devices.iter().map(|d| d.id.clone()).collect();
 
@@ -369,22 +466,7 @@ async fn poll_devices(
         .collect();
 
     for id in removed_ids {
-        if let Some(mut handle) = workers.remove(&id) {
-            let _ = handle.cancel_tx.send(true);
-            if tokio::time::timeout(Duration::from_millis(500), &mut handle.join)
-                .await
-                .is_err()
-            {
-                handle.join.abort();
-            }
-        }
-        let sid = {
-            let mut guard = store.lock().expect("tile store lock");
-            guard.tiles.remove(&id).and_then(|t| t.session_id)
-        };
-        if let Some(session_id) = sid {
-            delete_session_best_effort(http, base_url, session_id).await;
-        }
+        teardown_single_device(http, base_url, store, workers, &id).await;
         dirty = true;
     }
 
@@ -592,7 +674,7 @@ async fn run_device_worker(
         };
 
         backoff_idx = 0;
-        let (input_tx, mut input_rx) = mpsc::unbounded_channel::<HumanInputEvent>();
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel::<WsClientMessage>();
         {
             let mut guard = store.lock().expect("tile store lock");
             if let Some(tile) = guard.tiles.get_mut(&device_id) {

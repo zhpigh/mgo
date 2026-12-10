@@ -485,16 +485,14 @@ impl GpuRenderer {
         for (tile, layout) in tiles.iter().zip(layouts.iter()) {
             let is_focused = focused_device == Some(tile.descriptor.id.as_str());
             let is_hovered = hovered_top_device == Some(tile.descriptor.id.as_str());
-            let rim =
-                self.bezel_rim_color(&tile.owner, tile.reconnecting, is_focused, tiles.len() > 1);
+            let (rim, border_w) = resolve_bezel_rim_style(
+                &tile.owner,
+                tile.reconnecting,
+                is_focused,
+                tiles.len() > 1,
+                self.surface_is_srgb,
+            );
             let active_control = tile.reconnecting || !matches!(tile.owner, ControlOwner::Idle);
-            let border_w = if active_control {
-                2.0
-            } else if is_focused && tiles.len() > 1 {
-                1.6
-            } else {
-                1.2
-            };
 
             // Outer metallic titanium bezel (#16171c)
             draws.push((
@@ -667,27 +665,55 @@ impl GpuRenderer {
             ControlOwner::Human { .. } => self.color(16, 185, 129, 1.0),
         }
     }
+}
 
-    fn bezel_rim_color(
-        &self,
-        owner: &ControlOwner,
-        reconnecting: bool,
-        focused: bool,
-        multi_device: bool,
-    ) -> [f32; 4] {
-        if reconnecting {
-            return self.color(245, 158, 11, 0.88);
+/// Resolves the bezel rim RGBA color and logical stroke width for a phone tile.
+///
+/// Single-device mode (`multi_device == false`) keeps an ultra-clean Apple iPhone Mirroring
+/// metallic hairline rim with zero extra focus chrome; multi-device mode (`multi_device == true`)
+/// renders a clean subtle accent border ONLY on the currently focused phone tile.
+pub fn resolve_bezel_rim_style(
+    owner: &ControlOwner,
+    reconnecting: bool,
+    focused: bool,
+    multi_device: bool,
+    surface_is_srgb: bool,
+) -> ([f32; 4], f32) {
+    let color = |r: u8, g: u8, b: u8, a: f32| -> [f32; 4] {
+        if surface_is_srgb {
+            [
+                srgb_u8_to_linear(r),
+                srgb_u8_to_linear(g),
+                srgb_u8_to_linear(b),
+                a,
+            ]
+        } else {
+            [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a]
         }
-        match owner {
-            ControlOwner::Idle => {
-                if focused && multi_device {
-                    self.color(115, 122, 138, 0.65)
-                } else {
-                    self.color(68, 72, 82, 0.58)
-                }
+    };
+
+    if reconnecting {
+        let w = if focused && multi_device { 2.2 } else { 2.0 };
+        return (color(245, 158, 11, 0.88), w);
+    }
+
+    match owner {
+        ControlOwner::Idle => {
+            if focused && multi_device {
+                // Clean subtle cool-sky focus accent border strictly in multi-device grid mode.
+                (color(96, 165, 250, 0.82), 1.9)
+            } else {
+                // Ultra-clean neutral dark titanium hairline bezel.
+                (color(68, 72, 82, 0.58), 1.2)
             }
-            ControlOwner::Ai { .. } => self.color(56, 189, 248, 0.92),
-            ControlOwner::Human { .. } => self.color(16, 185, 129, 0.92),
+        }
+        ControlOwner::Ai { .. } => {
+            let w = if focused && multi_device { 2.2 } else { 2.0 };
+            (color(56, 189, 248, 0.92), w)
+        }
+        ControlOwner::Human { .. } => {
+            let w = if focused && multi_device { 2.2 } else { 2.0 };
+            (color(16, 185, 129, 0.92), w)
         }
     }
 }
@@ -795,7 +821,8 @@ fn upload_rgba(queue: &wgpu::Queue, texture: &wgpu::Texture, width: u32, height:
 
 #[cfg(test)]
 mod tests {
-    use super::select_transparent_alpha_mode;
+    use super::{resolve_bezel_rim_style, select_transparent_alpha_mode};
+    use mgo_core::ControlOwner;
 
     #[test]
     fn prefers_transparent_composite_alpha_modes() {
@@ -818,5 +845,23 @@ mod tests {
             select_transparent_alpha_mode(&[wgpu::CompositeAlphaMode::Opaque]),
             wgpu::CompositeAlphaMode::Opaque
         );
+    }
+
+    #[test]
+    fn focus_accent_border_renders_only_in_multi_device_mode() {
+        // Single-device mode must stay identical regardless of focus (ultra-clean bezel).
+        let single_focused = resolve_bezel_rim_style(&ControlOwner::Idle, false, true, false, true);
+        let single_unfocused =
+            resolve_bezel_rim_style(&ControlOwner::Idle, false, false, false, true);
+        assert_eq!(single_focused, single_unfocused);
+        assert_eq!(single_focused.1, 1.2);
+
+        // Multi-device mode gives the focused tile a crisp subtle accent rim while unfocused stays neutral.
+        let multi_focused = resolve_bezel_rim_style(&ControlOwner::Idle, false, true, true, true);
+        let multi_unfocused =
+            resolve_bezel_rim_style(&ControlOwner::Idle, false, false, true, true);
+        assert_ne!(multi_focused.0, multi_unfocused.0);
+        assert!(multi_focused.1 > multi_unfocused.1);
+        assert_eq!(multi_unfocused, single_unfocused);
     }
 }

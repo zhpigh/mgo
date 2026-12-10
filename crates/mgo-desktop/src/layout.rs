@@ -126,14 +126,9 @@ const MULTI_BEZEL_PAD: f32 = 6.0;
 const HOVER_BAND_HEIGHT: f32 = 28.0;
 const PILL_HEIGHT: f32 = 22.0;
 
-/// Computes the ideal tight native window logical size `(width, height)` for the active devices,
-/// dynamically fitting within `<= 80%` of the host monitor's height so a single phone looks like
-/// a sleek floating Apple iPhone Mirroring window with zero wasted backdrop.
-pub fn compute_ideal_window_size(
-    specs: &[TileSpec],
-    monitor_logical_w: f32,
-    monitor_logical_h: f32,
-) -> (f32, f32) {
+/// Computes the maximum usable logical work area `(max_w, max_h)` bounded inside the host
+/// monitor so frameless multi-device grids (up to 15+ devices) never overflow off-screen.
+pub fn monitor_work_area_bounds(monitor_logical_w: f32, monitor_logical_h: f32) -> (f32, f32) {
     let mon_w = if monitor_logical_w.is_finite() && monitor_logical_w > 320.0 {
         monitor_logical_w
     } else {
@@ -145,14 +140,31 @@ pub fn compute_ideal_window_size(
         900.0
     };
 
-    let max_h = (mon_h * 0.80).clamp(500.0, 820.0);
-    let max_w = (mon_w * 0.88).clamp(320.0, 1600.0);
+    let max_w = (mon_w * 0.88).clamp(260.0, 1680.0).min(mon_w);
+    let max_h = (mon_h * 0.80).clamp(260.0, 860.0).min(mon_h);
+    (max_w, max_h)
+}
+
+/// Computes the ideal tight native window logical size `(width, height)` for the active devices,
+/// dynamically fitting within the host monitor work area so 1 phone hugs tightly like Apple iPhone
+/// Mirroring and 2–15+ phones pack neatly into an area-maximizing grid without overflowing.
+pub fn compute_ideal_window_size(
+    specs: &[TileSpec],
+    monitor_logical_w: f32,
+    monitor_logical_h: f32,
+) -> (f32, f32) {
+    let (max_w, max_h) = monitor_work_area_bounds(monitor_logical_w, monitor_logical_h);
 
     if specs.is_empty() {
         // Default compact iPhone-proportioned portrait window while waiting for first device.
         let pad = (SINGLE_OUTER_PAD + SINGLE_BEZEL_PAD) * 2.0;
-        let (sw, sh) = fit_aspect(max_w - pad, max_h - pad, 1170.0, 2532.0);
-        return ((sw + pad).round(), (sh + pad).round());
+        let (sw, sh) = fit_aspect(
+            (max_w - pad).max(160.0),
+            (max_h - pad).max(240.0),
+            1170.0,
+            2532.0,
+        );
+        return ((sw + pad).round().min(max_w), (sh + pad).round().min(max_h));
     }
 
     if specs.len() == 1 {
@@ -161,53 +173,61 @@ pub fn compute_ideal_window_size(
         let dh = s.device_height.max(1) as f32;
         let pad = (SINGLE_OUTER_PAD + SINGLE_BEZEL_PAD) * 2.0;
         let (sw, sh) = fit_aspect((max_w - pad).max(160.0), (max_h - pad).max(240.0), dw, dh);
-        return ((sw + pad).round().max(260.0), (sh + pad).round().max(320.0));
-    }
-
-    // Multi-device: pack up to 4 phones cleanly side-by-side in 1 row; wrap to 2+ rows for larger fleets.
-    let n = specs.len();
-    let cols = if n <= 4 {
-        n
-    } else {
-        ((n as f32).sqrt().ceil() as usize).clamp(2, 5)
-    };
-    let rows = n.div_ceil(cols);
-
-    let per_cell_max_h =
-        ((max_h - MULTI_OUTER_PAD * 2.0 - TILE_GAP * (rows.saturating_sub(1) as f32))
-            / rows as f32)
-            .max(180.0);
-    let per_cell_max_w =
-        ((max_w - MULTI_OUTER_PAD * 2.0 - TILE_GAP * (cols.saturating_sub(1) as f32))
-            / cols as f32)
-            .max(140.0);
-
-    let mut max_bezel_w = 0.0f32;
-    let mut max_bezel_h = 0.0f32;
-    for s in specs {
-        let (sw, sh) = fit_aspect(
-            (per_cell_max_w - MULTI_BEZEL_PAD * 2.0).max(80.0),
-            (per_cell_max_h - MULTI_BEZEL_PAD * 2.0).max(80.0),
-            s.device_width.max(1) as f32,
-            s.device_height.max(1) as f32,
+        return (
+            (sw + pad).round().clamp(240.0, max_w),
+            (sh + pad).round().clamp(260.0, max_h),
         );
-        max_bezel_w = max_bezel_w.max(sw + MULTI_BEZEL_PAD * 2.0);
-        max_bezel_h = max_bezel_h.max(sh + MULTI_BEZEL_PAD * 2.0);
     }
 
-    let win_w = (max_bezel_w * cols as f32
-        + TILE_GAP * (cols.saturating_sub(1) as f32)
-        + MULTI_OUTER_PAD * 2.0)
-        .min(max_w)
-        .round()
-        .max(320.0);
-    let win_h = (max_bezel_h * rows as f32
-        + TILE_GAP * (rows.saturating_sub(1) as f32)
-        + MULTI_OUTER_PAD * 2.0)
-        .min(max_h)
-        .round()
-        .max(360.0);
-    (win_w, win_h)
+    // Multi-device: pick the grid shape `cols in 1..=n` that maximizes rendered screen area inside
+    // `(max_w, max_h)`, then tight-wrap the window to exact bezel + gap bounds without overflow.
+    let n = specs.len();
+    let avail_w = (max_w - MULTI_OUTER_PAD * 2.0).max(64.0);
+    let avail_h = (max_h - MULTI_OUTER_PAD * 2.0).max(64.0);
+
+    let mut best_area = -1.0f32;
+    let mut best_win = (max_w.round(), max_h.round());
+
+    for cols in 1..=n {
+        let rows = n.div_ceil(cols);
+        let gap_w = TILE_GAP * (cols.saturating_sub(1) as f32);
+        let gap_h = TILE_GAP * (rows.saturating_sub(1) as f32);
+        let cell_w = (avail_w - gap_w) / cols as f32;
+        let cell_h = (avail_h - gap_h) / rows as f32;
+        if cell_w < 32.0 || cell_h < 32.0 {
+            continue;
+        }
+
+        let mut total_area = 0.0f32;
+        let mut max_bezel_w = 0.0f32;
+        let mut max_bezel_h = 0.0f32;
+        for s in specs {
+            let (sw, sh) = fit_aspect(
+                (cell_w - MULTI_BEZEL_PAD * 2.0).max(16.0),
+                (cell_h - MULTI_BEZEL_PAD * 2.0).max(16.0),
+                s.device_width.max(1) as f32,
+                s.device_height.max(1) as f32,
+            );
+            total_area += sw * sh;
+            max_bezel_w = max_bezel_w.max(sw + MULTI_BEZEL_PAD * 2.0);
+            max_bezel_h = max_bezel_h.max(sh + MULTI_BEZEL_PAD * 2.0);
+        }
+
+        if total_area > best_area {
+            best_area = total_area;
+            let win_w = (max_bezel_w * cols as f32 + gap_w + MULTI_OUTER_PAD * 2.0)
+                .min(max_w)
+                .round()
+                .max(260.0_f32.min(max_w));
+            let win_h = (max_bezel_h * rows as f32 + gap_h + MULTI_OUTER_PAD * 2.0)
+                .min(max_h)
+                .round()
+                .max(260.0_f32.min(max_h));
+            best_win = (win_w, win_h);
+        }
+    }
+
+    best_win
 }
 
 /// Computes responsive grid layout in logical pixels for `1..=15+` devices.
@@ -559,6 +579,48 @@ mod tests {
                 assert_eq!(hit.device_id, a.device_id);
                 assert!(hit.in_screen);
             }
+        }
+    }
+
+    #[test]
+    fn hotplug_window_sizing_scales_1_2_5_15_and_bounds_inside_monitor_work_area() {
+        for &(mon_w, mon_h) in &[(1440.0_f32, 900.0_f32), (1280.0, 720.0), (960.0, 600.0)] {
+            let (max_w, max_h) = monitor_work_area_bounds(mon_w, mon_h);
+            let mut sizes = Vec::new();
+
+            for &count in &[1usize, 2, 5, 15] {
+                let specs = phone_specs(count);
+                let (w, h) = compute_ideal_window_size(&specs, mon_w, mon_h);
+                assert!(
+                    w <= max_w + 0.5 && w <= mon_w,
+                    "mon={mon_w}x{mon_h} count={count}: width {w} overflowed work area {max_w}"
+                );
+                assert!(
+                    h <= max_h + 0.5 && h <= mon_h,
+                    "mon={mon_w}x{mon_h} count={count}: height {h} overflowed work area {max_h}"
+                );
+
+                // Every tile laid out inside the computed window fits with zero overlap.
+                let tiles = compute_grid_layout(w, h, &specs);
+                assert_eq!(tiles.len(), count);
+                for (i, a) in tiles.iter().enumerate() {
+                    assert!(a.bezel_rect.x >= 0.0 && a.bezel_rect.right() <= w + 0.5);
+                    assert!(a.bezel_rect.y >= 0.0 && a.bezel_rect.bottom() <= h + 0.5);
+                    for b in &tiles[i + 1..] {
+                        let ox = a.bezel_rect.x < b.bezel_rect.right()
+                            && b.bezel_rect.x < a.bezel_rect.right();
+                        let oy = a.bezel_rect.y < b.bezel_rect.bottom()
+                            && b.bezel_rect.y < a.bezel_rect.bottom();
+                        assert!(!(ox && oy), "overlap at count={count} on {mon_w}x{mon_h}");
+                    }
+                }
+                sizes.push((count, w, h));
+            }
+
+            // 1 -> 2 grows wider; 2 -> 1 returns to exact single-phone size.
+            assert!(sizes[1].1 > sizes[0].1, "2 phones should be wider than 1");
+            let (back_w, back_h) = compute_ideal_window_size(&phone_specs(1), mon_w, mon_h);
+            assert_eq!((back_w, back_h), (sizes[0].1, sizes[0].2));
         }
     }
 }
