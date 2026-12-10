@@ -51,8 +51,12 @@ enum Commands {
         #[arg(long)]
         audit_path: Option<PathBuf>,
     },
-    /// Probe local environment capabilities (adb, scrcpy-server, ffmpeg, hdc, TCC, daemon)
-    Doctor,
+    /// Probe local environment capabilities (host, android, ios, harmonyos, runtime)
+    Doctor {
+        /// Exit non-zero if any diagnostic check reports status "missing"
+        #[arg(long)]
+        strict: bool,
+    },
     /// Run self-contained end-to-end invariant verification over loopback HTTP + WebSocket
     Verify {
         #[arg(long)]
@@ -301,23 +305,14 @@ async fn run(cli: Cli) -> Result<(), String> {
             running.shutdown().await;
             Ok(())
         }
-        Commands::Doctor => {
+        Commands::Doctor { strict } => {
             let report = doctor::run_doctor(&base).await;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
             } else {
-                println!(
-                    "host={:?} adb={} scrcpy_server={} ffmpeg={} hdc={} android_ready={}/{} daemon_reachable={}",
-                    report.host_platform,
-                    report.adb_path.as_deref().unwrap_or("missing"),
-                    report.scrcpy_server_path.as_deref().unwrap_or("missing"),
-                    report.ffmpeg_path.as_deref().unwrap_or("missing"),
-                    report.hdc_path.as_deref().unwrap_or("missing"),
-                    report.android_devices_ready,
-                    report.android_devices_total,
-                    report.daemon_reachable
-                );
+                println!("{}", report.format_human());
             }
+            report.evaluate_strict_exit(strict)?;
             Ok(())
         }
         Commands::Verify {
@@ -603,5 +598,39 @@ fn action_from_cmd(kind: ActionCmd) -> Action {
         ActionCmd::LaunchApp { app_id } => Action::LaunchApp { app_id },
         ActionCmd::Home => Action::Home,
         ActionCmd::Back => Action::Back,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_doctor_default_json_and_strict_flags() {
+        let cli = Cli::try_parse_from(["mgo", "doctor"]).expect("parse doctor");
+        assert!(!cli.json);
+        assert!(matches!(cli.command, Commands::Doctor { strict: false }));
+
+        let cli = Cli::try_parse_from(["mgo", "doctor", "--json"]).expect("parse doctor --json");
+        assert!(cli.json);
+        assert!(matches!(cli.command, Commands::Doctor { strict: false }));
+
+        let cli = Cli::try_parse_from(["mgo", "doctor", "--json", "--strict"])
+            .expect("parse doctor --json --strict");
+        assert!(cli.json);
+        assert!(matches!(cli.command, Commands::Doctor { strict: true }));
+
+        let cli = Cli::try_parse_from([
+            "mgo",
+            "--daemon-url",
+            "http://127.0.0.1:19999",
+            "--json",
+            "doctor",
+            "--strict",
+        ])
+        .expect("parse global flags + doctor --strict");
+        assert!(cli.json);
+        assert_eq!(cli.daemon_url, "http://127.0.0.1:19999");
+        assert!(matches!(cli.command, Commands::Doctor { strict: true }));
     }
 }
