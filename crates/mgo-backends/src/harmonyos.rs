@@ -34,6 +34,47 @@ pub fn parse_hdc_targets(stdout: &str) -> Vec<String> {
         .collect()
 }
 
+/// Strictly validates a HarmonyOS `uitest uiInput keyEvent` key name or numeric keycode.
+/// Only ASCII alphanumeric + `_` (1..=32 chars) are permitted to prevent remote shell injection.
+pub fn validate_harmony_key(key: &str) -> Result<String, BackendError> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return Err(BackendError::InvalidInput(format!(
+            "invalid HarmonyOS key length: {key:?}"
+        )));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(BackendError::InvalidInput(format!(
+            "HarmonyOS key contains forbidden characters: {key:?}"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// POSIX single-quotes `text` for safe transport over `hdc shell ...`, rejecting NUL
+/// and ASCII control characters (`0x00..=0x1f`, `0x7f`).
+pub fn posix_single_quote(text: &str) -> Result<String, BackendError> {
+    if text.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(BackendError::InvalidInput(
+            "HarmonyOS input text contains NUL or ASCII control characters".to_string(),
+        ));
+    }
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('\'');
+    for ch in text.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    Ok(out)
+}
+
 /// HarmonyOS backend via `hdc` (`hdc list targets`, `hdc shell uitest`, `snapshot_display`, `aa start`).
 /// Fails closed cleanly whenever `hdc` is unavailable.
 pub struct HarmonyOsBackend {
@@ -208,8 +249,11 @@ impl ControlBackend for HarmonyOsBackend {
             }
             HumanInputEvent::PointerMove { .. } | HumanInputEvent::PointerUp { .. } => {}
             HumanInputEvent::KeyPress { key } => {
+                let safe_key = validate_harmony_key(key)?;
                 let status = Command::new(hdc)
-                    .args(["-t", target, "shell", "uitest", "uiInput", "keyEvent", key])
+                    .args([
+                        "-t", target, "shell", "uitest", "uiInput", "keyEvent", &safe_key,
+                    ])
                     .status()
                     .await
                     .map_err(|e| BackendError::Unavailable(e.to_string()))?;
@@ -267,20 +311,26 @@ impl ControlBackend for HarmonyOsBackend {
                 "keyEvent".into(),
                 "Back".into(),
             ],
-            Action::Key { key } => vec![
-                "uitest".into(),
-                "uiInput".into(),
-                "keyEvent".into(),
-                key.clone(),
-            ],
-            Action::Text { text } => vec![
-                "uitest".into(),
-                "uiInput".into(),
-                "inputText".into(),
-                "0".into(),
-                "0".into(),
-                text.clone(),
-            ],
+            Action::Key { key } => {
+                let safe_key = validate_harmony_key(key)?;
+                vec![
+                    "uitest".into(),
+                    "uiInput".into(),
+                    "keyEvent".into(),
+                    safe_key,
+                ]
+            }
+            Action::Text { text } => {
+                let quoted = posix_single_quote(text)?;
+                vec![
+                    "uitest".into(),
+                    "uiInput".into(),
+                    "inputText".into(),
+                    "0".into(),
+                    "0".into(),
+                    quoted,
+                ]
+            }
             Action::LaunchApp { app_id } => {
                 if !validate_app_id(app_id) {
                     return Err(BackendError::InvalidInput(format!(
@@ -322,5 +372,38 @@ mod tests {
             parse_hdc_targets("ABC123\nDEF456\n"),
             vec!["ABC123", "DEF456"]
         );
+    }
+
+    #[test]
+    fn harmony_key_validation_blocks_shell_injection() {
+        assert_eq!(validate_harmony_key("Home").unwrap(), "Home");
+        assert_eq!(validate_harmony_key("KEY_2054").unwrap(), "KEY_2054");
+        for bad in [
+            "",
+            "Home; id",
+            "Back | cat /etc/passwd",
+            "$(reboot)",
+            "`whoami`",
+            "Home\nid",
+            "a'b",
+            "a\"b",
+        ] {
+            assert!(
+                validate_harmony_key(bad).is_err(),
+                "expected key rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn posix_single_quote_neutralizes_metacharacters_and_rejects_controls() {
+        assert_eq!(
+            posix_single_quote("hello; $(id) | `uname`").unwrap(),
+            "'hello; $(id) | `uname`'"
+        );
+        assert_eq!(posix_single_quote("it's ok").unwrap(), "'it'\\''s ok'");
+        assert!(posix_single_quote("bad\nline").is_err());
+        assert!(posix_single_quote("bad\0nul").is_err());
+        assert!(posix_single_quote("bad\x1besc").is_err());
     }
 }

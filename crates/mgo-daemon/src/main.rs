@@ -19,6 +19,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             "--mock" => cfg.mock = true,
+            "--mock-devices" => {
+                if let Some(val) = args.next() {
+                    cfg.mock_devices = val.parse::<usize>()?;
+                }
+            }
             "--node-name" => {
                 if let Some(val) = args.next() {
                     cfg.node_name = val;

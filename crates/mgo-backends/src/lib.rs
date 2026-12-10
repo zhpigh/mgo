@@ -40,11 +40,19 @@ pub fn build_live_backends(node_id: &str, peers: Arc<PeerRegistry>) -> Composite
     CompositeBackend::new(backends)
 }
 
-/// Builds the explicit `--mock` backend graph (Mock Phone + Mock Desktop + Paired Remote Peer).
+/// Builds the explicit `--mock` backend graph (Mock devices + Paired Remote Peer).
 /// Never used unless `--mock` is explicitly passed.
 pub fn build_mock_backends(node_id: &str, peers: Arc<PeerRegistry>) -> CompositeBackend {
+    build_mock_backends_with_count(node_id, peers, 2)
+}
+
+pub fn build_mock_backends_with_count(
+    node_id: &str,
+    peers: Arc<PeerRegistry>,
+    mock_devices: usize,
+) -> CompositeBackend {
     let backends: Vec<Arc<dyn ControlBackend>> = vec![
-        Arc::new(MockBackend::new(node_id)),
+        Arc::new(MockBackend::with_device_count(node_id, mock_devices)),
         Arc::new(RemotePeerBackend::new(node_id, peers)),
     ];
     CompositeBackend::new(backends)

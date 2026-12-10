@@ -37,6 +37,8 @@ enum Commands {
         bind: SocketAddr,
         #[arg(long)]
         mock: bool,
+        #[arg(long, default_value_t = 2)]
+        mock_devices: usize,
         #[arg(long, default_value = "mgo-local")]
         node_name: String,
         #[arg(long)]
@@ -228,12 +230,14 @@ async fn run(cli: Cli) -> Result<(), String> {
         Commands::Daemon {
             bind,
             mock,
+            mock_devices,
             node_name,
             audit_path,
         } => {
             let running = start_daemon(DaemonConfig {
                 bind_addr: bind,
                 mock,
+                mock_devices,
                 node_id: None,
                 node_name,
                 audit_path,

@@ -89,6 +89,16 @@ pub trait ControlBackend: Send + Sync {
 
     async fn latest_rgba(&self, device_id: &str) -> Result<RgbaFrame, BackendError>;
 
+    /// Returns an RGBA frame guaranteed to be captured at or after `min_timestamp_ms`
+    /// when supported by the backend (otherwise delegates to `latest_rgba`).
+    async fn fresh_rgba_after(
+        &self,
+        device_id: &str,
+        _min_timestamp_ms: u64,
+    ) -> Result<RgbaFrame, BackendError> {
+        self.latest_rgba(device_id).await
+    }
+
     async fn ui_tree(&self, device_id: &str) -> Result<Vec<UiNode>, BackendError>;
 
     async fn inject_human_input(
@@ -190,6 +200,17 @@ impl ControlBackend for CompositeBackend {
 
     async fn latest_rgba(&self, device_id: &str) -> Result<RgbaFrame, BackendError> {
         self.resolve(device_id).await?.latest_rgba(device_id).await
+    }
+
+    async fn fresh_rgba_after(
+        &self,
+        device_id: &str,
+        min_timestamp_ms: u64,
+    ) -> Result<RgbaFrame, BackendError> {
+        self.resolve(device_id)
+            .await?
+            .fresh_rgba_after(device_id, min_timestamp_ms)
+            .await
     }
 
     async fn ui_tree(&self, device_id: &str) -> Result<Vec<UiNode>, BackendError> {

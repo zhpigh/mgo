@@ -28,6 +28,9 @@ use tokio::time::{Duration, sleep, timeout};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+const INJECT_TEXT_MAX_LENGTH: usize = 300;
+const MAX_GOP_PACKETS: usize = 60;
+
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let bin = if cfg!(windows) {
         format!("{name}.exe")
@@ -100,7 +103,9 @@ struct ScrcpyStreamState {
     height: Arc<RwLock<u32>>,
     tx: broadcast::Sender<FramePacket>,
     cached_config: Arc<RwLock<Option<FramePacket>>>,
-    latest_keyframe: Arc<RwLock<Option<FramePacket>>>,
+    /// Retains the current GOP (`[latest_keyframe, delta1, ...]`, capped at `MAX_GOP_PACKETS`)
+    /// so `ffmpeg` can decode the genuinely latest frame rather than a stale keyframe.
+    gop_frames: Arc<RwLock<Vec<FramePacket>>>,
     control_writer: Arc<Mutex<tokio::net::tcp::OwnedWriteHalf>>,
     last_clipboard: Arc<RwLock<Option<String>>>,
     last_clipboard_ack: Arc<AtomicU64>,
@@ -121,11 +126,11 @@ impl ScrcpyStreamState {
             .map_err(|e| BackendError::Unavailable(e.to_string()))
     }
 
+    /// Per scrcpy 5.0.1 `POINTER_ID_GENERIC_FINGER`, `action_button` and `buttons` MUST be 0.
     async fn send_touch(&self, action: u8, x: i32, y: i32, down: bool) -> Result<(), BackendError> {
         let w = *self.width.read().await as u16;
         let h = *self.height.read().await as u16;
         let pressure = if down { 0xffff } else { 0 };
-        let btns = i32::from(down);
         let pkt = encode_inject_touch(
             action,
             POINTER_ID_GENERIC_FINGER,
@@ -134,8 +139,8 @@ impl ScrcpyStreamState {
             w,
             h,
             pressure,
-            btns,
-            btns,
+            0,
+            0,
         );
         self.write_ctrl(&pkt).await
     }
@@ -345,6 +350,7 @@ impl AndroidBackend {
         .map_err(|_| BackendError::Unavailable("control socket connect timeout".into()))?
         .map_err(|e| BackendError::Unavailable(e.to_string()))?;
 
+        // Read 64B device meta + 4B video codec id
         let mut dev_meta = [0u8; DEVICE_NAME_FIELD_LENGTH];
         video_stream
             .read_exact(&mut dev_meta)
@@ -355,27 +361,91 @@ impl AndroidBackend {
             .read_exact(&mut codec_buf)
             .await
             .map_err(|e| BackendError::Unavailable(e.to_string()))?;
-        debug!(serial = %serial, device = %parse_device_meta_name(&dev_meta), codec = ?codec_buf, "scrcpy 5.0.1 connected");
+
+        // Synchronously read initial SessionMeta + Config (SPS/PPS) before returning StreamHandle
+        // so `width`/`height` match `scrcpy-server 5.0.1`'s `videoSize` and `initial_config` is ready on cold start!
+        let mut init_w = 1080u32;
+        let mut init_h = 2400u32;
+        let mut init_cfg: Option<FramePacket> = None;
+        let mut init_gop: Vec<FramePacket> = Vec::new();
+        let mut init_seq = 0u32;
+
+        for _ in 0..3 {
+            let mut hdr = [0u8; 12];
+            let read_res = timeout(Duration::from_secs(2), video_stream.read_exact(&mut hdr)).await;
+            let Ok(Ok(_)) = read_res else {
+                break;
+            };
+            match parse_video_packet_header(&hdr) {
+                VideoHeaderPacket::SessionMeta { width, height, .. } => {
+                    init_w = width;
+                    init_h = height;
+                }
+                VideoHeaderPacket::FrameMeta {
+                    is_config,
+                    is_keyframe,
+                    payload_size,
+                    ..
+                } => {
+                    let mut payload = vec![0u8; payload_size as usize];
+                    video_stream
+                        .read_exact(&mut payload)
+                        .await
+                        .map_err(|e| BackendError::Unavailable(e.to_string()))?;
+                    init_seq = init_seq.wrapping_add(1);
+                    let pkt = FramePacket {
+                        seq: init_seq,
+                        timestamp_ms: now_ms(),
+                        codec: VideoCodecKind::H264,
+                        is_config,
+                        is_keyframe,
+                        width: init_w,
+                        height: init_h,
+                        payload: Bytes::from(payload),
+                    };
+                    if is_config {
+                        init_cfg = Some(pkt);
+                        break;
+                    } else {
+                        if is_keyframe {
+                            init_gop.clear();
+                        }
+                        init_gop.push(pkt);
+                        break;
+                    }
+                }
+            }
+        }
+
+        debug!(
+            serial = %serial,
+            device = %parse_device_meta_name(&dev_meta),
+            codec = ?codec_buf,
+            width = init_w,
+            height = init_h,
+            has_config = init_cfg.is_some(),
+            "scrcpy 5.0.1 stream initialized"
+        );
 
         let (tx, _) = broadcast::channel(64);
-        let width = Arc::new(RwLock::new(1080u32));
-        let height = Arc::new(RwLock::new(2400u32));
-        let cached_config = Arc::new(RwLock::new(None));
-        let latest_keyframe = Arc::new(RwLock::new(None));
+        let width = Arc::new(RwLock::new(init_w));
+        let height = Arc::new(RwLock::new(init_h));
+        let cached_config = Arc::new(RwLock::new(init_cfg));
+        let gop_frames = Arc::new(RwLock::new(init_gop));
         let latency = Arc::new(Mutex::new(LatencyTracker::new(256)));
         let last_clipboard = Arc::new(RwLock::new(None));
         let last_clipboard_ack = Arc::new(AtomicU64::new(0));
 
-        let (tx_c, w_c, h_c, cfg_c, kf_c, lat_c) = (
+        let (tx_c, w_c, h_c, cfg_c, gop_c, lat_c) = (
             tx.clone(),
             Arc::clone(&width),
             Arc::clone(&height),
             Arc::clone(&cached_config),
-            Arc::clone(&latest_keyframe),
+            Arc::clone(&gop_frames),
             Arc::clone(&latency),
         );
         let reader_task = tokio::spawn(async move {
-            let mut seq = 0u32;
+            let mut seq = init_seq;
             let mut hdr = [0u8; 12];
             while video_stream.read_exact(&mut hdr).await.is_ok() {
                 match parse_video_packet_header(&hdr) {
@@ -411,8 +481,14 @@ impl AndroidBackend {
                         };
                         if is_config {
                             *cfg_c.write().await = Some(pkt.clone());
-                        } else if is_keyframe {
-                            *kf_c.write().await = Some(pkt.clone());
+                        } else {
+                            let mut gop = gop_c.write().await;
+                            if is_keyframe {
+                                gop.clear();
+                                gop.push(pkt.clone());
+                            } else if !gop.is_empty() && gop.len() < MAX_GOP_PACKETS {
+                                gop.push(pkt.clone());
+                            }
                         }
                         lat_c.lock().await.record(now_ms().saturating_sub(t0));
                         let _ = tx_c.send(pkt);
@@ -475,7 +551,7 @@ impl AndroidBackend {
             height,
             tx,
             cached_config,
-            latest_keyframe,
+            gop_frames,
             control_writer: Arc::new(Mutex::new(ctrl_write)),
             last_clipboard,
             last_clipboard_ack,
@@ -492,7 +568,21 @@ impl AndroidBackend {
         Ok(state)
     }
 
-    async fn decode_keyframe_with_ffmpeg(&self, annex_b: &[u8]) -> Option<RgbaFrame> {
+    /// Decodes the full retained GOP (`SPS/PPS + keyframe + deltas`) and extracts the LAST
+    /// decoded RGBA frame, preserving the genuine `captured_at_ms` of the last packet.
+    async fn decode_gop_latest_rgba(
+        &self,
+        annex_b: &[u8],
+        width: u32,
+        height: u32,
+        captured_at_ms: u64,
+    ) -> Option<RgbaFrame> {
+        let frame_bytes = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        if frame_bytes == 0 {
+            return None;
+        }
         let mut child = Command::new(self.ffmpeg_bin.as_ref()?)
             .args([
                 "-hide_banner",
@@ -502,12 +592,10 @@ impl AndroidBackend {
                 "h264",
                 "-i",
                 "pipe:0",
-                "-frames:v",
-                "1",
                 "-f",
-                "image2pipe",
-                "-vcodec",
-                "png",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
                 "pipe:1",
             ])
             .stdin(Stdio::piped())
@@ -519,14 +607,74 @@ impl AndroidBackend {
             let _ = stdin.write_all(annex_b).await;
             let _ = stdin.shutdown().await;
         }
-        let out = timeout(Duration::from_secs(2), child.wait_with_output())
+        let out = timeout(Duration::from_secs(3), child.wait_with_output())
             .await
             .ok()?
             .ok()?;
-        if !out.status.success() || out.stdout.is_empty() {
+        if !out.status.success() || out.stdout.len() < frame_bytes {
             return None;
         }
-        decode_png_to_rgba(&out.stdout, now_ms()).ok()
+        let start = out.stdout.len() - frame_bytes;
+        Some(RgbaFrame {
+            width,
+            height,
+            captured_at_ms,
+            rgba: out.stdout[start..].to_vec(),
+        })
+    }
+
+    async fn adb_screencap_rgba(&self, serial: &str) -> Result<RgbaFrame, BackendError> {
+        let out = Command::new(self.adb()?)
+            .args(["-s", serial, "exec-out", "screencap", "-p"])
+            .output()
+            .await
+            .map_err(|e| BackendError::Internal(format!("adb screencap failed: {e}")))?;
+        if !out.status.success() || out.stdout.is_empty() {
+            return Err(BackendError::Unavailable("adb screencap empty".into()));
+        }
+        decode_png_to_rgba(&out.stdout, now_ms()).map_err(BackendError::Internal)
+    }
+
+    async fn capture_rgba_internal(
+        &self,
+        device_id: &str,
+        min_timestamp_ms: Option<u64>,
+    ) -> Result<RgbaFrame, BackendError> {
+        let serial = Self::parse_serial(device_id);
+        self.check_device_ready(serial).await?;
+
+        if let Some(stream) = self.streams.read().await.get(device_id).cloned()
+            && let Some(cfg) = stream.cached_config.read().await.clone()
+        {
+            let gop = stream.gop_frames.read().await.clone();
+            if let Some(last_pkt) = gop.last() {
+                let is_fresh_enough =
+                    min_timestamp_ms.is_none_or(|min_ts| last_pkt.timestamp_ms >= min_ts);
+                if is_fresh_enough {
+                    let total_len: usize =
+                        cfg.payload.len() + gop.iter().map(|p| p.payload.len()).sum::<usize>();
+                    let mut annex_b = Vec::with_capacity(total_len);
+                    annex_b.extend_from_slice(&cfg.payload);
+                    for p in &gop {
+                        annex_b.extend_from_slice(&p.payload);
+                    }
+                    if let Some(frame) = self
+                        .decode_gop_latest_rgba(
+                            &annex_b,
+                            last_pkt.width,
+                            last_pkt.height,
+                            last_pkt.timestamp_ms,
+                        )
+                        .await
+                    {
+                        return Ok(frame);
+                    }
+                }
+            }
+        }
+
+        // Fall back to live adb screencap whenever stream GOP is unavailable or predates `min_timestamp_ms`.
+        self.adb_screencap_rgba(serial).await
     }
 }
 
@@ -602,30 +750,16 @@ impl ControlBackend for AndroidBackend {
     }
 
     async fn latest_rgba(&self, device_id: &str) -> Result<RgbaFrame, BackendError> {
-        let serial = Self::parse_serial(device_id);
-        self.check_device_ready(serial).await?;
-        if let Some(stream) = self.streams.read().await.get(device_id).cloned()
-            && let (Some(cfg), Some(kf)) = (
-                stream.cached_config.read().await.clone(),
-                stream.latest_keyframe.read().await.clone(),
-            )
-        {
-            let mut annex_b = Vec::with_capacity(cfg.payload.len() + kf.payload.len());
-            annex_b.extend_from_slice(&cfg.payload);
-            annex_b.extend_from_slice(&kf.payload);
-            if let Some(frame) = self.decode_keyframe_with_ffmpeg(&annex_b).await {
-                return Ok(frame);
-            }
-        }
-        let out = Command::new(self.adb()?)
-            .args(["-s", serial, "exec-out", "screencap", "-p"])
-            .output()
+        self.capture_rgba_internal(device_id, None).await
+    }
+
+    async fn fresh_rgba_after(
+        &self,
+        device_id: &str,
+        min_timestamp_ms: u64,
+    ) -> Result<RgbaFrame, BackendError> {
+        self.capture_rgba_internal(device_id, Some(min_timestamp_ms))
             .await
-            .map_err(|e| BackendError::Internal(format!("adb screencap failed: {e}")))?;
-        if !out.status.success() || out.stdout.is_empty() {
-            return Err(BackendError::Unavailable("adb screencap empty".into()));
-        }
-        decode_png_to_rgba(&out.stdout, now_ms()).map_err(BackendError::Internal)
     }
 
     async fn ui_tree(&self, device_id: &str) -> Result<Vec<UiNode>, BackendError> {
@@ -760,10 +894,11 @@ impl ControlBackend for AndroidBackend {
                 )))
             }
             Action::Text { text } => {
-                if text.is_ascii() {
+                if text.is_ascii() && text.len() <= INJECT_TEXT_MAX_LENGTH {
                     stream.write_ctrl(&encode_inject_text(text)).await?;
                     Ok(ActionExecResult::ok("scrcpy ascii text injected"))
                 } else {
+                    // Non-ASCII UTF-8 or > 300B (`INJECT_TEXT_MAX_LENGTH`) routed via SET_CLIPBOARD + paste + ACK
                     let seq = stream.clipboard_seq.fetch_add(1, Ordering::SeqCst);
                     stream
                         .write_ctrl(&encode_set_clipboard(seq, true, text))

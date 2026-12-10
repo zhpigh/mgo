@@ -50,12 +50,16 @@ fn from_hex_digit(b: u8) -> Result<u8, String> {
 }
 
 /// Strict validation for Android package names, macOS/HarmonyOS bundle IDs, or desktop app IDs.
-/// Rejects shell metacharacters, whitespace, path separators, or empty segments.
+/// Rejects leading `-`, shell metacharacters, whitespace, path separators, or empty segments.
 pub fn validate_app_id(app_id: &str) -> bool {
     if app_id.is_empty() || app_id.len() > 160 {
         return false;
     }
-    if app_id.starts_with('.') || app_id.ends_with('.') || app_id.contains("..") {
+    if app_id.starts_with('-')
+        || app_id.starts_with('.')
+        || app_id.ends_with('.')
+        || app_id.contains("..")
+    {
         return false;
     }
     app_id
@@ -232,6 +236,7 @@ pub enum HumanInputEvent {
 pub enum ErrorCode {
     HumanControlActive,
     StaleFence,
+    OperationInFlight,
     LeaseRequired,
     ApprovalRequired,
     DeviceUnauthorized,
@@ -418,6 +423,8 @@ mod tests {
     fn app_id_validation_blocks_injection() {
         assert!(validate_app_id("com.example.demo_app-1"));
         assert!(!validate_app_id(""));
+        assert!(!validate_app_id("-flag"));
+        assert!(!validate_app_id("--evil"));
         assert!(!validate_app_id("com.example; rm -rf /"));
         assert!(!validate_app_id("com..example"));
         assert!(!validate_app_id("../etc/passwd"));

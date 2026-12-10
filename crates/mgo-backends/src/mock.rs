@@ -136,7 +136,16 @@ pub struct MockBackend {
 
 impl MockBackend {
     pub fn new(node_id: impl Into<String>) -> Self {
+        Self::with_device_count(node_id, 2)
+    }
+
+    /// Creates an explicit `--mock` backend with `count` synthetic devices:
+    /// - `count <= 2` (default 2): `mock-android-01` + `mock-desktop-01`
+    /// - `count >= 3` (e.g. 15): ~2/3 Android phones (`mock-android-01..N`) + remaining iOS phones (`mock-ios-01..M`)
+    ///   (for `count == 15`: 10 mock Android + 5 mock iPhone).
+    pub fn with_device_count(node_id: impl Into<String>, count: usize) -> Self {
         let node_id = node_id.into();
+        let count = count.max(1);
         let mut map = HashMap::new();
 
         let caps = DeviceCapabilities {
@@ -152,44 +161,86 @@ impl MockBackend {
             human_preemption: true,
         };
 
-        let phone = DeviceDescriptor {
-            id: "mock-android-01".to_string(),
-            name: "Mock Android Phone (Synthetic)".to_string(),
-            platform: Platform::Android,
-            target_kind: TargetKind::AttachedPhone,
-            state: ConnectionState::Ready,
-            is_mock: true,
-            width: 360,
-            height: 640,
-            node_id: node_id.clone(),
-            remote_peer_id: None,
-            capabilities: caps.clone(),
-            detail: Some("explicit --mock device; NOT real hardware evidence".to_string()),
-        };
+        if count <= 2 {
+            let phone = DeviceDescriptor {
+                id: "mock-android-01".to_string(),
+                name: "Mock Android Phone (Synthetic)".to_string(),
+                platform: Platform::Android,
+                target_kind: TargetKind::AttachedPhone,
+                state: ConnectionState::Ready,
+                is_mock: true,
+                width: 360,
+                height: 640,
+                node_id: node_id.clone(),
+                remote_peer_id: None,
+                capabilities: caps.clone(),
+                detail: Some("explicit --mock device; NOT real hardware evidence".to_string()),
+            };
+            map.insert(
+                phone.id.clone(),
+                Arc::new(Mutex::new(MockDeviceState::new(phone))),
+            );
 
-        let desktop = DeviceDescriptor {
-            id: "mock-desktop-01".to_string(),
-            name: "Mock Local Desktop (Synthetic)".to_string(),
-            platform: Platform::current_host(),
-            target_kind: TargetKind::LocalDesktop,
-            state: ConnectionState::Ready,
-            is_mock: true,
-            width: 480,
-            height: 300,
-            node_id,
-            remote_peer_id: None,
-            capabilities: caps,
-            detail: Some("explicit --mock device; NOT real hardware evidence".to_string()),
-        };
-
-        map.insert(
-            phone.id.clone(),
-            Arc::new(Mutex::new(MockDeviceState::new(phone))),
-        );
-        map.insert(
-            desktop.id.clone(),
-            Arc::new(Mutex::new(MockDeviceState::new(desktop))),
-        );
+            if count == 2 {
+                let desktop = DeviceDescriptor {
+                    id: "mock-desktop-01".to_string(),
+                    name: "Mock Local Desktop (Synthetic)".to_string(),
+                    platform: Platform::current_host(),
+                    target_kind: TargetKind::LocalDesktop,
+                    state: ConnectionState::Ready,
+                    is_mock: true,
+                    width: 480,
+                    height: 300,
+                    node_id,
+                    remote_peer_id: None,
+                    capabilities: caps,
+                    detail: Some("explicit --mock device; NOT real hardware evidence".to_string()),
+                };
+                map.insert(
+                    desktop.id.clone(),
+                    Arc::new(Mutex::new(MockDeviceState::new(desktop))),
+                );
+            }
+        } else {
+            let android_count = (count * 2).div_ceil(3);
+            let ios_count = count - android_count;
+            for i in 1..=android_count {
+                let id = format!("mock-android-{i:02}");
+                let dev = DeviceDescriptor {
+                    id: id.clone(),
+                    name: format!("Mock Android #{i:02}"),
+                    platform: Platform::Android,
+                    target_kind: TargetKind::AttachedPhone,
+                    state: ConnectionState::Ready,
+                    is_mock: true,
+                    width: 240,
+                    height: 420,
+                    node_id: node_id.clone(),
+                    remote_peer_id: None,
+                    capabilities: caps.clone(),
+                    detail: Some("explicit --mock device; NOT real hardware evidence".to_string()),
+                };
+                map.insert(id, Arc::new(Mutex::new(MockDeviceState::new(dev))));
+            }
+            for i in 1..=ios_count {
+                let id = format!("mock-ios-{i:02}");
+                let dev = DeviceDescriptor {
+                    id: id.clone(),
+                    name: format!("Mock iPhone #{i:02}"),
+                    platform: Platform::Ios,
+                    target_kind: TargetKind::AttachedPhone,
+                    state: ConnectionState::Ready,
+                    is_mock: true,
+                    width: 240,
+                    height: 420,
+                    node_id: node_id.clone(),
+                    remote_peer_id: None,
+                    capabilities: caps.clone(),
+                    detail: Some("explicit --mock device; NOT real hardware evidence".to_string()),
+                };
+                map.insert(id, Arc::new(Mutex::new(MockDeviceState::new(dev))));
+            }
+        }
 
         Self {
             devices: Arc::new(RwLock::new(map)),

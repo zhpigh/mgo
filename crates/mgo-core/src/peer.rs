@@ -85,6 +85,7 @@ impl From<&PeerRecord> for PeerPublicView {
 pub struct PeerRegistry {
     pending: RwLock<HashMap<Uuid, PeerChallenge>>,
     peers: RwLock<HashMap<String, PeerRecord>>,
+    seen_nonces: RwLock<HashMap<(String, String), u64>>,
 }
 
 impl PeerRegistry {
@@ -373,6 +374,20 @@ impl PeerRegistry {
             ));
         }
 
+        // 60-second nonce replay cache (prunes expired entries, rejects duplicate nonces).
+        {
+            let mut cache = self.seen_nonces.write().expect("nonce lock");
+            cache.retain(|_, seen_ts| now.saturating_sub(*seen_ts) <= 60_000);
+            let key = (peer_id.to_string(), nonce.to_string());
+            if cache.contains_key(&key) {
+                return Err((
+                    ErrorCode::PeerNotAuthorized,
+                    "replayed peer request nonce rejected".to_string(),
+                ));
+            }
+            cache.insert(key, now);
+        }
+
         Ok(PeerPublicView::from(&rec))
     }
 }
@@ -501,31 +516,63 @@ mod tests {
             .authorize_peer(&ch.peer_id, vec!["observe".into(), "control".into()])
             .unwrap();
         assert_eq!(auth.state, PeerTrustState::Authorized);
+        let sig2 = sign_peer_request(
+            &rec.shared_key,
+            ts,
+            "n2",
+            "POST",
+            "/api/v2/peer/remote/action",
+            b"{}",
+        );
         assert!(
             reg.verify_authenticated_request(
                 &ch.peer_id,
                 ts,
-                "n1",
+                "n2",
                 "POST",
                 "/api/v2/peer/remote/action",
                 b"{}",
-                &sig,
+                &sig2,
                 true
             )
             .is_ok()
         );
-
-        // Revocation immediately drops control
-        reg.revoke_peer(&ch.peer_id).unwrap();
+        // Replaying the same nonce within 60s MUST fail closed
         assert_eq!(
             reg.verify_authenticated_request(
                 &ch.peer_id,
                 ts,
-                "n1",
+                "n2",
                 "POST",
                 "/api/v2/peer/remote/action",
                 b"{}",
-                &sig,
+                &sig2,
+                true
+            )
+            .unwrap_err()
+            .0,
+            ErrorCode::PeerNotAuthorized
+        );
+
+        // Revocation immediately drops control
+        reg.revoke_peer(&ch.peer_id).unwrap();
+        let sig3 = sign_peer_request(
+            &rec.shared_key,
+            ts,
+            "n3",
+            "POST",
+            "/api/v2/peer/remote/action",
+            b"{}",
+        );
+        assert_eq!(
+            reg.verify_authenticated_request(
+                &ch.peer_id,
+                ts,
+                "n3",
+                "POST",
+                "/api/v2/peer/remote/action",
+                b"{}",
+                &sig3,
                 true
             )
             .unwrap_err()

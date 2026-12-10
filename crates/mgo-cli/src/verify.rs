@@ -87,6 +87,7 @@ pub async fn run_verify(mock: bool, serial: Option<String>) -> Result<VerifyRepo
     let daemon = start_daemon(DaemonConfig {
         bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         mock,
+        mock_devices: 2,
         node_id: Some("node-verify-primary".into()),
         node_name: "verify-primary".into(),
         audit_path: None,
@@ -382,6 +383,7 @@ async fn verify_desktop_and_remote_peer(
     let remote = start_daemon(DaemonConfig {
         bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         mock: true,
+        mock_devices: 2,
         node_id: Some("node-verify-remote".into()),
         node_name: "verify-remote".into(),
         audit_path: None,
@@ -517,4 +519,247 @@ async fn verify_desktop_and_remote_peer(
             "desktop_A={desk_ok} pair!=auth={paired_unauth}/{unauth_blocked} remote_D_ok={remote_ok} remote_human_0ms={remote_human_0ms} revoke_kills={revoke_kills}"
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cross_session_human_preemption_blocks_same_device_ai_only() {
+        let daemon = start_daemon(DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            mock: true,
+            mock_devices: 2,
+            node_id: Some("node-cross-sess".into()),
+            node_name: "cross-sess".into(),
+            audit_path: None,
+        })
+        .await
+        .unwrap();
+        let base = daemon.base_url();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Mirror UI opens S1 and AI opens S2 on mock-android-01; AI opens S3 on mock-desktop-01.
+        let s1: SessionView = post_json(
+            &http,
+            &format!("{base}/api/v2/sessions"),
+            &json!({ "device_id": "mock-android-01" }),
+        )
+        .await
+        .unwrap();
+        let s2: SessionView = post_json(
+            &http,
+            &format!("{base}/api/v2/sessions"),
+            &json!({ "device_id": "mock-android-01" }),
+        )
+        .await
+        .unwrap();
+        let s3: SessionView = post_json(
+            &http,
+            &format!("{base}/api/v2/sessions"),
+            &json!({ "device_id": "mock-desktop-01" }),
+        )
+        .await
+        .unwrap();
+
+        let acq2: SessionView = post_json(
+            &http,
+            &format!("{base}/api/v2/sessions/{}/ai/acquire", s2.session_id),
+            &json!({ "actor": "ai-phone" }),
+        )
+        .await
+        .unwrap();
+        let acq3: SessionView = post_json(
+            &http,
+            &format!("{base}/api/v2/sessions/{}/ai/acquire", s3.session_id),
+            &json!({ "actor": "ai-desktop" }),
+        )
+        .await
+        .unwrap();
+
+        // Human input on Mirror UI session S1 preempts S2 in 0ms!
+        let _: SessionView = post_json(
+            &http,
+            &format!("{base}/api/v2/sessions/{}/human/input", s1.session_id),
+            &json!({ "type": "pointer_down", "x": 80, "y": 140 }),
+        )
+        .await
+        .unwrap();
+
+        // S2 AI action on same device MUST be rejected with HUMAN_CONTROL_ACTIVE
+        let blocked: Value = post_json(
+            &http,
+            &format!("{base}/api/v2/sessions/{}/ai/action", s2.session_id),
+            &json!({
+                "lease_id": extract_lease(&acq2).unwrap(),
+                "expected_fence_epoch": acq2.fence_epoch,
+                "operation_id": Uuid::new_v4(),
+                "action": Action::Tap { x: 100, y: 120 }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked["code"], "HUMAN_CONTROL_ACTIVE");
+
+        // S3 AI action on different device MUST succeed unaffected!
+        let ok3: AiActionResponse = post_json(
+            &http,
+            &format!("{base}/api/v2/sessions/{}/ai/action", s3.session_id),
+            &json!({
+                "lease_id": extract_lease(&acq3).unwrap(),
+                "expected_fence_epoch": acq3.fence_epoch,
+                "operation_id": Uuid::new_v4(),
+                "action": Action::Tap { x: 180, y: 120 }
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            ok3.outcome,
+            ActionOutcome::Sent {
+                verified_effect: EffectVerdict::Confirmed,
+                ..
+            }
+        ));
+
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn concurrency_1_5_15_isolated_streams_and_preemption() {
+        for count in [1usize, 5, 15] {
+            let daemon = start_daemon(DaemonConfig {
+                bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                mock: true,
+                mock_devices: count,
+                node_id: Some(format!("node-conc-{count}")),
+                node_name: format!("conc-{count}"),
+                audit_path: None,
+            })
+            .await
+            .unwrap();
+            let base = daemon.base_url();
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+            let devs: DevicesResponse = get_json(&http, &format!("{base}/api/v2/devices"))
+                .await
+                .unwrap();
+            assert_eq!(devs.devices.len(), count);
+            if count == 15 {
+                let androids = devs
+                    .devices
+                    .iter()
+                    .filter(|d| d.platform == Platform::Android)
+                    .count();
+                let iphones = devs
+                    .devices
+                    .iter()
+                    .filter(|d| d.platform == Platform::Ios)
+                    .count();
+                assert_eq!(androids, 10);
+                assert_eq!(iphones, 5);
+            }
+
+            // Open N sessions + attach N concurrent WS streams + acquire AI leases
+            let mut leases = Vec::with_capacity(count);
+            let mut ws_tasks = Vec::with_capacity(count);
+            for dev in &devs.devices {
+                let sess: SessionView = post_json(
+                    &http,
+                    &format!("{base}/api/v2/sessions"),
+                    &json!({ "device_id": dev.id }),
+                )
+                .await
+                .unwrap();
+                let acq: SessionView = post_json(
+                    &http,
+                    &format!("{base}/api/v2/sessions/{}/ai/acquire", sess.session_id),
+                    &json!({ "actor": "conc-ai" }),
+                )
+                .await
+                .unwrap();
+                let lease = extract_lease(&acq).unwrap();
+                let ws_url = format!(
+                    "ws://{}/ws/v2/sessions/{}/mirror",
+                    daemon.addr, sess.session_id
+                );
+                ws_tasks.push(tokio::spawn(async move {
+                    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+                    let mut got_frame = false;
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                    while !got_frame && tokio::time::Instant::now() < deadline {
+                        if let Ok(Some(Ok(WsMsg::Binary(bin)))) =
+                            timeout(Duration::from_millis(600), ws.next()).await
+                            && FramePacket::parse_ws_binary(&bin).is_ok()
+                        {
+                            got_frame = true;
+                        }
+                    }
+                    let _ = ws.close(None).await;
+                    got_frame
+                }));
+                leases.push((dev.id.clone(), sess.session_id, lease, acq.fence_epoch));
+            }
+
+            for t in ws_tasks {
+                assert!(
+                    t.await.unwrap(),
+                    "every concurrent device stream must deliver frames"
+                );
+            }
+
+            // Preempt ONLY device #0 with 0ms human takeover
+            let _: SessionView = post_json(
+                &http,
+                &format!("{base}/api/v2/sessions/{}/human/takeover", leases[0].1),
+                &json!({ "reason": "human_on_device_0" }),
+            )
+            .await
+            .unwrap();
+
+            // Concurrently run AI Tap across ALL N devices!
+            let mut act_tasks = Vec::with_capacity(count);
+            for (idx, (_, sid, lease, fence)) in leases.into_iter().enumerate() {
+                let http_c = http.clone();
+                let base_c = base.clone();
+                act_tasks.push(tokio::spawn(async move {
+                    let resp: Value = post_json(
+                        &http_c,
+                        &format!("{base_c}/api/v2/sessions/{sid}/ai/action"),
+                        &json!({
+                            "lease_id": lease,
+                            "expected_fence_epoch": fence,
+                            "operation_id": Uuid::new_v4(),
+                            "action": Action::Tap { x: 100 + (idx as i32 * 3), y: 140 }
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                    (idx, resp)
+                }));
+            }
+
+            for t in act_tasks {
+                let (idx, resp) = t.await.unwrap();
+                if idx == 0 {
+                    assert_eq!(
+                        resp["code"], "HUMAN_CONTROL_ACTIVE",
+                        "device #0 must fail closed"
+                    );
+                } else {
+                    assert_eq!(
+                        resp["outcome"]["status"], "sent",
+                        "device #{idx} must remain AI-operable"
+                    );
+                    assert_eq!(
+                        resp["outcome"]["verified_effect"], "confirmed",
+                        "device #{idx} effect must confirm"
+                    );
+                }
+            }
+
+            daemon.shutdown().await;
+        }
+    }
 }

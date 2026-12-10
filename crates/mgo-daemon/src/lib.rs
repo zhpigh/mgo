@@ -7,7 +7,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
-use mgo_backends::{build_live_backends, build_mock_backends};
+use mgo_backends::{build_live_backends, build_mock_backends_with_count};
 use mgo_core::{
     Action, ActionOutcome, ApprovalToken, AuditJournal, AuditReport, CompositeBackend,
     ConnectionState, ControlBackend, DeviceDescriptor, EffectEvidence, EffectVerdict,
@@ -30,6 +30,7 @@ const MIRROR_UI_HTML: &str = include_str!("../../../apps/mirror-ui/index.html");
 pub struct DaemonConfig {
     pub bind_addr: SocketAddr,
     pub mock: bool,
+    pub mock_devices: usize,
     pub node_id: Option<String>,
     pub node_name: String,
     pub audit_path: Option<PathBuf>,
@@ -40,6 +41,7 @@ impl Default for DaemonConfig {
         Self {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 17320)),
             mock: false,
+            mock_devices: 2,
             node_id: None,
             node_name: "mgo-local".into(),
             audit_path: None,
@@ -66,7 +68,7 @@ impl AppState {
             .unwrap_or_else(|| format!("node-{}", &Uuid::new_v4().simple().to_string()[..8]));
         let peers = Arc::new(PeerRegistry::new());
         let backend = Arc::new(if cfg.mock {
-            build_mock_backends(&node_id, Arc::clone(&peers))
+            build_mock_backends_with_count(&node_id, Arc::clone(&peers), cfg.mock_devices)
         } else {
             build_live_backends(&node_id, Arc::clone(&peers))
         });
@@ -240,7 +242,9 @@ fn err_resp(code: ErrorCode, msg: impl Into<String>) -> axum::response::Response
 
 fn code_to_status(code: ErrorCode) -> StatusCode {
     match code {
-        ErrorCode::HumanControlActive | ErrorCode::StaleFence => StatusCode::CONFLICT,
+        ErrorCode::HumanControlActive | ErrorCode::StaleFence | ErrorCode::OperationInFlight => {
+            StatusCode::CONFLICT
+        }
         ErrorCode::LeaseRequired
         | ErrorCode::ApprovalRequired
         | ErrorCode::DeviceUnauthorized
@@ -269,8 +273,29 @@ async fn execute_and_verify(
     device_id: &str,
     action: &Action,
     simulate_unknown: bool,
+    ai_guard: Option<(Uuid, Uuid, u64)>,
 ) -> ActionOutcome {
     let before = st.backend.latest_rgba(device_id).await.ok();
+
+    // Close the TOCTOU window: re-validate control right AFTER awaiting `latest_rgba`
+    // and immediately BEFORE dispatching `execute_action`.
+    if let Some((session_id, lease_id, expected_fence)) = ai_guard {
+        if let Err(e) = st
+            .sessions
+            .validate_ai_control(session_id, lease_id, expected_fence)
+        {
+            return ActionOutcome::NotSent {
+                code: e.code,
+                reason: e.message,
+            };
+        }
+    } else if let Err(e) = st.sessions.assert_not_human_controlled(device_id) {
+        return ActionOutcome::NotSent {
+            code: e.code,
+            reason: e.message,
+        };
+    }
+
     let started_ms = now_ms();
     match st
         .backend
@@ -281,7 +306,11 @@ async fn execute_and_verify(
             reason: exec.detail,
         },
         Ok(exec) => {
-            let after = st.backend.latest_rgba(device_id).await.ok();
+            let after = st
+                .backend
+                .fresh_rgba_after(device_id, started_ms)
+                .await
+                .ok();
             let evidence = match (before.as_ref(), after.as_ref()) {
                 (Some(b), Some(a)) => verify_frame_effect(b, a, started_ms, &st.verify_cfg),
                 _ => EffectEvidence {
@@ -565,7 +594,7 @@ async fn ai_action(
         }
     };
 
-    match st.sessions.lookup_operation(id, req.operation_id) {
+    match st.sessions.reserve_operation(id, req.operation_id) {
         Ok(Some(cached)) => {
             st.audit_action(
                 Some(id),
@@ -595,6 +624,7 @@ async fn ai_action(
         &req.action,
         req.approval_token.as_ref(),
     ) {
+        st.sessions.cancel_in_flight(id, req.operation_id);
         st.audit_action(
             Some(id),
             &view.device_id,
@@ -623,6 +653,7 @@ async fn ai_action(
         &view.device_id,
         &req.action,
         req.simulate_unknown_outcome,
+        Some((id, req.lease_id, req.expected_fence_epoch)),
     )
     .await;
     let final_outcome = match &outcome {
@@ -633,7 +664,10 @@ async fn ai_action(
                 code: e.code,
                 reason: e.message,
             }),
-        ActionOutcome::NotSent { .. } => outcome,
+        ActionOutcome::NotSent { .. } => {
+            st.sessions.cancel_in_flight(id, req.operation_id);
+            outcome
+        }
     };
 
     st.audit_action(
@@ -936,6 +970,10 @@ struct RemoteActionPayload {
     device_id: String,
     action: Action,
     #[serde(default)]
+    app_id: Option<String>,
+    #[serde(default)]
+    approval_token: Option<ApprovalToken>,
+    #[serde(default)]
     simulate_unknown: bool,
 }
 
@@ -979,7 +1017,26 @@ async fn peer_remote_action(
         );
         return err_resp(e.code, e.message);
     }
-    let outcome = execute_and_verify(&st, &req.device_id, &req.action, req.simulate_unknown).await;
+    if let Err((code, reason)) = st.policy.evaluate(
+        req.app_id.as_deref(),
+        &req.action,
+        req.approval_token.as_ref(),
+    ) {
+        st.audit_action(
+            None,
+            &req.device_id,
+            &actor,
+            "remote_action_blocked_high_risk",
+            0,
+            None,
+            &req.action,
+            "not_sent:APPROVAL_REQUIRED",
+            st.node_info.is_mock,
+        );
+        return err_resp(code, reason);
+    }
+    let outcome =
+        execute_and_verify(&st, &req.device_id, &req.action, req.simulate_unknown, None).await;
     st.audit_action(
         None,
         &req.device_id,
@@ -991,7 +1048,11 @@ async fn peer_remote_action(
         outcome_tag(&outcome),
         st.node_info.is_mock,
     );
-    Json(serde_json::json!({ "outcome": outcome })).into_response()
+    let status = match &outcome {
+        ActionOutcome::NotSent { code, .. } => code_to_status(*code),
+        _ => StatusCode::OK,
+    };
+    (status, Json(serde_json::json!({ "outcome": outcome }))).into_response()
 }
 
 // ---------- Live Mirror WebSocket ----------

@@ -2,8 +2,9 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use mgo_core::{
     Action, ActionExecResult, ActionOutcome, BackendError, ControlBackend, DeviceDescriptor,
-    ErrorCode, HumanInputEvent, LatencyStats, ObserveSnapshot, PeerRecord, PeerRegistry, RgbaFrame,
-    StreamHandle, TargetKind, UiNode, decode_png_to_rgba, now_ms, sign_peer_request,
+    ErrorCode, HumanInputEvent, LatencyStats, ObserveSnapshot, PeerRecord, PeerRegistry,
+    PeerTrustState, RgbaFrame, StreamHandle, TargetKind, UiNode, decode_png_to_rgba, now_ms,
+    sign_peer_request,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -71,6 +72,12 @@ impl RemotePeerBackend {
         let rec = self.peers.get_record(peer_id).ok_or_else(|| {
             BackendError::Peer(ErrorCode::PeerNotPaired, "peer not paired".into())
         })?;
+        if rec.state == PeerTrustState::Revoked {
+            return Err(BackendError::Peer(
+                ErrorCode::PeerRevoked,
+                format!("peer {peer_id} is locally revoked"),
+            ));
+        }
         Ok((rec, remote_device_id.to_string()))
     }
 
@@ -94,12 +101,12 @@ impl RemotePeerBackend {
             .map_err(|e| BackendError::Unavailable(format!("remote peer request failed: {e}")))
     }
 
-    async fn signed_post(
+    async fn signed_post_raw(
         &self,
         peer: &PeerRecord,
         path: &str,
         body_bytes: Vec<u8>,
-    ) -> Result<reqwest::Response, BackendError> {
+    ) -> Result<reqwest::Response, reqwest::Error> {
         let ts = now_ms();
         let nonce = Uuid::new_v4().simple().to_string();
         let sig = sign_peer_request(&peer.shared_key, ts, &nonce, "POST", path, &body_bytes);
@@ -114,7 +121,6 @@ impl RemotePeerBackend {
             .body(body_bytes)
             .send()
             .await
-            .map_err(|e| BackendError::Unavailable(format!("remote peer request failed: {e}")))
     }
 
     async fn map_error(resp: reqwest::Response) -> BackendError {
@@ -262,16 +268,34 @@ impl ControlBackend for RemotePeerBackend {
             simulate_unknown,
         })
         .map_err(|e| BackendError::Internal(e.to_string()))?;
-        let resp = self
-            .signed_post(&peer, "/api/v2/peer/remote/action", body)
-            .await?;
+        let resp = match self
+            .signed_post_raw(&peer, "/api/v2/peer/remote/action", body)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) if e.is_connect() => {
+                return Err(BackendError::Unavailable(format!(
+                    "remote peer unreachable before send: {e}"
+                )));
+            }
+            Err(e) => {
+                // Post-send timeout / broken transport MUST be sealed as OutcomeUnknown (never auto-retried)
+                return Ok(ActionExecResult::unknown(format!(
+                    "remote peer transport error after dispatch (sealed unknown): {e}"
+                )));
+            }
+        };
         if !resp.status().is_success() {
             return Err(Self::map_error(resp).await);
         }
-        let parsed: RemoteActionResponse = resp
-            .json()
-            .await
-            .map_err(|e| BackendError::Internal(format!("decode remote action failed: {e}")))?;
+        let parsed: RemoteActionResponse = match resp.json().await {
+            Ok(p) => p,
+            Err(e) => {
+                return Ok(ActionExecResult::unknown(format!(
+                    "remote peer response decode failed after HTTP 200 (sealed unknown): {e}"
+                )));
+            }
+        };
         match parsed.outcome {
             ActionOutcome::Sent { .. } => Ok(ActionExecResult::ok("remote peer action executed")),
             ActionOutcome::OutcomeUnknown { reason } => Ok(ActionExecResult::unknown(reason)),

@@ -261,13 +261,13 @@ pub fn tool_definitions() -> Vec<Value> {
 }
 
 async fn get_value(http: &reqwest::Client, url: &str) -> Result<Value, String> {
-    http.get(url)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .json::<Value>()
-        .await
-        .map_err(|e| e.to_string())
+    let resp = http.get(url).send().await.map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("HTTP {status}: {text}"));
+    }
+    serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())
 }
 
 async fn post_value(
@@ -280,12 +280,13 @@ async fn post_value(
         Some(b) => req.json(b),
         None => req,
     };
-    req.send()
-        .await
-        .map_err(|e| e.to_string())?
-        .json::<Value>()
-        .await
-        .map_err(|e| e.to_string())
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("HTTP {status}: {text}"));
+    }
+    serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())
 }
 
 async fn dispatch_tool(
@@ -552,6 +553,7 @@ mod tests {
         let primary = start_daemon(DaemonConfig {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             mock: true,
+            mock_devices: 2,
             node_id: Some("node-mcp-primary".into()),
             node_name: "mcp-primary".into(),
             audit_path: None,
@@ -561,6 +563,7 @@ mod tests {
         let remote = start_daemon(DaemonConfig {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             mock: true,
+            mock_devices: 2,
             node_id: Some("node-mcp-remote".into()),
             node_name: "mcp-remote".into(),
             audit_path: None,
@@ -704,6 +707,16 @@ mod tests {
                 status["result"]["structuredContent"]["owner"]["kind"],
                 "human"
             );
+            let err_acq = call_rpc(
+                &http,
+                &base,
+                json!({
+                    "jsonrpc":"2.0","id":155,"method":"tools/call",
+                    "params":{"name":"mgo_ai_acquire","arguments":{"session_id":sid,"actor":"blocked"}}
+                }),
+            )
+            .await;
+            assert_eq!(err_acq["result"]["isError"], true);
             let _ = call_rpc(
                 &http,
                 &base,
