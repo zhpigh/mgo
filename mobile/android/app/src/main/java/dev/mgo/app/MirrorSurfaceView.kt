@@ -220,9 +220,12 @@ class MirrorSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         }
     }
 
-    fun releaseDecoder() {
+    fun releaseDecoder(clearCachedConfig: Boolean = false) {
         synchronized(codecLock) {
             releaseDecoderLocked()
+            if (clearCachedConfig) {
+                cachedConfig = null
+            }
         }
     }
 

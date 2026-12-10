@@ -30,19 +30,39 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
+import java.net.Proxy
 import java.net.Socket
 import java.net.URI
 import java.net.URL
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.min
 
 class MainActivity : Activity() {
 
+    companion object {
+        /** Bounded exponential backoff schedule: 500ms -> 1s -> 2s -> 4s -> 5s. */
+        private val RECONNECT_BACKOFF_MS = longArrayOf(500L, 1_000L, 2_000L, 4_000L, 5_000L)
+        private const val APPROVAL_POLL_MS = 1_500L
+        private const val APPROVAL_TICK_MS = 1_000L
+    }
+
+    private sealed class WsDisconnectOutcome {
+        object Transient : WsDisconnectOutcome()
+        data class Terminal(val reason: String) : WsDisconnectOutcome()
+    }
+
     private val bridge = MgoNativeBridge()
     private val io = Executors.newCachedThreadPool()
+    private val scheduler = Executors.newSingleThreadScheduledExecutor()
     private val wsActive = AtomicBoolean(false)
+    private val wsGeneration = AtomicLong(0L)
+    private val destroyed = AtomicBoolean(false)
 
     private lateinit var statusView: TextView
     private lateinit var peersContainer: LinearLayout
@@ -50,11 +70,33 @@ class MainActivity : Activity() {
     private lateinit var mirrorOverlay: FrameLayout
     private lateinit var mirrorSurface: MirrorSurfaceView
     private lateinit var mirrorTitle: TextView
+    private lateinit var releaseBtn: Button
+    private lateinit var approvalBanner: LinearLayout
+    private lateinit var approvalHeaderView: TextView
+    private lateinit var approvalTtlView: TextView
+    private lateinit var approvalReasonView: TextView
+    private lateinit var approvalApproveBtn: Button
+    private lateinit var approvalDismissBtn: Button
 
     @Volatile
     private var activeSessionId: String? = null
     @Volatile
+    private var activeDeviceName: String = "mgo"
+    @Volatile
+    private var activeOwnerKind: String = "idle"
+    @Volatile
+    private var activeFenceEpoch: Long = 1L
+    @Volatile
     private var activeWsOutput: OutputStream? = null
+    @Volatile
+    private var activeWsSocket: Socket? = null
+    @Volatile
+    private var currentPendingApproval: PendingApprovalItem? = null
+    @Volatile
+    private var approvalBusyPendingId: String? = null
+
+    private var approvalPollTask: ScheduledFuture<*>? = null
+    private var approvalTickTask: ScheduledFuture<*>? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -63,7 +105,9 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        destroyed.set(true)
         closeActiveMirror(asyncDelete = false)
+        scheduler.shutdownNow()
         io.shutdownNow()
         bridge.close()
         super.onDestroy()
@@ -133,6 +177,10 @@ class MainActivity : Activity() {
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
         )
 
+        val topOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Color.parseColor("#AA000000"))
@@ -156,11 +204,73 @@ class MainActivity : Activity() {
                 io.execute { bridge.humanTakeoverJson(sid) }
             }
         }
+        releaseBtn = Button(this).apply {
+            text = "Release"
+            visibility = View.GONE
+            setOnClickListener {
+                val sid = activeSessionId ?: return@setOnClickListener
+                io.execute { bridge.releaseHumanControl(sid) }
+            }
+        }
         topBar.addView(closeBtn)
         topBar.addView(mirrorTitle)
         topBar.addView(takeoverBtn)
+        topBar.addView(releaseBtn)
+        topOverlay.addView(topBar)
+
+        // Minimalist server-signed high-risk approval banner
+        approvalBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#E61C1208"))
+            setPadding(24, 18, 24, 18)
+            visibility = View.GONE
+        }
+        val approvalHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        approvalHeaderView = TextView(this).apply {
+            text = "High-Risk Approval"
+            textSize = 13f
+            setTextColor(Color.parseColor("#FDBA74"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        approvalTtlView = TextView(this).apply {
+            text = "60s"
+            textSize = 12f
+            setTextColor(Color.parseColor("#FB923C"))
+        }
+        approvalHeaderRow.addView(approvalHeaderView)
+        approvalHeaderRow.addView(approvalTtlView)
+
+        approvalReasonView = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#F1F5F9"))
+            setPadding(0, 6, 0, 12)
+        }
+
+        val approvalActionsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        approvalApproveBtn = Button(this).apply {
+            text = "Approve"
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { approveCurrentPending() }
+        }
+        approvalDismissBtn = Button(this).apply {
+            text = "Dismiss"
+            setOnClickListener { dismissCurrentPending() }
+        }
+        approvalActionsRow.addView(approvalApproveBtn)
+        approvalActionsRow.addView(approvalDismissBtn)
+
+        approvalBanner.addView(approvalHeaderRow)
+        approvalBanner.addView(approvalReasonView)
+        approvalBanner.addView(approvalActionsRow)
+        topOverlay.addView(approvalBanner)
+
         mirrorOverlay.addView(
-            topBar,
+            topOverlay,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP),
         )
 
@@ -290,43 +400,193 @@ class MainActivity : Activity() {
     private fun openMirror(deviceId: String, deviceName: String) {
         val baseUrl = bridge.baseUrl() ?: return
         io.execute {
-            val conn = (URL("$baseUrl/api/v2/sessions").openConnection() as HttpURLConnection).apply {
+            val conn = (URL("$baseUrl/api/v2/sessions").openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
+                connectTimeout = 5_000
+                readTimeout = 5_000
                 setRequestProperty("Content-Type", "application/json")
             }
-            conn.outputStream.use {
-                it.write(JSONObject().put("device_id", deviceId).toString().toByteArray())
+            val sid = try {
+                conn.outputStream.use {
+                    it.write(JSONObject().put("device_id", deviceId).toString().toByteArray(Charsets.UTF_8))
+                }
+                if (conn.responseCode !in 200..299) return@execute
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                JSONObject(body).getString("session_id")
+            } finally {
+                conn.disconnect()
             }
-            if (conn.responseCode !in 200..299) return@execute
-            val body = conn.inputStream.bufferedReader().readText()
-            val sid = JSONObject(body).getString("session_id")
+            if (destroyed.get()) return@execute
+
             activeSessionId = sid
+            activeDeviceName = deviceName
+            activeOwnerKind = "idle"
+            activeFenceEpoch = 1L
+            currentPendingApproval = null
+            approvalBusyPendingId = null
+
             runOnUiThread {
-                mirrorTitle.text = deviceName
+                updateMirrorHeader(statusTag = "connecting")
+                renderApprovalBanner(null)
                 mirrorOverlay.visibility = View.VISIBLE
             }
-            connectMirrorWebSocket(baseUrl, sid)
+            startApprovalPolling(sid)
+            connectMirrorWebSocket(baseUrl, sid, deviceName)
         }
     }
 
     private fun closeActiveMirror(asyncDelete: Boolean = true) {
         wsActive.set(false)
+        wsGeneration.incrementAndGet()
+        stopApprovalPolling()
+        val sock = activeWsSocket
+        activeWsSocket = null
         activeWsOutput = null
+        runCatching { sock?.close() }
+
         val sid = activeSessionId
         activeSessionId = null
-        mirrorSurface.releaseDecoder()
-        runOnUiThread { mirrorOverlay.visibility = View.GONE }
+        currentPendingApproval = null
+        approvalBusyPendingId = null
+        mirrorSurface.releaseDecoder(clearCachedConfig = true)
+        if (!destroyed.get()) {
+            runOnUiThread {
+                renderApprovalBanner(null)
+                mirrorOverlay.visibility = View.GONE
+            }
+        }
         val baseUrl = bridge.baseUrl() ?: return
         if (sid != null && asyncDelete && !io.isShutdown) {
             io.execute {
                 runCatching {
-                    val conn = URL("$baseUrl/api/v2/sessions/$sid").openConnection() as HttpURLConnection
+                    val conn = URL("$baseUrl/api/v2/sessions/$sid")
+                        .openConnection(Proxy.NO_PROXY) as HttpURLConnection
                     conn.requestMethod = "DELETE"
-                    conn.responseCode
+                    conn.connectTimeout = 3_000
+                    conn.readTimeout = 3_000
+                    try {
+                        conn.responseCode
+                    } finally {
+                        conn.disconnect()
+                    }
                 }
             }
         }
+    }
+
+    private fun startApprovalPolling(sessionId: String) {
+        stopApprovalPolling()
+        if (destroyed.get() || scheduler.isShutdown) return
+        approvalPollTask = scheduler.scheduleAtFixedRate(
+            {
+                if (destroyed.get() || activeSessionId != sessionId) return@scheduleAtFixedRate
+                val items = bridge.fetchPendingApprovals(sessionId)
+                val now = System.currentTimeMillis()
+                val next = items.firstOrNull { it.expiresAtMs > now }
+                currentPendingApproval = next
+                if (!destroyed.get()) {
+                    runOnUiThread { renderApprovalBanner(next) }
+                }
+            },
+            0L,
+            APPROVAL_POLL_MS,
+            TimeUnit.MILLISECONDS,
+        )
+        approvalTickTask = scheduler.scheduleAtFixedRate(
+            {
+                if (destroyed.get() || activeSessionId != sessionId) return@scheduleAtFixedRate
+                val item = currentPendingApproval ?: return@scheduleAtFixedRate
+                val rem = item.remainingSeconds()
+                if (rem <= 0L) {
+                    currentPendingApproval = null
+                    if (!destroyed.get()) {
+                        runOnUiThread { renderApprovalBanner(null) }
+                    }
+                } else if (!destroyed.get()) {
+                    runOnUiThread {
+                        approvalTtlView.text = "${rem}s"
+                        approvalTtlView.setTextColor(
+                            Color.parseColor(if (rem <= 10L) "#EF4444" else "#FB923C"),
+                        )
+                    }
+                }
+            },
+            APPROVAL_TICK_MS,
+            APPROVAL_TICK_MS,
+            TimeUnit.MILLISECONDS,
+        )
+    }
+
+    private fun stopApprovalPolling() {
+        approvalPollTask?.cancel(true)
+        approvalPollTask = null
+        approvalTickTask?.cancel(true)
+        approvalTickTask = null
+    }
+
+    private fun renderApprovalBanner(item: PendingApprovalItem?) {
+        if (item == null || item.remainingSeconds() <= 0L) {
+            approvalBanner.visibility = View.GONE
+            return
+        }
+        val rem = item.remainingSeconds()
+        val busy = approvalBusyPendingId == item.pendingId
+        approvalHeaderView.text = "High-Risk Approval • ${item.actionKind}"
+        approvalTtlView.text = "${rem}s"
+        approvalTtlView.setTextColor(
+            Color.parseColor(if (rem <= 10L) "#EF4444" else "#FB923C"),
+        )
+        approvalReasonView.text = item.displayReason()
+        approvalApproveBtn.text = if (busy) "Signing..." else "Approve"
+        approvalApproveBtn.isEnabled = !busy && rem > 0L
+        approvalDismissBtn.isEnabled = !busy
+        approvalBanner.visibility = View.VISIBLE
+    }
+
+    private fun approveCurrentPending() {
+        val sid = activeSessionId ?: return
+        val item = currentPendingApproval ?: return
+        if (approvalBusyPendingId != null) return
+        approvalBusyPendingId = item.pendingId
+        renderApprovalBanner(item)
+        io.execute {
+            val res = bridge.approvePending(sid, item.pendingId, approver = "android-shell")
+            approvalBusyPendingId = null
+            if (res.isSuccess) {
+                currentPendingApproval = null
+                if (!destroyed.get()) {
+                    runOnUiThread {
+                        renderApprovalBanner(null)
+                        statusView.text = "Approved ${item.actionKind} (daemon-signed token issued)"
+                    }
+                }
+            } else if (!destroyed.get()) {
+                val errMsg = res.exceptionOrNull()?.message ?: "approval failed"
+                runOnUiThread {
+                    renderApprovalBanner(currentPendingApproval)
+                    statusView.text = "Approval error: $errMsg"
+                }
+            }
+        }
+    }
+
+    private fun dismissCurrentPending() {
+        val item = currentPendingApproval ?: return
+        currentPendingApproval = null
+        renderApprovalBanner(null)
+        io.execute {
+            bridge.dismissPendingApproval(item.pendingId)
+        }
+    }
+
+    private fun updateMirrorHeader(statusTag: String? = null) {
+        val suffix = when {
+            statusTag != null -> " • $statusTag"
+            else -> " • $activeOwnerKind (f$activeFenceEpoch)"
+        }
+        mirrorTitle.text = "$activeDeviceName$suffix"
+        releaseBtn.visibility = if (activeOwnerKind == "human") View.VISIBLE else View.GONE
     }
 
     private fun sendWsHumanInput(type: String, x: Int, y: Int) {
@@ -337,16 +597,79 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Minimal RFC 6455 loopback WebSocket reader (zero OkHttp dependency). */
-    private fun connectMirrorWebSocket(baseUrl: String, sessionId: String) {
+    /**
+     * Minimal RFC 6455 loopback WebSocket reader (zero OkHttp dependency) with bounded
+     * exponential-backoff reconnect (500ms -> 1s -> 2s -> 4s -> 5s).
+     * Stops immediately with 0 retries on HTTP 403/404, WS close 4003 / PEER_REVOKED,
+     * session close, or Activity onDestroy().
+     */
+    private fun connectMirrorWebSocket(baseUrl: String, sessionId: String, deviceName: String) {
+        val gen = wsGeneration.incrementAndGet()
         wsActive.set(true)
-        val uri = URI(baseUrl)
+        var backoffIdx = 0
+
+        while (wsActive.get() && wsGeneration.get() == gen && !destroyed.get() && !isFinishing) {
+            val outcome = runSingleWebSocketAttempt(
+                baseUrl = baseUrl,
+                sessionId = sessionId,
+                gen = gen,
+                onConnected = {
+                    backoffIdx = 0
+                    if (!destroyed.get()) {
+                        runOnUiThread { updateMirrorHeader() }
+                    }
+                },
+            )
+
+            if (!wsActive.get() || wsGeneration.get() != gen || destroyed.get() || isFinishing) {
+                break
+            }
+
+            when (outcome) {
+                is WsDisconnectOutcome.Terminal -> {
+                    // Fail closed: 0 retries on 403 / PEER_REVOKED / closed session.
+                    wsActive.set(false)
+                    if (!destroyed.get()) {
+                        runOnUiThread {
+                            updateMirrorHeader(statusTag = "stopped (${outcome.reason})")
+                            statusView.text = "Mirror $deviceName stopped: ${outcome.reason}"
+                        }
+                    }
+                    break
+                }
+                is WsDisconnectOutcome.Transient -> {
+                    val delayMs = RECONNECT_BACKOFF_MS[min(backoffIdx, RECONNECT_BACKOFF_MS.lastIndex)]
+                    if (backoffIdx + 1 < RECONNECT_BACKOFF_MS.size) {
+                        backoffIdx += 1
+                    }
+                    if (!destroyed.get()) {
+                        runOnUiThread { updateMirrorHeader(statusTag = "reconnecting...") }
+                    }
+                    try {
+                        Thread.sleep(delayMs)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    private fun runSingleWebSocketAttempt(
+        baseUrl: String,
+        sessionId: String,
+        gen: Long,
+        onConnected: () -> Unit,
+    ): WsDisconnectOutcome {
+        val uri = runCatching { URI(baseUrl) }.getOrNull()
+            ?: return WsDisconnectOutcome.Terminal("invalid URL")
         val host = uri.host ?: "127.0.0.1"
         val port = if (uri.port > 0) uri.port else 80
         val path = "/ws/v2/sessions/$sessionId/mirror"
 
-        runCatching {
+        return try {
             Socket(host, port).use { sock ->
+                activeWsSocket = sock
                 val out = sock.getOutputStream()
                 activeWsOutput = out
                 val keyBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
@@ -361,44 +684,123 @@ class MainActivity : Activity() {
                 out.flush()
 
                 val input = DataInputStream(BufferedInputStream(sock.getInputStream()))
-                // Consume HTTP 101 response headers
-                var prev = 0
                 val hdrBuf = ByteArrayOutputStream()
-                while (wsActive.get()) {
+                while (wsActive.get() && wsGeneration.get() == gen && !destroyed.get()) {
                     val b = input.read()
-                    if (b < 0) return
+                    if (b < 0) return WsDisconnectOutcome.Transient
                     hdrBuf.write(b)
                     val s = hdrBuf.toString("US-ASCII")
                     if (s.endsWith("\r\n\r\n")) break
-                    prev = b
+                    if (hdrBuf.size() > 16 * 1024) {
+                        return WsDisconnectOutcome.Transient
+                    }
                 }
-                if (prev < 0) return
 
-                while (wsActive.get()) {
+                val headerText = hdrBuf.toString("US-ASCII")
+                val statusLine = headerText.lineSequence().firstOrNull().orEmpty()
+                val statusCode = statusLine.split(" ").getOrNull(1)?.toIntOrNull()
+                if (statusCode != 101) {
+                    val extra = readAvailableErrorSnippet(input)
+                    val combined = "$headerText $extra"
+                    if (statusCode == 403 || combined.contains("PEER_REVOKED", ignoreCase = true)) {
+                        return WsDisconnectOutcome.Terminal("PEER_REVOKED")
+                    }
+                    if (statusCode == 404) {
+                        return WsDisconnectOutcome.Terminal("session closed")
+                    }
+                    return WsDisconnectOutcome.Transient
+                }
+
+                onConnected()
+
+                while (wsActive.get() && wsGeneration.get() == gen && !destroyed.get()) {
                     val b0 = input.readUnsignedByte()
                     val b1 = input.readUnsignedByte()
                     val opcode = b0 and 0x0F
                     var len = (b1 and 0x7F).toLong()
                     if (len == 126L) len = input.readUnsignedShort().toLong()
                     else if (len == 127L) len = input.readLong()
-                    if (len < 0 || len > 16 * 1024 * 1024) break
+                    if (len < 0 || len > 16 * 1024 * 1024) return WsDisconnectOutcome.Transient
                     val payload = ByteArray(len.toInt())
                     input.readFully(payload)
                     when (opcode) {
                         0x1 -> {
-                            val msg = runCatching { JSONObject(String(payload, Charsets.UTF_8)) }.getOrNull()
-                            if (msg?.optString("type") == "init") {
-                                val w = msg.optInt("width", 360)
-                                val h = msg.optInt("height", 640)
-                                mirrorSurface.targetWidth = w
-                                mirrorSurface.targetHeight = h
+                            val text = String(payload, Charsets.UTF_8)
+                            if (text.contains("PEER_REVOKED", ignoreCase = true)) {
+                                return WsDisconnectOutcome.Terminal("PEER_REVOKED")
+                            }
+                            val msg = runCatching { JSONObject(text) }.getOrNull()
+                            if (msg != null) {
+                                val msgType = msg.optString("type")
+                                if (msgType == "init") {
+                                    val w = msg.optInt("width", 360)
+                                    val h = msg.optInt("height", 640)
+                                    mirrorSurface.targetWidth = w
+                                    mirrorSurface.targetHeight = h
+                                    onConnected()
+                                }
+                                msg.optJSONObject("owner")?.optString("kind")?.takeIf { it.isNotEmpty() }?.let {
+                                    activeOwnerKind = it
+                                }
+                                if (msg.has("fence_epoch")) {
+                                    activeFenceEpoch = msg.optLong("fence_epoch", activeFenceEpoch)
+                                }
+                                if (!destroyed.get()) {
+                                    runOnUiThread { updateMirrorHeader() }
+                                }
                             }
                         }
                         0x2 -> mirrorSurface.feedWireFrame(payload)
-                        0x8 -> break
+                        0x8 -> {
+                            val closeCode = if (payload.size >= 2) {
+                                ((payload[0].toInt() and 0xFF) shl 8) or (payload[1].toInt() and 0xFF)
+                            } else {
+                                1000
+                            }
+                            val closeReason = if (payload.size > 2) {
+                                String(payload, 2, payload.size - 2, Charsets.UTF_8)
+                            } else {
+                                ""
+                            }
+                            if (closeCode == 4003 || closeReason.contains("PEER_REVOKED", ignoreCase = true)) {
+                                return WsDisconnectOutcome.Terminal("PEER_REVOKED")
+                            }
+                            return WsDisconnectOutcome.Transient
+                        }
+                        0x9 -> sendMaskedPong(out, payload)
                     }
                 }
+                WsDisconnectOutcome.Transient
             }
+        } catch (_: Exception) {
+            WsDisconnectOutcome.Transient
+        } finally {
+            activeWsSocket = null
+            activeWsOutput = null
+        }
+    }
+
+    private fun readAvailableErrorSnippet(input: DataInputStream): String {
+        val avail = runCatching { input.available() }.getOrDefault(0).coerceIn(0, 1024)
+        if (avail <= 0) return ""
+        val buf = ByteArray(avail)
+        val n = runCatching { input.read(buf) }.getOrDefault(0)
+        return if (n > 0) String(buf, 0, n, Charsets.UTF_8) else ""
+    }
+
+    private fun sendMaskedPong(out: OutputStream, payload: ByteArray) {
+        if (payload.size > 125) return
+        val mask = ByteArray(4).also { SecureRandom().nextBytes(it) }
+        val frame = ByteArray(2 + 4 + payload.size)
+        frame[0] = 0x8A.toByte()
+        frame[1] = (0x80 or payload.size).toByte()
+        System.arraycopy(mask, 0, frame, 2, 4)
+        for (i in payload.indices) {
+            frame[6 + i] = (payload[i].toInt() xor mask[i % 4].toInt()).toByte()
+        }
+        runCatching {
+            out.write(frame)
+            out.flush()
         }
     }
 }
