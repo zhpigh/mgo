@@ -24,6 +24,7 @@ param(
     [string]$FromLocal = "",
     [string]$Archive = "",
     [string]$Checksum = "",
+    [switch]$AllowUnverified,
     [switch]$InstallSkill,
     [string]$SkillDir = $(if ($env:MGO_SKILL_DIR) { $env:MGO_SKILL_DIR } else { Join-Path $HOME ".agents\skills\mgo-control" }),
     [string]$DaemonUrl = $(if ($env:MGO_DAEMON_URL) { $env:MGO_DAEMON_URL } else { "http://127.0.0.1:17320" }),
@@ -48,6 +49,7 @@ Install Sources (choose one; defaults to GitHub Release download):
   -Repo <OWNER/REPO>   GitHub repository slug (default: zhpigh/mgo)
   -Archive <PATH>      Install from a pre-downloaded release .zip archive
   -Checksum <SHA256>   Verify archive against an explicit SHA-256 hex digest
+  -AllowUnverified     Explicit opt-in to skip SHA-256 verification if SHA256SUMS.txt is missing
   -FromLocal <DIR>     Install from a local Cargo build dir (e.g. .\target\release)
 
 Destinations & Extras:
@@ -256,6 +258,23 @@ try {
             }
             if ($Checksum) {
                 Test-ArchiveSha256 -FilePath $Archive -ExpectedHex $Checksum
+            } else {
+                $archiveBase = [System.IO.Path]::GetFileName($Archive)
+                $adjSums = Join-Path (Split-Path -Parent (Resolve-Path -LiteralPath $Archive).Path) "SHA256SUMS.txt"
+                $expectedHash = $null
+                if (Test-Path -LiteralPath $adjSums -PathType Leaf) {
+                    $matchLine = Get-Content -Path $adjSums | Where-Object { $_ -match ("(\s|\*)" + [regex]::Escape($archiveBase) + "$") } | Select-Object -First 1
+                    if ($matchLine) {
+                        $expectedHash = ($matchLine -split '\s+')[0]
+                    }
+                }
+                if ($expectedHash) {
+                    Test-ArchiveSha256 -FilePath $Archive -ExpectedHex $expectedHash
+                } elseif ($AllowUnverified) {
+                    Write-WarnMsg "No -Checksum or adjacent SHA256SUMS.txt entry for $archiveBase; continuing due to -AllowUnverified."
+                } else {
+                    throw "No -Checksum or adjacent SHA256SUMS.txt entry for $archiveBase; refusing unverified archive (pass -Checksum <sha256> or -AllowUnverified to override)."
+                }
             }
             $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("mgo-install-" + [System.Guid]::NewGuid().ToString("N"))
             New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
@@ -296,17 +315,28 @@ try {
             if ($Checksum) {
                 Test-ArchiveSha256 -FilePath $zipPath -ExpectedHex $Checksum
             } else {
+                $sumsDownloaded = $false
                 try {
                     Invoke-WebRequest -Uri $sumsUrl -OutFile $sumsPath -UseBasicParsing
+                    $sumsDownloaded = $true
+                } catch {
+                    $sumsDownloaded = $false
+                }
+
+                if ($sumsDownloaded) {
                     $matchLine = Get-Content -Path $sumsPath | Where-Object { $_ -match ("(\s|\*)" + [regex]::Escape($archiveName) + "$") } | Select-Object -First 1
                     if ($matchLine) {
                         $expectedHash = ($matchLine -split '\s+')[0]
                         Test-ArchiveSha256 -FilePath $zipPath -ExpectedHex $expectedHash
+                    } elseif ($AllowUnverified) {
+                        Write-WarnMsg "SHA256SUMS.txt did not contain $archiveName; continuing due to -AllowUnverified."
                     } else {
-                        Write-WarnMsg "SHA256SUMS.txt did not contain $archiveName; skipping checksum check."
+                        throw "SHA256SUMS.txt did not contain an entry for $archiveName; refusing unverified archive (pass -Checksum <sha256> or -AllowUnverified to override)."
                     }
-                } catch {
-                    Write-WarnMsg "SHA256SUMS.txt not found at $sumsUrl; skipping checksum check."
+                } elseif ($AllowUnverified) {
+                    Write-WarnMsg "SHA256SUMS.txt not found at $sumsUrl; continuing due to -AllowUnverified."
+                } else {
+                    throw "SHA256SUMS.txt not found at $sumsUrl; refusing unverified download (pass -Checksum <sha256> or -AllowUnverified to override)."
                 }
             }
 

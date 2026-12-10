@@ -21,6 +21,7 @@ DAEMON_URL="$DEFAULT_DAEMON_URL"
 FROM_LOCAL=""
 TARBALL=""
 EXPECTED_SHA256=""
+ALLOW_UNVERIFIED=0
 INSTALL_SKILL=0
 RUN_DOCTOR=1
 DRY_RUN=0
@@ -48,6 +49,7 @@ Install Sources (choose one; defaults to GitHub Release download):
   --repo <OWNER/REPO>    GitHub repository slug (default: ${DEFAULT_REPO})
   --tarball <PATH>       Install from a pre-downloaded release .tar.gz archive
   --checksum <SHA256>    Verify archive against an explicit SHA-256 hex digest
+  --allow-unverified     Explicit opt-in to skip SHA-256 verification if SHA256SUMS.txt is missing
   --from-local [DIR]     Install from a local Cargo build dir (default: ./target/release)
 
 Destinations & Extras:
@@ -115,6 +117,10 @@ parse_args() {
         [[ $# -ge 2 ]] || die "--checksum requires a SHA-256 hex digest"
         EXPECTED_SHA256="$2"
         shift 2
+        ;;
+      --allow-unverified)
+        ALLOW_UNVERIFIED=1
+        shift
         ;;
       --from-local)
         if [[ $# -ge 2 && "$2" != -* ]]; then
@@ -284,23 +290,35 @@ prepare_from_release() {
 
   if [[ -n "$EXPECTED_SHA256" ]]; then
     verify_checksum "$archive_path" "$EXPECTED_SHA256"
-  elif curl -fsSL -o "$sums_path" "$sums_url" 2>/dev/null; then
-    local expected
-    expected="$(awk -v name="$archive_name" '$2 == name || $2 == "*"name {print $1; exit}' "$sums_path")"
-    if [[ -n "$expected" ]]; then
-      verify_checksum "$archive_path" "$expected"
-    else
-      warn "SHA256SUMS.txt did not contain an entry for ${archive_name}; skipping checksum check"
-    fi
   else
-    warn "SHA256SUMS.txt not found at ${sums_url}; skipping checksum check"
+    local sums_downloaded=0
+    if curl -fsSL -o "$sums_path" "$sums_url" 2>/dev/null; then
+      sums_downloaded=1
+    fi
+
+    if [[ "$sums_downloaded" -eq 1 ]]; then
+      local expected
+      expected="$(awk -v name="$archive_name" '$2 == name || $2 == "*"name {print $1; exit}' "$sums_path")"
+      if [[ -n "$expected" ]]; then
+        verify_checksum "$archive_path" "$expected"
+      elif [[ "$ALLOW_UNVERIFIED" -eq 1 ]]; then
+        warn "SHA256SUMS.txt did not contain an entry for ${archive_name}; continuing due to --allow-unverified"
+      else
+        die "SHA256SUMS.txt did not contain an entry for ${archive_name}; refusing unverified archive (pass --checksum <sha256> or --allow-unverified to override)"
+      fi
+    elif [[ "$ALLOW_UNVERIFIED" -eq 1 ]]; then
+      warn "SHA256SUMS.txt not found at ${sums_url}; continuing due to --allow-unverified"
+    else
+      die "SHA256SUMS.txt not found at ${sums_url}; refusing unverified download (pass --checksum <sha256> or --allow-unverified to override)"
+    fi
   fi
 
-  extract_tarball "$archive_path"
+  extract_tarball "$archive_path" 1
 }
 
 extract_tarball() {
   local archive_path="$1"
+  local already_verified="${2:-0}"
   [[ -f "$archive_path" ]] || die "Tarball not found: ${archive_path}"
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -312,8 +330,24 @@ extract_tarball() {
     TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mgo-install.XXXXXX")"
   fi
 
-  if [[ -n "$EXPECTED_SHA256" && -n "$TARBALL" ]]; then
-    verify_checksum "$archive_path" "$EXPECTED_SHA256"
+  if [[ "$already_verified" -ne 1 ]]; then
+    if [[ -n "$EXPECTED_SHA256" ]]; then
+      verify_checksum "$archive_path" "$EXPECTED_SHA256"
+    else
+      local adj_sums archive_base expected=""
+      adj_sums="$(dirname "$archive_path")/SHA256SUMS.txt"
+      archive_base="$(basename "$archive_path")"
+      if [[ -f "$adj_sums" ]]; then
+        expected="$(awk -v name="$archive_base" '$2 == name || $2 == "*"name {print $1; exit}' "$adj_sums")"
+      fi
+      if [[ -n "$expected" ]]; then
+        verify_checksum "$archive_path" "$expected"
+      elif [[ "$ALLOW_UNVERIFIED" -eq 1 ]]; then
+        warn "No --checksum or adjacent SHA256SUMS.txt entry for ${archive_base}; continuing due to --allow-unverified"
+      else
+        die "No --checksum or adjacent SHA256SUMS.txt entry for ${archive_base}; refusing unverified archive (pass --checksum <sha256> or --allow-unverified to override)"
+      fi
+    fi
   fi
 
   local extract_dir="${TMP_DIR}/extract"

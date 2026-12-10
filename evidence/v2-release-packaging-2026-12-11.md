@@ -20,6 +20,7 @@
 | 6 | `python3` 42-link coverage check on `docs/hardware-verification-runbook.md` | **PASS** (`exit 0`) | Verified exact bijection of all 42 unique links (`#1`–`#42`: `A1–A3`, `C1–C3`, `B1–B9`, `D1–D27`) |
 | 7 | `cargo fmt --all -- --check` | **PASS** (`exit 0`) | Formatting clean |
 | 8 | `just check` (`fmt`, `clippy -D warnings`, `cargo test --workspace`, `verify --mock --json`, `mgo-desktop --smoke-mock`) | **PASS** (`exit 0`) | All 8 mock verification checks passed (`is_mock: true`, `ws_active_p95_ms: 1`, `audit_coverage_complete: true`); `mgo-desktop --smoke-mock` passed (`frames_decoded: 11`, `preemption_verified: true`, `isolation_verified: true`) |
+| 9 | Post-review hardening re-validation (`scripts/install.sh`, `scripts/install.ps1`, `.github/workflows/release.yml`, `docs/hardware-verification-runbook.md`) | **PASS** (`exit 0`) | Verified fail-closed missing-checksum rejection, `--allow-unverified` opt-in, mismatch rejection even with `--allow-unverified`, `Test-ArchiveSha256` outside `try/catch`, `GH_REPO` + `--repo "$GH_REPO"` on all 3 `gh release` commands, and zero invalid `mgo verify --device remote:*` commands across all 42 links |
 
 ## Honest Limitations
 

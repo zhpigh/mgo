@@ -206,6 +206,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
@@ -224,13 +225,14 @@ jobs:
             exit 1
           fi
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/mgo-*.tar.gz dist/mgo-*.zip dist/SHA256SUMS.txt --clobber
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/mgo-*.tar.gz dist/mgo-*.zip dist/SHA256SUMS.txt --repo "$GH_REPO" --clobber
           else
             gh release create "$TAG" \
               dist/mgo-*.tar.gz \
               dist/mgo-*.zip \
               dist/SHA256SUMS.txt \
+              --repo "$GH_REPO" \
               --draft \
               --title "mgo ${TAG}" \
               --generate-notes
