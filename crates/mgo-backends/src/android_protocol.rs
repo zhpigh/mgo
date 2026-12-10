@@ -25,12 +25,31 @@ pub const PACKET_FLAG_CONFIG: u64 = 1u64 << 62;
 pub const PACKET_FLAG_KEY_FRAME: u64 = 1u64 << 61;
 
 // ControlMessage types (client -> server) verified from ControlMessage.java in scrcpy 5.0.1
+// (`/opt/homebrew/share/scrcpy/scrcpy-server`, git rev dc8a55a24c27ae78ae202b5a3288da681d0f141a):
+// - TYPE_INJECT_KEYCODE      (0): [type:u8][action:u8][keycode:i32 BE][repeat:i32 BE][metastate:i32 BE] (14B)
+// - TYPE_INJECT_TEXT         (1): [type:u8][len:u32 BE][utf8:len B] (max 300B per INJECT_TEXT_MAX_LENGTH)
+// - TYPE_INJECT_TOUCH_EVENT  (2): [type:u8][action:u8][pointer_id:i64 BE][x:i32 BE][y:i32 BE]
+//                                 [w:u16 BE][h:u16 BE][pressure:u16 BE][action_btn:i32 BE][buttons:i32 BE] (32B)
+// - TYPE_INJECT_SCROLL_EVENT (3): [type:u8][x:i32 BE][y:i32 BE][w:u16 BE][h:u16 BE]
+//                                 [hscroll:i16 BE fp][vscroll:i16 BE fp][buttons:i32 BE] (21B)
+// - TYPE_GET_CLIPBOARD       (8): [type:u8][copy_key:u8] (2B)
+// - TYPE_SET_CLIPBOARD       (9): [type:u8][seq:u64 BE][paste:u8][len:u32 BE][utf8:len B]
+//                                 (server max 262_130B per CLIPBOARD_TEXT_MAX_LENGTH)
+// - TYPE_START_APP          (16): [type:u8][len:u8][utf8:len B]
 pub const CTRL_TYPE_INJECT_KEYCODE: u8 = 0;
 pub const CTRL_TYPE_INJECT_TEXT: u8 = 1;
 pub const CTRL_TYPE_INJECT_TOUCH_EVENT: u8 = 2;
+pub const CTRL_TYPE_INJECT_SCROLL_EVENT: u8 = 3;
 pub const CTRL_TYPE_GET_CLIPBOARD: u8 = 8;
 pub const CTRL_TYPE_SET_CLIPBOARD: u8 = 9;
 pub const CTRL_TYPE_START_APP: u8 = 16;
+
+/// Verified `ControlMessageReader.INJECT_TEXT_MAX_LENGTH` in scrcpy 5.0.1.
+pub const INJECT_TEXT_MAX_LENGTH: usize = 300;
+/// Verified `ControlMessageReader.CLIPBOARD_TEXT_MAX_LENGTH` in scrcpy 5.0.1 (`262144 - 14`).
+pub const CLIPBOARD_TEXT_MAX_LENGTH: usize = 262_130;
+/// Conservative mgo safety cap (64 KiB) for clipboard text injection.
+pub const SAFE_CLIPBOARD_TEXT_MAX_BYTES: usize = 65_536;
 
 // DeviceMessage types (server -> client) verified from DeviceMessage.java in scrcpy 5.0.1
 pub const DEV_MSG_TYPE_CLIPBOARD: u8 = 0;
@@ -156,7 +175,54 @@ pub fn encode_inject_touch(
     buf
 }
 
-/// Encodes `TYPE_INJECT_KEYCODE` (14 bytes) per scrcpy 5.0.1.
+/// Converts a normalized scroll delta in `[-1.0, 1.0]` to scrcpy 5.0.1's signed
+/// 16-bit fixed-point encoding (inverse of `Binary.i16FixedPointToFloat`):
+/// - `NaN` -> `0`
+/// - `<= -1.0` -> `i16::MIN` (`-32768`, `-0x8000`; server decodes `-1.0f * 16.0f`)
+/// - `>= +1.0` -> `i16::MAX` (`+32767`, `0x7fff`; server decodes `+1.0f * 16.0f`)
+/// - intermediate values -> `round(clamped * 32768.0)` clamped to `i16::MIN..=i16::MAX`
+pub fn float_to_i16_fixed_point(value: f32) -> i16 {
+    if value.is_nan() {
+        return 0;
+    }
+    let clamped = value.clamp(-1.0, 1.0);
+    let scaled = (clamped * 32768.0f32).round() as i32;
+    scaled.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+}
+
+/// Encodes `TYPE_INJECT_SCROLL_EVENT` (21 bytes) verified against scrcpy 5.0.1
+/// `ControlMessageReader.parseInjectScrollEvent`:
+/// - `[0]`      type = `3` (`CTRL_TYPE_INJECT_SCROLL_EVENT`)
+/// - `[1..5]`   position.x (`i32 BE`)
+/// - `[5..9]`   position.y (`i32 BE`)
+/// - `[9..11]`  screen_width (`u16 BE`)
+/// - `[11..13]` screen_height (`u16 BE`)
+/// - `[13..15]` hscroll (`i16 BE` fixed-point in `[-1.0, 1.0]`; server multiplies by `16.0f`)
+/// - `[15..17]` vscroll (`i16 BE` fixed-point in `[-1.0, 1.0]`; server multiplies by `16.0f`)
+/// - `[17..21]` buttons (`i32 BE`)
+pub fn encode_inject_scroll_event(
+    x: i32,
+    y: i32,
+    screen_width: u16,
+    screen_height: u16,
+    hscroll: f32,
+    vscroll: f32,
+    buttons: i32,
+) -> [u8; 21] {
+    let mut buf = [0u8; 21];
+    buf[0] = CTRL_TYPE_INJECT_SCROLL_EVENT;
+    buf[1..5].copy_from_slice(&x.to_be_bytes());
+    buf[5..9].copy_from_slice(&y.to_be_bytes());
+    buf[9..11].copy_from_slice(&screen_width.to_be_bytes());
+    buf[11..13].copy_from_slice(&screen_height.to_be_bytes());
+    buf[13..15].copy_from_slice(&float_to_i16_fixed_point(hscroll).to_be_bytes());
+    buf[15..17].copy_from_slice(&float_to_i16_fixed_point(vscroll).to_be_bytes());
+    buf[17..21].copy_from_slice(&buttons.to_be_bytes());
+    buf
+}
+
+/// Encodes `TYPE_INJECT_KEYCODE` (14 bytes) per scrcpy 5.0.1 `ControlMessageReader.parseInjectKeycode`:
+/// `[type=0:u8][action:u8][keycode:i32 BE][repeat:i32 BE][metastate:i32 BE]`.
 pub fn encode_inject_keycode(action: u8, keycode: u32, repeat: u32, metastate: u32) -> [u8; 14] {
     let mut buf = [0u8; 14];
     buf[0] = CTRL_TYPE_INJECT_KEYCODE;
@@ -207,23 +273,43 @@ pub fn encode_start_app(app_name: &str) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+/// Maps common key names (case-insensitive, optional `KEYCODE_` prefix) to
+/// Android `KeyEvent.KEYCODE_*` integers. Returns `0` (`KEYCODE_UNKNOWN`) for
+/// unrecognized keys so callers can fail closed.
 pub fn map_key_to_android_keycode(key: &str) -> u32 {
-    match key.to_ascii_lowercase().as_str() {
+    let normalized = key.trim().to_ascii_lowercase();
+    let k = normalized.strip_prefix("keycode_").unwrap_or(&normalized);
+    match k {
         "home" => 3,
         "back" | "escape" | "esc" => 4,
-        "enter" | "return" => 66,
-        "backspace" | "del" => 67,
+        "up" | "arrowup" | "arrow_up" | "dpad_up" => 19,
+        "down" | "arrowdown" | "arrow_down" | "dpad_down" => 20,
+        "left" | "arrowleft" | "arrow_left" | "dpad_left" => 21,
+        "right" | "arrowright" | "arrow_right" | "dpad_right" => 22,
+        "center" | "dpad_center" => 23,
+        "volumeup" | "volume_up" | "vol_up" => 24,
+        "volumedown" | "volume_down" | "vol_down" => 25,
+        "power" => 26,
         "tab" => 61,
         "space" => 62,
-        "up" | "arrowup" => 19,
-        "down" | "arrowdown" => 20,
-        "left" | "arrowleft" => 21,
-        "right" | "arrowright" => 22,
-        "power" => 26,
-        "volume_up" => 24,
-        "volume_down" => 25,
-        "recent" | "app_switch" => 187,
-        other => other.parse::<u32>().unwrap_or(0),
+        "enter" | "return" => 66,
+        "backspace" | "del" => 67,
+        "menu" => 82,
+        "search" => 84,
+        "pageup" | "page_up" => 92,
+        "pagedown" | "page_down" => 93,
+        "delete" | "forward_del" | "forwarddelete" | "forward_delete" => 112,
+        "move_home" => 122,
+        "end" | "move_end" => 123,
+        "mute" | "volume_mute" | "volumemute" => 164,
+        "recent" | "recents" | "app_switch" | "appswitch" => 187,
+        "sleep" => 223,
+        "wake" | "wakeup" | "wake_up" => 224,
+        other => other
+            .parse::<u32>()
+            .ok()
+            .filter(|&c| c > 0 && c <= i32::MAX as u32)
+            .unwrap_or(0),
     }
 }
 
@@ -413,6 +499,12 @@ R5CW10ABCD             unauthorized usb:1-1 transport_id:2
         assert_eq!(clip[9], 1);
         assert_eq!(u32::from_be_bytes(clip[10..14].try_into().unwrap()), 5);
         assert_eq!(&clip[14..], b"hello");
+
+        let scroll = encode_inject_scroll_event(100, 200, 1080, 2400, 0.5, -1.0, 0);
+        assert_eq!(scroll.len(), 21);
+        assert_eq!(scroll[0], CTRL_TYPE_INJECT_SCROLL_EVENT);
+        assert_eq!(i16::from_be_bytes([scroll[13], scroll[14]]), 0x4000);
+        assert_eq!(i16::from_be_bytes([scroll[15], scroll[16]]), i16::MIN);
     }
 
     #[test]

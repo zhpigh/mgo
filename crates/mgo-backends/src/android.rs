@@ -2,10 +2,26 @@ use crate::android_protocol::{
     AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_UP, AMOTION_EVENT_ACTION_DOWN,
     AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_UP, DEV_MSG_TYPE_ACK_CLIPBOARD,
     DEV_MSG_TYPE_CLIPBOARD, DEV_MSG_TYPE_UHID_OUTPUT, DEVICE_NAME_FIELD_LENGTH,
-    POINTER_ID_GENERIC_FINGER, SCRCPY_REMOTE_JAR_PATH, VideoHeaderPacket, build_scrcpy_server_args,
-    encode_inject_keycode, encode_inject_text, encode_inject_touch, encode_set_clipboard,
+    INJECT_TEXT_MAX_LENGTH, POINTER_ID_GENERIC_FINGER, SAFE_CLIPBOARD_TEXT_MAX_BYTES,
+    SCRCPY_REMOTE_JAR_PATH, VideoHeaderPacket, build_scrcpy_server_args,
     map_key_to_android_keycode, parse_adb_devices_output, parse_device_meta_name,
     parse_uiautomator_xml, parse_video_packet_header,
+};
+/// Verified `scrcpy 5.0.1` binary control wire encoders (verified against
+/// `/opt/homebrew/share/scrcpy/scrcpy-server` `ControlMessageReader` + `Binary`):
+/// - `INJECT_KEYCODE` (type 0, 14B): `action:u8 (DOWN=0/UP=1)`, `keycode:i32 BE`,
+///   `repeat:i32 BE`, `metastate:i32 BE`
+/// - `INJECT_TEXT` (type 1, 5+N B): `len:u32 BE`, `utf8:[u8; len]` (printable ASCII <= 300B)
+/// - `INJECT_TOUCH_EVENT` (type 2, 32B): `action:u8`, `pointer_id:i64 BE`, `x:i32 BE`, `y:i32 BE`,
+///   `w:u16 BE`, `h:u16 BE`, `pressure:u16 BE`, `action_btn:i32 BE`, `buttons:i32 BE`
+/// - `INJECT_SCROLL_EVENT` (type 3, 21B): `x:i32 BE`, `y:i32 BE`, `screen_w:u16 BE`,
+///   `screen_h:u16 BE`, `hscroll:i16 BE` (`[-1.0, 1.0]` fp, server `* 16.0`),
+///   `vscroll:i16 BE` (same), `buttons:i32 BE`
+/// - `SET_CLIPBOARD` (type 9, 14+N B): `sequence:u64 BE` (non-zero requests ACK),
+///   `paste:u8 (0|1)`, `text_len:u32 BE`, `utf8:[u8; text_len]`
+pub use crate::android_protocol::{
+    encode_inject_keycode, encode_inject_scroll_event, encode_inject_text, encode_inject_touch,
+    encode_set_clipboard, float_to_i16_fixed_point,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -23,15 +39,63 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, RwLock, broadcast};
-use tokio::time::{Duration, sleep, timeout};
+use tokio::sync::{Mutex, Notify, RwLock, broadcast};
+use tokio::time::{Duration, Instant, sleep, timeout};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-const INJECT_TEXT_MAX_LENGTH: usize = 300;
 const MAX_GOP_PACKETS: usize = 60;
 const MAX_PORT_ALLOC_ATTEMPTS: usize = 64;
 const MAX_FORWARD_BIND_RETRIES: usize = 3;
+const CLIPBOARD_ACK_TIMEOUT_MS: u64 = 500;
+
+/// Returns `true` iff `text` is safe for scrcpy 5.0.1 `TYPE_INJECT_TEXT`:
+/// non-empty, `<= 300` bytes (`INJECT_TEXT_MAX_LENGTH`), and printable ASCII
+/// (`0x20..=0x7e`; excludes `\n`, `\r`, `\t`, control chars, and non-ASCII UTF-8
+/// which must route through `TYPE_SET_CLIPBOARD(paste=true)`).
+fn is_scrcpy_injectable_ascii(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= INJECT_TEXT_MAX_LENGTH
+        && text.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
+/// Encodes printable ASCII text for fallback `adb shell input text <arg>` when no
+/// scrcpy control stream is connected.
+///
+/// Fails closed for:
+/// - empty text or payloads exceeding `SAFE_CLIPBOARD_TEXT_MAX_BYTES` (`InvalidInput`)
+/// - non-ASCII / Unicode / Emoji, control characters (`\n`, `\r`, `\t`), `> 300B`,
+///   or literal `%s` which Android's `input text` rewrites to space (`Unavailable`)
+///
+/// Escapes spaces as `%s` and wraps in POSIX single quotes (escaping `'` as `'\''`)
+/// so Android `/system/bin/sh` performs zero command/variable/glob expansion.
+fn encode_adb_shell_input_text(text: &str) -> Result<String, BackendError> {
+    if text.is_empty() {
+        return Err(BackendError::InvalidInput("text must not be empty".into()));
+    }
+    if text.len() > SAFE_CLIPBOARD_TEXT_MAX_BYTES {
+        return Err(BackendError::InvalidInput(format!(
+            "text exceeds maximum safe payload of {SAFE_CLIPBOARD_TEXT_MAX_BYTES} bytes"
+        )));
+    }
+    if !is_scrcpy_injectable_ascii(text) || text.contains("%s") {
+        return Err(BackendError::Unavailable(
+            "non-ASCII, multiline, `%s`, or >300B text requires an active scrcpy control stream; start the Android stream first"
+                .into(),
+        ));
+    }
+    let mut quoted = String::with_capacity(text.len() + 8);
+    quoted.push('\'');
+    for ch in text.chars() {
+        match ch {
+            ' ' => quoted.push_str("%s"),
+            '\'' => quoted.push_str("'\\''"),
+            other => quoted.push(other),
+        }
+    }
+    quoted.push('\'');
+    Ok(quoted)
+}
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let bin = if cfg!(windows) {
@@ -499,6 +563,7 @@ struct ScrcpyStreamState {
     control_writer: Arc<Mutex<tokio::net::tcp::OwnedWriteHalf>>,
     last_clipboard: Arc<RwLock<Option<String>>>,
     last_clipboard_ack: Arc<AtomicU64>,
+    clipboard_ack_notify: Arc<Notify>,
     clipboard_seq: Arc<AtomicU64>,
     latency: Arc<Mutex<LatencyTracker>>,
     child: Mutex<Box<dyn ScrcpyProcess>>,
@@ -537,20 +602,45 @@ impl ScrcpyStreamState {
     }
 
     async fn send_keycode_tap(&self, keycode: u32) -> Result<(), BackendError> {
-        let mut writer = self.control_writer.lock().await;
-        writer
-            .write_all(&encode_inject_keycode(
-                AKEY_EVENT_ACTION_DOWN,
-                keycode,
-                0,
-                0,
-            ))
-            .await
-            .map_err(|e| BackendError::Unavailable(e.to_string()))?;
-        writer
-            .write_all(&encode_inject_keycode(AKEY_EVENT_ACTION_UP, keycode, 0, 0))
-            .await
-            .map_err(|e| BackendError::Unavailable(e.to_string()))
+        let mut combined = [0u8; 28];
+        combined[0..14].copy_from_slice(&encode_inject_keycode(
+            AKEY_EVENT_ACTION_DOWN,
+            keycode,
+            0,
+            0,
+        ));
+        combined[14..28].copy_from_slice(&encode_inject_keycode(
+            AKEY_EVENT_ACTION_UP,
+            keycode,
+            0,
+            0,
+        ));
+        self.write_ctrl(&combined).await
+    }
+
+    async fn send_scroll(
+        &self,
+        x: i32,
+        y: i32,
+        hscroll: f32,
+        vscroll: f32,
+        buttons: i32,
+    ) -> Result<(), BackendError> {
+        let w = *self.width.read().await as u16;
+        let h = *self.height.read().await as u16;
+        let pkt = encode_inject_scroll_event(x, y, w, h, hscroll, vscroll, buttons);
+        self.write_ctrl(&pkt).await
+    }
+
+    /// Allocates a monotonically increasing non-zero `sequence` for `SET_CLIPBOARD`
+    /// (`0` is `ControlMessage.SEQUENCE_INVALID` in scrcpy 5.0.1 and suppresses ACK).
+    fn next_clipboard_sequence(&self) -> u64 {
+        loop {
+            let seq = self.clipboard_seq.fetch_add(1, Ordering::SeqCst);
+            if seq != 0 {
+                return seq;
+            }
+        }
     }
 
     async fn shutdown(&self) {
@@ -647,6 +737,79 @@ impl AndroidBackend {
 
     fn parse_serial(device_id: &str) -> &str {
         device_id.strip_prefix("android:").unwrap_or(device_id)
+    }
+
+    async fn active_stream(&self, serial: &str) -> Option<Arc<ScrcpyStreamState>> {
+        self.streams.read().await.get(serial).cloned()
+    }
+
+    /// Injects a verified scrcpy 5.0.1 `TYPE_INJECT_SCROLL_EVENT` (21B) over the
+    /// active control socket for `device_id`. `hscroll`/`vscroll` are clamped to
+    /// `[-1.0, 1.0]` fixed-point (server scales by `16.0f`).
+    pub async fn inject_scroll(
+        &self,
+        device_id: &str,
+        x: i32,
+        y: i32,
+        hscroll: f32,
+        vscroll: f32,
+        buttons: i32,
+    ) -> Result<(), BackendError> {
+        let serial = Self::parse_serial(device_id);
+        self.check_device_ready(serial).await?;
+        let stream = self.active_stream(serial).await.ok_or_else(|| {
+            BackendError::Unavailable(
+                "scroll requires an active scrcpy control stream; start the Android stream first"
+                    .into(),
+            )
+        })?;
+        let t0 = now_ms();
+        stream.send_scroll(x, y, hscroll, vscroll, buttons).await?;
+        stream
+            .latency
+            .lock()
+            .await
+            .record(now_ms().saturating_sub(t0));
+        Ok(())
+    }
+
+    async fn adb_input_keyevent(&self, serial: &str, keycode: u32) -> Result<(), BackendError> {
+        let args = vec![
+            "-s".to_string(),
+            serial.to_string(),
+            "shell".to_string(),
+            "input".to_string(),
+            "keyevent".to_string(),
+            keycode.to_string(),
+        ];
+        let out = self.adb.run_adb(&args).await?;
+        if !out.success {
+            return Err(BackendError::Unavailable(format!(
+                "adb input keyevent {keycode} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn adb_input_text(&self, serial: &str, text: &str) -> Result<(), BackendError> {
+        let encoded = encode_adb_shell_input_text(text)?;
+        let args = vec![
+            "-s".to_string(),
+            serial.to_string(),
+            "shell".to_string(),
+            "input".to_string(),
+            "text".to_string(),
+            encoded,
+        ];
+        let out = self.adb.run_adb(&args).await?;
+        if !out.success {
+            return Err(BackendError::Unavailable(format!(
+                "adb input text failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(())
     }
 
     async fn serial_lock(&self, serial: &str) -> Arc<Mutex<()>> {
@@ -801,7 +964,10 @@ impl AndroidBackend {
         )
         .await
         {
-            Ok(Ok(s)) => s,
+            Ok(Ok(s)) => {
+                let _ = s.set_nodelay(true);
+                s
+            }
             Ok(Err(e)) => {
                 child.kill().await;
                 self.remove_forward(&serial, local_port).await;
@@ -906,6 +1072,7 @@ impl AndroidBackend {
         let latency = Arc::new(Mutex::new(LatencyTracker::new(256)));
         let last_clipboard = Arc::new(RwLock::new(None));
         let last_clipboard_ack = Arc::new(AtomicU64::new(0));
+        let clipboard_ack_notify = Arc::new(Notify::new());
 
         let (tx_c, w_c, h_c, cfg_c, gop_c, lat_c) = (
             tx.clone(),
@@ -969,7 +1136,11 @@ impl AndroidBackend {
         });
 
         let (mut ctrl_read, ctrl_write) = control_stream.into_split();
-        let (clip_store, clip_ack) = (Arc::clone(&last_clipboard), Arc::clone(&last_clipboard_ack));
+        let (clip_store, clip_ack, clip_notify) = (
+            Arc::clone(&last_clipboard),
+            Arc::clone(&last_clipboard_ack),
+            Arc::clone(&clipboard_ack_notify),
+        );
         let control_reader_task = tokio::spawn(async move {
             let mut msg_type = [0u8; 1];
             while ctrl_read.read_exact(&mut msg_type).await.is_ok() {
@@ -994,7 +1165,8 @@ impl AndroidBackend {
                         if ctrl_read.read_exact(&mut sb).await.is_err() {
                             break;
                         }
-                        clip_ack.store(u64::from_be_bytes(sb), Ordering::SeqCst);
+                        clip_ack.fetch_max(u64::from_be_bytes(sb), Ordering::SeqCst);
+                        clip_notify.notify_waiters();
                     }
                     DEV_MSG_TYPE_UHID_OUTPUT => {
                         let mut hdr = [0u8; 4];
@@ -1026,6 +1198,7 @@ impl AndroidBackend {
             control_writer: Arc::new(Mutex::new(ctrl_write)),
             last_clipboard,
             last_clipboard_ack,
+            clipboard_ack_notify,
             clipboard_seq: Arc::new(AtomicU64::new(1)),
             latency,
             child: Mutex::new(child),
@@ -1281,9 +1454,13 @@ impl ControlBackend for AndroidBackend {
                     .await?;
             }
             HumanInputEvent::KeyPress { key } => {
-                stream
-                    .send_keycode_tap(map_key_to_android_keycode(key))
-                    .await?;
+                let code = map_key_to_android_keycode(key);
+                if code == 0 {
+                    return Err(BackendError::InvalidInput(format!(
+                        "unsupported android key: {key}"
+                    )));
+                }
+                stream.send_keycode_tap(code).await?;
             }
         }
         stream
@@ -1303,36 +1480,153 @@ impl ControlBackend for AndroidBackend {
         let serial = Self::parse_serial(device_id);
         self.check_device_ready(serial).await?;
 
-        if let Action::LaunchApp { app_id } = action {
-            if !validate_app_id(app_id) {
-                return Err(BackendError::InvalidInput(format!(
-                    "invalid package name: {app_id}"
-                )));
-            }
-            let args = vec![
-                "-s".to_string(),
-                serial.to_string(),
-                "shell".to_string(),
-                "monkey".to_string(),
-                "-p".to_string(),
-                app_id.clone(),
-                "-c".to_string(),
-                "android.intent.category.LAUNCHER".to_string(),
-                "1".to_string(),
-            ];
-            let out = self.adb.run_adb(&args).await?;
-            if !out.success {
-                return Err(BackendError::Unavailable(format!(
-                    "launch_app failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                )));
-            }
-            return Ok(ActionExecResult::ok(format!("launched {app_id}")));
-        }
-
-        let stream = self.ensure_stream(device_id).await?;
         match action {
+            Action::LaunchApp { app_id } => {
+                if !validate_app_id(app_id) {
+                    return Err(BackendError::InvalidInput(format!(
+                        "invalid package name: {app_id}"
+                    )));
+                }
+                let args = vec![
+                    "-s".to_string(),
+                    serial.to_string(),
+                    "shell".to_string(),
+                    "monkey".to_string(),
+                    "-p".to_string(),
+                    app_id.clone(),
+                    "-c".to_string(),
+                    "android.intent.category.LAUNCHER".to_string(),
+                    "1".to_string(),
+                ];
+                let out = self.adb.run_adb(&args).await?;
+                if !out.success {
+                    return Err(BackendError::Unavailable(format!(
+                        "launch_app failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )));
+                }
+                Ok(ActionExecResult::ok(format!("launched {app_id}")))
+            }
+            Action::Key { key } => {
+                let code = map_key_to_android_keycode(key);
+                if code == 0 {
+                    return Err(BackendError::InvalidInput(format!(
+                        "unsupported android key: {key}"
+                    )));
+                }
+                if let Some(stream) = self.active_stream(serial).await {
+                    let t0 = now_ms();
+                    stream.send_keycode_tap(code).await?;
+                    stream
+                        .latency
+                        .lock()
+                        .await
+                        .record(now_ms().saturating_sub(t0));
+                    Ok(ActionExecResult::ok(format!(
+                        "scrcpy keycode {code} injected"
+                    )))
+                } else {
+                    self.adb_input_keyevent(serial, code).await?;
+                    Ok(ActionExecResult::ok(format!(
+                        "adb keyevent {code} injected"
+                    )))
+                }
+            }
+            Action::Home => {
+                if let Some(stream) = self.active_stream(serial).await {
+                    let t0 = now_ms();
+                    stream.send_keycode_tap(3).await?;
+                    stream
+                        .latency
+                        .lock()
+                        .await
+                        .record(now_ms().saturating_sub(t0));
+                    Ok(ActionExecResult::ok("scrcpy home injected"))
+                } else {
+                    self.adb_input_keyevent(serial, 3).await?;
+                    Ok(ActionExecResult::ok("adb home injected"))
+                }
+            }
+            Action::Back => {
+                if let Some(stream) = self.active_stream(serial).await {
+                    let t0 = now_ms();
+                    stream.send_keycode_tap(4).await?;
+                    stream
+                        .latency
+                        .lock()
+                        .await
+                        .record(now_ms().saturating_sub(t0));
+                    Ok(ActionExecResult::ok("scrcpy back injected"))
+                } else {
+                    self.adb_input_keyevent(serial, 4).await?;
+                    Ok(ActionExecResult::ok("adb back injected"))
+                }
+            }
+            Action::Text { text } => {
+                if text.is_empty() {
+                    return Err(BackendError::InvalidInput("text must not be empty".into()));
+                }
+                if text.len() > SAFE_CLIPBOARD_TEXT_MAX_BYTES {
+                    return Err(BackendError::InvalidInput(format!(
+                        "text exceeds maximum safe payload of {SAFE_CLIPBOARD_TEXT_MAX_BYTES} bytes"
+                    )));
+                }
+                if let Some(stream) = self.active_stream(serial).await {
+                    let t0 = now_ms();
+                    if is_scrcpy_injectable_ascii(text) {
+                        stream.write_ctrl(&encode_inject_text(text)).await?;
+                        stream
+                            .latency
+                            .lock()
+                            .await
+                            .record(now_ms().saturating_sub(t0));
+                        Ok(ActionExecResult::ok("scrcpy ascii text injected"))
+                    } else {
+                        // Non-ASCII (Chinese / Unicode / Emoji), multiline, or >300B routed
+                        // via scrcpy 5.0.1 TYPE_SET_CLIPBOARD(paste=true) + ACK_CLIPBOARD.
+                        let seq = stream.next_clipboard_sequence();
+                        stream
+                            .write_ctrl(&encode_set_clipboard(seq, true, text))
+                            .await?;
+                        let deadline =
+                            Instant::now() + Duration::from_millis(CLIPBOARD_ACK_TIMEOUT_MS);
+                        loop {
+                            let notified = stream.clipboard_ack_notify.notified();
+                            if stream.last_clipboard_ack.load(Ordering::SeqCst) >= seq {
+                                stream
+                                    .latency
+                                    .lock()
+                                    .await
+                                    .record(now_ms().saturating_sub(t0));
+                                return Ok(ActionExecResult::ok("scrcpy clipboard paste acked"));
+                            }
+                            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                                break;
+                            };
+                            if timeout(rem, notified).await.is_err() {
+                                break;
+                            }
+                        }
+                        if stream.last_clipboard_ack.load(Ordering::SeqCst) >= seq {
+                            stream
+                                .latency
+                                .lock()
+                                .await
+                                .record(now_ms().saturating_sub(t0));
+                            return Ok(ActionExecResult::ok("scrcpy clipboard paste acked"));
+                        }
+                        let _ = stream.last_clipboard.read().await;
+                        Ok(ActionExecResult::unknown("clipboard paste ack timed out"))
+                    }
+                } else {
+                    // Fallback ONLY when no scrcpy control stream is connected; fails closed
+                    // for non-ASCII, multiline, `%s`, or >300B text.
+                    self.adb_input_text(serial, text).await?;
+                    Ok(ActionExecResult::ok("adb shell ascii text injected"))
+                }
+            }
             Action::Tap { x, y } => {
+                let stream = self.ensure_stream(device_id).await?;
                 stream
                     .send_touch(AMOTION_EVENT_ACTION_DOWN, *x, *y, true)
                     .await?;
@@ -1349,6 +1643,7 @@ impl ControlBackend for AndroidBackend {
                 y2,
                 duration_ms,
             } => {
+                let stream = self.ensure_stream(device_id).await?;
                 let steps = ((*duration_ms / 16).clamp(4, 30)) as i32;
                 let delay = Duration::from_millis((*duration_ms as u64 / steps as u64).max(5));
                 stream
@@ -1367,42 +1662,6 @@ impl ControlBackend for AndroidBackend {
                     .await?;
                 Ok(ActionExecResult::ok("scrcpy swipe injected"))
             }
-            Action::Key { key } => {
-                let code = map_key_to_android_keycode(key);
-                stream.send_keycode_tap(code).await?;
-                Ok(ActionExecResult::ok(format!(
-                    "scrcpy keycode {code} injected"
-                )))
-            }
-            Action::Text { text } => {
-                if text.is_ascii() && text.len() <= INJECT_TEXT_MAX_LENGTH {
-                    stream.write_ctrl(&encode_inject_text(text)).await?;
-                    Ok(ActionExecResult::ok("scrcpy ascii text injected"))
-                } else {
-                    // Non-ASCII UTF-8 or > 300B (`INJECT_TEXT_MAX_LENGTH`) routed via SET_CLIPBOARD + paste + ACK
-                    let seq = stream.clipboard_seq.fetch_add(1, Ordering::SeqCst);
-                    stream
-                        .write_ctrl(&encode_set_clipboard(seq, true, text))
-                        .await?;
-                    for _ in 0..10 {
-                        if stream.last_clipboard_ack.load(Ordering::SeqCst) >= seq {
-                            return Ok(ActionExecResult::ok("scrcpy clipboard paste acked"));
-                        }
-                        sleep(Duration::from_millis(25)).await;
-                    }
-                    let _ = stream.last_clipboard.read().await;
-                    Ok(ActionExecResult::unknown("clipboard paste ack timed out"))
-                }
-            }
-            Action::Home => {
-                stream.send_keycode_tap(3).await?;
-                Ok(ActionExecResult::ok("scrcpy home injected"))
-            }
-            Action::Back => {
-                stream.send_keycode_tap(4).await?;
-                Ok(ActionExecResult::ok("scrcpy back injected"))
-            }
-            Action::LaunchApp { .. } => unreachable!(),
         }
     }
 
@@ -1508,12 +1767,14 @@ mod tests {
         local_port: u16,
         killed: Arc<AtomicBool>,
         control_bytes_received: Arc<AtomicU64>,
+        control_frames: Arc<Mutex<Vec<Vec<u8>>>>,
     }
 
     struct MockAdbRunner {
         serials: Vec<String>,
         forwards: Mutex<Vec<ForwardRecord>>,
         removals: Mutex<Vec<Vec<String>>>,
+        shell_commands: Mutex<Vec<Vec<String>>>,
         listeners: Mutex<HashMap<(String, u16), tokio::net::TcpListener>>,
         spawns: Mutex<HashMap<String, SpawnRecord>>,
     }
@@ -1524,6 +1785,7 @@ mod tests {
                 serials,
                 forwards: Mutex::new(Vec::new()),
                 removals: Mutex::new(Vec::new()),
+                shell_commands: Mutex::new(Vec::new()),
                 listeners: Mutex::new(HashMap::new()),
                 spawns: Mutex::new(HashMap::new()),
             }
@@ -1578,6 +1840,14 @@ mod tests {
                         return Ok(AdbOutput {
                             success: true,
                             stdout: b"pushed\n".to_vec(),
+                            stderr: Vec::new(),
+                        });
+                    }
+                    "shell" => {
+                        self.shell_commands.lock().await.push(args.to_vec());
+                        return Ok(AdbOutput {
+                            success: true,
+                            stdout: Vec::new(),
                             stderr: Vec::new(),
                         });
                     }
@@ -1661,6 +1931,7 @@ mod tests {
 
             let killed = Arc::new(AtomicBool::new(false));
             let control_bytes_received = Arc::new(AtomicU64::new(0));
+            let control_frames = Arc::new(Mutex::new(Vec::new()));
             let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
             self.spawns.lock().await.insert(
@@ -1671,11 +1942,13 @@ mod tests {
                     local_port,
                     killed: Arc::clone(&killed),
                     control_bytes_received: Arc::clone(&control_bytes_received),
+                    control_frames: Arc::clone(&control_frames),
                 },
             );
 
             let serial_owned = serial.to_string();
             let ctrl_counter = Arc::clone(&control_bytes_received);
+            let ctrl_frames = Arc::clone(&control_frames);
             tokio::spawn(async move {
                 use crate::android_protocol::{
                     PACKET_FLAG_CONFIG, PACKET_FLAG_KEY_FRAME, VIDEO_CODEC_ID_H264,
@@ -1725,10 +1998,66 @@ mod tests {
                     return;
                 }
 
-                // Spawn control channel reader
+                // Spawn scrcpy 5.0.1 ControlMessageReader loopback parser & ACK responder
                 let mut ctrl_shutdown = shutdown_rx.clone();
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 256];
+                    use crate::android_protocol::{
+                        CTRL_TYPE_INJECT_KEYCODE, CTRL_TYPE_INJECT_SCROLL_EVENT,
+                        CTRL_TYPE_INJECT_TEXT, CTRL_TYPE_INJECT_TOUCH_EVENT,
+                        CTRL_TYPE_SET_CLIPBOARD,
+                    };
+
+                    async fn read_one_control_frame(
+                        stream: &mut TcpStream,
+                    ) -> std::io::Result<Vec<u8>> {
+                        let mut ty = [0u8; 1];
+                        stream.read_exact(&mut ty).await?;
+                        let mut frame = vec![ty[0]];
+                        match ty[0] {
+                            CTRL_TYPE_INJECT_KEYCODE => {
+                                let mut rest = [0u8; 13];
+                                stream.read_exact(&mut rest).await?;
+                                frame.extend_from_slice(&rest);
+                            }
+                            CTRL_TYPE_INJECT_TEXT => {
+                                let mut len_buf = [0u8; 4];
+                                stream.read_exact(&mut len_buf).await?;
+                                frame.extend_from_slice(&len_buf);
+                                let len = u32::from_be_bytes(len_buf) as usize;
+                                let mut body = vec![0u8; len];
+                                stream.read_exact(&mut body).await?;
+                                frame.extend_from_slice(&body);
+                            }
+                            CTRL_TYPE_INJECT_TOUCH_EVENT => {
+                                let mut rest = [0u8; 31];
+                                stream.read_exact(&mut rest).await?;
+                                frame.extend_from_slice(&rest);
+                            }
+                            CTRL_TYPE_INJECT_SCROLL_EVENT => {
+                                let mut rest = [0u8; 20];
+                                stream.read_exact(&mut rest).await?;
+                                frame.extend_from_slice(&rest);
+                            }
+                            CTRL_TYPE_SET_CLIPBOARD => {
+                                let mut hdr = [0u8; 13]; // seq(8) + paste(1) + len(4)
+                                stream.read_exact(&mut hdr).await?;
+                                frame.extend_from_slice(&hdr);
+                                let len = u32::from_be_bytes([hdr[9], hdr[10], hdr[11], hdr[12]])
+                                    as usize;
+                                let mut body = vec![0u8; len];
+                                stream.read_exact(&mut body).await?;
+                                frame.extend_from_slice(&body);
+                            }
+                            other => {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    format!("unexpected control message type: {other}"),
+                                ));
+                            }
+                        }
+                        Ok(frame)
+                    }
+
                     loop {
                         tokio::select! {
                             res = ctrl_shutdown.changed() => {
@@ -1736,10 +2065,24 @@ mod tests {
                                     break;
                                 }
                             }
-                            read_res = control.read(&mut buf) => match read_res {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => {
-                                    ctrl_counter.fetch_add(n as u64, Ordering::SeqCst);
+                            frame_res = read_one_control_frame(&mut control) => match frame_res {
+                                Err(_) => break,
+                                Ok(frame) => {
+                                    ctrl_counter.fetch_add(frame.len() as u64, Ordering::SeqCst);
+                                    if frame[0] == CTRL_TYPE_SET_CLIPBOARD && frame.len() >= 14 {
+                                        let seq = u64::from_be_bytes(
+                                            frame[1..9].try_into().unwrap(),
+                                        );
+                                        if seq != 0 {
+                                            let mut ack = [0u8; 9];
+                                            ack[0] = DEV_MSG_TYPE_ACK_CLIPBOARD;
+                                            ack[1..9].copy_from_slice(&seq.to_be_bytes());
+                                            if control.write_all(&ack).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    ctrl_frames.lock().await.push(frame);
                                 }
                             }
                         }
@@ -1980,5 +2323,475 @@ mod tests {
         assert!(backend.active_stream_allocations().await.is_empty());
         assert_eq!(backend.allocator.active_counts(), (0, 0));
         assert_eq!(runner.removals.lock().await.len(), 10);
+    }
+
+    #[test]
+    fn verifies_scrcpy_501_inject_keycode_wire_bytes_and_key_mappings() {
+        use crate::android_protocol::CTRL_TYPE_INJECT_KEYCODE;
+
+        // Verified against scrcpy 5.0.1 ControlMessageReader.parseInjectKeycode:
+        // [type=0:u8][action:u8][keycode:i32 BE][repeat:i32 BE][metastate:i32 BE] (14B)
+        let down = encode_inject_keycode(AKEY_EVENT_ACTION_DOWN, 66, 2, 0x0000_0001);
+        assert_eq!(
+            down,
+            [
+                CTRL_TYPE_INJECT_KEYCODE,
+                AKEY_EVENT_ACTION_DOWN,
+                0x00,
+                0x00,
+                0x00,
+                66,
+                0x00,
+                0x00,
+                0x00,
+                2,
+                0x00,
+                0x00,
+                0x00,
+                1,
+            ]
+        );
+        let up = encode_inject_keycode(AKEY_EVENT_ACTION_UP, 66, 0, 0);
+        assert_eq!(
+            up,
+            [
+                CTRL_TYPE_INJECT_KEYCODE,
+                AKEY_EVENT_ACTION_UP,
+                0x00,
+                0x00,
+                0x00,
+                66,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]
+        );
+
+        let expected_mappings = [
+            ("Enter", 66),
+            ("Return", 66),
+            ("Backspace", 67),
+            ("Escape", 4),
+            ("Back", 4),
+            ("Home", 3),
+            ("Tab", 61),
+            ("Delete", 112),
+            ("ForwardDelete", 112),
+            ("ArrowUp", 19),
+            ("ArrowDown", 20),
+            ("ArrowLeft", 21),
+            ("ArrowRight", 22),
+            ("VolumeUp", 24),
+            ("volume_up", 24),
+            ("VolumeDown", 25),
+            ("volume_down", 25),
+            ("Power", 26),
+            ("Wake", 224),
+            ("WakeUp", 224),
+            ("KEYCODE_ENTER", 66),
+            ("187", 187),
+        ];
+        for (name, code) in expected_mappings {
+            assert_eq!(
+                map_key_to_android_keycode(name),
+                code,
+                "key {name} must map to Android KEYCODE {code}"
+            );
+        }
+        assert_eq!(map_key_to_android_keycode("UnknownKeyName"), 0);
+        assert_eq!(map_key_to_android_keycode("0"), 0);
+    }
+
+    #[test]
+    fn verifies_scrcpy_501_inject_text_and_set_clipboard_wire_bytes() {
+        use crate::android_protocol::{CTRL_TYPE_INJECT_TEXT, CTRL_TYPE_SET_CLIPBOARD};
+
+        // TYPE_INJECT_TEXT (1): [type=1:u8][len:u32 BE][utf8 bytes]
+        let txt = encode_inject_text("mgo-5.0.1");
+        assert_eq!(txt.len(), 5 + 9);
+        assert_eq!(txt[0], CTRL_TYPE_INJECT_TEXT);
+        assert_eq!(&txt[1..5], &9u32.to_be_bytes());
+        assert_eq!(&txt[5..], b"mgo-5.0.1");
+
+        // TYPE_SET_CLIPBOARD (9): [type=9:u8][sequence:u64 BE][paste:u8][len:u32 BE][utf8 bytes]
+        let unicode = "你好世界 🚀";
+        let utf8 = unicode.as_bytes();
+        assert_eq!(utf8.len(), 17); // 4*3 CJK bytes + 1 space + 4 emoji bytes
+        let seq = 0x0102_0304_0506_0708u64;
+        let clip = encode_set_clipboard(seq, true, unicode);
+        assert_eq!(clip.len(), 14 + utf8.len());
+        assert_eq!(clip[0], CTRL_TYPE_SET_CLIPBOARD);
+        assert_eq!(&clip[1..9], &seq.to_be_bytes());
+        assert_eq!(clip[9], 1); // paste = true
+        assert_eq!(&clip[10..14], &(utf8.len() as u32).to_be_bytes());
+        assert_eq!(&clip[14..], utf8);
+
+        let clip_no_paste = encode_set_clipboard(9, false, "abc");
+        assert_eq!(clip_no_paste[9], 0);
+
+        // Routing boundary checks: printable ASCII <= 300B vs newlines / non-ASCII / >300B
+        assert!(is_scrcpy_injectable_ascii("Hello, mgo 5.0.1!"));
+        assert!(is_scrcpy_injectable_ascii(&"a".repeat(300)));
+        assert!(!is_scrcpy_injectable_ascii(&"a".repeat(301)));
+        assert!(!is_scrcpy_injectable_ascii("line1\nline2"));
+        assert!(!is_scrcpy_injectable_ascii("col1\tcol2"));
+        assert!(!is_scrcpy_injectable_ascii("你好世界 🚀"));
+        assert!(!is_scrcpy_injectable_ascii(""));
+    }
+
+    #[test]
+    fn verifies_scrcpy_501_inject_scroll_event_wire_bytes_and_clamping() {
+        use crate::android_protocol::CTRL_TYPE_INJECT_SCROLL_EVENT;
+
+        // Mirror of scrcpy 5.0.1 Binary.i16FixedPointToFloat(short)
+        let decode_i16fp = |raw: i16| -> f32 {
+            if raw == 0x7fff {
+                1.0
+            } else {
+                (raw as f32) / 32768.0
+            }
+        };
+
+        // Clamping & fixed-point edge values
+        assert_eq!(float_to_i16_fixed_point(0.0), 0);
+        assert_eq!(float_to_i16_fixed_point(0.5), 0x4000);
+        assert_eq!(float_to_i16_fixed_point(-0.5), -0x4000);
+        assert_eq!(float_to_i16_fixed_point(1.0), i16::MAX);
+        assert_eq!(float_to_i16_fixed_point(-1.0), i16::MIN);
+        assert_eq!(float_to_i16_fixed_point(2.75), i16::MAX);
+        assert_eq!(float_to_i16_fixed_point(-4.5), i16::MIN);
+        assert_eq!(float_to_i16_fixed_point(f32::NAN), 0);
+        assert_eq!(float_to_i16_fixed_point(f32::INFINITY), i16::MAX);
+        assert_eq!(float_to_i16_fixed_point(f32::NEG_INFINITY), i16::MIN);
+        assert_eq!(decode_i16fp(float_to_i16_fixed_point(1.0)), 1.0);
+        assert_eq!(decode_i16fp(float_to_i16_fixed_point(-1.0)), -1.0);
+        assert_eq!(decode_i16fp(float_to_i16_fixed_point(0.5)), 0.5);
+
+        // Verified 21-byte layout against ControlMessageReader.parseInjectScrollEvent
+        let pkt = encode_inject_scroll_event(540, 1200, 1080, 2400, 2.0, -2.0, 0x0000_0001);
+        assert_eq!(pkt.len(), 21);
+        assert_eq!(pkt[0], CTRL_TYPE_INJECT_SCROLL_EVENT);
+        assert_eq!(&pkt[1..5], &540i32.to_be_bytes());
+        assert_eq!(&pkt[5..9], &1200i32.to_be_bytes());
+        assert_eq!(&pkt[9..11], &1080u16.to_be_bytes());
+        assert_eq!(&pkt[11..13], &2400u16.to_be_bytes());
+        assert_eq!(&pkt[13..15], &i16::MAX.to_be_bytes()); // clamped +1.0 -> 0x7fff
+        assert_eq!(&pkt[15..17], &i16::MIN.to_be_bytes()); // clamped -1.0 -> -0x8000
+        assert_eq!(&pkt[17..21], &1i32.to_be_bytes());
+    }
+
+    #[test]
+    fn verifies_adb_shell_input_text_safety_and_fail_closed() {
+        assert_eq!(
+            encode_adb_shell_input_text("hello world").unwrap(),
+            "'hello%sworld'"
+        );
+        assert_eq!(encode_adb_shell_input_text("a'b").unwrap(), "'a'\\''b'");
+        // Shell metacharacters stay inside POSIX single quotes (zero execution)
+        assert_eq!(
+            encode_adb_shell_input_text("$(id); rm -rf /").unwrap(),
+            "'$(id);%srm%s-rf%s/'"
+        );
+        // Fail closed for non-ASCII, multiline, >300B, %s, empty, and >64 KiB
+        assert!(matches!(
+            encode_adb_shell_input_text("你好世界 🚀"),
+            Err(BackendError::Unavailable(_))
+        ));
+        assert!(matches!(
+            encode_adb_shell_input_text("line1\nline2"),
+            Err(BackendError::Unavailable(_))
+        ));
+        assert!(matches!(
+            encode_adb_shell_input_text("100%s"),
+            Err(BackendError::Unavailable(_))
+        ));
+        assert!(matches!(
+            encode_adb_shell_input_text(&"a".repeat(301)),
+            Err(BackendError::Unavailable(_))
+        ));
+        assert!(matches!(
+            encode_adb_shell_input_text(""),
+            Err(BackendError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            encode_adb_shell_input_text(&"a".repeat(SAFE_CLIPBOARD_TEXT_MAX_BYTES + 1)),
+            Err(BackendError::InvalidInput(_))
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loopback_control_socket_routes_unicode_text_ascii_text_keys_and_scroll() {
+        let serial = "ANDROID-CTRL-01".to_string();
+        let dev_id = format!("android:{serial}");
+        let runner = Arc::new(MockAdbRunner::new(vec![serial.clone()]));
+        let backend = AndroidBackend::with_adb_runner(
+            "node-ctrl-test",
+            Arc::clone(&runner) as Arc<dyn AdbRunner>,
+            Some(PathBuf::from("/fake/scrcpy-server")),
+        );
+
+        // Open live loopback scrcpy stream (1080x2400)
+        let _handle = backend
+            .start_stream(&dev_id)
+            .await
+            .expect("start_stream ok");
+
+        // 1. Chinese / Unicode text -> SET_CLIPBOARD(seq=1, paste=1) + ACK
+        let r1 = backend
+            .execute_action(
+                &dev_id,
+                &Action::Text {
+                    text: "你好mgo".into(),
+                },
+                false,
+            )
+            .await
+            .expect("unicode text ok");
+        assert!(!r1.unknown_outcome, "expected ACKed clipboard paste");
+        assert_eq!(r1.detail, "scrcpy clipboard paste acked");
+
+        // 2. Emoji + newline text -> SET_CLIPBOARD(seq=2, paste=1) + ACK
+        let emoji_text = "你好世界 🚀\nline2";
+        let r2 = backend
+            .execute_action(
+                &dev_id,
+                &Action::Text {
+                    text: emoji_text.into(),
+                },
+                false,
+            )
+            .await
+            .expect("emoji multiline text ok");
+        assert!(!r2.unknown_outcome);
+
+        // 3. Printable ASCII <= 300B -> INJECT_TEXT
+        let r3 = backend
+            .execute_action(
+                &dev_id,
+                &Action::Text {
+                    text: "hello scrcpy".into(),
+                },
+                false,
+            )
+            .await
+            .expect("ascii text ok");
+        assert_eq!(r3.detail, "scrcpy ascii text injected");
+
+        // 4. ASCII > 300B -> SET_CLIPBOARD(seq=3, paste=1) + ACK
+        let long_ascii = "x".repeat(301);
+        let r4 = backend
+            .execute_action(
+                &dev_id,
+                &Action::Text {
+                    text: long_ascii.clone(),
+                },
+                false,
+            )
+            .await
+            .expect("long ascii text ok");
+        assert!(!r4.unknown_outcome);
+
+        // 5. Keys -> INJECT_KEYCODE (DOWN + UP) over active control socket
+        for key in [
+            "Enter",
+            "Backspace",
+            "ArrowLeft",
+            "Delete",
+            "VolumeUp",
+            "Wake",
+        ] {
+            let res = backend
+                .execute_action(&dev_id, &Action::Key { key: key.into() }, false)
+                .await
+                .expect("key action ok");
+            assert!(
+                res.detail.starts_with("scrcpy keycode "),
+                "expected scrcpy route for {key}, got {}",
+                res.detail
+            );
+        }
+        backend
+            .execute_action(&dev_id, &Action::Home, false)
+            .await
+            .expect("home ok");
+        backend
+            .execute_action(&dev_id, &Action::Back, false)
+            .await
+            .expect("back ok");
+
+        // 6. Scroll -> INJECT_SCROLL_EVENT (21B) using live 1080x2400 stream size
+        backend
+            .inject_scroll(&dev_id, 540, 1200, 0.5, -1.5, 0)
+            .await
+            .expect("scroll ok");
+
+        // 7. Oversized >64 KiB text fails closed without sending any frame
+        let oversized = backend
+            .execute_action(
+                &dev_id,
+                &Action::Text {
+                    text: "z".repeat(SAFE_CLIPBOARD_TEXT_MAX_BYTES + 1),
+                },
+                false,
+            )
+            .await;
+        assert!(matches!(oversized, Err(BackendError::InvalidInput(_))));
+
+        // Wait briefly for loopback TCP reader to record all frames
+        let expected_frame_count = 1 + 1 + 1 + 1 + (8 * 2) + 1; // 4 text/clip + 8 key taps (16 frames) + 1 scroll = 21
+        let mut frames = Vec::new();
+        for _ in 0..40 {
+            let spawns = runner.spawns.lock().await;
+            let got = spawns[&serial].control_frames.lock().await.clone();
+            if got.len() >= expected_frame_count {
+                frames = got;
+                break;
+            }
+            drop(spawns);
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            frames.len(),
+            expected_frame_count,
+            "expected {expected_frame_count} framed scrcpy 5.0.1 control packets"
+        );
+
+        // Verify exact byte-for-byte wire frames received by the fake scrcpy server
+        assert_eq!(frames[0], encode_set_clipboard(1, true, "你好mgo"));
+        assert_eq!(frames[1], encode_set_clipboard(2, true, emoji_text));
+        assert_eq!(frames[2], encode_inject_text("hello scrcpy"));
+        assert_eq!(frames[3], encode_set_clipboard(3, true, &long_ascii));
+
+        let expected_keycodes = [66u32, 67, 21, 112, 24, 224, 3, 4];
+        for (idx, code) in expected_keycodes.iter().enumerate() {
+            let base = 4 + idx * 2;
+            assert_eq!(
+                frames[base],
+                encode_inject_keycode(AKEY_EVENT_ACTION_DOWN, *code, 0, 0)
+            );
+            assert_eq!(
+                frames[base + 1],
+                encode_inject_keycode(AKEY_EVENT_ACTION_UP, *code, 0, 0)
+            );
+        }
+        assert_eq!(
+            frames[20],
+            encode_inject_scroll_event(540, 1200, 1080, 2400, 0.5, -1.5, 0)
+        );
+
+        // Zero adb shell input fallback commands executed while scrcpy stream was open
+        assert!(
+            runner.shell_commands.lock().await.is_empty(),
+            "expected zero adb shell fallback calls while scrcpy control socket is connected"
+        );
+
+        backend.stop_stream(&dev_id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_stream_fallback_uses_adb_for_safe_ascii_and_keys_and_fails_closed_for_unicode() {
+        let serial = "ANDROID-FALLBACK-01".to_string();
+        let dev_id = format!("android:{serial}");
+        let runner = Arc::new(MockAdbRunner::new(vec![serial.clone()]));
+        let backend = AndroidBackend::with_adb_runner(
+            "node-fallback-test",
+            Arc::clone(&runner) as Arc<dyn AdbRunner>,
+            None,
+        );
+
+        // Keys fall back cleanly to `adb -s <serial> shell input keyevent <code>`
+        let enter_res = backend
+            .execute_action(
+                &dev_id,
+                &Action::Key {
+                    key: "Enter".into(),
+                },
+                false,
+            )
+            .await
+            .expect("adb enter fallback ok");
+        assert_eq!(enter_res.detail, "adb keyevent 66 injected");
+
+        let wake_res = backend
+            .execute_action(&dev_id, &Action::Key { key: "Wake".into() }, false)
+            .await
+            .expect("adb wake fallback ok");
+        assert_eq!(wake_res.detail, "adb keyevent 224 injected");
+
+        backend
+            .execute_action(&dev_id, &Action::Home, false)
+            .await
+            .expect("adb home fallback ok");
+        backend
+            .execute_action(&dev_id, &Action::Back, false)
+            .await
+            .expect("adb back fallback ok");
+
+        // Unknown key fails closed without running adb
+        let bad_key = backend
+            .execute_action(
+                &dev_id,
+                &Action::Key {
+                    key: "NotARealKey;id".into(),
+                },
+                false,
+            )
+            .await;
+        assert!(matches!(bad_key, Err(BackendError::InvalidInput(_))));
+
+        // Safe ASCII falls back to single-quoted `adb shell input text`
+        let ascii_res = backend
+            .execute_action(
+                &dev_id,
+                &Action::Text {
+                    text: "hello world".into(),
+                },
+                false,
+            )
+            .await
+            .expect("adb ascii text fallback ok");
+        assert_eq!(ascii_res.detail, "adb shell ascii text injected");
+
+        // Non-ASCII / multiline / >300B fail closed with actionable error (never leaking text)
+        for blocked in ["你好世界 🚀", "line1\nline2", &"a".repeat(301)] {
+            let err = backend
+                .execute_action(
+                    &dev_id,
+                    &Action::Text {
+                        text: blocked.into(),
+                    },
+                    false,
+                )
+                .await
+                .expect_err("must fail closed without scrcpy stream");
+            assert!(matches!(err, BackendError::Unavailable(_)));
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("你好"),
+                "error message must never persist/echo raw user text: {msg}"
+            );
+        }
+
+        // Scroll without active stream fails closed
+        let scroll_err = backend.inject_scroll(&dev_id, 100, 100, 0.0, -0.5, 0).await;
+        assert!(matches!(scroll_err, Err(BackendError::Unavailable(_))));
+
+        // Verify exact recorded adb shell commands
+        let cmds = runner.shell_commands.lock().await.clone();
+        assert_eq!(
+            cmds,
+            vec![
+                vec!["-s", &serial, "shell", "input", "keyevent", "66"],
+                vec!["-s", &serial, "shell", "input", "keyevent", "224"],
+                vec!["-s", &serial, "shell", "input", "keyevent", "3"],
+                vec!["-s", &serial, "shell", "input", "keyevent", "4"],
+                vec!["-s", &serial, "shell", "input", "text", "'hello%sworld'"],
+            ]
+        );
     }
 }
