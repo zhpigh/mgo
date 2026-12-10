@@ -546,6 +546,7 @@ impl ControlBackend for RemotePeerBackend {
             height,
             codec,
             initial_config,
+            initial_keyframe: None,
         })
     }
 

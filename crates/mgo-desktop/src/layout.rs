@@ -1,8 +1,11 @@
-/// Responsive multi-device tile layout and HiDPI-aware coordinate mapping.
+/// Responsive multi-device tile layout, tight window auto-sizing, and HiDPI-aware coordinate mapping.
 ///
-/// Supports 1 to 15+ concurrent floating phone/desktop bezels in a minimalist
-/// macOS iPhone Mirroring side-by-side grid, preserving each device's exact aspect
-/// ratio and mapping physical/logical cursor coordinates cleanly to device pixels.
+/// Mirrors Apple's macOS iPhone Mirroring geometry:
+/// - For 1 phone: the dark metallic rounded phone bezel fills ~97–99% of the tight portrait window
+///   with zero permanent top bar or wasted backdrop.
+/// - For 2+ devices: floating rounded bezels sit side-by-side with minimal clean spacing (14pt),
+///   preserving each device's exact aspect ratio and mapping physical/logical cursor coordinates
+///   cleanly to device pixels.
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
@@ -39,6 +42,7 @@ pub struct TileLayout {
     pub device_id: String,
     pub bezel_rect: Rect,
     pub screen_rect: Rect,
+    pub hover_zone: Rect,
     pub pill_rect: Rect,
     pub bezel_radius: f32,
     pub screen_radius: f32,
@@ -55,17 +59,103 @@ pub struct TileHit {
     pub in_screen: bool,
 }
 
-const OUTER_PAD: f32 = 20.0;
-const TOP_HUD_RESERVE: f32 = 44.0;
-const TILE_GAP: f32 = 18.0;
-const BEZEL_PAD: f32 = 7.0;
-const PILL_HEIGHT: f32 = 24.0;
-const PILL_INSET: f32 = 10.0;
+const SINGLE_OUTER_PAD: f32 = 3.0;
+const MULTI_OUTER_PAD: f32 = 10.0;
+const TILE_GAP: f32 = 14.0;
+const SINGLE_BEZEL_PAD: f32 = 6.0;
+const MULTI_BEZEL_PAD: f32 = 6.0;
+const HOVER_BAND_HEIGHT: f32 = 34.0;
+const PILL_HEIGHT: f32 = 22.0;
+
+/// Computes the ideal tight native window logical size `(width, height)` for the active devices,
+/// dynamically fitting within `<= 80%` of the host monitor's height so a single phone looks like
+/// a sleek floating Apple iPhone Mirroring window with zero wasted backdrop.
+pub fn compute_ideal_window_size(
+    specs: &[TileSpec],
+    monitor_logical_w: f32,
+    monitor_logical_h: f32,
+) -> (f32, f32) {
+    let mon_w = if monitor_logical_w.is_finite() && monitor_logical_w > 320.0 {
+        monitor_logical_w
+    } else {
+        1440.0
+    };
+    let mon_h = if monitor_logical_h.is_finite() && monitor_logical_h > 320.0 {
+        monitor_logical_h
+    } else {
+        900.0
+    };
+
+    let max_h = (mon_h * 0.80).clamp(500.0, 820.0);
+    let max_w = (mon_w * 0.88).clamp(320.0, 1600.0);
+
+    if specs.is_empty() {
+        // Default compact iPhone-proportioned portrait window while waiting for first device.
+        let pad = (SINGLE_OUTER_PAD + SINGLE_BEZEL_PAD) * 2.0;
+        let (sw, sh) = fit_aspect(max_w - pad, max_h - pad, 1170.0, 2532.0);
+        return ((sw + pad).round(), (sh + pad).round());
+    }
+
+    if specs.len() == 1 {
+        let s = &specs[0];
+        let dw = s.device_width.max(1) as f32;
+        let dh = s.device_height.max(1) as f32;
+        let pad = (SINGLE_OUTER_PAD + SINGLE_BEZEL_PAD) * 2.0;
+        let (sw, sh) = fit_aspect((max_w - pad).max(160.0), (max_h - pad).max(240.0), dw, dh);
+        return ((sw + pad).round().max(260.0), (sh + pad).round().max(320.0));
+    }
+
+    // Multi-device: pack up to 4 phones cleanly side-by-side in 1 row; wrap to 2+ rows for larger fleets.
+    let n = specs.len();
+    let cols = if n <= 4 {
+        n
+    } else {
+        ((n as f32).sqrt().ceil() as usize).clamp(2, 5)
+    };
+    let rows = n.div_ceil(cols);
+
+    let per_cell_max_h =
+        ((max_h - MULTI_OUTER_PAD * 2.0 - TILE_GAP * (rows.saturating_sub(1) as f32))
+            / rows as f32)
+            .max(180.0);
+    let per_cell_max_w =
+        ((max_w - MULTI_OUTER_PAD * 2.0 - TILE_GAP * (cols.saturating_sub(1) as f32))
+            / cols as f32)
+            .max(140.0);
+
+    let mut max_bezel_w = 0.0f32;
+    let mut max_bezel_h = 0.0f32;
+    for s in specs {
+        let (sw, sh) = fit_aspect(
+            (per_cell_max_w - MULTI_BEZEL_PAD * 2.0).max(80.0),
+            (per_cell_max_h - MULTI_BEZEL_PAD * 2.0).max(80.0),
+            s.device_width.max(1) as f32,
+            s.device_height.max(1) as f32,
+        );
+        max_bezel_w = max_bezel_w.max(sw + MULTI_BEZEL_PAD * 2.0);
+        max_bezel_h = max_bezel_h.max(sh + MULTI_BEZEL_PAD * 2.0);
+    }
+
+    let win_w = (max_bezel_w * cols as f32
+        + TILE_GAP * (cols.saturating_sub(1) as f32)
+        + MULTI_OUTER_PAD * 2.0)
+        .min(max_w)
+        .round()
+        .max(320.0);
+    let win_h = (max_bezel_h * rows as f32
+        + TILE_GAP * (rows.saturating_sub(1) as f32)
+        + MULTI_OUTER_PAD * 2.0)
+        .min(max_h)
+        .round()
+        .max(360.0);
+    (win_w, win_h)
+}
 
 /// Computes responsive grid layout in logical pixels for `1..=15+` devices.
 ///
-/// Chooses the column count `cols in 1..=n` that maximizes the minimum tile scale
-/// inside the available viewport, ensuring every bezel fits without clipping or overlap.
+/// For 1 device, hugs the window edge-to-edge (`SINGLE_OUTER_PAD`) with zero permanent top bar.
+/// For 2+ devices, chooses the column count `cols in 1..=n` that maximizes total rendered screen
+/// area inside the available viewport without clipping or overlap.
 pub fn compute_grid_layout(
     viewport_w: f32,
     viewport_h: f32,
@@ -76,8 +166,19 @@ pub fn compute_grid_layout(
     }
 
     let n = specs.len();
-    let avail_w = (viewport_w - OUTER_PAD * 2.0).max(64.0);
-    let avail_h = (viewport_h - TOP_HUD_RESERVE - OUTER_PAD).max(64.0);
+    let outer_pad = if n == 1 {
+        SINGLE_OUTER_PAD
+    } else {
+        MULTI_OUTER_PAD
+    };
+    let bezel_pad = if n == 1 {
+        SINGLE_BEZEL_PAD
+    } else {
+        MULTI_BEZEL_PAD
+    };
+
+    let avail_w = (viewport_w - outer_pad * 2.0).max(32.0);
+    let avail_h = (viewport_h - outer_pad * 2.0).max(32.0);
 
     let mut best_cols = 1usize;
     let mut best_area = -1.0f32;
@@ -92,8 +193,8 @@ pub fn compute_grid_layout(
         let mut total_area = 0.0f32;
         for spec in specs {
             let (sw, sh) = fit_aspect(
-                (cell_w - BEZEL_PAD * 2.0).max(16.0),
-                (cell_h - BEZEL_PAD * 2.0).max(16.0),
+                (cell_w - bezel_pad * 2.0).max(16.0),
+                (cell_h - bezel_pad * 2.0).max(16.0),
                 spec.device_width.max(1) as f32,
                 spec.device_height.max(1) as f32,
             );
@@ -112,8 +213,8 @@ pub fn compute_grid_layout(
 
     let grid_w = cell_w * cols as f32 + TILE_GAP * (cols.saturating_sub(1) as f32);
     let grid_h = cell_h * rows as f32 + TILE_GAP * (rows.saturating_sub(1) as f32);
-    let origin_x = OUTER_PAD + ((avail_w - grid_w) * 0.5).max(0.0);
-    let origin_y = TOP_HUD_RESERVE + ((avail_h - grid_h) * 0.5).max(0.0);
+    let origin_x = outer_pad + ((avail_w - grid_w) * 0.5).max(0.0);
+    let origin_y = outer_pad + ((avail_h - grid_h) * 0.5).max(0.0);
 
     let mut layouts = Vec::with_capacity(n);
     for (idx, spec) in specs.iter().enumerate() {
@@ -137,14 +238,14 @@ pub fn compute_grid_layout(
         let dev_w = spec.device_width.max(1);
         let dev_h = spec.device_height.max(1);
         let (screen_w, screen_h) = fit_aspect(
-            (cell_w - BEZEL_PAD * 2.0).max(16.0),
-            (cell_h - BEZEL_PAD * 2.0).max(16.0),
+            (cell_w - bezel_pad * 2.0).max(16.0),
+            (cell_h - bezel_pad * 2.0).max(16.0),
             dev_w as f32,
             dev_h as f32,
         );
 
-        let bezel_w = screen_w + BEZEL_PAD * 2.0;
-        let bezel_h = screen_h + BEZEL_PAD * 2.0;
+        let bezel_w = screen_w + bezel_pad * 2.0;
+        let bezel_h = screen_h + bezel_pad * 2.0;
         let bezel_x = cell_x + (cell_w - bezel_w) * 0.5;
         let bezel_y = cell_y + (cell_h - bezel_h) * 0.5;
 
@@ -155,14 +256,21 @@ pub fn compute_grid_layout(
             h: bezel_h,
         };
         let screen_rect = Rect {
-            x: bezel_x + BEZEL_PAD,
-            y: bezel_y + BEZEL_PAD,
+            x: bezel_x + bezel_pad,
+            y: bezel_y + bezel_pad,
             w: screen_w,
             h: screen_h,
         };
 
-        let pill_w = (screen_w - PILL_INSET * 2.0).clamp(48.0, 260.0);
-        let pill_h = PILL_HEIGHT.min((screen_h * 0.18).max(16.0));
+        let hover_zone = Rect {
+            x: bezel_rect.x,
+            y: bezel_rect.y,
+            w: bezel_rect.w,
+            h: HOVER_BAND_HEIGHT.min(bezel_rect.h * 0.25),
+        };
+
+        let pill_w = (screen_w * 0.34).clamp(64.0, 112.0).min(screen_w - 16.0);
+        let pill_h = PILL_HEIGHT.min((screen_h * 0.12).max(16.0));
         let pill_rect = Rect {
             x: screen_rect.x + (screen_w - pill_w) * 0.5,
             y: screen_rect.y + 8.0,
@@ -170,18 +278,19 @@ pub fn compute_grid_layout(
             h: pill_h,
         };
 
-        let max_r = (bezel_w.min(bezel_h) * 0.14).min(28.0);
-        let bezel_radius = if spec.is_desktop {
-            max_r.min(14.0)
+        // Concentric modern iPhone corner radii (~12% of screen short edge).
+        let (screen_radius, bezel_radius) = if spec.is_desktop {
+            (8.0, 8.0 + bezel_pad * 0.7)
         } else {
-            max_r.max(10.0)
+            let sr = (screen_w.min(screen_h) * 0.12).clamp(10.0, 42.0);
+            (sr, sr + bezel_pad)
         };
-        let screen_radius = (bezel_radius - BEZEL_PAD * 0.7).max(4.0);
 
         layouts.push(TileLayout {
             device_id: spec.device_id.clone(),
             bezel_rect,
             screen_rect,
+            hover_zone,
             pill_rect,
             bezel_radius,
             screen_radius,
@@ -262,6 +371,37 @@ mod tests {
                 is_desktop: false,
             })
             .collect()
+    }
+
+    #[test]
+    fn ideal_window_size_tightly_hugs_single_iphone_and_scales_for_multi_phone() {
+        let iphone = vec![TileSpec {
+            device_id: "ios:12pro".to_string(),
+            device_width: 1170,
+            device_height: 2532,
+            is_desktop: false,
+        }];
+        let (w, h) = compute_ideal_window_size(&iphone, 1440.0, 900.0);
+        assert!(h <= 900.0 * 0.82, "window height {h} exceeds 82% of 900pt");
+        assert!(w < h, "single iPhone window must be portrait ({w}x{h})");
+
+        let tiles = compute_grid_layout(w, h, &iphone);
+        assert_eq!(tiles.len(), 1);
+        let fill_w = tiles[0].bezel_rect.w / w;
+        let fill_h = tiles[0].bezel_rect.h / h;
+        assert!(
+            fill_w >= 0.96,
+            "expected tight width fill >= 96%, got {fill_w}"
+        );
+        assert!(
+            fill_h >= 0.96,
+            "expected tight height fill >= 96%, got {fill_h}"
+        );
+
+        let two_phones = vec![iphone[0].clone(), iphone[0].clone()];
+        let (w2, h2) = compute_ideal_window_size(&two_phones, 1440.0, 900.0);
+        assert!(w2 > w * 1.8 && w2 <= 1440.0 * 0.90);
+        assert!(h2 <= 900.0 * 0.82);
     }
 
     #[test]

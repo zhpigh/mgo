@@ -138,11 +138,31 @@ pub struct DaemonClientHandle {
     cmd_tx: mpsc::UnboundedSender<ClientCommand>,
 }
 
+pub fn should_mirror_device(dev: &DeviceDescriptor, include_local_desktop: bool) -> bool {
+    if dev.state != ConnectionState::Ready {
+        return false;
+    }
+    match dev.target_kind {
+        TargetKind::LocalDesktop => include_local_desktop,
+        TargetKind::AttachedPhone | TargetKind::LocalMobile | TargetKind::PairedRemote => true,
+    }
+}
+
 impl DaemonClientHandle {
     pub fn spawn(
         rt: &tokio::runtime::Handle,
         base_url: String,
         poll_interval: Duration,
+        wake: WakeCallback,
+    ) -> Self {
+        Self::spawn_with_options(rt, base_url, poll_interval, false, wake)
+    }
+
+    pub fn spawn_with_options(
+        rt: &tokio::runtime::Handle,
+        base_url: String,
+        poll_interval: Duration,
+        include_local_desktop: bool,
         wake: WakeCallback,
     ) -> Self {
         let base_url = base_url.trim_end_matches('/').to_string();
@@ -156,6 +176,7 @@ impl DaemonClientHandle {
             orchestrator_store,
             cmd_rx,
             poll_interval,
+            include_local_desktop,
             wake,
         ));
 
@@ -230,11 +251,12 @@ async fn run_orchestrator(
     store: Arc<Mutex<TileStore>>,
     mut cmd_rx: mpsc::UnboundedReceiver<ClientCommand>,
     poll_interval: Duration,
+    include_local_desktop: bool,
     wake: WakeCallback,
 ) {
     let http = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
         .build()
         .expect("reqwest client");
 
@@ -245,7 +267,7 @@ async fn run_orchestrator(
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                poll_devices(&http, &base_url, &store, &mut workers, &wake).await;
+                poll_devices(&http, &base_url, &store, &mut workers, include_local_desktop, &wake).await;
             }
             cmd = cmd_rx.recv() => match cmd {
                 Some(ClientCommand::Takeover { device_id, reason }) => {
@@ -273,6 +295,7 @@ async fn poll_devices(
     base_url: &str,
     store: &Arc<Mutex<TileStore>>,
     workers: &mut HashMap<String, WorkerHandle>,
+    include_local_desktop: bool,
     wake: &WakeCallback,
 ) {
     let resp = match http.get(format!("{base_url}/api/v2/devices")).send().await {
@@ -298,7 +321,7 @@ async fn poll_devices(
     let ready_devices: Vec<DeviceDescriptor> = payload
         .devices
         .into_iter()
-        .filter(|d| d.state == ConnectionState::Ready)
+        .filter(|d| should_mirror_device(d, include_local_desktop))
         .collect();
     let live_ids: HashSet<String> = ready_devices.iter().map(|d| d.id.clone()).collect();
 
@@ -584,8 +607,18 @@ async fn run_device_worker(
 
         loop {
             tokio::select! {
+                biased;
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
+                        break;
+                    }
+                }
+                ev = input_rx.recv() => {
+                    if let Some(event) = ev
+                        && let Ok(text) = serde_json::to_string(&event)
+                        && ws_tx.send(WsMsg::Text(text.into())).await.is_err()
+                    {
+                        session_lost = true;
                         break;
                     }
                 }
@@ -638,15 +671,6 @@ async fn run_device_worker(
                     }
                     _ => {}
                 },
-                ev = input_rx.recv() => {
-                    if let Some(event) = ev
-                        && let Ok(text) = serde_json::to_string(&event)
-                        && ws_tx.send(WsMsg::Text(text.into())).await.is_err()
-                    {
-                        session_lost = true;
-                        break;
-                    }
-                }
             }
         }
 
@@ -844,5 +868,60 @@ mod tests {
             "shutdown should cancel stalled connect_async well within budget (took {elapsed:?})"
         );
         server.abort();
+    }
+
+    fn make_dev(id: &str, kind: TargetKind, state: ConnectionState) -> DeviceDescriptor {
+        DeviceDescriptor {
+            id: id.to_string(),
+            name: id.to_string(),
+            platform: mgo_core::Platform::Ios,
+            target_kind: kind,
+            state,
+            is_mock: false,
+            width: 1170,
+            height: 2532,
+            node_id: "node-test".to_string(),
+            remote_peer_id: None,
+            capabilities: mgo_core::DeviceCapabilities::default(),
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn default_filter_excludes_local_desktop_and_mirrors_phones_and_remotes() {
+        let local_desktop = make_dev(
+            "desktop:macos-local",
+            TargetKind::LocalDesktop,
+            ConnectionState::Ready,
+        );
+        let phone = make_dev(
+            "ios:00008101",
+            TargetKind::AttachedPhone,
+            ConnectionState::Ready,
+        );
+        let local_mobile = make_dev(
+            "mobile:self",
+            TargetKind::LocalMobile,
+            ConnectionState::Ready,
+        );
+        let remote = make_dev(
+            "peer:remote-mac",
+            TargetKind::PairedRemote,
+            ConnectionState::Ready,
+        );
+        let offline_phone = make_dev(
+            "ios:offline",
+            TargetKind::AttachedPhone,
+            ConnectionState::Offline,
+        );
+
+        assert!(!should_mirror_device(&local_desktop, false));
+        assert!(should_mirror_device(&local_desktop, true));
+
+        assert!(should_mirror_device(&phone, false));
+        assert!(should_mirror_device(&local_mobile, false));
+        assert!(should_mirror_device(&remote, false));
+        assert!(!should_mirror_device(&offline_phone, false));
+        assert!(!should_mirror_device(&offline_phone, true));
     }
 }

@@ -65,6 +65,7 @@ pub struct StreamHandle {
     pub height: u32,
     pub codec: VideoCodecKind,
     pub initial_config: Option<FramePacket>,
+    pub initial_keyframe: Option<FramePacket>,
 }
 
 /// Unified control & observation trait shared by all 6 platforms, mobile self-control,

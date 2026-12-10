@@ -739,6 +739,7 @@ impl ControlBackend for AndroidBackend {
             height: *stream.height.read().await,
             codec: VideoCodecKind::H264,
             initial_config: stream.cached_config.read().await.clone(),
+            initial_keyframe: None,
         })
     }
 

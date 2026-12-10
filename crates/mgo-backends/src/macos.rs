@@ -415,6 +415,7 @@ impl ControlBackend for MacosDesktopBackend {
                         height: st.height,
                         codec: VideoCodecKind::Png,
                         initial_config: st.latest_packet.read().await.clone(),
+                        initial_keyframe: None,
                     });
                 }
             }
@@ -500,6 +501,7 @@ impl ControlBackend for MacosDesktopBackend {
                 height,
                 codec: VideoCodecKind::Png,
                 initial_config: Some(initial_pkt),
+                initial_keyframe: None,
             })
         }
         #[cfg(not(target_os = "macos"))]

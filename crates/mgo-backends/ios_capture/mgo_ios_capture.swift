@@ -9,6 +9,11 @@
 //     3 = H.264 Annex-B delta frame
 //     4 = PNG snapshot (emitted for --once-png or on "SNAP\n" stdin command)
 //
+// Stdin commands (streaming mode):
+//   SNAP\n     -> emit a fresh PNG snapshot (kind = 4)
+//   KEYFRAME\n -> force an immediate SPS/PPS + IDR keyframe (kind = 1, 2)
+//   QUIT\n     -> stop AVCaptureSession cleanly and exit(0)
+//
 // Zero pixel data is persisted to disk.
 import AVFoundation
 import CoreImage
@@ -22,6 +27,26 @@ import VideoToolbox
 
 private let stdoutLock = NSLock()
 private let stdoutHandle = FileHandle.standardOutput
+private let shutdownQueue = DispatchQueue(label: "com.mgo.ioscapture.shutdown", qos: .userInitiated)
+private var activeCaptureSession: AVCaptureSession?
+
+private func setActiveCaptureSession(_ session: AVCaptureSession) {
+    shutdownQueue.sync {
+        activeCaptureSession = session
+    }
+}
+
+private func cleanShutdown(code: Int32 = 0) -> Never {
+    // Serialize all concurrent shutdown triggers (QUIT, stdin EOF, stdout EPIPE, SIGTERM/SIGINT)
+    // so the first caller completes `session.stopRunning()` before invoking `exit(code)`, and
+    // any concurrent caller waits on `shutdownQueue` rather than exiting mid-teardown.
+    shutdownQueue.sync {
+        if let sess = activeCaptureSession, sess.isRunning {
+            sess.stopRunning()
+        }
+        exit(code)
+    }
+}
 
 private func writeFrame(kind: UInt8, width: UInt32, height: UInt32, timestampMs: UInt64, payload: Data) {
     var header = Data(capacity: 21)
@@ -36,18 +61,29 @@ private func writeFrame(kind: UInt8, width: UInt32, height: UInt32, timestampMs:
     withUnsafeBytes(of: &lenBE) { header.append(contentsOf: $0) }
 
     stdoutLock.lock()
-    defer { stdoutLock.unlock() }
+    var writeFailed = false
     do {
         try stdoutHandle.write(contentsOf: header)
         try stdoutHandle.write(contentsOf: payload)
     } catch {
-        // Parent closed stdout pipe; exit cleanly.
-        exit(0)
+        writeFailed = true
+    }
+    stdoutLock.unlock()
+
+    if writeFailed {
+        // Parent closed stdout pipe; tear down CoreMediaIO cleanly outside stdoutLock.
+        cleanShutdown(code: 0)
     }
 }
 
+/// Wall-clock Unix epoch timestamp (ms) used strictly for wire packet metadata.
 private func nowMs() -> UInt64 {
     UInt64(Date().timeIntervalSince1970 * 1000.0)
+}
+
+/// Strictly monotonic host-uptime timestamp (ms) used exclusively for VideoToolbox PTS.
+private func monotonicPtsMs() -> Int64 {
+    Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
 }
 
 private func enableIosScreenCaptureDevices() {
@@ -68,14 +104,29 @@ private func enableIosScreenCaptureDevices() {
 }
 
 private func waitForDevice(udid: String, timeoutSec: Double) -> AVCaptureDevice? {
+    // Keep a DiscoverySession alive while polling so CoreMediaIO actively refreshes
+    // external USB iOS screen-capture devices after AllowScreenCaptureDevices=1.
+    let discovery = AVCaptureDevice.DiscoverySession(
+        deviceTypes: [.external],
+        mediaType: nil,
+        position: .unspecified
+    )
     let deadline = Date(timeIntervalSinceNow: timeoutSec)
     while Date() < deadline {
         if let dev = AVCaptureDevice(uniqueID: udid) {
             return dev
         }
-        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+        if let dev = discovery.devices.first(where: {
+            $0.uniqueID.caseInsensitiveCompare(udid) == .orderedSame
+        }) {
+            return dev
+        }
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.08))
     }
     return AVCaptureDevice(uniqueID: udid)
+        ?? discovery.devices.first(where: {
+            $0.uniqueID.caseInsensitiveCompare(udid) == .orderedSame
+        })
 }
 
 private func encodePixelBufferToPng(_ pixelBuffer: CVPixelBuffer, ciContext: CIContext) -> Data? {
@@ -109,18 +160,43 @@ private final class H264Encoder {
     private var session: VTCompressionSession?
     private var configuredWidth: Int32 = 0
     private var configuredHeight: Int32 = 0
-    private var lastConfig: Data?
     private var frameIndex: Int64 = 0
+    private var lastPtsMs: Int64 = -1
 
-    func encode(pixelBuffer: CVPixelBuffer, pts: CMTime, width: Int32, height: Int32) {
+    // Guarded by `configLock` because `encode`/`resetSession` run on `encodeQueue` while
+    // VideoToolbox invokes `handleEncodedSample` on its own asynchronous callback thread.
+    private let configLock = NSLock()
+    private var lastConfig: Data?
+    private var forceNextConfig = false
+
+    func encode(
+        pixelBuffer: CVPixelBuffer,
+        width: Int32,
+        height: Int32,
+        forceKeyframe: Bool = false,
+        forceEmitConfig: Bool = false
+    ) {
         if session == nil || configuredWidth != width || configuredHeight != height {
             resetSession(width: width, height: height)
         }
         guard let session = session else { return }
 
+        // Single strictly-monotonic host-uptime PTS timeline (never mixed with Unix epoch).
+        let rawPtsMs = monotonicPtsMs()
+        let safePtsMs = rawPtsMs > lastPtsMs ? rawPtsMs : (lastPtsMs + 1)
+        lastPtsMs = safePtsMs
+        let safePts = CMTime(value: safePtsMs, timescale: 1000)
+
+        let shouldForceKey = forceKeyframe || (frameIndex % 30 == 0)
+        if forceEmitConfig {
+            configLock.lock()
+            forceNextConfig = true
+            configLock.unlock()
+        }
+
         var flags = VTEncodeInfoFlags()
         var frameProps: CFDictionary? = nil
-        if frameIndex % 30 == 0 {
+        if shouldForceKey {
             let dict: [CFString: Any] = [kVTEncodeFrameOptionKey_ForceKeyFrame: true]
             frameProps = dict as CFDictionary
         }
@@ -131,7 +207,7 @@ private final class H264Encoder {
         let status = VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: pixelBuffer,
-            presentationTimeStamp: pts,
+            presentationTimeStamp: safePts,
             duration: .invalid,
             frameProperties: frameProps,
             infoFlagsOut: &flags
@@ -141,6 +217,9 @@ private final class H264Encoder {
         }
         if status != noErr {
             fputs("mgo-ios-capture: VTCompressionSessionEncodeFrame error \(status)\n", stderr)
+        } else if shouldForceKey {
+            // Flush initial and forced IDR keyframes immediately so viewers never wait on encoder buffering.
+            VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: safePts)
         }
     }
 
@@ -151,8 +230,11 @@ private final class H264Encoder {
         session = nil
         configuredWidth = width
         configuredHeight = height
-        lastConfig = nil
         frameIndex = 0
+        configLock.lock()
+        lastConfig = nil
+        forceNextConfig = true
+        configLock.unlock()
 
         var newSession: VTCompressionSession?
         let status = VTCompressionSessionCreate(
@@ -174,10 +256,15 @@ private final class H264Encoder {
 
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 30 as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 1.0 as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: 30 as CFNumber)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: 4_000_000 as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: 6_000_000 as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         VTCompressionSessionPrepareToEncodeFrames(s)
         self.session = s
     }
@@ -217,9 +304,17 @@ private final class H264Encoder {
                     }
                 }
             }
-            if !config.isEmpty && config != lastConfig {
-                lastConfig = config
-                writeFrame(kind: 1, width: width, height: height, timestampMs: ts, payload: config)
+            if !config.isEmpty {
+                configLock.lock()
+                let shouldEmitConfig = (config != lastConfig) || forceNextConfig
+                if shouldEmitConfig {
+                    lastConfig = config
+                    forceNextConfig = false
+                }
+                configLock.unlock()
+                if shouldEmitConfig {
+                    writeFrame(kind: 1, width: width, height: height, timestampMs: ts, payload: config)
+                }
             }
         }
 
@@ -270,17 +365,85 @@ private final class CaptureRunner: NSObject, AVCaptureVideoDataOutputSampleBuffe
     private let minIntervalSec: Double
     private let ciContext = CIContext(options: nil)
     private let encoder = H264Encoder()
+    private let encodeQueue = DispatchQueue(label: "com.mgo.ioscapture.encode", qos: .userInteractive)
     private let stateLock = NSLock()
     private var lastFrameTime: Double = 0
     private var latestPixelBuffer: CVPixelBuffer?
     private var latestWidth: UInt32 = 0
     private var latestHeight: UInt32 = 0
     private var pendingSnap = false
+    private var pendingKeyframe = false
     private var finishedOnce = false
+    private var keepaliveTimer: DispatchSourceTimer?
 
     init(oncePng: Bool, maxFps: Double) {
         self.oncePng = oncePng
         self.minIntervalSec = maxFps > 0 ? (1.0 / maxFps) : 0.0
+        super.init()
+        if !oncePng {
+            startStaticScreenKeepalive()
+        }
+    }
+
+    private func startStaticScreenKeepalive() {
+        let timer = DispatchSource.makeTimerSource(queue: encodeQueue)
+        timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
+        timer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            self.stateLock.lock()
+            let elapsed = now - self.lastFrameTime
+            let pb = self.latestPixelBuffer
+            let w = self.latestWidth
+            let h = self.latestHeight
+            if pb != nil && elapsed >= 0.95 {
+                self.lastFrameTime = now
+            }
+            self.stateLock.unlock()
+
+            if let pb = pb, elapsed >= 0.95, w > 0, h > 0 {
+                self.encoder.encode(
+                    pixelBuffer: pb,
+                    width: Int32(w),
+                    height: Int32(h),
+                    forceKeyframe: true,
+                    forceEmitConfig: false
+                )
+            }
+        }
+        timer.resume()
+        keepaliveTimer = timer
+    }
+
+    func requestKeyframe() {
+        stateLock.lock()
+        pendingKeyframe = true
+        let fallbackPb = latestPixelBuffer
+        let fallbackW = latestWidth
+        let fallbackH = latestHeight
+        stateLock.unlock()
+
+        if let fallbackPb = fallbackPb, fallbackW > 0, fallbackH > 0 {
+            encodeQueue.asyncAfter(deadline: .now() + 0.10) { [weak self] in
+                guard let self = self else { return }
+                self.stateLock.lock()
+                let stillPending = self.pendingKeyframe
+                if stillPending {
+                    self.pendingKeyframe = false
+                    self.lastFrameTime = CFAbsoluteTimeGetCurrent()
+                }
+                self.stateLock.unlock()
+                if stillPending {
+                    self.encoder.encode(
+                        pixelBuffer: fallbackPb,
+                        width: Int32(fallbackW),
+                        height: Int32(fallbackH),
+                        forceKeyframe: true,
+                        forceEmitConfig: true
+                    )
+                }
+            }
+        }
     }
 
     func requestSnapshot() {
@@ -333,7 +496,7 @@ private final class CaptureRunner: NSObject, AVCaptureVideoDataOutputSampleBuffe
             finishedOnce = true
             stateLock.unlock()
             emitPng(pixelBuffer: pixelBuffer, width: w, height: h)
-            exit(0)
+            cleanShutdown(code: 0)
         }
 
         let now = CFAbsoluteTimeGetCurrent()
@@ -345,7 +508,11 @@ private final class CaptureRunner: NSObject, AVCaptureVideoDataOutputSampleBuffe
         if shouldSnap {
             pendingSnap = false
         }
-        let allowEncode = (now - lastFrameTime) >= minIntervalSec
+        let shouldForceKey = pendingKeyframe
+        if shouldForceKey {
+            pendingKeyframe = false
+        }
+        let allowEncode = shouldForceKey || (now - lastFrameTime) >= minIntervalSec
         if allowEncode {
             lastFrameTime = now
         }
@@ -355,11 +522,29 @@ private final class CaptureRunner: NSObject, AVCaptureVideoDataOutputSampleBuffe
             emitPng(pixelBuffer: pixelBuffer, width: w, height: h)
         }
         if allowEncode {
-            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            encoder.encode(pixelBuffer: pixelBuffer, pts: pts, width: Int32(w), height: Int32(h))
+            encodeQueue.async { [weak self] in
+                self?.encoder.encode(
+                    pixelBuffer: pixelBuffer,
+                    width: Int32(w),
+                    height: Int32(h),
+                    forceKeyframe: shouldForceKey,
+                    forceEmitConfig: shouldForceKey
+                )
+            }
         }
     }
 }
+
+// Ignore SIGPIPE so a closed stdout pipe never terminates mid-teardown; handle SIGTERM/SIGINT cleanly.
+signal(SIGPIPE, SIG_IGN)
+signal(SIGTERM, SIG_IGN)
+signal(SIGINT, SIG_IGN)
+private let sigTermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .userInitiated))
+sigTermSource.setEventHandler { cleanShutdown(code: 0) }
+sigTermSource.resume()
+private let sigIntSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global(qos: .userInitiated))
+sigIntSource.setEventHandler { cleanShutdown(code: 0) }
+sigIntSource.resume()
 
 // Parse CLI args: --udid <UDID> [--max-fps 30] [--once-png]
 var udid: String? = nil
@@ -386,7 +571,7 @@ guard let targetUdid = udid, !targetUdid.isEmpty else {
 }
 
 enableIosScreenCaptureDevices()
-guard let device = waitForDevice(udid: targetUdid, timeoutSec: 4.0) else {
+guard let device = waitForDevice(udid: targetUdid, timeoutSec: oncePng ? 8.0 : 12.0) else {
     fputs("mgo-ios-capture: iOS screen capture device not found for udid \(targetUdid)\n", stderr)
     exit(3)
 }
@@ -415,18 +600,22 @@ guard session.canAddOutput(output) else {
 }
 session.addOutput(output)
 
+setActiveCaptureSession(session)
+
 if !oncePng {
     DispatchQueue.global(qos: .utility).async {
         while let line = readLine() {
             let cmd = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if cmd == "SNAP" {
                 runner.requestSnapshot()
+            } else if cmd == "KEYFRAME" {
+                runner.requestKeyframe()
             } else if cmd == "QUIT" {
-                exit(0)
+                cleanShutdown(code: 0)
             }
         }
         // Stdin EOF -> parent exited.
-        exit(0)
+        cleanShutdown(code: 0)
     }
 }
 
@@ -434,7 +623,7 @@ session.startRunning()
 if oncePng {
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 8.0))
     fputs("mgo-ios-capture: timeout waiting for first frame\n", stderr)
-    exit(6)
+    cleanShutdown(code: 6)
 } else {
     RunLoop.main.run()
 }

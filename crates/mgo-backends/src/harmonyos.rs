@@ -1195,6 +1195,7 @@ impl ControlBackend for HarmonyOsBackend {
                 height: *existing.height.read().await,
                 codec: VideoCodecKind::Png,
                 initial_config: existing.latest_packet.read().await.clone(),
+                initial_keyframe: None,
             });
         }
 
@@ -1330,6 +1331,7 @@ impl ControlBackend for HarmonyOsBackend {
             height: height_val,
             codec: VideoCodecKind::Png,
             initial_config: Some(initial_pkt),
+            initial_keyframe: None,
         })
     }
 

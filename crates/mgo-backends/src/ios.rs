@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
 use tokio::io::AsyncWriteExt;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -359,18 +359,31 @@ pub fn build_ios_device_descriptor(
     }
 }
 
+/// Extracts `(width, height)` from a PNG IHDR chunk without full pixel decompression.
+pub fn parse_png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    if png.len() < 24 || png[..8] != PNG_SIG || &png[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+    let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
 #[cfg(target_os = "macos")]
 struct IosStreamState {
     stream_id: u64,
     dims_rx: watch::Receiver<(u32, u32)>,
     tx: broadcast::Sender<FramePacket>,
     cached_config: Arc<RwLock<Option<FramePacket>>>,
+    cached_keyframe: Arc<RwLock<Option<FramePacket>>>,
     snap_rx: watch::Receiver<Option<RgbaFrame>>,
     alive: Arc<AtomicBool>,
-    stdin: Arc<Mutex<ChildStdin>>,
+    last_h264_ms: Arc<AtomicU64>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     latency: Arc<Mutex<LatencyTracker>>,
-    child: Mutex<Child>,
-    reader_task: tokio::task::JoinHandle<()>,
+    child: Arc<Mutex<Option<Child>>>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -380,7 +393,7 @@ impl LiveStreamSlot for IosStreamState {
     }
 
     fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire) && !self.reader_task.is_finished()
+        self.alive.load(Ordering::Acquire) && self.tasks.iter().any(|t| !t.is_finished())
     }
 }
 
@@ -390,11 +403,42 @@ impl IosStreamState {
         *self.dims_rx.borrow()
     }
 
+    fn is_h264_active(&self) -> bool {
+        let last = self.last_h264_ms.load(Ordering::Acquire);
+        last > 0 && now_ms().saturating_sub(last) < 2_500
+    }
+
+    async fn request_keyframe_best_effort(&self) {
+        if let Some(stdin) = self.stdin.lock().await.as_mut() {
+            let _ = stdin.write_all(b"KEYFRAME\n").await;
+        }
+    }
+
     async fn shutdown(&self) {
         self.alive.store(false, Ordering::Release);
-        self.reader_task.abort();
-        let _ = self.stdin.lock().await.write_all(b"QUIT\n").await;
-        let _ = self.child.lock().await.kill().await;
+        // Send QUIT\n and wait briefly for mgo-ios-capture to run `session.stopRunning()`
+        // BEFORE aborting the stdout reader task so the stdout pipe does not break while
+        // the helper is processing QUIT.
+        {
+            let mut stdin_guard = self.stdin.lock().await;
+            if let Some(mut stdin) = stdin_guard.take() {
+                let _ = stdin.write_all(b"QUIT\n").await;
+                let _ = stdin.flush().await;
+            }
+        }
+        let mut child_guard = self.child.lock().await;
+        if let Some(mut child) = child_guard.take()
+            && timeout(Duration::from_millis(500), child.wait())
+                .await
+                .is_err()
+        {
+            let _ = child.kill().await;
+            let _ = timeout(Duration::from_millis(300), child.wait()).await;
+        }
+        drop(child_guard);
+        for task in &self.tasks {
+            task.abort();
+        }
     }
 }
 
@@ -402,7 +446,9 @@ impl IosStreamState {
 impl Drop for IosStreamState {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
-        self.reader_task.abort();
+        for task in &self.tasks {
+            task.abort();
+        }
     }
 }
 
@@ -672,13 +718,25 @@ impl IosBackend {
         body: Option<&[u8]>,
         req_timeout: Duration,
     ) -> Result<(u16, Vec<u8>), BackendError> {
+        Self::runner_http_request_with(&self.http_client, udid, method, path, body, req_timeout)
+            .await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn runner_http_request_with(
+        http_client: &reqwest::Client,
+        udid: &str,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        req_timeout: Duration,
+    ) -> Result<(u16, Vec<u8>), BackendError> {
         if let Some(base) = Self::runner_url_override() {
             let url = format!("{base}{path}");
             let req = match method {
-                "GET" => self.http_client.get(&url),
+                "GET" => http_client.get(&url),
                 "POST" => {
-                    let mut b = self
-                        .http_client
+                    let mut b = http_client
                         .post(&url)
                         .header("Content-Type", "application/json");
                     if let Some(bytes) = body {
@@ -818,15 +876,36 @@ impl IosBackend {
     }
 
     #[cfg(target_os = "macos")]
-    async fn runner_screenshot_rgba(&self, udid: &str) -> Result<RgbaFrame, BackendError> {
-        let (status, png_bytes) = self
-            .runner_http_request(udid, "GET", "/screenshot", None, Duration::from_secs(5))
-            .await?;
+    async fn runner_screenshot_png(
+        http_client: &reqwest::Client,
+        udid: &str,
+        req_timeout: Duration,
+    ) -> Result<(u32, u32, Vec<u8>, u64), BackendError> {
+        let t0 = now_ms();
+        let (status, png_bytes) = Self::runner_http_request_with(
+            http_client,
+            udid,
+            "GET",
+            "/screenshot",
+            None,
+            req_timeout,
+        )
+        .await?;
         if status != 200 || png_bytes.is_empty() {
             return Err(BackendError::Unavailable(format!(
                 "iOS runner /screenshot failed (HTTP {status})"
             )));
         }
+        let (w, h) = parse_png_dimensions(&png_bytes).ok_or_else(|| {
+            BackendError::Internal("iOS runner /screenshot returned invalid PNG header".into())
+        })?;
+        Ok((w, h, png_bytes, now_ms().saturating_sub(t0)))
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn runner_screenshot_rgba(&self, udid: &str) -> Result<RgbaFrame, BackendError> {
+        let (_, _, png_bytes, _) =
+            Self::runner_screenshot_png(&self.http_client, udid, Duration::from_secs(5)).await?;
         decode_png_to_rgba(&png_bytes, now_ms()).map_err(BackendError::Internal)
     }
 }
@@ -841,7 +920,7 @@ impl ControlBackend for IosBackend {
         #[cfg(target_os = "macos")]
         {
             let Ok(out) = Command::new("xcrun")
-                .args(["xcdevice", "list", "--timeout", "2"])
+                .args(["xcdevice", "list", "--timeout", "1"])
                 .output()
                 .await
             else {
@@ -913,115 +992,233 @@ impl ControlBackend for IosBackend {
             let udid = Self::parse_udid(device_id).to_string();
             if let Some(existing) = get_live_stream_or_prune(&self.streams, &udid).await {
                 let (w, h) = existing.dimensions();
+                if existing.is_h264_active() {
+                    existing.request_keyframe_best_effort().await;
+                }
+                let init_cfg = existing.cached_config.read().await.clone();
+                let init_kf = existing.cached_keyframe.read().await.clone();
+                let codec = if existing.is_h264_active() || init_cfg.is_some() {
+                    VideoCodecKind::H264
+                } else {
+                    VideoCodecKind::Png
+                };
                 return Ok(StreamHandle {
                     rx: existing.tx.subscribe(),
                     width: w,
                     height: h,
-                    codec: VideoCodecKind::H264,
-                    initial_config: existing.cached_config.read().await.clone(),
+                    codec,
+                    initial_config: init_cfg,
+                    initial_keyframe: init_kf,
                 });
             }
 
-            let bin = self.ensure_capture_binary().await?;
-            let mut child = Command::new(&bin)
-                .args(["--udid", &udid, "--max-fps", "30"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|e| {
-                    BackendError::Unavailable(format!("failed to start mgo-ios-capture: {e}"))
-                })?;
-
-            let child_stdin = child.stdin.take().ok_or_else(|| {
-                BackendError::Internal("mgo-ios-capture stdin unavailable".into())
-            })?;
-            let mut child_stdout = child.stdout.take().ok_or_else(|| {
-                BackendError::Internal("mgo-ios-capture stdout unavailable".into())
-            })?;
-
+            let capture_bin = self.ensure_capture_binary().await.ok();
             let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-            let (tx, rx) = broadcast::channel::<FramePacket>(128);
+            let (tx, _) = broadcast::channel::<FramePacket>(128);
             let (dims_tx, mut dims_rx) = watch::channel::<(u32, u32)>((0, 0));
             let (snap_tx, snap_rx) = watch::channel::<Option<RgbaFrame>>(None);
             let cached_config = Arc::new(RwLock::new(None::<FramePacket>));
+            let cached_keyframe = Arc::new(RwLock::new(None::<FramePacket>));
             let alive = Arc::new(AtomicBool::new(true));
+            let last_h264_ms = Arc::new(AtomicU64::new(0));
+            let seq_counter = Arc::new(AtomicU32::new(0));
             let latency = Arc::new(Mutex::new(LatencyTracker::new(64)));
+            let stdin_slot: Arc<Mutex<Option<ChildStdin>>> = Arc::new(Mutex::new(None));
+            let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
 
-            let tx_c = tx.clone();
-            let cfg_c = Arc::clone(&cached_config);
-            let alive_c = Arc::clone(&alive);
-            let lat_c = Arc::clone(&latency);
-            let streams_c = Arc::clone(&self.streams);
-            let udid_c = udid.clone();
+            let mut tasks = Vec::new();
 
-            let reader_task = tokio::spawn(async move {
-                let mut seq: u32 = 0;
-                let mut hdr_buf = [0u8; 21];
-                loop {
-                    if child_stdout.read_exact(&mut hdr_buf).await.is_err() {
-                        debug!(udid = %udid_c, "mgo-ios-capture stdout closed");
-                        break;
-                    }
-                    let hdr = parse_capture_header(&hdr_buf);
-                    if hdr.payload_len == 0 || hdr.payload_len > 32 * 1024 * 1024 {
-                        warn!(udid = %udid_c, len = hdr.payload_len, "invalid capture payload length");
-                        break;
-                    }
-                    let mut payload = vec![0u8; hdr.payload_len as usize];
-                    if child_stdout.read_exact(&mut payload).await.is_err() {
-                        break;
-                    }
+            // Task 1: Hardware-encoded CoreMediaIO USB H.264 stream (30fps) with automatic
+            // clean restart if CoreMediaIO is momentarily busy or resets.
+            if let Some(bin) = capture_bin {
+                let tx_c = tx.clone();
+                let dims_tx_c = dims_tx.clone();
+                let cfg_c = Arc::clone(&cached_config);
+                let kf_c = Arc::clone(&cached_keyframe);
+                let alive_c = Arc::clone(&alive);
+                let last_h264_c = Arc::clone(&last_h264_ms);
+                let seq_c = Arc::clone(&seq_counter);
+                let lat_c = Arc::clone(&latency);
+                let stdin_c = Arc::clone(&stdin_slot);
+                let child_c = Arc::clone(&child_slot);
+                let udid_c = udid.clone();
 
-                    match hdr.kind {
-                        1..=3 => {
-                            let is_config = hdr.kind == 1;
-                            let is_keyframe = hdr.kind == 2;
-                            seq = seq.wrapping_add(1);
-                            let pkt = FramePacket {
-                                seq,
-                                timestamp_ms: hdr.timestamp_ms,
-                                codec: VideoCodecKind::H264,
-                                is_config,
-                                is_keyframe,
-                                width: hdr.width,
-                                height: hdr.height,
-                                payload: Bytes::from(payload),
-                            };
-                            if is_config {
-                                *cfg_c.write().await = Some(pkt.clone());
-                            } else {
-                                let delta = now_ms().saturating_sub(hdr.timestamp_ms);
-                                lat_c.lock().await.record(delta);
+                tasks.push(tokio::spawn(async move {
+                    let mut restart_backoff_ms: u64 = 1_500;
+                    while alive_c.load(Ordering::Acquire) {
+                        let spawned = Command::new(&bin)
+                            .args(["--udid", &udid_c, "--max-fps", "30"])
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::null())
+                            .kill_on_drop(true)
+                            .spawn();
+                        let mut child = match spawned {
+                            Ok(c) => c,
+                            Err(err) => {
+                                debug!(udid = %udid_c, error = %err, "mgo-ios-capture spawn failed; retrying");
+                                sleep(Duration::from_millis(restart_backoff_ms)).await;
+                                restart_backoff_ms = (restart_backoff_ms * 2).min(5_000);
+                                continue;
                             }
-                            let _ = tx_c.send(pkt);
-                            if hdr.width > 0 && hdr.height > 0 {
-                                let _ = dims_tx.send((hdr.width, hdr.height));
+                        };
+
+                        let Some(c_stdin) = child.stdin.take() else {
+                            let _ = child.kill().await;
+                            break;
+                        };
+                        let Some(mut c_stdout) = child.stdout.take() else {
+                            let _ = child.kill().await;
+                            break;
+                        };
+
+                        *stdin_c.lock().await = Some(c_stdin);
+                        *child_c.lock().await = Some(child);
+
+                        let mut got_h264_frame = false;
+                        let mut hdr_buf = [0u8; 21];
+                        while alive_c.load(Ordering::Acquire) {
+                            if c_stdout.read_exact(&mut hdr_buf).await.is_err() {
+                                debug!(udid = %udid_c, "mgo-ios-capture stdout closed");
+                                break;
+                            }
+                            let hdr = parse_capture_header(&hdr_buf);
+                            if hdr.payload_len == 0 || hdr.payload_len > 32 * 1024 * 1024 {
+                                warn!(udid = %udid_c, len = hdr.payload_len, "invalid capture payload length");
+                                break;
+                            }
+                            let mut payload = vec![0u8; hdr.payload_len as usize];
+                            if c_stdout.read_exact(&mut payload).await.is_err() {
+                                break;
+                            }
+
+                            match hdr.kind {
+                                1..=3 => {
+                                    let is_config = hdr.kind == 1;
+                                    let is_keyframe = hdr.kind == 2;
+                                    let seq = seq_c.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                                    let pkt = FramePacket {
+                                        seq,
+                                        timestamp_ms: hdr.timestamp_ms,
+                                        codec: VideoCodecKind::H264,
+                                        is_config,
+                                        is_keyframe,
+                                        width: hdr.width,
+                                        height: hdr.height,
+                                        payload: Bytes::from(payload),
+                                    };
+                                    if is_config {
+                                        *cfg_c.write().await = Some(pkt.clone());
+                                    } else {
+                                        got_h264_frame = true;
+                                        restart_backoff_ms = 1_500;
+                                        last_h264_c.store(now_ms(), Ordering::Release);
+                                        let delta = now_ms().saturating_sub(hdr.timestamp_ms);
+                                        lat_c.lock().await.record(delta);
+                                        if is_keyframe {
+                                            *kf_c.write().await = Some(pkt.clone());
+                                        }
+                                    }
+                                    let _ = tx_c.send(pkt);
+                                    if !is_config && hdr.width > 0 && hdr.height > 0 {
+                                        let _ = dims_tx_c.send((hdr.width, hdr.height));
+                                    }
+                                }
+                                4 => {
+                                    if hdr.width > 0 && hdr.height > 0 {
+                                        let _ = dims_tx_c.send((hdr.width, hdr.height));
+                                    }
+                                    if let Ok(rgba) = decode_png_to_rgba(&payload, hdr.timestamp_ms) {
+                                        let _ = snap_tx.send(Some(rgba));
+                                    }
+                                }
+                                other => {
+                                    debug!(udid = %udid_c, kind = other, "ignoring unknown ios capture packet kind");
+                                }
                             }
                         }
-                        4 => {
-                            if hdr.width > 0 && hdr.height > 0 {
-                                let _ = dims_tx.send((hdr.width, hdr.height));
-                            }
-                            if let Ok(rgba) = decode_png_to_rgba(&payload, hdr.timestamp_ms) {
-                                let _ = snap_tx.send(Some(rgba));
-                            }
+
+                        // Cleanly release child handles before retrying.
+                        *stdin_c.lock().await = None;
+                        if let Some(mut c) = child_c.lock().await.take()
+                            && timeout(Duration::from_millis(500), c.wait()).await.is_err()
+                        {
+                            let _ = c.kill().await;
+                            let _ = timeout(Duration::from_millis(200), c.wait()).await;
                         }
-                        other => {
-                            debug!(udid = %udid_c, kind = other, "ignoring unknown ios capture packet kind");
+                        if !alive_c.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if !got_h264_frame {
+                            sleep(Duration::from_millis(restart_backoff_ms)).await;
+                            restart_backoff_ms = (restart_backoff_ms * 2).min(5_000);
+                        } else {
+                            sleep(Duration::from_millis(1_000)).await;
                         }
                     }
-                }
-                alive_c.store(false, Ordering::Release);
-                remove_stream_if_matching_id(&streams_c, &udid_c, stream_id).await;
-            });
+                }));
+            }
 
-            // Race-free wait up to 6s via watch::Receiver::wait_for (never loses wakeups;
-            // returns immediately if reader_task exits early).
+            // Task 2: Instant XCUITest runner PNG warm-up (~250ms first frame) and automatic
+            // graceful fallback whenever CoreMediaIO H.264 is warming up or temporarily stalled.
+            {
+                let http_c = self.http_client.clone();
+                let tx_c = tx.clone();
+                let dims_tx_c = dims_tx.clone();
+                let kf_c = Arc::clone(&cached_keyframe);
+                let alive_c = Arc::clone(&alive);
+                let last_h264_c = Arc::clone(&last_h264_ms);
+                let seq_c = Arc::clone(&seq_counter);
+                let lat_c = Arc::clone(&latency);
+                let udid_c = udid.clone();
+
+                tasks.push(tokio::spawn(async move {
+                    while alive_c.load(Ordering::Acquire) {
+                        let last_h264 = last_h264_c.load(Ordering::Acquire);
+                        if last_h264 > 0 && now_ms().saturating_sub(last_h264) < 2_500 {
+                            // Live 30fps CoreMediaIO H.264 is healthy; stay idle with zero overhead.
+                            sleep(Duration::from_millis(400)).await;
+                            continue;
+                        }
+                        match Self::runner_screenshot_png(&http_c, &udid_c, Duration::from_secs(3))
+                            .await
+                        {
+                            Ok((w, h, png, elapsed_ms)) => {
+                                // Skip broadcasting PNG if H.264 came online while /screenshot was in flight.
+                                let recent_h264 = last_h264_c.load(Ordering::Acquire);
+                                if recent_h264 > 0 && now_ms().saturating_sub(recent_h264) < 2_500 {
+                                    continue;
+                                }
+                                lat_c.lock().await.record(elapsed_ms);
+                                let seq = seq_c.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                                let pkt = FramePacket {
+                                    seq,
+                                    timestamp_ms: now_ms(),
+                                    codec: VideoCodecKind::Png,
+                                    is_config: false,
+                                    is_keyframe: true,
+                                    width: w,
+                                    height: h,
+                                    payload: Bytes::from(png),
+                                };
+                                *kf_c.write().await = Some(pkt.clone());
+                                let _ = tx_c.send(pkt);
+                                let _ = dims_tx_c.send((w, h));
+                                sleep(Duration::from_millis(120)).await;
+                            }
+                            Err(_) => {
+                                sleep(Duration::from_millis(600)).await;
+                            }
+                        }
+                    }
+                }));
+            }
+
+            // Wait for the first non-black frame (typically ~250ms from runner PNG warm-up
+            // or immediate H.264 IDR if CoreMediaIO is already warm; bounded at 8s total).
             let got_first = matches!(
                 timeout(
-                    Duration::from_secs(6),
+                    Duration::from_secs(8),
                     dims_rx.wait_for(|&(w, h)| w > 0 && h > 0),
                 )
                 .await,
@@ -1029,25 +1226,34 @@ impl ControlBackend for IosBackend {
             );
 
             let (w, h) = *dims_rx.borrow();
+            let rx = tx.subscribe();
             let init_cfg = cached_config.read().await.clone();
+            let init_kf = cached_keyframe.read().await.clone();
+            let codec = if last_h264_ms.load(Ordering::Acquire) > 0 || init_cfg.is_some() {
+                VideoCodecKind::H264
+            } else {
+                VideoCodecKind::Png
+            };
 
             let state = Arc::new(IosStreamState {
                 stream_id,
                 dims_rx,
                 tx,
                 cached_config,
+                cached_keyframe,
                 snap_rx,
                 alive,
-                stdin: Arc::new(Mutex::new(child_stdin)),
+                last_h264_ms,
+                stdin: stdin_slot,
                 latency,
-                child: Mutex::new(child),
-                reader_task,
+                child: child_slot,
+                tasks,
             });
 
             if !got_first || w == 0 || h == 0 || !state.is_alive() {
                 state.shutdown().await;
                 return Err(BackendError::Unavailable(format!(
-                    "timed out waiting for live CoreMediaIO USB video frame from {device_id}"
+                    "timed out waiting for live iOS video frame from {device_id}"
                 )));
             }
 
@@ -1056,8 +1262,9 @@ impl ControlBackend for IosBackend {
                 rx,
                 width: w,
                 height: h,
-                codec: VideoCodecKind::H264,
+                codec,
                 initial_config: init_cfg,
+                initial_keyframe: init_kf,
             })
         }
         #[cfg(not(target_os = "macos"))]
@@ -1101,12 +1308,23 @@ impl ControlBackend for IosBackend {
             }
 
             // Priority 1: Live CoreMediaIO stream instant PNG snapshot via stdin "SNAP\n"
-            // Uses watch::Receiver marked before sending SNAP so wakeups can never be lost.
-            if let Some(state) = get_live_stream_or_prune(&self.streams, udid).await {
+            // Only query CoreMediaIO SNAP when H.264 capture is actively delivering frames;
+            // otherwise skip straight to runner /screenshot (~240ms) with zero stall.
+            if let Some(state) = get_live_stream_or_prune(&self.streams, udid).await
+                && state.is_h264_active()
+            {
                 let target_ts = min_timestamp_ms.max(now_ms());
                 let mut snap_rx = state.snap_rx.clone();
                 let _ = snap_rx.borrow_and_update();
-                if state.stdin.lock().await.write_all(b"SNAP\n").await.is_ok() {
+                let sent = {
+                    let mut guard = state.stdin.lock().await;
+                    if let Some(stdin) = guard.as_mut() {
+                        stdin.write_all(b"SNAP\n").await.is_ok()
+                    } else {
+                        false
+                    }
+                };
+                if sent {
                     let wait = timeout(
                         Duration::from_secs(2),
                         snap_rx.wait_for(|opt| {
@@ -1620,5 +1838,16 @@ mod tests {
         assert!(streams.read().await.contains_key("UDID-A"));
         assert!(remove_stream_if_matching_id(&streams, "UDID-A", 2).await);
         assert!(!streams.read().await.contains_key("UDID-A"));
+    }
+
+    #[test]
+    fn png_ihdr_dimension_parser_validates_signature_and_bounds() {
+        let mut fake_png = vec![137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13];
+        fake_png.extend_from_slice(b"IHDR");
+        fake_png.extend_from_slice(&1170u32.to_be_bytes());
+        fake_png.extend_from_slice(&2532u32.to_be_bytes());
+        assert_eq!(parse_png_dimensions(&fake_png), Some((1170, 2532)));
+        assert_eq!(parse_png_dimensions(&fake_png[..12]), None);
+        assert_eq!(parse_png_dimensions(b"not a png file at all 123456"), None);
     }
 }

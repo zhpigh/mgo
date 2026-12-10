@@ -51,7 +51,17 @@ pub async fn run_smoke_mock(mock_devices: usize) -> Result<SmokeMetrics, String>
 
     let rt = tokio::runtime::Handle::current();
     let wake = Arc::new(|| {});
-    let client = DaemonClientHandle::spawn(&rt, base.clone(), Duration::from_millis(120), wake);
+    // Synthetic `--mock` with `mock_devices == 2` creates `mock-android-01` + `mock-desktop-01`.
+    // Opt into `include_local_desktop` here when `device_count <= 2` so multi-tile smoke tests
+    // exercise both mock tiles; real `mgo-desktop` excludes `LocalDesktop` by default.
+    let include_local_desktop = device_count <= 2;
+    let client = DaemonClientHandle::spawn_with_options(
+        &rt,
+        base.clone(),
+        Duration::from_millis(120),
+        include_local_desktop,
+        wake,
+    );
 
     // 1. Wait for all mock devices to open sessions and decode >= 2 real WS frames each.
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -294,6 +304,45 @@ mod tests {
         assert!(metrics.preemption_verified);
         assert!(metrics.isolation_verified);
         assert_eq!(metrics.sessions_cleaned_up, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn default_client_excludes_local_desktop_end_to_end() {
+        let daemon = start_daemon(DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            mock: true,
+            mock_devices: 2,
+            node_id: Some("node-local-filter-test".to_string()),
+            node_name: "filter-test".to_string(),
+            audit_path: None,
+            ..Default::default()
+        })
+        .await
+        .expect("start mock daemon");
+        let base = daemon.base_url();
+        let rt = tokio::runtime::Handle::current();
+        let client =
+            DaemonClientHandle::spawn(&rt, base, Duration::from_millis(80), Arc::new(|| {}));
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let snaps = loop {
+            let s = client.snapshots();
+            if s.iter().any(|t| t.frames_decoded >= 1) {
+                break s;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for mock phone"
+            );
+            sleep(Duration::from_millis(25)).await;
+        };
+
+        assert_eq!(snaps.len(), 1, "expected only AttachedPhone, got {snaps:?}");
+        assert_eq!(snaps[0].descriptor.id, "mock-android-01");
+        assert!(!snaps[0].is_desktop());
+
+        let _ = client.shutdown_async().await;
+        daemon.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
