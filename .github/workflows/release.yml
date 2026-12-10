@@ -1,0 +1,239 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version label (e.g. v2.0.0-alpha.1; defaults to short SHA)'
+        required: false
+        type: string
+      create_draft_release:
+        description: 'Upload artifacts to a draft GitHub Release (requires tag push or explicit owner opt-in; never auto-publishes)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mgo-v2-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin_ext: ''
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            bin_ext: ''
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin_ext: '.exe'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Resolve release version label
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            VERSION="$REF_NAME"
+          elif [[ -n "${INPUT_VERSION:-}" ]]; then
+            VERSION="$INPUT_VERSION"
+          else
+            VERSION="dev-${SHORT_SHA:0:8}"
+          fi
+          if [[ ! "$VERSION" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid version label: $VERSION" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: ${VERSION}"
+
+      - name: Build stripped release binaries (mgo + mgo-desktop)
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${{ matrix.target }}" -p mgo-cli -p mgo-desktop
+
+      - name: Smoke-test stripped release binaries
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN_EXT: ${{ matrix.bin_ext }}
+        run: |
+          set -euo pipefail
+          MGO_BIN="target/${TARGET}/release/mgo${BIN_EXT}"
+          DESKTOP_BIN="target/${TARGET}/release/mgo-desktop${BIN_EXT}"
+          ls -lh "$MGO_BIN" "$DESKTOP_BIN"
+          "$MGO_BIN" --version
+          "$MGO_BIN" doctor --json
+          "$DESKTOP_BIN" --smoke-mock
+
+      - name: Package release archive (Unix tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          STAGE_NAME="mgo-${VERSION}-${TARGET}"
+          STAGE_DIR="dist/${STAGE_NAME}"
+          ARCHIVE_NAME="${STAGE_NAME}.tar.gz"
+          mkdir -p "${STAGE_DIR}/skills/mgo-control"
+          cp "target/${TARGET}/release/mgo" "${STAGE_DIR}/mgo"
+          cp "target/${TARGET}/release/mgo-desktop" "${STAGE_DIR}/mgo-desktop"
+          chmod 0755 "${STAGE_DIR}/mgo" "${STAGE_DIR}/mgo-desktop"
+          cp "skills/mgo-control/SKILL.md" "${STAGE_DIR}/skills/mgo-control/SKILL.md"
+          cp "README.md" "${STAGE_DIR}/README.md"
+          tar -czf "dist/${ARCHIVE_NAME}" -C dist "${STAGE_NAME}"
+          rm -rf "${STAGE_DIR}"
+          ls -lh "dist/${ARCHIVE_NAME}"
+
+      - name: Package release archive (Windows zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageName = "mgo-$env:VERSION-$env:TARGET"
+          $stageDir = Join-Path "dist" $stageName
+          $archivePath = Join-Path "dist" "$stageName.zip"
+          New-Item -ItemType Directory -Path (Join-Path $stageDir "skills\mgo-control") -Force | Out-Null
+          Copy-Item "target\$env:TARGET\release\mgo.exe" (Join-Path $stageDir "mgo.exe")
+          Copy-Item "target\$env:TARGET\release\mgo-desktop.exe" (Join-Path $stageDir "mgo-desktop.exe")
+          Copy-Item "skills\mgo-control\SKILL.md" (Join-Path $stageDir "skills\mgo-control\SKILL.md")
+          Copy-Item "README.md" (Join-Path $stageDir "README.md")
+          Compress-Archive -Path $stageDir -DestinationPath $archivePath -Force
+          Remove-Item -LiteralPath $stageDir -Recurse -Force
+          Get-Item $archivePath | Format-Table Name, Length
+
+      - name: Upload target archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: |
+            dist/mgo-*.tar.gz
+            dist/mgo-*.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  package-and-checksums:
+    name: Emit SHA256SUMS & Release Artifacts
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all 3-OS archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate and verify SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          shopt -s nullglob
+          ARCHIVES=(mgo-*.tar.gz mgo-*.zip)
+          if [[ ${#ARCHIVES[@]} -ne 3 ]]; then
+            echo "Expected 3 platform archives, found ${#ARCHIVES[@]}" >&2
+            ls -la
+            exit 1
+          fi
+          LC_ALL=C sha256sum "${ARCHIVES[@]}" | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mgo-v2-release-bundle
+          path: |
+            dist/mgo-*.tar.gz
+            dist/mgo-*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create or update draft GitHub Release (explicit tag or owner dispatch only)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_draft_release == true)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            TAG="$REF_NAME"
+          elif [[ -n "${INPUT_VERSION:-}" ]]; then
+            TAG="$INPUT_VERSION"
+          else
+            TAG="dev-${SHORT_SHA:0:8}"
+          fi
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/mgo-*.tar.gz dist/mgo-*.zip dist/SHA256SUMS.txt --repo "$GH_REPO" --clobber
+          else
+            gh release create "$TAG" \
+              dist/mgo-*.tar.gz \
+              dist/mgo-*.zip \
+              dist/SHA256SUMS.txt \
+              --repo "$GH_REPO" \
+              --draft \
+              --title "mgo ${TAG}" \
+              --generate-notes
+          fi
