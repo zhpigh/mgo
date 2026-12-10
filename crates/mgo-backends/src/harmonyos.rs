@@ -1634,6 +1634,7 @@ impl ControlBackend for HarmonyOsBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use mgo_core::encode_rgba_to_png;
 
     #[test]

@@ -44,8 +44,104 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     })
 }
 
-fn find_first_existing(candidates: &[&str]) -> Option<PathBuf> {
-    candidates.iter().map(PathBuf::from).find(|p| p.is_file())
+fn find_first_existing(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find(|p| p.is_file()).cloned()
+}
+
+/// Builds deterministic candidate paths for `adb.exe` on Windows hosts.
+pub fn windows_adb_candidate_paths(
+    local_app_data: Option<&str>,
+    user_profile: Option<&str>,
+    android_home: Option<&str>,
+    android_sdk_root: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for sdk in [android_home, android_sdk_root].into_iter().flatten() {
+        if !sdk.trim().is_empty() {
+            out.push(PathBuf::from(sdk).join("platform-tools").join("adb.exe"));
+        }
+    }
+    if let Some(lad) = local_app_data
+        && !lad.trim().is_empty()
+    {
+        out.push(
+            PathBuf::from(lad)
+                .join("Android")
+                .join("Sdk")
+                .join("platform-tools")
+                .join("adb.exe"),
+        );
+    }
+    if let Some(up) = user_profile
+        && !up.trim().is_empty()
+    {
+        out.push(
+            PathBuf::from(up)
+                .join("AppData")
+                .join("Local")
+                .join("Android")
+                .join("Sdk")
+                .join("platform-tools")
+                .join("adb.exe"),
+        );
+        out.push(
+            PathBuf::from(up)
+                .join("scoop")
+                .join("shims")
+                .join("adb.exe"),
+        );
+    }
+    out.push(PathBuf::from(r"C:\platform-tools\adb.exe"));
+    out
+}
+
+/// Builds deterministic candidate paths for `scrcpy-server` on Windows hosts.
+pub fn windows_scrcpy_server_candidate_paths(
+    scrcpy_exe_dir: Option<&Path>,
+    adb_exe_dir: Option<&Path>,
+    user_profile: Option<&str>,
+    program_files: Option<&str>,
+    program_data: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(dir) = scrcpy_exe_dir {
+        out.push(dir.join("scrcpy-server"));
+        out.push(dir.join("scrcpy-server.jar"));
+    }
+    if let Some(dir) = adb_exe_dir {
+        out.push(dir.join("scrcpy-server"));
+        out.push(dir.join("scrcpy-server.jar"));
+    }
+    if let Some(up) = user_profile
+        && !up.trim().is_empty()
+    {
+        out.push(
+            PathBuf::from(up)
+                .join("scoop")
+                .join("apps")
+                .join("scrcpy")
+                .join("current")
+                .join("scrcpy-server"),
+        );
+    }
+    if let Some(pf) = program_files
+        && !pf.trim().is_empty()
+    {
+        out.push(PathBuf::from(pf).join("scrcpy").join("scrcpy-server"));
+    }
+    if let Some(pd) = program_data
+        && !pd.trim().is_empty()
+    {
+        out.push(
+            PathBuf::from(pd)
+                .join("chocolatey")
+                .join("lib")
+                .join("scrcpy")
+                .join("tools")
+                .join("scrcpy-server"),
+        );
+    }
+    out
 }
 
 pub fn discover_adb_binary() -> Option<PathBuf> {
@@ -58,17 +154,34 @@ pub fn discover_adb_binary() -> Option<PathBuf> {
     if let Some(p) = find_in_path("adb") {
         return Some(p);
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let sdk = PathBuf::from(home).join("Library/Android/sdk/platform-tools/adb");
-        if sdk.is_file() {
-            return Some(sdk);
-        }
+    #[cfg(target_os = "windows")]
+    {
+        let candidates = windows_adb_candidate_paths(
+            std::env::var("LOCALAPPDATA").ok().as_deref(),
+            std::env::var("USERPROFILE").ok().as_deref(),
+            std::env::var("ANDROID_HOME").ok().as_deref(),
+            std::env::var("ANDROID_SDK_ROOT").ok().as_deref(),
+        );
+        find_first_existing(&candidates)
     }
-    find_first_existing(&[
-        "/opt/homebrew/bin/adb",
-        "/usr/local/bin/adb",
-        "/usr/bin/adb",
-    ])
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut candidates = Vec::new();
+        for env_key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+            if let Ok(sdk) = std::env::var(env_key) {
+                candidates.push(PathBuf::from(sdk).join("platform-tools/adb"));
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let h = PathBuf::from(home);
+            candidates.push(h.join("Library/Android/sdk/platform-tools/adb"));
+            candidates.push(h.join("Android/Sdk/platform-tools/adb"));
+        }
+        candidates.push(PathBuf::from("/opt/homebrew/bin/adb"));
+        candidates.push(PathBuf::from("/usr/local/bin/adb"));
+        candidates.push(PathBuf::from("/usr/bin/adb"));
+        find_first_existing(&candidates)
+    }
 }
 
 pub fn discover_scrcpy_server_jar() -> Option<PathBuf> {
@@ -78,21 +191,62 @@ pub fn discover_scrcpy_server_jar() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    find_first_existing(&[
-        "/opt/homebrew/share/scrcpy/scrcpy-server",
-        "/usr/local/share/scrcpy/scrcpy-server",
-        "/usr/share/scrcpy/scrcpy-server",
-    ])
+    #[cfg(target_os = "windows")]
+    {
+        let scrcpy_bin = find_in_path("scrcpy");
+        let adb_bin = discover_adb_binary();
+        let candidates = windows_scrcpy_server_candidate_paths(
+            scrcpy_bin.as_deref().and_then(Path::parent),
+            adb_bin.as_deref().and_then(Path::parent),
+            std::env::var("USERPROFILE").ok().as_deref(),
+            std::env::var("ProgramFiles").ok().as_deref(),
+            std::env::var("ProgramData").ok().as_deref(),
+        );
+        find_first_existing(&candidates)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        find_first_existing(&[
+            PathBuf::from("/opt/homebrew/share/scrcpy/scrcpy-server"),
+            PathBuf::from("/usr/local/share/scrcpy/scrcpy-server"),
+            PathBuf::from("/usr/share/scrcpy/scrcpy-server"),
+        ])
+    }
 }
 
 pub fn discover_ffmpeg_binary() -> Option<PathBuf> {
-    find_in_path("ffmpeg").or_else(|| {
+    if let Some(p) = find_in_path("ffmpeg") {
+        return Some(p);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates = Vec::new();
+        if let Ok(up) = std::env::var("USERPROFILE") {
+            candidates.push(
+                PathBuf::from(up)
+                    .join("scoop")
+                    .join("shims")
+                    .join("ffmpeg.exe"),
+            );
+        }
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            candidates.push(
+                PathBuf::from(pf)
+                    .join("ffmpeg")
+                    .join("bin")
+                    .join("ffmpeg.exe"),
+            );
+        }
+        find_first_existing(&candidates)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
         find_first_existing(&[
-            "/opt/homebrew/bin/ffmpeg",
-            "/usr/local/bin/ffmpeg",
-            "/usr/bin/ffmpeg",
+            PathBuf::from("/opt/homebrew/bin/ffmpeg"),
+            PathBuf::from("/usr/local/bin/ffmpeg"),
+            PathBuf::from("/usr/bin/ffmpeg"),
         ])
-    })
+    }
 }
 
 struct ScrcpyStreamState {
@@ -932,5 +1086,46 @@ impl ControlBackend for AndroidBackend {
         } else {
             LatencyStats::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_windows_adb_and_scrcpy_candidate_paths() {
+        let adb_paths = windows_adb_candidate_paths(
+            Some(r"C:\Users\dev\AppData\Local"),
+            Some(r"C:\Users\dev"),
+            Some(r"D:\AndroidSdk"),
+            None,
+        );
+        assert!(adb_paths.iter().any(|p| {
+            let s = p.to_string_lossy();
+            s.contains("Android") && s.contains("Sdk") && s.ends_with("adb.exe")
+        }));
+        assert!(adb_paths.iter().any(|p| {
+            let s = p.to_string_lossy();
+            s.contains("D:") && s.contains("platform-tools") && s.ends_with("adb.exe")
+        }));
+
+        let scrcpy_paths = windows_scrcpy_server_candidate_paths(
+            Some(Path::new(r"C:\tools\scrcpy")),
+            Some(Path::new(
+                r"C:\Users\dev\AppData\Local\Android\Sdk\platform-tools",
+            )),
+            Some(r"C:\Users\dev"),
+            Some(r"C:\Program Files"),
+            Some(r"C:\ProgramData"),
+        );
+        assert!(scrcpy_paths.iter().any(|p| {
+            let s = p.to_string_lossy();
+            s.contains("scrcpy") && s.ends_with("scrcpy-server")
+        }));
+        assert!(scrcpy_paths.iter().any(|p| {
+            let s = p.to_string_lossy();
+            s.contains("scoop") && s.ends_with("scrcpy-server")
+        }));
     }
 }
