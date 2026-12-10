@@ -76,7 +76,7 @@ jobs:
           else
             VERSION="dev-${SHORT_SHA:0:8}"
           fi
-          if [[ ! "$VERSION" =~ ^[A-Za-z0-9._-]+$ ]]; then
+          if [[ "$VERSION" == *$'\n'* || "$VERSION" == *$'\r'* || ! "$VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$ ]]; then
             echo "Invalid version label: $VERSION" >&2
             exit 1
           fi
@@ -128,6 +128,49 @@ jobs:
           rm -rf "${STAGE_DIR}"
           ls -lh "dist/${ARCHIVE_NAME}"
 
+      - name: Package native macOS mgo.app bundle (.zip)
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [[ "$VERSION" == *$'\n'* || "$VERSION" == *$'\r'* || ! "$VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$ ]]; then
+            echo "Invalid version label: $VERSION" >&2
+            exit 1
+          fi
+          ./scripts/package-macos-app.sh \
+            --bin-dir "target/${TARGET}/release" \
+            --out dist \
+            --version "$VERSION"
+          APP_ZIP="mgo-${VERSION}-macos-arm64-app.zip"
+          ditto -c -k --norsrc --keepParent dist/mgo.app "dist/${APP_ZIP}"
+          rm -rf dist/mgo.app
+          unzip -tq "dist/${APP_ZIP}"
+          ls -lh "dist/${APP_ZIP}"
+
+      - name: Package Linux XDG desktop bundle (.tar.gz)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [[ "$VERSION" == *$'\n'* || "$VERSION" == *$'\r'* || ! "$VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$ ]]; then
+            echo "Invalid version label: $VERSION" >&2
+            exit 1
+          fi
+          ./scripts/package-linux-desktop.sh \
+            --bin-dir "target/${TARGET}/release" \
+            --out dist \
+            --version "$VERSION" \
+            --arch x86_64
+          DESKTOP_TAR="dist/mgo-${VERSION}-linux-x86_64-desktop.tar.gz"
+          tar -tzf "$DESKTOP_TAR" >/dev/null
+          ls -lh "$DESKTOP_TAR"
+
       - name: Package release archive (Windows zip)
         if: matrix.archive == 'zip'
         shell: pwsh
@@ -167,7 +210,7 @@ jobs:
       contents: write
 
     steps:
-      - name: Download all 3-OS archives
+      - name: Download all 3-OS archives & desktop bundles
         uses: actions/download-artifact@v4
         with:
           pattern: dist-*
@@ -181,8 +224,15 @@ jobs:
           cd dist
           shopt -s nullglob
           ARCHIVES=(mgo-*.tar.gz mgo-*.zip)
-          if [[ ${#ARCHIVES[@]} -ne 3 ]]; then
-            echo "Expected 3 platform archives, found ${#ARCHIVES[@]}" >&2
+          if [[ ${#ARCHIVES[@]} -ne 5 ]]; then
+            echo "Expected 5 release archives (3 platform archives + macOS mgo.app.zip + Linux XDG desktop.tar.gz), found ${#ARCHIVES[@]}" >&2
+            ls -la
+            exit 1
+          fi
+          MAC_APP=(mgo-*-macos-arm64-app.zip)
+          LINUX_DESKTOP=(mgo-*-linux-x86_64-desktop.tar.gz)
+          if [[ ${#MAC_APP[@]} -ne 1 || ${#LINUX_DESKTOP[@]} -ne 1 ]]; then
+            echo "Missing expected native desktop bundle artifacts" >&2
             ls -la
             exit 1
           fi
@@ -220,7 +270,7 @@ jobs:
           else
             TAG="dev-${SHORT_SHA:0:8}"
           fi
-          if [[ ! "$TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+          if [[ "$TAG" == *$'\n'* || "$TAG" == *$'\r'* || ! "$TAG" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$ ]]; then
             echo "Invalid release tag: $TAG" >&2
             exit 1
           fi

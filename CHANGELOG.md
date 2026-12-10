@@ -6,16 +6,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [Unreleased]
+## [Unreleased] — Phase 2 Hardening, Native Packaging & Governance (PR #52–#55 + Release/Docs Sync)
 
 ### Added
-- **Automated Zero-GPL License Gate (`scripts/check-licenses.py`)**: Zero-dependency Python 3 SPDX expression parser and Cargo lockfile auditor (`--self-test`, `--json`) enforcing permissive-only dependencies (understanding `OR`, `AND`, `WITH`, legacy `/`, and parentheses) across all 3 OSes in `.github/workflows/ci.yml`.
-- **CI Script & Doctor Smoke Enforcement**: Permanently wired `scripts/check-licenses.py`, `py_compile` across `examples/scripts/*.py`, `mgo doctor --json`, and `examples/scripts/multi-phone-mcp-demo.py --mock` into all 3 required GitHub Actions CI jobs.
-- **Open-Source Governance Documentation**: Added root [`LICENSE`](LICENSE) (Apache-2.0), [`SECURITY.md`](SECURITY.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), and [`CHANGELOG.md`](CHANGELOG.md).
+- **5-iPhone Concurrent UDID Isolation & On-Demand Desktop Approval Bar (`#53`)**:
+  - Added per-UDID isolation across up to 5 concurrent iOS devices in `IosBackend` (isolated runner ports, capture pipelines, and session lifecycles).
+  - Added a minimalist on-demand high-risk approval bar in `mgo-desktop` with strict per-session approval isolation and cursor resynchronization when the bar opens or closes.
+- **Verified `scrcpy 5.0.1` Native Binary Control Wire Routing (`#55`)**:
+  - Routed Android touch, scroll, keycode, and Chinese/Unicode clipboard paste commands directly over the verified `scrcpy-server 5.0.1` native binary control wire with bounded write timeouts and serialized clipboard sequences.
+- **16 MiB Bounded Audit Log Rotation, Graceful Shutdown & Native macOS `mgo.app` Builder (`#54`)**:
+  - Added automatic 16 MiB bounded JSONL audit log rotation in `mgo-core` without losing sequence continuity or redaction guarantees.
+  - Added `SIGINT`/`SIGTERM` graceful shutdown draining across `mgo-daemon` and all `ControlBackend` implementations (verified by `crates/mgo-daemon/tests/graceful_shutdown.rs`).
+  - Added zero-dependency native macOS `mgo.app` bundle builder ([`scripts/package-macos-app.sh`](scripts/package-macos-app.sh)) with strict `--version` allowlist validation, clean-room `mgo.icns` generation, daemon-aware launcher, and ad-hoc `codesign` support.
+- **Clean-Room Linux XDG Desktop Packager & Release Workflow Integration (this PR)**:
+  - Added zero-dependency Linux XDG desktop bundle builder ([`scripts/package-linux-desktop.sh`](scripts/package-linux-desktop.sh)) packaging `mgo`, `mgo-desktop`, a clean-room minimalist `mgo.svg` icon, a standards-compliant `mgo.desktop` entry (`Name=mgo`, `Exec=mgo ui`, `StartupWMClass=mgo`, `Categories=Utility;Development;`), and a user-space `install-desktop.sh` helper with strict `--version` / `--arch` allowlist validation.
+  - Wired both [`scripts/package-macos-app.sh`](scripts/package-macos-app.sh) (zipped as `mgo-${VERSION}-macos-arm64-app.zip`) and [`scripts/package-linux-desktop.sh`](scripts/package-linux-desktop.sh) (`mgo-${VERSION}-linux-x86_64-desktop.tar.gz`) into [`.github/workflows/release.yml`](.github/workflows/release.yml) and `SHA256SUMS.txt` verification (strictly preserving `push.tags: ['v*']` + `workflow_dispatch` triggers and `--repo "$GH_REPO"`).
+- **Automated Zero-GPL License Gate & OSS Governance (`#52`)**:
+  - Added zero-dependency Python 3 SPDX expression parser and Cargo lockfile auditor ([`scripts/check-licenses.py`](scripts/check-licenses.py), `--self-test`, `--json`) permanently enforced across all 3 OS jobs in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) alongside `py_compile`, `mgo doctor --json`, and `examples/scripts/multi-phone-mcp-demo.py --mock`.
+  - Added root [`LICENSE`](LICENSE) (Apache-2.0), [`SECURITY.md`](SECURITY.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), and [`CHANGELOG.md`](CHANGELOG.md).
+
+### Changed
+- **Documentation Sync to `origin/master` (`4a16d66`) (this PR)**:
+  - Synced [`README.md`](README.md) with honest `3/56` real-hardware verification status (`A1`, `B2`, `C2` via `8.5 MiB` arm64 `MgoApp.app`; `D13` partial real-hardware verified and kept `awaiting_hardware` pending unlocked Mac receipt; `53/56` `awaiting_hardware`), all landed Phase 2 capabilities, native packaging scripts, and OSS governance links.
 
 ### Fixed
-- **HarmonyOS 2in1 Pairing Modal Key Isolation**: Prevented `handleKeyEvent` in `mobile/harmonyos/entry/src/main/ets/pages/Index.ets` from forwarding keystrokes or shortcuts to the mirrored device while the pairing modal (`pairingPeerUrl`) is open.
-- **MCP Demo Subprocess Cleanup**: Ensured `McpClient.__enter__` in `examples/scripts/multi-phone-mcp-demo.py` cleanly terminates and reaps the spawned `mgo mcp` child process if JSON-RPC initialization fails before `__exit__` runs.
+- **Windows `mgo doctor` & CI Script Stability (`#52`, `#54`)**:
+  - Enforced UTF-8 subprocess decoding on Windows, prevented `mgo doctor` exit hangs when `adb` server is absent, and bounded pending-approval clear waits in desktop tests for busy Windows CI runners.
+- **HarmonyOS `2in1` Pairing Modal Key Isolation (`#52`)**:
+  - Prevented `handleKeyEvent` in `mobile/harmonyos/entry/src/main/ets/pages/Index.ets` from forwarding keystrokes or shortcuts to the mirrored device while the pairing modal (`pairingPeerUrl`) is open.
+- **MCP Demo Subprocess Cleanup (`#52`)**:
+  - Ensured `McpClient.__enter__` in [`examples/scripts/multi-phone-mcp-demo.py`](examples/scripts/multi-phone-mcp-demo.py) cleanly terminates and reaps the spawned `mgo mcp` child process if JSON-RPC initialization fails before `__exit__` runs.
 
 ---
 
