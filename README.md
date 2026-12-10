@@ -1,7 +1,7 @@
 # mgo
 
 [![CI (3-OS)](https://github.com/zhpigh/mgo/actions/workflows/ci.yml/badge.svg)](https://github.com/zhpigh/mgo/actions/workflows/ci.yml)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](Cargo.toml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Rust Edition 2024](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)](Cargo.toml)
 
 > **开源、纯原生、高速、可审计的本机与双向跨设备控制平台——人类与 AI Harness 共享同一个本地 `mgo-daemon` 会话。**
@@ -50,12 +50,12 @@
 
 | 分类 | 操作系统 | 核心承载 / 后端 |
 |---|---|---|
-| **4 大桌面 OS** | **macOS** | `MacosDesktopBackend`（只读 TCC + CoreGraphics + `screencapture`）+ `mgo-desktop`（Metal / VideoToolbox） |
-| | **Linux** | `LinuxDesktopBackend`（纯 Rust `x11rb` + `xtest`；Wayland 显式 fail-closed）+ `mgo-desktop`（Vulkan / GLES） |
+| **4 大桌面 OS** | **macOS** | `MacosDesktopBackend`（只读 TCC + CoreGraphics + `screencapture`）+ `mgo-desktop`（Metal / VideoToolbox）+ 原生 `mgo.app` 打包器 |
+| | **Linux** | `LinuxDesktopBackend`（纯 Rust `x11rb` + `xtest` X11/Xvfb，以及 Wayland `xdg-desktop-portal` 路径隔离，无 portal 时显式 fail-closed）+ `mgo-desktop`（Vulkan / GLES）+ XDG 桌面打包器 |
 | | **Windows** | `WindowsDesktopBackend`（Win32 GDI + `SendInput`；安全桌面 fail-closed）+ `mgo-desktop`（DX12 / Vulkan） |
-| | **HarmonyOS Desktop (PC / `2in1`)** | [`mobile/harmonyos/`](mobile/harmonyos/README.md) 统一 Stage Model 包（`deviceTypes: ["phone", "tablet", "2in1"]`），宽屏多机 Grid + 鼠标/滚轮/键盘 0ms 抢占 |
-| **3 大移动 OS** | **iOS** | 挂载控制 `IosBackend`（CoreMediaIO + VideoToolbox USB 镜像 + MIT `ios-runner` XCUITest）；本机端 [`mobile/ios/MgoApp/`](mobile/ios/MgoApp/README.md)（SwiftUI + `mgo-mobile-ffi`） |
-| | **Android** | 挂载控制 `AndroidBackend`（Apache-2.0 `scrcpy-server 5.0.1` + `adb`）；本机端 [`mobile/android/`](mobile/android/app/README.md)（Kotlin + `MediaCodec` + `MgoSelfBridgeService`） |
+| | **HarmonyOS Desktop (PC / `2in1`)** | [`mobile/harmonyos/`](mobile/harmonyos/README.md) 统一 Stage Model 包（`deviceTypes: ["phone", "tablet", "2in1"]`），宽屏多机 Grid + 鼠标/滚轮/物理键盘 0ms 抢占与弹窗按键隔离 |
+| **3 大移动 OS** | **iOS** | 挂载控制 `IosBackend`（CoreMediaIO + VideoToolbox USB 镜像恢复 + 5-iPhone 并发 UDID 隔离 + 零 AX `/health` + MIT `ios-runner` XCUITest）；本机端 [`mobile/ios/MgoApp/`](mobile/ios/MgoApp/README.md)（SwiftUI + `mgo-mobile-ffi`） |
+| | **Android** | 挂载控制 `AndroidBackend`（Apache-2.0 `scrcpy-server 5.0.1` 已验证原生二进制控制协议路由：中文/Unicode 剪贴板粘贴、滚轮、键码与 10-Android SCID/端口隔离 + `adb`）；本机端 [`mobile/android/`](mobile/android/app/README.md)（Kotlin + `MediaCodec` + `MgoSelfBridgeService`） |
 | | **HarmonyOS Mobile** | 挂载控制 `HarmonyOsBackend`（`hdc` + `uitest` 采集/UI 树/防注入控制）；本机端 [`mobile/harmonyos/`](mobile/harmonyos/README.md)（ArkTS + `MgoSelfBridgeExtension`） |
 
 ### 4 大统一控制方向（同一会话、安全与审计模型）
@@ -89,13 +89,15 @@
 2. **Agent Skill（开箱即用）**
    - 直接安装 [`skills/mgo-control/SKILL.md`](skills/mgo-control/SKILL.md)，内建“先观测再操作”标准闭环以及 `HUMAN_CONTROL_ACTIVE`、`APPROVAL_REQUIRED`、`OUTCOME_UNKNOWN`、`pairing != authorization` 强制安全规约。
 3. **可脚本化 CLI（`mgo ... --json`）**
-   - 全子命令统一支持 `--json` 输出结构化 JSON，并提供可预测退出码（`0` 成功，非零表示错误或控制被拒绝）。
+   - 全子命令统一支持 `--json` 输出结构化 JSON，内置跨平台环境体检 `mgo doctor --json/--strict`，并提供可预测退出码（`0` 成功，非零表示错误或控制被拒绝）。
 4. **自定义 AI 脚本与本地 Loopback API**
    - 直接调用本地回环 REST v2（`/api/v2/*`）与实时镜像 WebSocket（`/ws/v2/sessions/{id}/mirror`），仓库提供完整参考脚本：
      - [`examples/scripts/drive-target.sh`](examples/scripts/drive-target.sh)（Shell + CLI `--json`）
      - [`examples/scripts/mcp-smoke.py`](examples/scripts/mcp-smoke.py)（Python MCP stdio）
      - [`examples/scripts/mcp-smoke.mjs`](examples/scripts/mcp-smoke.mjs)（Node.js MCP stdio）
+     - [`examples/scripts/multi-phone-mcp-demo.py`](examples/scripts/multi-phone-mcp-demo.py)（多手机并发 MCP 编排与高风险审批参考脚本）
      - [`examples/scripts/verify-macos-a1.py`](examples/scripts/verify-macos-a1.py)（macOS 实机 CLI + MCP 综合校验）
+     - [`examples/scripts/verify-ios-d2-to-mac.py`](examples/scripts/verify-ios-d2-to-mac.py)（iPhone ↔ Mac 双向 AEAD 加密控制真机校验）
 
 ---
 
@@ -105,7 +107,7 @@
 
 - **零 Electron / 零 WebView**：基于 `winit` + `wgpu` 自动选择图形后端（Metal / DX12 / Vulkan / GLES + 软件回退），macOS arm64 `strip` 后二进制仅约 **10 MiB**（实测 `10.02 MiB`，详见 [`evidence/native-gpu-desktop-2026-12-11.md`](evidence/native-gpu-desktop-2026-12-11.md)）。
 - **硬件优先解码**：macOS 直连原生 Apple VideoToolbox 硬件 H.264 解码，跨平台及异常时自动回退至 BSD-2-Clause `openh264` 软解（无外部运行时依赖），同时兼容 PNG 帧流。
-- **极简无边框机身与即插即现**：借鉴 Apple iPhone Mirroring 的紧凑无边框手机外框设计，插线自动发现并呈现设备（默认排除宿主机 `LocalDesktop` 避免“镜中镜”，需要时可通过 `--include-local-desktop` 显式开启）。
+- **极简无边框透明机身与自然人机交互**：借鉴 Apple iPhone Mirroring 的紧凑无边框透明手机外框（frameless transparent Apple-bezel），配备触控圆点光标（touch-point cursor）、校准低延迟滑动、键盘与 **800ms 有界剪贴板粘贴** WebSocket 转发、**1–15 台设备多机网格（multi-grid）**、多显示器实时 HiDPI 适配，以及与会话严格隔离的**极简按需高风险审批栏**；插线即发现设备（默认排除宿主机 `LocalDesktop` 避免“镜中镜”，需要时可通过 `--include-local-desktop` 显式开启）。
 - **浏览器轻量回退**：`mgo-daemon` 同时在 `http://127.0.0.1:17320/` 内嵌零依赖 Web Mirror UI（[`apps/mirror-ui/index.html`](apps/mirror-ui/index.html)，WebCodecs H.264 `<canvas>` + PNG 回退）。
 
 ### 2. 共享 Rust 移动核心 + 超薄原生壳（`crates/mgo-mobile-ffi` + `mobile/`）
@@ -122,6 +124,15 @@
 - 每台设备拥有完全隔离的会话、转发端口、独立视频解码与帧流通道、精确 HiDPI 坐标映射以及独立的 `fence_epoch` 抢占栅栏——一台设备触发人类接管不会中断其余设备的正常镜像与任务。
 - 已完成两层合成并发回归验证（`is_mock: true`，非物理 USB 真机实测）：`crates/mgo-desktop` 内置 15 路无头烟测（`mgo-desktop --smoke-mock --mock-devices 15`），且真实回环 `mgo-daemon` 的 1 / 5 / 15 路并发压测（[`evidence/phase2-15device-stress-2026-12-11.md`](evidence/phase2-15device-stress-2026-12-11.md)）在 15 设备（10 Android + 5 iOS 模拟配置）Release 下实测 WS 投递延迟 **`p50=1ms / p95=1ms`**、单机 0ms 抢占对其余 **`14/14`** 设备零干扰、卸载后 `0` 泄露流与任务。
 
+### 4. Phase 2 已落地核心能力（同步至 `master` `4a16d66`）
+
+- **原生桌面交互进阶（`mgo-desktop`）**：无边框透明 Apple 机身、触控光标、键盘与 800ms 有界剪贴板粘贴、1–15 设备多机网格、多显示器实时 HiDPI 适配与按需高风险审批栏。
+- **Android 原生二进制控制与 10 机隔离**：经验证的 `scrcpy 5.0.1` 原生二进制控制协议路由（支持中文/Unicode 剪贴板粘贴、滚轮、键码，带写入超时保护与剪贴板序列化）及 10-Android 独立 SCID / 转发端口隔离。
+- **iOS 5 机并发与采集韧性**：5-iPhone 并发 UDID 隔离、零 Accessibility（zero-AX）`/health` 探测与 CoreMediaIO USB 采集异常自恢复。
+- **Linux Wayland + X11 双路径**：新增 Wayland `xdg-desktop-portal` 观测/采集支持（含符号链接/TOCTOU 路径约束），与 `x11rb` + `Xvfb` 实测路径并存。
+- **Peer Mesh 韧性与生产级运维**：AEAD 远端镜像指数退避自动重连（backoff reconnect）、跨平台 `mgo doctor --json/--strict`、`SIGINT`/`SIGTERM` 优雅停机排空与 **16 MiB 有界审计日志轮转**。
+- **原生桌面打包与永久合规门禁**：Clean-room 原生 macOS `mgo.app` 打包器（[`scripts/package-macos-app.sh`](scripts/package-macos-app.sh)）与 Linux XDG 桌面打包器（[`scripts/package-linux-desktop.sh`](scripts/package-linux-desktop.sh)）已接入 [`.github/workflows/release.yml`](.github/workflows/release.yml)；3-OS CI 永久运行零 GPL 许可证门禁（[`scripts/check-licenses.py`](scripts/check-licenses.py)）。
+
 ---
 
 ## 安全、确定性与开源协议红线
@@ -133,8 +144,8 @@
 | **配对 ≠ 授权（信任分离）** | Ed25519 签名局域网 UDP 发现（`239.255.173.20:17321`）+ 120s 短时 6 位验证码 X25519 双向密钥协商；确认配对后进入 `PairedUnauth`（**零观察/流/审计/控制权限**），必须显式授权作用域后方可观察或远控；所有远端请求与镜像流强制 **ChaCha20-Poly1305 AEAD** 加密 + HMAC-SHA256 鉴权，**0ms 撤销**（`PEER_REVOKED`）同步掐断活跃流与后续控制。 |
 | **高风险操作服务端签名审批** | 涉及支付、转账、账号删除、系统设置等高风险动作默认 fail-closed 返回 `APPROVAL_REQUIRED`；必须由 `mgo-daemon` 签发一次性 **HMAC-SHA256** 短 TTL（默认 60s，上限 300s）`ApprovalToken`，强绑定 `(device_id, app_id, action_kind, payload_digest, nonce, expires_at_ms)`。 |
 | **三态幂等与永久封存** | 动作结果严格收敛为 `Sent \| NotSent \| OutcomeUnknown`；重复 `operation_id` 直接返回缓存结果不重复执行；一旦落入 `OutcomeUnknown` 即被守护进程永久封存，防止重复扣款/重复提交。 |
-| **4 层效果验证与脱敏审计** | 像素差分 + 状态栏白名单 + 连通区域聚类判定动作效果（`Confirmed \| Unchanged \| Ambiguous \| Skipped`）；所有事件写入带序号与缺口统计的脱敏 JSONL 审计日志，**绝不落盘原始截图或明文用户输入**。 |
-| **开源协议红线** | 仓库采用 **Apache-2.0** 协议，严格执行 **MIT / Apache-2.0 / BSD** 依赖红线，**零 GPL / AGPL 代码**。 |
+| **4 层效果验证与有界脱敏审计** | 像素差分 + 状态栏白名单 + 连通区域聚类判定动作效果（`Confirmed \| Unchanged \| Ambiguous \| Skipped`）；所有事件写入带序号、缺口统计与 **16 MiB 有界自动轮转**的脱敏 JSONL 审计日志，支持优雅停机排空，**绝不落盘原始截图或明文用户输入**。 |
+| **开源协议红线与 CI 门禁** | 仓库采用 [`Apache-2.0`](LICENSE) 协议，3-OS CI 通过 [`scripts/check-licenses.py`](scripts/check-licenses.py) 永久执行 **MIT / Apache-2.0 / BSD** 依赖红线，**零 GPL / AGPL 代码**。 |
 
 ---
 
@@ -159,10 +170,11 @@
 | [`ios-runner/`](ios-runner/README.md) | 零第三方依赖 Clean-room MIT Apple XCUITest 设备级控制 Runner（仅绑定设备回环 `127.0.0.1:8187`，经 `/var/run/usbmuxd` 通信） |
 | [`mobile/`](mobile/README.md) | 方向 C 端侧协议与三端超薄原生壳：[`mobile/ios/MgoApp/`](mobile/ios/MgoApp/README.md)、[`mobile/android/`](mobile/android/app/README.md)、[`mobile/harmonyos/`](mobile/harmonyos/README.md)（含 HarmonyOS Desktop `2in1`） |
 | [`skills/mgo-control/`](skills/mgo-control/SKILL.md) | 面向 AI Harness 的标准 Agent Skill 定义 |
-| `examples/scripts/` | CLI `--json` 与 MCP stdio 示例脚本（[`drive-target.sh`](examples/scripts/drive-target.sh)、[`mcp-smoke.py`](examples/scripts/mcp-smoke.py)、[`mcp-smoke.mjs`](examples/scripts/mcp-smoke.mjs)、[`verify-macos-a1.py`](examples/scripts/verify-macos-a1.py)） |
-| `scripts/` | 跨平台安装与自发现脚本（[`scripts/install.sh`](scripts/install.sh) / [`scripts/install.ps1`](scripts/install.ps1)） |
+| `examples/scripts/` | CLI `--json`、MCP stdio 与真机验证脚本（[`drive-target.sh`](examples/scripts/drive-target.sh)、[`mcp-smoke.py`](examples/scripts/mcp-smoke.py)、[`mcp-smoke.mjs`](examples/scripts/mcp-smoke.mjs)、[`multi-phone-mcp-demo.py`](examples/scripts/multi-phone-mcp-demo.py)、[`verify-macos-a1.py`](examples/scripts/verify-macos-a1.py)、[`verify-ios-d2-to-mac.py`](examples/scripts/verify-ios-d2-to-mac.py)） |
+| `scripts/` | 跨平台安装、原生打包与合规门禁（[`install.sh`](scripts/install.sh)、[`install.ps1`](scripts/install.ps1)、[`package-macos-app.sh`](scripts/package-macos-app.sh)、[`package-linux-desktop.sh`](scripts/package-linux-desktop.sh)、[`check-licenses.py`](scripts/check-licenses.py)） |
 | `docs/` | 权威链路矩阵 [`docs/phase1-matrix.md`](docs/phase1-matrix.md) 与真机验收手册 [`docs/hardware-verification-runbook.md`](docs/hardware-verification-runbook.md) |
-| `evidence/` | 可复现的真机证据、二进制体积、并发烟测与代码/CI 审计记录（如 [`a1-macos-local`](evidence/a1-macos-local-2026-12-10.md)、[`b2-mac-iphone`](evidence/b2-mac-iphone-2026-12-10.md)） |
+| `evidence/` | 可复现的真机证据、二进制体积、并发烟测与代码/CI 审计记录（如 [`a1-macos-local`](evidence/a1-macos-local-2026-12-10.md)、[`b2-mac-iphone`](evidence/b2-mac-iphone-2026-12-10.md)、[`c2-iphone-self`](evidence/c2-iphone-self-2026-12-11.md)、[`d2-iphone-to-mac`](evidence/d2-iphone-to-mac-2026-12-11.md)） |
+| 开源治理文档 | [`LICENSE`](LICENSE)（Apache-2.0）、[`SECURITY.md`](SECURITY.md)、[`CONTRIBUTING.md`](CONTRIBUTING.md)、[`CHANGELOG.md`](CHANGELOG.md) |
 
 ---
 
@@ -176,7 +188,7 @@
 # 1. 编译 CLI 与纯原生 GPU 桌面镜像客户端
 cargo build --release -p mgo-cli -p mgo-desktop
 
-# 2. 探测本机环境与可用工具链（只读，不修改系统）
+# 2. 探测本机环境与可用工具链（只读，不修改系统；支持 --strict 严格门禁模式）
 ./target/release/mgo doctor --json
 
 # 3. 运行自包含端到端不变量验证（显式 --mock，覆盖 0ms 抢占/审批/幂等/双节点 Peer）
@@ -207,15 +219,25 @@ mgo mcp --daemon-url http://127.0.0.1:17320
 
 > 也可以在开发期直接使用 `cargo run -p mgo-cli -- <subcommand>` 或运行 `just check`（执行 `fmt`、`clippy -D warnings`、`cargo test --workspace`、`verify --mock --json` 与 `mgo-desktop --smoke-mock`）。
 
-### 3. 使用安装脚本安装二进制与 Agent Skill
+### 3. 使用安装脚本或原生桌面打包器
 
-> **注意**：预编译的 GitHub Release 归档包仅在打正式 `v*` Release Tag（由 [`.github/workflows/release.yml`](.github/workflows/release.yml) 构建并生成 `SHA256SUMS.txt`）后发布。当前在尚未发布正式 Tag 之前，请先源码编译再通过 `--from-local` / `-FromLocal` 安装；从 Release 下载时脚本默认强制校验 SHA-256，缺失校验和时 fail-closed。
+> **注意**：预编译的 GitHub Release 归档包（含 3-OS 平台包、macOS `mgo.app` 压缩包与 Linux XDG 桌面包）仅在打正式 `v*` Release Tag（由 [`.github/workflows/release.yml`](.github/workflows/release.yml) 构建并生成 `SHA256SUMS.txt`）后发布。当前在尚未发布正式 Tag 之前，请先源码编译再通过 `--from-local` / `-FromLocal` 安装，或直接运行本地打包脚本；从 Release 下载时脚本默认强制校验 SHA-256，缺失校验和时 fail-closed。
 
 **macOS / Linux（[`scripts/install.sh`](scripts/install.sh)）：**
 
 ```sh
 cargo build --release -p mgo-cli -p mgo-desktop
 ./scripts/install.sh --from-local target/release --install-skill
+```
+
+**构建原生桌面应用包（macOS `mgo.app` / Linux XDG）：**
+
+```sh
+# macOS：构建纯 Rust 原生 dist/mgo.app（零 Electron，含 mgo.icns 与 ad-hoc 签名）
+./scripts/package-macos-app.sh --bin-dir target/release --out dist
+
+# Linux：构建含 mgo.svg / mgo.desktop / install-desktop.sh 的 XDG 桌面包
+./scripts/package-linux-desktop.sh --bin-dir target/release --out dist
 ```
 
 **Windows PowerShell（[`scripts/install.ps1`](scripts/install.ps1)）：**
@@ -237,21 +259,22 @@ cargo build --release -p mgo-cli -p mgo-desktop
 
 | 维度 | 当前状态 | 证据与入口 |
 |---|---|---|
-| **代码实现与 3-OS CI** | **`56/56` 全 7 OS 链路代码实现并经 3-OS CI 确定性验证**（`ubuntu-latest` + `Xvfb`、`windows-latest`、`macos-latest`），覆盖 HarmonyOS `const.product.devicetype` 手机/`2in1` 桌面形态探测、真实回环 `mgo-daemon` 1/5/15 路合成并发压测（WS `p50=1ms / p95=1ms`，`14/14` 零干扰抢占）、`mgo-desktop` 无头烟测，以及 `mgo-mobile-ffi` C-ABI / JNI / N-API 宿主与 `aarch64-apple-ios` / `aarch64-linux-android` 交叉编译校验 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) · [`docs/phase1-matrix.md`](docs/phase1-matrix.md) · [`evidence/phase2-15device-stress-2026-12-11.md`](evidence/phase2-15device-stress-2026-12-11.md) · [`evidence/native-gpu-desktop-2026-12-11.md`](evidence/native-gpu-desktop-2026-12-11.md) · [`evidence/mobile-ffi-and-shells-2026-12-11.md`](evidence/mobile-ffi-and-shells-2026-12-11.md) · [`evidence/phase1-peer-and-mobile-self-2026-12-11.md`](evidence/phase1-peer-and-mobile-self-2026-12-11.md) · [`evidence/harmonyos-backend-code-ready-2026-12-11.md`](evidence/harmonyos-backend-code-ready-2026-12-11.md) · [`evidence/v2-release-packaging-2026-12-11.md`](evidence/v2-release-packaging-2026-12-11.md) |
-| **物理真机硬件验证** | **严格 `2/56` 已完成具名真机验证**（P0 `1/4`、本机 `1/7`、跨设备 `1/49`，`is_mock: false`）：<br>• **A1（`macOS → macOS`）**：macOS 15.8.1 arm64 隔离演练窗口全链路实测（CLI + 12 工具 MCP + 0ms 抢占 + 审计）<br>• **B2（`macOS → iPhone 12 Pro`）**：iOS 18.7.8 有线 USB CoreMediaIO H.264 实时流（`1170×2532`，帧投递 `p50=1ms`）+ MIT XCUITest 控制 + 0ms 抢占 + MCP 幂等与审计 | [`evidence/a1-macos-local-2026-12-10.md`](evidence/a1-macos-local-2026-12-10.md) · [`evidence/b2-mac-iphone-2026-12-10.md`](evidence/b2-mac-iphone-2026-12-10.md) |
-| **待真机验证（`awaiting_hardware`）** | 其余 **`54/56`** 链路——包括物理 Android（B1/B4/B5/C1）、HarmonyOS 手机/平板/`2in1` 桌面（A4/B3/B7/B9/B10–B12/C3）、Windows/Linux 实机桌面（A2/A3）、三端移动原生壳真机安装与双机跨设备 Peer Mesh（D 系列） | 真机上手即验手册：[`docs/hardware-verification-runbook.md`](docs/hardware-verification-runbook.md) |
+| **代码实现与 3-OS CI** | **`56/56` 全 7 OS 链路代码实现并经 3-OS CI 确定性验证**（`ubuntu-latest` + `Xvfb`、`windows-latest`、`macos-latest`），永久执行零 GPL 许可证门禁（`scripts/check-licenses.py`）、`mgo doctor --json` 与 `multi-phone-mcp-demo.py --mock` 烟测，覆盖 HarmonyOS `const.product.devicetype` 手机/`2in1` 桌面形态探测、Wayland `xdg-desktop-portal` + X11/Xvfb、`scrcpy 5.0.1` 二进制控制与 10-Android / 5-iPhone 并发隔离、真实回环 `mgo-daemon` 1/5/15 路合成并发压测（WS `p50=1ms / p95=1ms`，`14/14` 零干扰抢占）、优雅停机与 16 MiB 审计轮转、`mgo-desktop` 无头烟测，以及 `mgo-mobile-ffi` C-ABI / JNI / N-API 宿主与 `aarch64-apple-ios` / `aarch64-linux-android` 交叉编译校验 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) · [`scripts/check-licenses.py`](scripts/check-licenses.py) · [`docs/phase1-matrix.md`](docs/phase1-matrix.md) · [`evidence/phase2-15device-stress-2026-12-11.md`](evidence/phase2-15device-stress-2026-12-11.md) · [`evidence/native-gpu-desktop-2026-12-11.md`](evidence/native-gpu-desktop-2026-12-11.md) · [`evidence/mobile-ffi-and-shells-2026-12-11.md`](evidence/mobile-ffi-and-shells-2026-12-11.md) · [`evidence/phase1-peer-and-mobile-self-2026-12-11.md`](evidence/phase1-peer-and-mobile-self-2026-12-11.md) · [`evidence/harmonyos-backend-code-ready-2026-12-11.md`](evidence/harmonyos-backend-code-ready-2026-12-11.md) · [`evidence/v2-release-packaging-2026-12-11.md`](evidence/v2-release-packaging-2026-12-11.md) |
+| **物理真机硬件验证** | **严格 `3/56` 已完成具名真机验证**（P0 `1/4`、本机 `2/7`、跨设备 `1/49`，`is_mock: false`）：<br>• **A1（`macOS → macOS`）**：macOS 15.8.1 arm64 隔离演练窗口全链路实测（CLI + 12 工具 MCP + 0ms 抢占 + 审计）<br>• **B2（`macOS → iPhone 12 Pro`）**：iOS 18.7.8 有线 USB CoreMediaIO H.264 实时流（`1170×2532`，帧投递 `p50=1ms`）+ MIT XCUITest 控制 + 0ms 抢占 + MCP 幂等与审计<br>• **C2（`iPhone → iPhone`）**：物理 iPhone 12 Pro（iOS 18.7.8）实装签名 **`8.5 MiB`** arm64 `MgoApp.app`（静态链接 `libmgo_mobile_ffi.a` + 本机回环 MIT XCUITest），完成设备发现、实时镜像、观测、`LaunchApp`/`Home` 4 层效果确认、幂等去重、1ms 抢占与 12 条脱敏审计<br>• **D13（`iPhone → Mac`，部分真机已验证，诚实保持 `awaiting_hardware`）**：物理 iPhone 12 Pro ↔ Mac 已完成 X25519 互信配对、`PairedUnauth` fail-closed、ChaCha20-Poly1305 AEAD 实时镜像/观测/远端审计、0ms Mac 人类抢占与 0ms 撤销（`14ms` 断开活跃流），等待解锁宿主机桌面完成演练窗口点击/文本回执后即可升级 | [`evidence/a1-macos-local-2026-12-10.md`](evidence/a1-macos-local-2026-12-10.md) · [`evidence/b2-mac-iphone-2026-12-10.md`](evidence/b2-mac-iphone-2026-12-10.md) · [`evidence/c2-iphone-self-2026-12-11.md`](evidence/c2-iphone-self-2026-12-11.md) · [`evidence/d2-iphone-to-mac-2026-12-11.md`](evidence/d2-iphone-to-mac-2026-12-11.md) |
+| **待真机验证（`awaiting_hardware`）** | 其余 **`53/56`** 链路——包括待宿主机解锁收尾的 D13，以及物理 Android（B1/B4/B5/C1）、HarmonyOS 手机/平板/`2in1` 桌面（A4/B3/B7/B9/B10–B12/C3）、Windows/Linux 实机桌面（A2/A3）、Android/HarmonyOS 移动原生壳真机安装与其余跨设备 Peer Mesh（D 系列） | 真机上手即验手册：[`docs/hardware-verification-runbook.md`](docs/hardware-verification-runbook.md) |
 
 ### 三阶段路线图
 
-- **Phase 1 — 全平台底座、极简 UX、3-OS CI 与首轮真机闭环（当前阶段）**
-  - 完成 6 个 Rust Crates、纯原生 GPU 极简桌面镜像、共享 Rust 移动核心与 iOS/Android/HarmonyOS（含 `2in1`）超薄原生壳、12 工具 MCP / Skill / CLI、`install.sh`/`install.ps1`、3-OS GitHub Actions CI、56 链路真机 Runbook、1/5/15 路回环并发压测基线以及首轮具名真机闭环（A1 + B2）。
-- **Phase 2 — 15 设备真机并发压测、全矩阵真机 Sweep、HarmonyOS Desktop / Wayland 深度适配与 RSI 持续演进**
-  - 在真实 USB Hub 环境下验证高并发多机镜像与人机协作（目标示例 5 台 iPhone + 10 台 Android = 15 并发）；推进 7 OS / 56 链路物理真机 Sweep；深化 HarmonyOS Desktop（`2in1`）与 Linux Wayland Portal 能力；结合结构化证据持续推进 RSI（Recursive Self-Improvement）可靠性与延迟演进。
+- **Phase 1 — 全平台底座、极简 UX、3-OS CI 与首轮真机闭环（已完成）**
+  - 完成 6 个 Rust Crates、纯原生 GPU 极简桌面镜像、共享 Rust 移动核心与 iOS/Android/HarmonyOS（含 `2in1`）超薄原生壳、12 工具 MCP / Skill / CLI、`install.sh`/`install.ps1`、3-OS GitHub Actions CI、56 链路真机 Runbook、1/5/15 路回环并发压测基线以及首轮具名真机闭环（A1 + B2 + C2）。
+- **Phase 2 — 原生交互深化、多机隔离韧性、打包合规与真机 Sweep（核心工程已落地，真机 Sweep 进行中）**
+  - 已在 `master` 落地：无边框透明 Apple 机身 `mgo-desktop`（触控光标、键盘与 800ms 有界剪贴板粘贴、1–15 多机网格、多显示器 HiDPI、按需审批栏）、Android `scrcpy 5.0.1` 原生二进制控制与 10-Android 隔离、5-iPhone 并发 UDID 隔离与 CoreMediaIO 恢复、Linux Wayland `xdg-desktop-portal` + X11/Xvfb、Peer Mesh AEAD 退避重连、`mgo doctor --json/--strict`、优雅停机与 16 MiB 审计轮转、原生 macOS `mgo.app` 与 Linux XDG 打包器，以及永久 3-OS CI 零 GPL 许可证门禁。
+  - 持续推进：在真实 USB Hub 环境下完成 15 设备（5 iPhone + 10 Android）物理真机并发验证，推进剩余 53/56 链路真机 Sweep（含解锁宿主机完成 D13 全量验收）。
 - **Phase 3 — 正式 Tag 发布、分发渠道与开源生态共建**
-  - 发布带 `SHA256SUMS.txt` 校验的正式 `v*` 3-OS GitHub Releases，完善包管理器分发、社区后端/AI Harness 生态插件与开放贡献规范。
+  - 发布带 `SHA256SUMS.txt` 校验的正式 `v*` 3-OS GitHub Releases（含原生 macOS `mgo.app` 与 Linux XDG 桌面包），完善包管理器分发、社区后端/AI Harness 生态插件与开放贡献规范。
 
 ---
 
 ## License
 
-本项目采用 [Apache License 2.0](Cargo.toml) 开源，所有工作区及传递依赖严格遵守 MIT / Apache-2.0 / BSD 许可红线（零 GPL / AGPL）。
+本项目采用 [Apache License 2.0](LICENSE) 开源，所有工作区及传递依赖通过 [`scripts/check-licenses.py`](scripts/check-licenses.py) 严格遵守 MIT / Apache-2.0 / BSD 许可红线（零 GPL / AGPL）。安全披露请参阅 [`SECURITY.md`](SECURITY.md)，贡献流程请参阅 [`CONTRIBUTING.md`](CONTRIBUTING.md)，版本变更请参阅 [`CHANGELOG.md`](CHANGELOG.md)。
