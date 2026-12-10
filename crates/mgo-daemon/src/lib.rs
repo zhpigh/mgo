@@ -773,33 +773,106 @@ async fn human_release(
     }
 }
 
+/// Maximum UTF-8 byte length accepted for human text / clipboard paste input.
+pub const MAX_HUMAN_TEXT_BYTES: usize = 4096;
+
+/// Human text input payload accepted alongside [`HumanInputEvent`] over WS and REST.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HumanTextWire {
+    Text { text: String },
+}
+
+/// Wire payload accepted by both `POST /api/v2/sessions/{id}/human/input` and
+/// `WS /ws/v2/sessions/{id}/mirror` (backwards-compatible with [`HumanInputEvent`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum HumanInputWire {
+    Event(HumanInputEvent),
+    Text(HumanTextWire),
+}
+
+fn validate_human_text(text: &str) -> Result<(), (ErrorCode, String)> {
+    if text.is_empty() {
+        return Err((ErrorCode::InvalidInput, "text must not be empty".into()));
+    }
+    if text.len() > MAX_HUMAN_TEXT_BYTES {
+        return Err((
+            ErrorCode::InvalidInput,
+            format!("text exceeds {MAX_HUMAN_TEXT_BYTES} byte limit"),
+        ));
+    }
+    if text.contains('\0') {
+        return Err((
+            ErrorCode::InvalidInput,
+            "text must not contain NUL bytes".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn human_input(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
-    Json(event): Json<HumanInputEvent>,
+    Json(payload): Json<HumanInputWire>,
 ) -> axum::response::Response {
-    let (v, was_ai) = match st.sessions.human_input_preempt(id, "rest_human_input") {
-        Ok(res) => res,
-        Err(e) => return err_resp(e.code, e.message),
-    };
-    if let Err(e) = st.backend.inject_human_input(&v.device_id, &event).await {
-        return err_resp(e.error_code(), e.to_string());
+    match payload {
+        HumanInputWire::Event(event) => {
+            let (v, was_ai) = match st.sessions.human_input_preempt(id, "rest_human_input") {
+                Ok(res) => res,
+                Err(e) => return err_resp(e.code, e.message),
+            };
+            if let Err(e) = st.backend.inject_human_input(&v.device_id, &event).await {
+                return err_resp(e.error_code(), e.to_string());
+            }
+            let ev = if was_ai {
+                "human_preempt_input"
+            } else {
+                "human_input"
+            };
+            st.audit_simple(
+                Some(v.session_id),
+                &v.device_id,
+                "human",
+                ev,
+                v.fence_epoch,
+                "injected",
+                v.is_mock,
+            );
+            Json(v).into_response()
+        }
+        HumanInputWire::Text(HumanTextWire::Text { text }) => {
+            if let Err((code, msg)) = validate_human_text(&text) {
+                return err_resp(code, msg);
+            }
+            let (v, was_ai) = match st.sessions.human_input_preempt(id, "rest_human_text") {
+                Ok(res) => res,
+                Err(e) => return err_resp(e.code, e.message),
+            };
+            if let Err(e) = st
+                .backend
+                .execute_action(&v.device_id, &Action::Text { text }, false)
+                .await
+            {
+                return err_resp(e.error_code(), e.to_string());
+            }
+            let ev = if was_ai {
+                "human_preempt_text"
+            } else {
+                "human_text"
+            };
+            st.audit_simple(
+                Some(v.session_id),
+                &v.device_id,
+                "human",
+                ev,
+                v.fence_epoch,
+                "injected",
+                v.is_mock,
+            );
+            Json(v).into_response()
+        }
     }
-    let ev = if was_ai {
-        "human_preempt_input"
-    } else {
-        "human_input"
-    };
-    st.audit_simple(
-        Some(v.session_id),
-        &v.device_id,
-        "human",
-        ev,
-        v.fence_epoch,
-        "injected",
-        v.is_mock,
-    );
-    Json(v).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -1878,14 +1951,29 @@ async fn handle_mirror_socket(socket: WebSocket, st: AppState, view: SessionView
             },
             incoming = ws_rx.next() => match incoming {
                 Some(Ok(Message::Text(txt))) => {
-                    if let Ok(event) = serde_json::from_str::<HumanInputEvent>(&txt)
-                        && let Ok((updated, was_ai)) = st.sessions.human_input_preempt(view.session_id, "ws_human_input")
-                    {
-                        let _ = st.backend.inject_human_input(&view.device_id, &event).await;
-                        let ev = if was_ai { "ws_human_preempt_input" } else { "ws_human_input" };
-                        st.audit_simple(Some(view.session_id), &view.device_id, "human", ev, updated.fence_epoch, "injected", updated.is_mock);
-                        let msg = serde_json::json!({ "type": "state", "owner": updated.owner, "fence_epoch": updated.fence_epoch, "is_mock": updated.is_mock });
-                        if ws_tx.send(Message::Text(msg.to_string().into())).await.is_err() { break; }
+                    if let Ok(wire) = serde_json::from_str::<HumanInputWire>(&txt) {
+                        match wire {
+                            HumanInputWire::Event(event) => {
+                                if let Ok((updated, was_ai)) = st.sessions.human_input_preempt(view.session_id, "ws_human_input") {
+                                    let _ = st.backend.inject_human_input(&view.device_id, &event).await;
+                                    let ev = if was_ai { "ws_human_preempt_input" } else { "ws_human_input" };
+                                    st.audit_simple(Some(view.session_id), &view.device_id, "human", ev, updated.fence_epoch, "injected", updated.is_mock);
+                                    let msg = serde_json::json!({ "type": "state", "owner": updated.owner, "fence_epoch": updated.fence_epoch, "is_mock": updated.is_mock });
+                                    if ws_tx.send(Message::Text(msg.to_string().into())).await.is_err() { break; }
+                                }
+                            }
+                            HumanInputWire::Text(HumanTextWire::Text { text }) => {
+                                if validate_human_text(&text).is_ok()
+                                    && let Ok((updated, was_ai)) = st.sessions.human_input_preempt(view.session_id, "ws_human_text")
+                                {
+                                    let _ = st.backend.execute_action(&view.device_id, &Action::Text { text }, false).await;
+                                    let ev = if was_ai { "ws_human_preempt_text" } else { "ws_human_text" };
+                                    st.audit_simple(Some(view.session_id), &view.device_id, "human", ev, updated.fence_epoch, "injected", updated.is_mock);
+                                    let msg = serde_json::json!({ "type": "state", "owner": updated.owner, "fence_epoch": updated.fence_epoch, "is_mock": updated.is_mock });
+                                    if ws_tx.send(Message::Text(msg.to_string().into())).await.is_err() { break; }
+                                }
+                            }
+                        }
                     }
                 }
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
@@ -1953,5 +2041,32 @@ mod tests {
             resolve_advertised_peer_url(explicit, Some(Ipv4Addr::new(192, 168, 1, 42))),
             "http://10.0.0.5:17321"
         );
+    }
+
+    #[test]
+    fn human_input_wire_deserializes_events_and_bounded_text() {
+        let key_wire: HumanInputWire =
+            serde_json::from_str(r#"{"type":"key_press","key":"Enter"}"#).unwrap();
+        assert_eq!(
+            key_wire,
+            HumanInputWire::Event(HumanInputEvent::KeyPress {
+                key: "Enter".into()
+            })
+        );
+
+        let text_wire: HumanInputWire =
+            serde_json::from_str(r#"{"type":"text","text":"hello 世界"}"#).unwrap();
+        assert_eq!(
+            text_wire,
+            HumanInputWire::Text(HumanTextWire::Text {
+                text: "hello 世界".into()
+            })
+        );
+
+        assert!(validate_human_text("hello 世界").is_ok());
+        assert!(validate_human_text("").is_err());
+        assert!(validate_human_text("bad\0nul").is_err());
+        assert!(validate_human_text(&"a".repeat(MAX_HUMAN_TEXT_BYTES)).is_ok());
+        assert!(validate_human_text(&"a".repeat(MAX_HUMAN_TEXT_BYTES + 1)).is_err());
     }
 }

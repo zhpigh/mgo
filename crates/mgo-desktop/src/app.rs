@@ -8,10 +8,11 @@
 //! release, `Cmd/Ctrl+H` home, `Escape` back, `Tab` cycle focus), and clean daemon teardown on exit.
 
 use crate::client::{DaemonClientHandle, TileSnapshot};
-use crate::cursor::{CursorState, MirrorCursors, resolve_cursor_state};
+use crate::clipboard::read_host_clipboard_text_async;
+use crate::cursor::{CursorState, MirrorCursors, resolve_cursor_state, sanitize_scale_factor};
 use crate::layout::{
     PillAction, TileLayout, TileSpec, compute_grid_layout, compute_ideal_window_size,
-    hit_test_physical, map_logical_to_device, physical_to_logical,
+    hit_test_physical, map_logical_to_device, monitor_work_area_bounds, physical_to_logical,
 };
 use crate::renderer::GpuRenderer;
 use mgo_core::{ControlOwner, HumanInputEvent};
@@ -25,7 +26,7 @@ use winit::event::{
     ElementState, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 #[cfg(target_os = "macos")]
 use winit::platform::macos::WindowAttributesExtMacOS;
 #[cfg(target_os = "windows")]
@@ -66,6 +67,111 @@ pub fn resolve_window_title(requested: &str) -> String {
 
 fn should_skip_redraw(width: u32, height: u32) -> bool {
     width == 0 || height == 0
+}
+
+/// Rescales cached physical cursor coordinates proportionally when `ScaleFactorChanged` fires
+/// so logical coordinates and `[0..1]` device hit-testing remain pixel-accurate before the next
+/// `CursorMoved` event arrives.
+pub fn rescale_cursor_physical(
+    cursor_phys: (f64, f64),
+    old_scale_factor: f64,
+    new_scale_factor: f64,
+) -> (f64, f64) {
+    let old_sf = sanitize_scale_factor(old_scale_factor);
+    let new_sf = sanitize_scale_factor(new_scale_factor);
+    let ratio = new_sf / old_sf;
+    (cursor_phys.0 * ratio, cursor_phys.1 * ratio)
+}
+
+/// Pure, deterministic keyboard action resolved from a `winit` `KeyboardInput` event + modifiers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyDispatchAction {
+    None,
+    CloseWindow,
+    CycleFocus,
+    Takeover,
+    Release,
+    PasteClipboard,
+    SendKey(&'static str),
+    SendText(String),
+}
+
+/// Translates a `winit` keyboard event into a deterministic [`KeyDispatchAction`].
+///
+/// - Ignores key-up (`ElementState::Released`).
+/// - Handles desktop shortcuts (`Cmd` on macOS / `Ctrl` on Linux & Windows):
+///   `W`/`Q` (close), `V` (host clipboard paste), `H` (Home), `T` (takeover), `R` (release),
+///   `Tab` (cycle focus across multi-device grid).
+/// - Suppresses printable text whenever `Cmd`/`Ctrl`/`Alt` shortcut modifiers are held.
+/// - Maps special navigation/editing keys (`Enter`, `Backspace`, `Escape` -> `Back`, `Tab`,
+///   `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Delete`, `Home`) to WS `KeyPress`.
+/// - Forwards printable UTF-8 text (filtering control chars & macOS PUA function keys) to WS `Text`.
+pub fn resolve_key_action(
+    logical_key: &Key,
+    text: Option<&str>,
+    mods: ModifiersState,
+    state: ElementState,
+) -> KeyDispatchAction {
+    if state != ElementState::Pressed {
+        return KeyDispatchAction::None;
+    }
+
+    let shortcut_mod = (mods.super_key() || mods.control_key()) && !mods.alt_key();
+    let any_shortcut_mod = mods.super_key() || mods.control_key() || mods.alt_key();
+
+    if shortcut_mod {
+        match logical_key {
+            Key::Character(ch) => match ch.to_ascii_lowercase().as_str() {
+                "w" | "q" => return KeyDispatchAction::CloseWindow,
+                "v" => return KeyDispatchAction::PasteClipboard,
+                "h" => return KeyDispatchAction::SendKey("Home"),
+                "t" => return KeyDispatchAction::Takeover,
+                "r" => return KeyDispatchAction::Release,
+                _ => return KeyDispatchAction::None,
+            },
+            Key::Named(NamedKey::Tab) => return KeyDispatchAction::CycleFocus,
+            _ => return KeyDispatchAction::None,
+        }
+    }
+
+    if any_shortcut_mod {
+        return KeyDispatchAction::None;
+    }
+
+    match logical_key {
+        Key::Named(NamedKey::Enter) => return KeyDispatchAction::SendKey("Enter"),
+        Key::Named(NamedKey::Backspace) => return KeyDispatchAction::SendKey("Backspace"),
+        Key::Named(NamedKey::Escape) => return KeyDispatchAction::SendKey("Back"),
+        Key::Named(NamedKey::Tab) => return KeyDispatchAction::SendKey("Tab"),
+        Key::Named(NamedKey::ArrowUp) => return KeyDispatchAction::SendKey("ArrowUp"),
+        Key::Named(NamedKey::ArrowDown) => return KeyDispatchAction::SendKey("ArrowDown"),
+        Key::Named(NamedKey::ArrowLeft) => return KeyDispatchAction::SendKey("ArrowLeft"),
+        Key::Named(NamedKey::ArrowRight) => return KeyDispatchAction::SendKey("ArrowRight"),
+        Key::Named(NamedKey::Delete) => return KeyDispatchAction::SendKey("Delete"),
+        Key::Named(NamedKey::Home) => return KeyDispatchAction::SendKey("Home"),
+        _ => {}
+    }
+
+    let raw_text: Option<&str> = match text {
+        Some(t) => Some(t),
+        None => match logical_key {
+            Key::Named(NamedKey::Space) => Some(" "),
+            Key::Character(s) => Some(s.as_str()),
+            _ => None,
+        },
+    };
+
+    if let Some(raw) = raw_text {
+        let clean: String = raw
+            .chars()
+            .filter(|&c| !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(&c))
+            .collect();
+        if !clean.is_empty() {
+            return KeyDispatchAction::SendText(clean);
+        }
+    }
+
+    KeyDispatchAction::None
 }
 
 #[derive(Debug, Default)]
@@ -321,6 +427,7 @@ pub fn run_native_window(rt: tokio::runtime::Handle, cfg: DesktopAppConfig) -> R
         input: InteractionState::default(),
         pill_last_tick: Instant::now(),
         cursor_phys: (0.0, 0.0),
+        scale_factor: 1.0,
         last_window_sig: Vec::new(),
         cleaned_up: false,
     };
@@ -345,6 +452,7 @@ struct MirrorApp {
     input: InteractionState,
     pill_last_tick: Instant,
     cursor_phys: (f64, f64),
+    scale_factor: f64,
     last_window_sig: Vec<(String, u32, u32)>,
     cleaned_up: bool,
 }
@@ -381,10 +489,10 @@ impl MirrorApp {
     }
 
     fn logical_viewport(&self) -> (f32, f32, f64) {
+        let sf = sanitize_scale_factor(self.scale_factor);
         let Some(win) = &self.window else {
-            return (346.0, 720.0, 1.0);
+            return (346.0, 720.0, sf);
         };
-        let sf = win.scale_factor().max(0.5);
         let size = win.inner_size();
         (
             (size.width as f64 / sf) as f32,
@@ -455,8 +563,13 @@ impl MirrorApp {
             self.last_window_sig = sig;
             let (mon_w, mon_h) = self.monitor_logical_size();
             let (ideal_w, ideal_h) = compute_ideal_window_size(&specs, mon_w, mon_h);
-            if let Some(win) = &self.window {
-                let _ = win.request_inner_size(LogicalSize::new(ideal_w as f64, ideal_h as f64));
+            if let Some(win) = &self.window
+                && let Some(new_sz) =
+                    win.request_inner_size(LogicalSize::new(ideal_w as f64, ideal_h as f64))
+                && !should_skip_redraw(new_sz.width, new_sz.height)
+                && let Some(renderer) = &mut self.renderer
+            {
+                renderer.resize(new_sz.width, new_sz.height);
             }
         }
 
@@ -488,8 +601,28 @@ impl MirrorApp {
                     if let Some(action) = tile_layout.hit_test_pill(lx, ly) {
                         match action {
                             PillAction::Close => {
-                                self.ensure_cleanup();
-                                event_loop.exit();
+                                if self.tiles.len() <= 1 {
+                                    self.ensure_cleanup();
+                                    event_loop.exit();
+                                } else {
+                                    // Multi-device mode: close ONLY this tile's mirror session
+                                    // and smoothly resize the remaining grid.
+                                    self.client.dismiss_device(&hov_id);
+                                    self.tiles.retain(|t| t.descriptor.id != hov_id);
+                                    let live_ids: Vec<&str> = self
+                                        .tiles
+                                        .iter()
+                                        .map(|t| t.descriptor.id.as_str())
+                                        .collect();
+                                    self.input.prune_disconnected(&live_ids);
+                                    let (lx, ly) = physical_to_logical(
+                                        self.cursor_phys.0,
+                                        self.cursor_phys.1,
+                                        sf,
+                                    );
+                                    self.sync_cursor_at_logical(lx, ly);
+                                    self.request_redraw_if_visible();
+                                }
                                 return;
                             }
                             PillAction::ToggleControl => {
@@ -663,92 +796,69 @@ impl MirrorApp {
     }
 
     fn handle_key(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) {
-        if event.state != ElementState::Pressed {
-            return;
-        }
-        let mods = self.input.modifiers.state();
-        let primary_mod = mods.super_key() || mods.control_key();
+        let action = resolve_key_action(
+            &event.logical_key,
+            event.text.as_deref(),
+            self.input.modifiers.state(),
+            event.state,
+        );
 
-        if primary_mod
-            && let Key::Character(ref ch) = event.logical_key
-            && matches!(ch.to_ascii_lowercase().as_str(), "w" | "q")
-        {
-            self.ensure_cleanup();
-            event_loop.exit();
-            return;
-        }
-
-        if matches!(event.logical_key, Key::Named(NamedKey::Tab)) && !self.tiles.is_empty() {
-            let idx = self
-                .input
-                .focused_device
-                .as_deref()
-                .and_then(|id| self.tiles.iter().position(|t| t.descriptor.id == id))
-                .map(|i| (i + 1) % self.tiles.len())
-                .unwrap_or(0);
-            self.input.focused_device = Some(self.tiles[idx].descriptor.id.clone());
-            self.request_redraw_if_visible();
-            return;
-        }
-
-        let Some(target) = self.input.focused_device.clone() else {
-            return;
-        };
-
-        if primary_mod && let Key::Character(ref ch) = event.logical_key {
-            match ch.to_ascii_lowercase().as_str() {
-                "t" => {
+        match action {
+            KeyDispatchAction::None => {}
+            KeyDispatchAction::CloseWindow => {
+                self.ensure_cleanup();
+                event_loop.exit();
+            }
+            KeyDispatchAction::CycleFocus => {
+                if !self.tiles.is_empty() {
+                    let idx = self
+                        .input
+                        .focused_device
+                        .as_deref()
+                        .and_then(|id| self.tiles.iter().position(|t| t.descriptor.id == id))
+                        .map(|i| (i + 1) % self.tiles.len())
+                        .unwrap_or(0);
+                    self.input.focused_device = Some(self.tiles[idx].descriptor.id.clone());
+                    self.request_redraw_if_visible();
+                }
+            }
+            KeyDispatchAction::Takeover => {
+                if let Some(target) = self.input.focused_device.clone() {
                     self.client.takeover(&target, "desktop_shortcut_takeover");
-                    return;
+                    self.request_redraw_if_visible();
                 }
-                "r" => {
+            }
+            KeyDispatchAction::Release => {
+                if let Some(target) = self.input.focused_device.clone() {
                     self.client.release(&target);
-                    return;
+                    self.request_redraw_if_visible();
                 }
-                "h" => {
+            }
+            KeyDispatchAction::PasteClipboard => {
+                if let Some(target) = self.input.focused_device.clone() {
+                    let client = self.client.clone();
+                    self.rt.spawn(async move {
+                        if let Some(text) = read_host_clipboard_text_async().await {
+                            let _ = client.send_text(&target, text);
+                        }
+                    });
+                }
+            }
+            KeyDispatchAction::SendKey(key) => {
+                if let Some(target) = self.input.focused_device.clone() {
                     let _ = self.client.send_input(
                         &target,
                         HumanInputEvent::KeyPress {
-                            key: "Home".to_string(),
+                            key: key.to_string(),
                         },
                     );
-                    return;
                 }
-                _ => {}
             }
-        }
-
-        match &event.logical_key {
-            Key::Named(NamedKey::Escape) => {
-                let _ = self.client.send_input(
-                    &target,
-                    HumanInputEvent::KeyPress {
-                        key: "Back".to_string(),
-                    },
-                );
+            KeyDispatchAction::SendText(text) => {
+                if let Some(target) = self.input.focused_device.clone() {
+                    let _ = self.client.send_text(&target, text);
+                }
             }
-            Key::Named(NamedKey::Enter) => {
-                let _ = self.client.send_input(
-                    &target,
-                    HumanInputEvent::KeyPress {
-                        key: "Enter".to_string(),
-                    },
-                );
-            }
-            Key::Named(NamedKey::Backspace) => {
-                let _ = self.client.send_input(
-                    &target,
-                    HumanInputEvent::KeyPress {
-                        key: "Backspace".to_string(),
-                    },
-                );
-            }
-            Key::Character(s) if !primary_mod => {
-                let _ = self
-                    .client
-                    .send_input(&target, HumanInputEvent::KeyPress { key: s.to_string() });
-            }
-            _ => {}
         }
     }
 
@@ -804,14 +914,21 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
             attrs = attrs.with_class_name(APP_DISPLAY_NAME);
         }
 
-        self.cursors = Some(MirrorCursors::build(event_loop));
-
         match event_loop.create_window(attrs) {
             Ok(win) => {
                 let win = Arc::new(win);
+                self.scale_factor = sanitize_scale_factor(win.scale_factor());
+                self.cursors = Some(MirrorCursors::build_for_scale(
+                    event_loop,
+                    self.scale_factor,
+                ));
                 match GpuRenderer::new(Arc::clone(&win)) {
                     Ok(renderer) => {
-                        info!(adapter = %renderer.adapter_name(), "mgo frameless transparent window ready");
+                        info!(
+                            adapter = %renderer.adapter_name(),
+                            scale_factor = self.scale_factor,
+                            "mgo frameless transparent window ready"
+                        );
                         self.renderer = Some(renderer);
                         self.window = Some(win);
                         self.refresh_layout();
@@ -850,12 +967,48 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                     if let Some(renderer) = &mut self.renderer {
                         renderer.resize(new_size.width, new_size.height);
                     }
+                    let sf = sanitize_scale_factor(self.scale_factor);
+                    let vw = (new_size.width as f64 / sf) as f32;
+                    let vh = (new_size.height as f64 / sf) as f32;
+                    let specs = Self::build_specs(&self.tiles);
+                    self.layouts = compute_grid_layout(vw, vh, &specs);
                     if let Some(w) = &self.window {
                         w.request_redraw();
                     }
                 }
             }
-            WindowEvent::ScaleFactorChanged { .. } => {
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let old_sf = self.scale_factor;
+                let new_sf = sanitize_scale_factor(scale_factor);
+                self.scale_factor = new_sf;
+                self.cursor_phys = rescale_cursor_physical(self.cursor_phys, old_sf, new_sf);
+
+                // Regenerate HiDPI touch-point cursors at the new monitor scale factor and
+                // re-apply the current cursor state directly in-place (zero flicker).
+                if let Some(cursors) = &mut self.cursors
+                    && cursors.rebuild_for_scale(event_loop, new_sf)
+                    && let Some(win) = &self.window
+                {
+                    win.set_cursor(cursors.cursor_for(self.input.cursor_state));
+                }
+
+                // Keep multi-device grid bounded inside the new monitor's work area.
+                let (vw, vh, _) = self.logical_viewport();
+                let (mon_w, mon_h) = self.monitor_logical_size();
+                let (max_w, max_h) = monitor_work_area_bounds(mon_w, mon_h);
+                if vw > max_w + 1.0 || vh > max_h + 1.0 {
+                    let specs = Self::build_specs(&self.tiles);
+                    let (ideal_w, ideal_h) = compute_ideal_window_size(&specs, mon_w, mon_h);
+                    if let Some(win) = &self.window
+                        && let Some(new_sz) =
+                            win.request_inner_size(LogicalSize::new(ideal_w as f64, ideal_h as f64))
+                        && !should_skip_redraw(new_sz.width, new_sz.height)
+                        && let Some(renderer) = &mut self.renderer
+                    {
+                        renderer.resize(new_sz.width, new_sz.height);
+                    }
+                }
+
                 self.request_redraw_if_visible();
             }
             WindowEvent::ModifiersChanged(mods) => {
@@ -971,14 +1124,16 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        APP_DISPLAY_NAME, InteractionState, TrackpadSwipeState, compute_trackpad_swipe_points,
+        APP_DISPLAY_NAME, InteractionState, KeyDispatchAction, TrackpadSwipeState,
+        compute_trackpad_swipe_points, rescale_cursor_physical, resolve_key_action,
         resolve_window_title, should_skip_redraw, step_pill_opacity,
     };
     use crate::cursor::CursorState;
-    use crate::layout::{TileSpec, compute_grid_layout};
+    use crate::layout::{TileSpec, compute_grid_layout, hit_test_physical};
     use mgo_core::HumanInputEvent;
     use std::time::{Duration, Instant};
-    use winit::event::TouchPhase;
+    use winit::event::{ElementState, TouchPhase};
+    use winit::keyboard::{Key, ModifiersState, NamedKey};
 
     #[test]
     fn window_title_defaults_strictly_to_mgo() {
@@ -1177,5 +1332,258 @@ mod tests {
                 .on_scroll(0.0, 0.0, TouchPhase::Ended, t0 + Duration::from_millis(10))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn keyboard_mapping_covers_unicode_special_keys_shortcuts_and_modifier_suppression() {
+        let none = ModifiersState::empty();
+        let shift = ModifiersState::SHIFT;
+        let cmd = ModifiersState::SUPER;
+        let ctrl = ModifiersState::CONTROL;
+        let alt = ModifiersState::ALT;
+
+        // 1. Key-up events are ALWAYS ignored.
+        assert_eq!(
+            resolve_key_action(
+                &Key::Character("a".into()),
+                Some("a"),
+                none,
+                ElementState::Released
+            ),
+            KeyDispatchAction::None
+        );
+
+        // 2. Printable ASCII, shifted symbols, Space, and Unicode/CJK/Emoji forward as SendText.
+        assert_eq!(
+            resolve_key_action(
+                &Key::Character("a".into()),
+                Some("a"),
+                none,
+                ElementState::Pressed
+            ),
+            KeyDispatchAction::SendText("a".into())
+        );
+        assert_eq!(
+            resolve_key_action(
+                &Key::Character("A".into()),
+                Some("A"),
+                shift,
+                ElementState::Pressed
+            ),
+            KeyDispatchAction::SendText("A".into())
+        );
+        assert_eq!(
+            resolve_key_action(
+                &Key::Character("你".into()),
+                Some("你好🚀"),
+                none,
+                ElementState::Pressed
+            ),
+            KeyDispatchAction::SendText("你好🚀".into())
+        );
+        assert_eq!(
+            resolve_key_action(
+                &Key::Named(NamedKey::Space),
+                Some(" "),
+                none,
+                ElementState::Pressed
+            ),
+            KeyDispatchAction::SendText(" ".into())
+        );
+        // Control characters & macOS PUA function codes are stripped cleanly.
+        assert_eq!(
+            resolve_key_action(
+                &Key::Character("x".into()),
+                Some("\x03\u{F700}"),
+                none,
+                ElementState::Pressed
+            ),
+            KeyDispatchAction::None
+        );
+
+        // 3. All 10 special keys map to canonical WS KeyPress names (even if OS supplies control text).
+        let special = [
+            (NamedKey::Enter, Some("\r"), "Enter"),
+            (NamedKey::Backspace, Some("\x08"), "Backspace"),
+            (NamedKey::Escape, Some("\x1b"), "Back"),
+            (NamedKey::Tab, Some("\t"), "Tab"),
+            (NamedKey::ArrowUp, None, "ArrowUp"),
+            (NamedKey::ArrowDown, None, "ArrowDown"),
+            (NamedKey::ArrowLeft, None, "ArrowLeft"),
+            (NamedKey::ArrowRight, None, "ArrowRight"),
+            (NamedKey::Delete, Some("\x7f"), "Delete"),
+            (NamedKey::Home, None, "Home"),
+        ];
+        for (nk, txt, expected_key) in special {
+            assert_eq!(
+                resolve_key_action(&Key::Named(nk), txt, none, ElementState::Pressed),
+                KeyDispatchAction::SendKey(expected_key),
+                "special key {nk:?} mismatch"
+            );
+        }
+
+        // 4. Shortcuts work with BOTH Cmd (macOS) and Ctrl (Linux/Windows).
+        for m in [cmd, ctrl] {
+            assert_eq!(
+                resolve_key_action(
+                    &Key::Character("v".into()),
+                    Some("v"),
+                    m,
+                    ElementState::Pressed
+                ),
+                KeyDispatchAction::PasteClipboard
+            );
+            assert_eq!(
+                resolve_key_action(
+                    &Key::Character("V".into()),
+                    Some("V"),
+                    m | shift,
+                    ElementState::Pressed
+                ),
+                KeyDispatchAction::PasteClipboard
+            );
+            assert_eq!(
+                resolve_key_action(
+                    &Key::Character("h".into()),
+                    Some("h"),
+                    m,
+                    ElementState::Pressed
+                ),
+                KeyDispatchAction::SendKey("Home")
+            );
+            assert_eq!(
+                resolve_key_action(
+                    &Key::Character("t".into()),
+                    Some("t"),
+                    m,
+                    ElementState::Pressed
+                ),
+                KeyDispatchAction::Takeover
+            );
+            assert_eq!(
+                resolve_key_action(
+                    &Key::Character("r".into()),
+                    Some("r"),
+                    m,
+                    ElementState::Pressed
+                ),
+                KeyDispatchAction::Release
+            );
+            assert_eq!(
+                resolve_key_action(
+                    &Key::Character("w".into()),
+                    Some("w"),
+                    m,
+                    ElementState::Pressed
+                ),
+                KeyDispatchAction::CloseWindow
+            );
+            assert_eq!(
+                resolve_key_action(
+                    &Key::Character("q".into()),
+                    Some("q"),
+                    m,
+                    ElementState::Pressed
+                ),
+                KeyDispatchAction::CloseWindow
+            );
+            assert_eq!(
+                resolve_key_action(&Key::Named(NamedKey::Tab), None, m, ElementState::Pressed),
+                KeyDispatchAction::CycleFocus
+            );
+        }
+
+        // 5. Unbound Cmd/Ctrl/Alt combinations suppress printable text cleanly.
+        for m in [cmd, ctrl, alt, ctrl | alt, cmd | alt] {
+            assert_eq!(
+                resolve_key_action(
+                    &Key::Character("a".into()),
+                    Some("a"),
+                    m,
+                    ElementState::Pressed
+                ),
+                KeyDispatchAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn scale_factor_transition_preserves_pixel_accurate_hit_testing_across_1x_1_5x_2x() {
+        let specs = vec![
+            TileSpec {
+                device_id: "phone-a".to_string(),
+                device_width: 1170,
+                device_height: 2532,
+                is_desktop: false,
+            },
+            TileSpec {
+                device_id: "phone-b".to_string(),
+                device_width: 1080,
+                device_height: 2400,
+                is_desktop: false,
+            },
+        ];
+        let layouts = compute_grid_layout(800.0, 720.0, &specs);
+        let tile_b = &layouts[1];
+
+        // Start hovering an arbitrary off-center point (0.35, 0.72) on phone-b at 1.0x.
+        let lx = tile_b.screen_rect.x + tile_b.screen_rect.w * 0.35;
+        let ly = tile_b.screen_rect.y + tile_b.screen_rect.h * 0.72;
+        let mut cursor_phys = (lx as f64, ly as f64);
+        let mut cur_sf = 1.0_f64;
+
+        let baseline = hit_test_physical(&layouts, cursor_phys.0, cursor_phys.1, cur_sf)
+            .expect("baseline 1x hit");
+        assert_eq!(baseline.device_id, "phone-b");
+        assert!(baseline.in_screen);
+
+        // Simulate moving the window across 1.0x -> 1.5x -> 2.0x -> 1.0x monitors.
+        for next_sf in [1.5_f64, 2.0, 1.5, 1.0] {
+            cursor_phys = rescale_cursor_physical(cursor_phys, cur_sf, next_sf);
+            cur_sf = next_sf;
+            let hit = hit_test_physical(&layouts, cursor_phys.0, cursor_phys.1, cur_sf)
+                .expect("post-dpi hit");
+            assert_eq!(hit.device_id, baseline.device_id);
+            assert_eq!(hit.in_screen, baseline.in_screen);
+            assert!(
+                (hit.device_x - baseline.device_x).abs() <= 1,
+                "scale={next_sf}: device_x drifted {} vs {}",
+                hit.device_x,
+                baseline.device_x
+            );
+            assert!(
+                (hit.device_y - baseline.device_y).abs() <= 1,
+                "scale={next_sf}: device_y drifted {} vs {}",
+                hit.device_y,
+                baseline.device_y
+            );
+        }
+    }
+
+    #[test]
+    fn focus_reassignment_on_multi_device_hotplug_disconnect_preserves_unfocused_and_updates_focused()
+     {
+        let mut st = InteractionState::default();
+
+        // First device connects -> automatically focused.
+        st.prune_disconnected(&["phone-1"]);
+        assert_eq!(st.focused_device.as_deref(), Some("phone-1"));
+
+        // More devices connect -> focus remains on phone-1 until user focuses phone-2.
+        st.prune_disconnected(&["phone-1", "phone-2", "phone-3"]);
+        assert_eq!(st.focused_device.as_deref(), Some("phone-1"));
+
+        st.focused_device = Some("phone-2".to_string());
+        // Disconnecting phone-3 does NOT steal focus from phone-2.
+        st.prune_disconnected(&["phone-1", "phone-2"]);
+        assert_eq!(st.focused_device.as_deref(), Some("phone-2"));
+
+        // Disconnecting focused phone-2 cleanly reassigns focus to remaining phone-1.
+        assert!(st.prune_disconnected(&["phone-1"]));
+        assert_eq!(st.focused_device.as_deref(), Some("phone-1"));
+
+        // All devices disconnect -> focused_device becomes None.
+        assert!(st.prune_disconnected(&[]));
+        assert!(st.focused_device.is_none());
     }
 }

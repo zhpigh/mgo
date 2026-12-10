@@ -355,4 +355,154 @@ mod tests {
         assert!(metrics.isolation_verified);
         assert_eq!(metrics.sessions_cleaned_up, 5);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ws_text_preempts_only_focused_device_redacts_audit_and_dismiss_isolates_tile() {
+        let daemon = start_daemon(DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            mock: true,
+            mock_devices: 3,
+            node_id: Some("node-text-isolation".to_string()),
+            node_name: "text-isolation".to_string(),
+            audit_path: None,
+            ..Default::default()
+        })
+        .await
+        .expect("start mock daemon");
+        let base = daemon.base_url();
+        let rt = tokio::runtime::Handle::current();
+        let client = DaemonClientHandle::spawn(
+            &rt,
+            base.clone(),
+            Duration::from_millis(80),
+            Arc::new(|| {}),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let snaps = loop {
+            let s = client.snapshots();
+            if s.len() == 3
+                && s.iter()
+                    .all(|t| t.session_id.is_some() && t.frames_decoded >= 1)
+            {
+                break s;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for 3 mock phones"
+            );
+            sleep(Duration::from_millis(25)).await;
+        };
+
+        let dev0 = snaps[0].descriptor.id.clone();
+        let dev1 = snaps[1].descriptor.id.clone();
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+
+        let (ai_s0, lease0, epoch0) = open_and_acquire_ai(&http, &base, &dev0, "ai-0")
+            .await
+            .unwrap();
+        let (ai_s1, lease1, epoch1) = open_and_acquire_ai(&http, &base, &dev1, "ai-1")
+            .await
+            .unwrap();
+
+        // Forward UTF-8 keyboard/clipboard text over WS to dev0 -> must trigger 0ms human preemption!
+        let secret_text = "secret-paste-你好-🚀";
+        assert!(client.send_text(&dev0, secret_text));
+
+        let preempt_deadline = Instant::now() + Duration::from_secs(3);
+        let mut preempted = false;
+        while Instant::now() < preempt_deadline {
+            if client
+                .snapshots()
+                .iter()
+                .any(|s| s.descriptor.id == dev0 && matches!(s.owner, ControlOwner::Human { .. }))
+            {
+                preempted = true;
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            preempted,
+            "WS text must trigger 0ms human preemption on focused device"
+        );
+
+        // AI on dev0 is blocked with HUMAN_CONTROL_ACTIVE; AI on dev1 remains untouched!
+        let ai0 = http
+            .post(format!("{base}/api/v2/sessions/{ai_s0}/ai/action"))
+            .json(&json!({
+                "lease_id": lease0,
+                "expected_fence_epoch": epoch0,
+                "operation_id": Uuid::new_v4(),
+                "action": Action::Tap { x: 80, y: 120 },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ai0.status(), reqwest::StatusCode::CONFLICT);
+        let ai0_body: Value = ai0.json().await.unwrap();
+        assert_eq!(
+            ai0_body.get("code").and_then(Value::as_str),
+            Some("HUMAN_CONTROL_ACTIVE")
+        );
+
+        let ai1 = http
+            .post(format!("{base}/api/v2/sessions/{ai_s1}/ai/action"))
+            .json(&json!({
+                "lease_id": lease1,
+                "expected_fence_epoch": epoch1,
+                "operation_id": Uuid::new_v4(),
+                "action": Action::Tap { x: 80, y: 120 },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(ai1.status().is_success());
+
+        // Audit log must NEVER persist raw pasted text.
+        let audit_raw = http
+            .get(format!("{base}/api/v2/audit"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            !audit_raw.contains("secret-paste"),
+            "audit log leaked raw human text!"
+        );
+
+        // Dismissing ONLY dev1 closes its tile/session while keeping dev0 & dev2 mirrored.
+        client.dismiss_device(&dev1);
+        let dismiss_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let s = client.snapshots();
+            if s.len() == 2 && s.iter().all(|t| t.descriptor.id != dev1) {
+                break;
+            }
+            assert!(
+                Instant::now() < dismiss_deadline,
+                "dismiss_device did not remove only {dev1}"
+            );
+            sleep(Duration::from_millis(25)).await;
+        }
+        assert!(client.snapshots().iter().any(|t| t.descriptor.id == dev0));
+
+        let cleaned = client.shutdown_async().await;
+        assert_eq!(cleaned, 2);
+        let _ = http
+            .delete(format!("{base}/api/v2/sessions/{ai_s0}"))
+            .send()
+            .await;
+        let _ = http
+            .delete(format!("{base}/api/v2/sessions/{ai_s1}"))
+            .send()
+            .await;
+        daemon.shutdown().await;
+    }
 }

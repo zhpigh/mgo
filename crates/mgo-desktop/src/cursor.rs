@@ -12,10 +12,26 @@ use crate::layout::{PillAction, TileLayout};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Cursor, CursorIcon, CustomCursor};
 
-/// Canvas size in logical points/pixels for the synthesized touch-point OS cursors.
+/// Canvas size in logical points for the synthesized touch-point OS cursors (1x base).
 pub const TOUCH_CURSOR_SIZE: u16 = 28;
-/// Center hotspot matching the circular touch point.
+/// Center hotspot matching the circular touch point at 1x scale.
 pub const TOUCH_CURSOR_HOTSPOT: u16 = TOUCH_CURSOR_SIZE / 2;
+
+/// Normalizes a monitor DPI scale factor to a safe finite range `[0.5, 4.0]`.
+pub fn sanitize_scale_factor(scale_factor: f64) -> f64 {
+    if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor.clamp(0.5, 4.0)
+    } else {
+        1.0
+    }
+}
+
+/// Computes the physical pixel canvas dimension & centered hotspot for a given scale factor.
+pub fn touch_cursor_pixel_metrics(scale_factor: f64) -> (u16, u16) {
+    let sf = sanitize_scale_factor(scale_factor);
+    let size = ((TOUCH_CURSOR_SIZE as f64 * sf).round() as u16).clamp(16, 128);
+    (size, size / 2)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorState {
@@ -36,16 +52,34 @@ pub struct TouchCursorBitmap {
     pub rgba: Vec<u8>,
 }
 
-/// Holds pre-built hardware OS custom cursors created once during window initialization.
+/// Holds pre-built hardware OS custom cursors scaled to the current monitor DPI.
 pub struct MirrorCursors {
+    scale_factor: f64,
     touch_hover: Option<CustomCursor>,
     touch_pressed: Option<CustomCursor>,
 }
 
 impl MirrorCursors {
     pub fn build(event_loop: &ActiveEventLoop) -> Self {
-        let hover_bmp = generate_touch_cursor_rgba(false);
-        let pressed_bmp = generate_touch_cursor_rgba(true);
+        Self::build_for_scale(event_loop, 1.0)
+    }
+
+    pub fn build_for_scale(event_loop: &ActiveEventLoop, scale_factor: f64) -> Self {
+        let sf = sanitize_scale_factor(scale_factor);
+        let (touch_hover, touch_pressed) = Self::create_pair(event_loop, sf);
+        Self {
+            scale_factor: sf,
+            touch_hover,
+            touch_pressed,
+        }
+    }
+
+    fn create_pair(
+        event_loop: &ActiveEventLoop,
+        scale_factor: f64,
+    ) -> (Option<CustomCursor>, Option<CustomCursor>) {
+        let hover_bmp = generate_touch_cursor_rgba_for_scale(false, scale_factor);
+        let pressed_bmp = generate_touch_cursor_rgba_for_scale(true, scale_factor);
 
         let touch_hover = CustomCursor::from_rgba(
             hover_bmp.rgba,
@@ -67,10 +101,29 @@ impl MirrorCursors {
         .ok()
         .map(|src| event_loop.create_custom_cursor(src));
 
-        Self {
-            touch_hover,
-            touch_pressed,
+        (touch_hover, touch_pressed)
+    }
+
+    pub fn scale_factor(&self) -> f64 {
+        self.scale_factor
+    }
+
+    /// Regenerates HiDPI touch-point cursors when the monitor scale factor changes meaningfully.
+    /// Returns `true` if cursors were rebuilt and the caller should re-apply the active cursor.
+    pub fn rebuild_for_scale(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        new_scale_factor: f64,
+    ) -> bool {
+        let sf = sanitize_scale_factor(new_scale_factor);
+        if (sf - self.scale_factor).abs() <= 0.01 {
+            return false;
         }
+        let (touch_hover, touch_pressed) = Self::create_pair(event_loop, sf);
+        self.scale_factor = sf;
+        self.touch_hover = touch_hover;
+        self.touch_pressed = touch_pressed;
+        true
     }
 
     pub fn cursor_for(&self, state: CursorState) -> Cursor {
@@ -92,19 +145,28 @@ impl MirrorCursors {
     }
 }
 
-/// Generates an anti-aliased straight-alpha RGBA circular Apple iPhone Mirroring touch-point cursor.
+/// Generates a 1x anti-aliased straight-alpha RGBA circular Apple iPhone Mirroring touch-point cursor.
+pub fn generate_touch_cursor_rgba(pressed: bool) -> TouchCursorBitmap {
+    generate_touch_cursor_rgba_for_scale(pressed, 1.0)
+}
+
+/// Generates a HiDPI-scaled anti-aliased straight-alpha RGBA circular touch-point cursor for
+/// `scale_factor` (e.g. `1.0` -> 28x28, `1.5` -> 42x42, `2.0` -> 56x56).
 ///
 /// Includes:
 /// - Soft frosted translucent grey-white fill (`rgba(220,225,235,0.38)` hover; brighter when pressed)
-/// - Crisp subtle bright rim (`rgba(255,255,255,0.78)` hover; `0.90` pressed)
+/// - Crisp subtle bright rim (`rgba(255,255,255,0.78)` hover; `0.92` pressed)
 /// - Faint dark outer contrast halo so the circle stays clearly legible on both pure white
 ///   and pure black phone wallpapers.
-pub fn generate_touch_cursor_rgba(pressed: bool) -> TouchCursorBitmap {
-    let size = TOUCH_CURSOR_SIZE as usize;
+pub fn generate_touch_cursor_rgba_for_scale(pressed: bool, scale_factor: f64) -> TouchCursorBitmap {
+    let sf = sanitize_scale_factor(scale_factor);
+    let (size_u16, hotspot) = touch_cursor_pixel_metrics(sf);
+    let size = size_u16 as usize;
+    let scale = size as f32 / TOUCH_CURSOR_SIZE as f32;
     let center = (size as f32 - 1.0) * 0.5;
-    let outer_r: f32 = if pressed { 8.2 } else { 10.5 };
-    let rim_w: f32 = if pressed { 1.35 } else { 1.25 };
-    let halo_w: f32 = 1.6;
+    let outer_r: f32 = (if pressed { 8.2 } else { 10.5 }) * scale;
+    let rim_w: f32 = (if pressed { 1.35 } else { 1.25 }) * scale;
+    let halo_w: f32 = 1.6 * scale;
 
     let (fill_r, fill_g, fill_b, fill_a) = if pressed {
         (235.0_f32, 240.0_f32, 250.0_f32, 0.56_f32)
@@ -166,10 +228,10 @@ pub fn generate_touch_cursor_rgba(pressed: bool) -> TouchCursorBitmap {
     }
 
     TouchCursorBitmap {
-        width: TOUCH_CURSOR_SIZE,
-        height: TOUCH_CURSOR_SIZE,
-        hotspot_x: TOUCH_CURSOR_HOTSPOT,
-        hotspot_y: TOUCH_CURSOR_HOTSPOT,
+        width: size_u16,
+        height: size_u16,
+        hotspot_x: hotspot,
+        hotspot_y: hotspot,
         rgba,
     }
 }
@@ -362,5 +424,79 @@ mod tests {
             resolve_cursor_state(&layouts, Some("ios:test"), None, handle_x, pill_y),
             CursorState::TopChromeHover
         );
+    }
+
+    #[test]
+    fn hidpi_touch_cursor_scales_cleanly_across_1x_1_5x_and_2x() {
+        assert_eq!(sanitize_scale_factor(f64::NAN), 1.0);
+        assert_eq!(sanitize_scale_factor(0.0), 1.0);
+        assert_eq!(sanitize_scale_factor(-2.0), 1.0);
+        assert_eq!(sanitize_scale_factor(1.5), 1.5);
+        assert_eq!(sanitize_scale_factor(2.0), 2.0);
+
+        let expected = [(1.0_f64, 28u16, 14u16), (1.5, 42, 21), (2.0, 56, 28)];
+        let mut prev_hover_nonzero = 0usize;
+
+        for (sf, exp_sz, exp_hot) in expected {
+            let hover = generate_touch_cursor_rgba_for_scale(false, sf);
+            let pressed = generate_touch_cursor_rgba_for_scale(true, sf);
+
+            assert_eq!(hover.width, exp_sz);
+            assert_eq!(hover.height, exp_sz);
+            assert_eq!(hover.hotspot_x, exp_hot);
+            assert_eq!(hover.hotspot_y, exp_hot);
+            assert_eq!(hover.rgba.len(), (exp_sz as usize).pow(2) * 4);
+            assert_eq!(pressed.width, exp_sz);
+            assert_eq!(pressed.hotspot_x, exp_hot);
+
+            // Outer corners stay completely transparent at every scale factor.
+            let last = exp_sz as usize - 1;
+            for &(cx, cy) in &[(0, 0), (last, 0), (0, last), (last, last)] {
+                let idx = (cy * exp_sz as usize + cx) * 4 + 3;
+                assert_eq!(hover.rgba[idx], 0, "sf={sf} hover corner ({cx},{cy})");
+                assert_eq!(pressed.rgba[idx], 0, "sf={sf} pressed corner ({cx},{cy})");
+            }
+
+            let count_nonzero = |bmp: &TouchCursorBitmap| -> usize {
+                bmp.rgba
+                    .iter()
+                    .skip(3)
+                    .step_by(4)
+                    .filter(|&&a| a > 20)
+                    .count()
+            };
+            let h_nz = count_nonzero(&hover);
+            let p_nz = count_nonzero(&pressed);
+            assert!(
+                p_nz < h_nz,
+                "sf={sf}: pressed footprint ({p_nz}) must be smaller than hover ({h_nz})"
+            );
+            assert!(
+                h_nz > prev_hover_nonzero,
+                "sf={sf}: higher DPI cursor must cover more physical pixels"
+            );
+            prev_hover_nonzero = h_nz;
+
+            assert!(
+                CustomCursor::from_rgba(
+                    hover.rgba,
+                    hover.width,
+                    hover.height,
+                    hover.hotspot_x,
+                    hover.hotspot_y,
+                )
+                .is_ok()
+            );
+            assert!(
+                CustomCursor::from_rgba(
+                    pressed.rgba,
+                    pressed.width,
+                    pressed.height,
+                    pressed.hotspot_x,
+                    pressed.hotspot_y,
+                )
+                .is_ok()
+            );
+        }
     }
 }
