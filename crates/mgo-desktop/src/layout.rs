@@ -44,6 +44,7 @@ pub struct TileLayout {
     pub screen_rect: Rect,
     pub hover_zone: Rect,
     pub pill_rect: Rect,
+    pub approval_pill_rect: Rect,
     pub bezel_radius: f32,
     pub screen_radius: f32,
     pub device_width: u32,
@@ -57,6 +58,15 @@ pub enum PillAction {
     ToggleControl,
     DragWindow,
     Home,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalPillAction {
+    Approve,
+    Dismiss,
+    /// Click landed on the translucent approval bar body outside the two icon buttons;
+    /// MUST still consume the pointer event so it never leaks a tap to the phone screen.
+    ConsumeOnly,
 }
 
 impl TileLayout {
@@ -91,6 +101,41 @@ impl TileLayout {
             Some(PillAction::ToggleControl)
         } else {
             Some(PillAction::DragWindow)
+        }
+    }
+
+    /// Logical center `(x, y)` of the green Approve check button inside `approval_pill_rect`.
+    /// Matches `QUAD_WGSL` mode 4 (`approve_c = vec2(half_w - half_h * 2.70, 0.0)`).
+    pub fn approval_approve_center(&self) -> (f32, f32) {
+        let r = self.approval_pill_rect;
+        (r.x + r.w - r.h * 1.35, r.y + r.h * 0.5)
+    }
+
+    /// Logical center `(x, y)` of the subtle Dismiss X button inside `approval_pill_rect`.
+    /// Matches `QUAD_WGSL` mode 4 (`dismiss_c = vec2(half_w - half_h, 0.0)`).
+    pub fn approval_dismiss_center(&self) -> (f32, f32) {
+        let r = self.approval_pill_rect;
+        (r.x + r.w - r.h * 0.5, r.y + r.h * 0.5)
+    }
+
+    /// Hit-tests the on-demand translucent bottom approval pill when a tile has an active
+    /// pending high-risk approval.
+    ///
+    /// Returns `None` outside the rounded pill capsule so normal screen touches work elsewhere.
+    /// Inside the capsule, returns `Approve`, `Dismiss`, or `ConsumeOnly` so clicks NEVER leak
+    /// through to the underlying phone display.
+    pub fn hit_test_approval_pill(&self, lx: f32, ly: f32) -> Option<ApprovalPillAction> {
+        let r = self.approval_pill_rect;
+        if !point_in_rounded_rect(r, r.h * 0.5, lx, ly) {
+            return None;
+        }
+        let rel_x = lx - r.x;
+        if rel_x >= r.w - r.h * 0.925 {
+            Some(ApprovalPillAction::Dismiss)
+        } else if rel_x >= r.w - r.h * 1.85 {
+            Some(ApprovalPillAction::Approve)
+        } else {
+            Some(ApprovalPillAction::ConsumeOnly)
         }
     }
 }
@@ -359,6 +404,21 @@ pub fn compute_grid_layout(
             h: pill_h,
         };
 
+        // Sleek on-demand bottom rounded-glass approval pill (ONLY rendered/hit-tested when
+        // a tile has an active pending high-risk approval; zero idle chrome!).
+        let approval_pill_h = 30.0_f32.min((screen_h * 0.14).max(20.0));
+        let approval_pill_w = (screen_w * 0.54)
+            .clamp(112.0, 168.0)
+            .min((screen_w - 14.0).max(68.0));
+        let approval_bottom_margin = (screen_h * 0.045).clamp(10.0, 22.0);
+        let approval_pill_rect = Rect {
+            x: screen_rect.x + (screen_rect.w - approval_pill_w) * 0.5,
+            y: (screen_rect.bottom() - approval_bottom_margin - approval_pill_h)
+                .max(screen_rect.y + 4.0),
+            w: approval_pill_w,
+            h: approval_pill_h,
+        };
+
         // Concentric modern iPhone corner radii (~12% of screen short edge).
         let (screen_radius, bezel_radius) = if spec.is_desktop {
             (8.0, 8.0 + bezel_pad * 0.7)
@@ -373,6 +433,7 @@ pub fn compute_grid_layout(
             screen_rect,
             hover_zone,
             pill_rect,
+            approval_pill_rect,
             bezel_radius,
             screen_radius,
             device_width: dev_w,
@@ -621,6 +682,55 @@ mod tests {
             assert!(sizes[1].1 > sizes[0].1, "2 phones should be wider than 1");
             let (back_w, back_h) = compute_ideal_window_size(&phone_specs(1), mon_w, mon_h);
             assert_eq!((back_w, back_h), (sizes[0].1, sizes[0].2));
+        }
+    }
+
+    #[test]
+    fn approval_pill_hit_testing_distinguishes_approve_dismiss_body_and_outside_across_grids() {
+        for &count in &[1usize, 5, 15] {
+            let specs = phone_specs(count);
+            let (vw, vh) = compute_ideal_window_size(&specs, 1440.0, 900.0);
+            let tiles = compute_grid_layout(vw, vh, &specs);
+            assert_eq!(tiles.len(), count);
+
+            for tile in &tiles {
+                let r = tile.approval_pill_rect;
+                assert!(
+                    r.x >= tile.screen_rect.x && r.right() <= tile.screen_rect.right() + 0.5,
+                    "count={count}: approval pill x out of screen bounds"
+                );
+                assert!(
+                    r.y >= tile.screen_rect.y && r.bottom() <= tile.screen_rect.bottom() + 0.5,
+                    "count={count}: approval pill y out of screen bounds"
+                );
+
+                // Green Approve check center -> Approve
+                let (ax, ay) = tile.approval_approve_center();
+                assert_eq!(
+                    tile.hit_test_approval_pill(ax, ay),
+                    Some(ApprovalPillAction::Approve)
+                );
+
+                // Subtle Dismiss X center -> Dismiss
+                let (dx, dy) = tile.approval_dismiss_center();
+                assert_eq!(
+                    tile.hit_test_approval_pill(dx, dy),
+                    Some(ApprovalPillAction::Dismiss)
+                );
+
+                // Left indicator / pill body -> ConsumeOnly (blocks tap leakage!)
+                let body_x = r.x + r.h * 0.5;
+                let body_y = r.y + r.h * 0.5;
+                assert_eq!(
+                    tile.hit_test_approval_pill(body_x, body_y),
+                    Some(ApprovalPillAction::ConsumeOnly)
+                );
+
+                // Center of screen well above the bottom pill -> None
+                let screen_cx = tile.screen_rect.x + tile.screen_rect.w * 0.5;
+                let screen_cy = tile.screen_rect.y + tile.screen_rect.h * 0.35;
+                assert_eq!(tile.hit_test_approval_pill(screen_cx, screen_cy), None);
+            }
         }
     }
 }

@@ -1,17 +1,19 @@
 use async_trait::async_trait;
 #[cfg(target_os = "macos")]
 use bytes::Bytes;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use futures_util::future::join_all;
 use mgo_core::{
     Action, ActionExecResult, BackendError, ConnectionState, ControlBackend, DeviceCapabilities,
     DeviceDescriptor, HumanInputEvent, LatencyStats, Platform, RgbaFrame, StreamHandle, TargetKind,
-    UiNode,
+    UiNode, now_ms,
 };
 #[cfg(target_os = "macos")]
 use mgo_core::{FramePacket, LatencyTracker, VideoCodecKind, sha256_hex};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-use mgo_core::{decode_png_to_rgba, now_ms, validate_app_id};
+use mgo_core::{decode_png_to_rgba, validate_app_id};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
@@ -26,7 +28,7 @@ use tokio::net::TcpStream;
 use tokio::net::UnixStream;
 #[cfg(target_os = "macos")]
 use tokio::process::{Child, ChildStdin, Command};
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 use tokio::sync::Mutex;
 #[cfg(target_os = "macos")]
 use tokio::sync::broadcast;
@@ -157,6 +159,17 @@ impl RunnerHealthCache {
         if res.is_err() {
             self.invalidate(udid);
         }
+    }
+
+    /// Returns all UDIDs that currently hold a cached health entry.
+    pub fn cached_udids(&self) -> Vec<String> {
+        let map = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.iter()
+            .filter_map(|(k, slot)| slot.entry.as_ref().map(|_| k.clone()))
+            .collect()
     }
 
     fn snapshot_fresh_or_gen(&self, udid: &str, ttl: Duration) -> Result<RunnerHealth, u64> {
@@ -1111,17 +1124,16 @@ struct PointerDragStart {
     started_at_ms: u64,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-const POOLED_CONN_MAX_IDLE: Duration = Duration::from_secs(45);
+/// Default idle TTL for a pooled per-UDID HTTP/1.1 keep-alive connection.
+pub const POOLED_CONN_MAX_IDLE: Duration = Duration::from_secs(45);
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
-trait KeepAliveStream: AsyncRead + AsyncWrite + Unpin {
+/// Transport stream supporting non-blocking liveness probing before keep-alive reuse.
+pub trait KeepAliveStream: AsyncRead + AsyncWrite + Unpin {
     /// Non-blocking liveness probe before reusing an idle keep-alive socket.
     /// Returns `true` if the socket is closed (`Ok(0)`), errored, or has unsolicited bytes (`Ok(1)`).
     fn try_peek_stale(&self) -> bool;
 }
 
-#[cfg(any(target_os = "windows", test))]
 impl KeepAliveStream for TcpStream {
     fn try_peek_stale(&self) -> bool {
         let mut byte = [0u8; 1];
@@ -1143,8 +1155,7 @@ impl KeepAliveStream for UnixStream {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
-struct PooledKeepAliveConn<S> {
+pub struct PooledKeepAliveConn<S> {
     port: u16,
     stream: S,
     leftover: Vec<u8>,
@@ -1160,8 +1171,7 @@ struct PooledKeepAliveConn<S> {
 ///   before writing so closed/stale connections are replaced cleanly before sending a POST.
 /// - Never retries non-GET requests after `write_all` has been attempted, and never retries
 ///   `BackendError::Internal` protocol/size errors.
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
-async fn execute_pooled_keepalive_request<S, F, Fut>(
+pub async fn execute_pooled_keepalive_request<S, F, Fut>(
     slot: &tokio::sync::Mutex<Option<PooledKeepAliveConn<S>>>,
     port: u16,
     method: &str,
@@ -1250,49 +1260,249 @@ type UsbmuxTransport = UnixStream;
 #[cfg(target_os = "windows")]
 type UsbmuxTransport = TcpStream;
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-type RunnerConnSlot = Arc<Mutex<Option<PooledKeepAliveConn<UsbmuxTransport>>>>;
+pub type RunnerConnSlot<S> = Arc<tokio::sync::Mutex<Option<PooledKeepAliveConn<S>>>>;
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-#[derive(Clone, Default)]
-struct RunnerConnPool {
-    slots: Arc<Mutex<HashMap<String, RunnerConnSlot>>>,
-    ready_at_ms: Arc<Mutex<HashMap<String, u64>>>,
+/// Per-UDID isolated keep-alive connection pool + readiness tracker + health cache.
+///
+/// Concurrency & isolation guarantees for multi-iPhone (5+ simultaneous UDIDs):
+/// - Outer map locks are synchronous `std::sync::Mutex` held only for O(1) slot lookup/removal
+///   and NEVER held across `.await`, so a stalled iPhone #2 NEVER blocks I/O on iPhones #1, #3..#5.
+/// - Each UDID owns its own independent `tokio::sync::Mutex<Option<PooledKeepAliveConn<S>>>` slot,
+///   its own `ready_at_ms` timestamp, and its own `RunnerHealthCache` slot + probe gate.
+/// - `invalidate_device(udid)` atomically invalidates and prunes ONLY that UDID's health cache,
+///   readiness timestamp, and pooled keep-alive socket while leaving all other UDIDs warm.
+pub struct RunnerConnPool<S> {
+    slots: Arc<std::sync::Mutex<HashMap<String, RunnerConnSlot<S>>>>,
+    ready_at_ms: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     health_cache: RunnerHealthCache,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-impl RunnerConnPool {
-    async fn slot_for(&self, udid: &str) -> RunnerConnSlot {
-        let mut map = self.slots.lock().await;
+impl<S> Clone for RunnerConnPool<S> {
+    fn clone(&self) -> Self {
+        Self {
+            slots: Arc::clone(&self.slots),
+            ready_at_ms: Arc::clone(&self.ready_at_ms),
+            health_cache: self.health_cache.clone(),
+        }
+    }
+}
+
+impl<S> Default for RunnerConnPool<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S> RunnerConnPool<S> {
+    pub fn new() -> Self {
+        Self {
+            slots: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            ready_at_ms: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            health_cache: RunnerHealthCache::new(),
+        }
+    }
+
+    pub fn slot_for(&self, udid: &str) -> RunnerConnSlot<S> {
+        let mut map = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Arc::clone(
             map.entry(udid.to_string())
-                .or_insert_with(|| Arc::new(Mutex::new(None))),
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
         )
     }
 
-    async fn mark_ready(&self, udid: &str) {
+    pub fn mark_ready(&self, udid: &str) {
         self.ready_at_ms
             .lock()
-            .await
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(udid.to_string(), now_ms());
     }
 
-    async fn invalidate_ready(&self, udid: &str) {
+    /// Invalidates and prunes ONLY `udid`'s health cache, readiness timestamp, and pooled
+    /// keep-alive connection slot without blocking or affecting any other UDID.
+    pub fn invalidate_device(&self, udid: &str) {
         self.health_cache.invalidate(udid);
-        self.ready_at_ms.lock().await.remove(udid);
+        self.ready_at_ms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(udid);
+        let removed_slot = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(udid);
+        if let Some(slot) = removed_slot
+            && let Ok(mut guard) = slot.try_lock()
+        {
+            // Immediately drop any idle keep-alive socket without blocking on in-flight I/O.
+            let _ = guard.take();
+        }
     }
 
-    fn health_cache(&self) -> &RunnerHealthCache {
+    /// Prunes and invalidates any tracked UDIDs absent from `present`, keeping every present
+    /// UDID's warm connection pool and health cache completely untouched.
+    pub fn prune_absent_udids(&self, present: &HashSet<&str>) {
+        let mut stale: HashSet<String> = HashSet::new();
+        {
+            let slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for k in slots.keys() {
+                if !present.contains(k.as_str()) {
+                    stale.insert(k.clone());
+                }
+            }
+        }
+        {
+            let ready = self
+                .ready_at_ms
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for k in ready.keys() {
+                if !present.contains(k.as_str()) {
+                    stale.insert(k.clone());
+                }
+            }
+        }
+        for k in self.health_cache.cached_udids() {
+            if !present.contains(k.as_str()) {
+                stale.insert(k);
+            }
+        }
+        for udid in stale {
+            self.invalidate_device(&udid);
+        }
+    }
+
+    pub fn health_cache(&self) -> &RunnerHealthCache {
         &self.health_cache
     }
 
-    async fn is_recently_ready(&self, udid: &str, max_age_ms: u64) -> bool {
+    pub fn is_recently_ready(&self, udid: &str, max_age_ms: u64) -> bool {
         self.ready_at_ms
             .lock()
-            .await
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(udid)
             .is_some_and(|&ts| now_ms().saturating_sub(ts) <= max_age_ms)
+    }
+
+    /// Returns `true` if `udid` currently holds a warm idle keep-alive socket in its pool slot.
+    pub fn has_pooled_conn(&self, udid: &str) -> bool {
+        let slot = {
+            let map = self
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.get(udid).cloned()
+        };
+        slot.is_some_and(|s| s.try_lock().is_ok_and(|g| g.is_some()))
+    }
+
+    /// Returns the number of UDIDs currently tracked in the connection slot table.
+    pub fn tracked_slot_count(&self) -> usize {
+        self.slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+}
+
+impl<S: KeepAliveStream> RunnerConnPool<S> {
+    /// Executes a bounded HTTP/1.1 keep-alive request strictly isolated to `udid`'s own slot.
+    /// Any transport failure or timeout immediately invalidates/prunes ONLY `udid`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_request<F, Fut>(
+        &self,
+        udid: &str,
+        port: u16,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        req_timeout: Duration,
+        max_idle: Duration,
+        connect: F,
+    ) -> Result<(u16, Vec<u8>), BackendError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<S, BackendError>>,
+    {
+        let payload = body.unwrap_or(&[]);
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+            payload.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(payload);
+
+        let slot = self.slot_for(udid);
+        let fut = execute_pooled_keepalive_request(&slot, port, method, &req, max_idle, connect);
+        let res = timeout(req_timeout, fut).await.map_err(|_| {
+            BackendError::Unavailable(format!(
+                "iOS XCUITest runner on {udid}:{port} timed out on {path}"
+            ))
+        });
+        match res {
+            Ok(Ok(ok)) => {
+                self.mark_ready(udid);
+                Ok(ok)
+            }
+            Ok(Err(e)) => {
+                self.invalidate_device(udid);
+                Err(e)
+            }
+            Err(timeout_err) => {
+                // `execute_pooled_keepalive_request` took ownership out of `slot` before
+                // awaiting I/O, so cancellation dropped the stalled socket cleanly.
+                self.invalidate_device(udid);
+                Err(timeout_err)
+            }
+        }
+    }
+
+    /// Probes `/health` for `udid` using its isolated TTL health cache and keep-alive slot.
+    pub async fn probe_health<F, Fut>(
+        &self,
+        udid: &str,
+        port: u16,
+        probe_timeout: Duration,
+        ttl: Duration,
+        max_idle: Duration,
+        connect: F,
+    ) -> Option<RunnerHealth>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<S, BackendError>>,
+    {
+        self.health_cache
+            .get_or_probe(udid, ttl, || async {
+                let (status, body) = self
+                    .execute_request(
+                        udid,
+                        port,
+                        "GET",
+                        "/health",
+                        None,
+                        probe_timeout,
+                        max_idle,
+                        connect,
+                    )
+                    .await
+                    .ok()?;
+                if status != 200 {
+                    self.invalidate_device(udid);
+                    return None;
+                }
+                let health: RunnerHealth = serde_json::from_slice(&body).ok()?;
+                if !health.ok {
+                    self.invalidate_device(udid);
+                    return None;
+                }
+                Some(health)
+            })
+            .await
     }
 }
 
@@ -1308,15 +1518,17 @@ pub struct IosBackend {
     #[cfg(target_os = "macos")]
     streams: Arc<RwLock<HashMap<String, Arc<IosStreamState>>>>,
     #[cfg(target_os = "macos")]
+    stream_start_gates: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    #[cfg(target_os = "macos")]
     next_stream_id: AtomicU64,
     #[cfg(target_os = "macos")]
     capture_bin: Mutex<Option<PathBuf>>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pointer_starts: Mutex<HashMap<String, PointerDragStart>>,
+    pointer_starts: std::sync::Mutex<HashMap<String, PointerDragStart>>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     http_client: reqwest::Client,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    runner_pool: RunnerConnPool,
+    runner_pool: RunnerConnPool<UsbmuxTransport>,
 }
 
 impl IosBackend {
@@ -1326,11 +1538,13 @@ impl IosBackend {
             #[cfg(target_os = "macos")]
             streams: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(target_os = "macos")]
+            stream_start_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            #[cfg(target_os = "macos")]
             next_stream_id: AtomicU64::new(1),
             #[cfg(target_os = "macos")]
             capture_bin: Mutex::new(None),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            pointer_starts: Mutex::new(HashMap::new()),
+            pointer_starts: std::sync::Mutex::new(HashMap::new()),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             http_client: reqwest::Client::builder()
                 .no_proxy()
@@ -1338,8 +1552,29 @@ impl IosBackend {
                 .build()
                 .expect("ios reqwest client"),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            runner_pool: RunnerConnPool::default(),
+            runner_pool: RunnerConnPool::new(),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn stream_start_gate_for(&self, udid: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self
+            .stream_start_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            gates
+                .entry(udid.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn clear_pointer_start(&self, udid: &str) {
+        self.pointer_starts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(udid);
     }
 
     /// Parses raw `xcrun xcdevice list` JSON in read-only fail-closed mode (no live probe).
@@ -1555,7 +1790,7 @@ impl IosBackend {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     async fn runner_http_request_with(
         http_client: &reqwest::Client,
-        pool: &RunnerConnPool,
+        pool: &RunnerConnPool<UsbmuxTransport>,
         udid: &str,
         method: &str,
         path: &str,
@@ -1613,59 +1848,32 @@ impl IosBackend {
                 .map_err(|_| BackendError::Unavailable(format!("iOS runner timeout on {path}")));
             return match res {
                 Ok(Ok(ok)) => {
-                    pool.mark_ready(udid).await;
+                    pool.mark_ready(udid);
                     Ok(ok)
                 }
                 Ok(Err(e)) => {
-                    pool.invalidate_ready(udid).await;
+                    pool.invalidate_device(udid);
                     Err(e)
                 }
                 Err(timeout_err) => {
-                    pool.invalidate_ready(udid).await;
+                    pool.invalidate_device(udid);
                     Err(timeout_err)
                 }
             };
         }
 
         let port = Self::runner_port();
-        let payload = body.unwrap_or(&[]);
-        let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
-            payload.len()
-        )
-        .into_bytes();
-        req.extend_from_slice(payload);
-
-        let slot = pool.slot_for(udid).await;
-        let fut = execute_pooled_keepalive_request(
-            &slot,
+        pool.execute_request(
+            udid,
             port,
             method,
-            &req,
+            path,
+            body,
+            req_timeout,
             POOLED_CONN_MAX_IDLE,
             || Self::connect_usbmux_transport(udid, port),
-        );
-        let res = timeout(req_timeout, fut).await.map_err(|_| {
-            BackendError::Unavailable(format!(
-                "iOS XCUITest runner on {udid}:{port} timed out on {path}"
-            ))
-        });
-        match res {
-            Ok(Ok(ok)) => {
-                pool.mark_ready(udid).await;
-                Ok(ok)
-            }
-            Ok(Err(e)) => {
-                pool.invalidate_ready(udid).await;
-                Err(e)
-            }
-            Err(timeout_err) => {
-                // `execute_pooled_keepalive_request` already took ownership out of `slot` before
-                // awaiting I/O, so cancellation dropped the stalled socket cleanly.
-                pool.invalidate_ready(udid).await;
-                Err(timeout_err)
-            }
-        }
+        )
+        .await
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1682,12 +1890,12 @@ impl IosBackend {
                     .await
                     .ok()?;
                 if status != 200 {
-                    self.runner_pool.invalidate_ready(udid).await;
+                    self.runner_pool.invalidate_device(udid);
                     return None;
                 }
                 let health: RunnerHealth = serde_json::from_slice(&body).ok()?;
                 if !health.ok {
-                    self.runner_pool.invalidate_ready(udid).await;
+                    self.runner_pool.invalidate_device(udid);
                     return None;
                 }
                 Some(health)
@@ -1791,7 +1999,7 @@ impl IosBackend {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     async fn runner_screenshot_png(
         http_client: &reqwest::Client,
-        pool: &RunnerConnPool,
+        pool: &RunnerConnPool<UsbmuxTransport>,
         udid: &str,
         req_timeout: Duration,
     ) -> Result<(u32, u32, Vec<u8>, u64), BackendError> {
@@ -1807,7 +2015,7 @@ impl IosBackend {
         )
         .await?;
         if status != 200 || png_bytes.is_empty() {
-            pool.invalidate_ready(udid).await;
+            pool.invalidate_device(udid);
             return Err(BackendError::Unavailable(format!(
                 "iOS runner /screenshot failed (HTTP {status})"
             )));
@@ -1854,20 +2062,35 @@ impl ControlBackend for IosBackend {
                 return Vec::new();
             };
             let has_capture = Self::has_capture_toolchain();
-            let mut results = Vec::new();
-            for e in entries {
-                if e.simulator.unwrap_or(false) {
-                    continue;
-                }
-                if !e
-                    .platform
-                    .as_deref()
-                    .unwrap_or("")
-                    .to_ascii_lowercase()
-                    .contains("iphoneos")
-                {
-                    continue;
-                }
+            let physical: Vec<XcDeviceEntry> = entries
+                .into_iter()
+                .filter(|e| {
+                    !e.simulator.unwrap_or(false)
+                        && e.platform
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains("iphoneos")
+                })
+                .collect();
+
+            let present_udids: HashSet<&str> = physical
+                .iter()
+                .filter(|e| e.available.unwrap_or(false))
+                .map(|e| e.identifier.as_str())
+                .collect();
+            self.runner_pool.prune_absent_udids(&present_udids);
+            {
+                let mut starts = self
+                    .pointer_starts
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                starts.retain(|k, _| present_udids.contains(k.as_str()));
+            }
+
+            // Probe all attached iPhones concurrently so a stalled iPhone #2 NEVER delays
+            // discovery of iPhones #1, #3, #4, #5.
+            let futures = physical.into_iter().map(|e| async move {
                 let avail = e.available.unwrap_or(false);
                 let is_usb = e
                     .interface
@@ -1879,7 +2102,8 @@ impl ControlBackend for IosBackend {
                     self.probe_runner_health(&e.identifier, Duration::from_millis(500))
                         .await
                 } else {
-                    self.runner_pool.invalidate_ready(&e.identifier).await;
+                    self.runner_pool.invalidate_device(&e.identifier);
+                    self.clear_pointer_start(&e.identifier);
                     None
                 };
                 let mut desc = build_ios_device_descriptor(
@@ -1897,9 +2121,9 @@ impl ControlBackend for IosBackend {
                     desc.width = w;
                     desc.height = h;
                 }
-                results.push(desc);
-            }
-            results
+                desc
+            });
+            join_all(futures).await
         }
         #[cfg(target_os = "windows")]
         {
@@ -1912,22 +2136,31 @@ impl ControlBackend for IosBackend {
                 // strictly fail-closed with zero fabricated devices.
                 return Vec::new();
             };
-            let mut results = Vec::new();
-            for dev in devices {
+            let present_udids: HashSet<&str> =
+                devices.iter().map(|d| d.serial_number.as_str()).collect();
+            self.runner_pool.prune_absent_udids(&present_udids);
+            {
+                let mut starts = self
+                    .pointer_starts
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                starts.retain(|k, _| present_udids.contains(k.as_str()));
+            }
+            // Probe all attached iPhones concurrently so one stalled device never delays others.
+            let futures = devices.into_iter().map(|dev| async move {
                 let runner_health = self
                     .probe_runner_health(&dev.serial_number, Duration::from_millis(500))
                     .await;
-                let desc = build_ios_device_descriptor(
+                build_ios_device_descriptor(
                     &dev.serial_number,
                     &format!("iPhone ({})", dev.serial_number),
                     &self.node_id,
                     true,
                     false,
                     runner_health.as_ref(),
-                );
-                results.push(desc);
-            }
-            results
+                )
+            });
+            join_all(futures).await
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
@@ -1940,6 +2173,10 @@ impl ControlBackend for IosBackend {
         #[cfg(target_os = "macos")]
         {
             let udid = Self::parse_udid(device_id).to_string();
+            // Serialize concurrent `start_stream` calls strictly per-UDID so 5 different iPhones
+            // start streams completely concurrently while duplicate calls for the same UDID coalesce.
+            let start_gate = self.stream_start_gate_for(&udid);
+            let _start_guard = start_gate.lock().await;
             if let Some(existing) = get_live_stream_or_prune(&self.streams, &udid).await {
                 let (w, h) = existing.dimensions();
                 if existing.is_h264_active() {
@@ -1998,6 +2235,8 @@ impl ControlBackend for IosBackend {
                 let lat_c = Arc::clone(&latency);
                 let stdin_c = Arc::clone(&stdin_slot);
                 let child_c = Arc::clone(&child_slot);
+                let streams_c = Arc::clone(&self.streams);
+                let pool_c = self.runner_pool.clone();
                 let udid_c = udid.clone();
 
                 tasks.push(tokio::spawn(async move {
@@ -2039,6 +2278,9 @@ impl ControlBackend for IosBackend {
                                         continue;
                                     }
                                     CaptureRetryDecision::GiveUp(reason) => {
+                                        if reason == CaptureGiveUpReason::DeviceDisconnectedFromUsb {
+                                            pool_c.invalidate_device(&udid_c);
+                                        }
                                         debug!(
                                             udid = %udid_c,
                                             error = %err,
@@ -2155,6 +2397,9 @@ impl ControlBackend for IosBackend {
                                 }
                             }
                             CaptureRetryDecision::GiveUp(reason) => {
+                                if reason == CaptureGiveUpReason::DeviceDisconnectedFromUsb {
+                                    pool_c.invalidate_device(&udid_c);
+                                }
                                 debug!(
                                     udid = %udid_c,
                                     ?reason,
@@ -2164,6 +2409,9 @@ impl ControlBackend for IosBackend {
                             }
                         }
                     }
+                    // Generation-checked removal ensures ONLY this dead stream slot is pruned
+                    // and never touches a newer reconnected stream or any sibling UDID.
+                    let _ = remove_stream_if_matching_id(&streams_c, &udid_c, stream_id).await;
                 }));
             }
 
@@ -2317,14 +2565,23 @@ impl ControlBackend for IosBackend {
     }
 
     async fn stop_stream(&self, device_id: &str) -> Result<(), BackendError> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             let udid = Self::parse_udid(device_id);
-            if let Some(st) = self.streams.write().await.remove(udid) {
-                st.shutdown().await;
+            // Invalidate and prune ONLY this UDID's pool, health cache, and drag state.
+            self.runner_pool.invalidate_device(udid);
+            self.clear_pointer_start(udid);
+            #[cfg(target_os = "macos")]
+            {
+                // Release the global streams write lock BEFORE awaiting `st.shutdown().await`
+                // so stopping iPhone #2 NEVER blocks iPhones #1, #3, #4, #5!
+                let removed = { self.streams.write().await.remove(udid) };
+                if let Some(st) = removed {
+                    st.shutdown().await;
+                }
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let _ = device_id;
         Ok(())
     }
@@ -2419,7 +2676,7 @@ impl ControlBackend for IosBackend {
                 .runner_http_request(udid, "GET", "/tree", None, Duration::from_secs(5))
                 .await?;
             if status != 200 {
-                self.runner_pool.invalidate_ready(udid).await;
+                self.runner_pool.invalidate_device(udid);
                 return Err(BackendError::Unavailable(format!(
                     "iOS XCUITest runner /tree returned HTTP {status}"
                 )));
@@ -2448,7 +2705,7 @@ impl ControlBackend for IosBackend {
                 HumanInputEvent::PointerDown { x, y } => {
                     // Fail closed if the XCUITest runner is not attached, while skipping redundant
                     // /health round-trips on hot pointer events when the runner responded recently.
-                    if !self.runner_pool.is_recently_ready(udid, 5_000).await
+                    if !self.runner_pool.is_recently_ready(udid, 5_000)
                         && self
                             .probe_runner_health(udid, Duration::from_millis(600))
                             .await
@@ -2458,19 +2715,26 @@ impl ControlBackend for IosBackend {
                             "iOS human input for {device_id} fails closed: XCUITest runner not connected"
                         )));
                     }
-                    self.pointer_starts.lock().await.insert(
-                        udid.to_string(),
-                        PointerDragStart {
-                            x: *x,
-                            y: *y,
-                            started_at_ms: now_ms(),
-                        },
-                    );
+                    self.pointer_starts
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(
+                            udid.to_string(),
+                            PointerDragStart {
+                                x: *x,
+                                y: *y,
+                                started_at_ms: now_ms(),
+                            },
+                        );
                     Ok(())
                 }
                 HumanInputEvent::PointerMove { .. } => Ok(()),
                 HumanInputEvent::PointerUp { x, y } => {
-                    let start = self.pointer_starts.lock().await.remove(udid);
+                    let start = self
+                        .pointer_starts
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(udid);
                     let (fw, fh) = self.frame_dimensions_for_input(udid).await;
                     let (path, payload) = match start {
                         Some(st) if (st.x - *x).abs() + (st.y - *y).abs() >= 18 => {
@@ -2511,7 +2775,7 @@ impl ControlBackend for IosBackend {
                         )
                         .await?;
                     if status != 200 {
-                        self.runner_pool.invalidate_ready(udid).await;
+                        self.runner_pool.invalidate_device(udid);
                         return Err(BackendError::Unavailable(format!(
                             "iOS XCUITest runner {path} failed with HTTP {status}"
                         )));
@@ -2531,7 +2795,7 @@ impl ControlBackend for IosBackend {
                         )
                         .await?;
                     if status != 200 {
-                        self.runner_pool.invalidate_ready(udid).await;
+                        self.runner_pool.invalidate_device(udid);
                         return Err(BackendError::Unavailable(format!(
                             "iOS XCUITest runner /key failed with HTTP {status}"
                         )));
@@ -2644,7 +2908,7 @@ impl ControlBackend for IosBackend {
                 .runner_http_request(udid, "POST", path, Some(&body), Duration::from_secs(8))
                 .await?;
             if status != 200 {
-                self.runner_pool.invalidate_ready(udid).await;
+                self.runner_pool.invalidate_device(udid);
                 return Err(BackendError::Unavailable(format!(
                     "iOS XCUITest runner rejected {path} with HTTP {status}"
                 )));
@@ -2664,7 +2928,8 @@ impl ControlBackend for IosBackend {
         #[cfg(target_os = "macos")]
         {
             let udid = Self::parse_udid(device_id);
-            if let Some(st) = self.streams.read().await.get(udid) {
+            let state = { self.streams.read().await.get(udid).cloned() };
+            if let Some(st) = state {
                 return st.latency.lock().await.stats();
             }
         }
@@ -3821,6 +4086,418 @@ mod tests {
         );
         for t in &slot2.tasks {
             t.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn five_concurrent_iphones_maintain_isolated_pools_health_caches_and_streams() {
+        use futures_util::future::join_all;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        struct FakeIphoneRunner {
+            udid: String,
+            addr: std::net::SocketAddr,
+            accepts: Arc<AtomicUsize>,
+            requests: Arc<AtomicUsize>,
+            stall_next: Arc<AtomicBool>,
+            drop_next: Arc<AtomicBool>,
+            server_task: tokio::task::JoinHandle<()>,
+        }
+
+        struct FakeStreamSlot {
+            id: u64,
+            alive: Arc<AtomicBool>,
+            shutdown_tx: Arc<watch::Sender<bool>>,
+            task: tokio::task::JoinHandle<()>,
+        }
+
+        impl LiveStreamSlot for FakeStreamSlot {
+            fn stream_id(&self) -> u64 {
+                self.id
+            }
+
+            fn is_alive(&self) -> bool {
+                self.alive.load(Ordering::Acquire) && !self.task.is_finished()
+            }
+        }
+
+        // Spin up 5 independent loopback fake iOS XCUITest runner servers (one per iPhone UDID).
+        let mut phones: Vec<FakeIphoneRunner> = Vec::with_capacity(5);
+        for i in 1..=5usize {
+            let udid = format!("00008101-IPHONE-{i:02}");
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let requests = Arc::new(AtomicUsize::new(0));
+            let stall_next = Arc::new(AtomicBool::new(false));
+            let drop_next = Arc::new(AtomicBool::new(false));
+
+            let accepts_s = Arc::clone(&accepts);
+            let requests_s = Arc::clone(&requests);
+            let stall_s = Arc::clone(&stall_next);
+            let drop_s = Arc::clone(&drop_next);
+            let width = 1170u32 + i as u32;
+            let height = 2532u32 + i as u32;
+            let udid_s = udid.clone();
+
+            let server_task = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    accepts_s.fetch_add(1, Ordering::SeqCst);
+                    let requests_c = Arc::clone(&requests_s);
+                    let stall_c = Arc::clone(&stall_s);
+                    let drop_c = Arc::clone(&drop_s);
+                    let udid_c = udid_s.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            let n = match sock.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => n,
+                            };
+                            if drop_c.load(Ordering::Acquire) {
+                                // Simulate sudden USB/usbmuxd disconnect on this iPhone.
+                                break;
+                            }
+                            if stall_c.load(Ordering::Acquire) {
+                                // Simulate a stalled/unresponsive iPhone holding its socket open.
+                                sleep(Duration::from_secs(5)).await;
+                                break;
+                            }
+                            requests_c.fetch_add(1, Ordering::SeqCst);
+                            let req_str = String::from_utf8_lossy(&buf[..n]);
+                            let body = if req_str.starts_with("GET /health") {
+                                format!(
+                                    "{{\"ok\":true,\"runner\":\"{udid_c}\",\"screen_pixels\":{{\"width\":{width},\"height\":{height}}}}}"
+                                )
+                            } else {
+                                format!("{{\"ok\":true,\"udid\":\"{udid_c}\"}}")
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                                body.len()
+                            );
+                            if sock.write_all(resp.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+
+            phones.push(FakeIphoneRunner {
+                udid,
+                addr,
+                accepts,
+                requests,
+                stall_next,
+                drop_next,
+                server_task,
+            });
+        }
+
+        let pool: RunnerConnPool<TcpStream> = RunnerConnPool::new();
+        let streams: RwLock<HashMap<String, Arc<FakeStreamSlot>>> = RwLock::new(HashMap::new());
+
+        // Start 5 independent live streams (one per UDID).
+        for (idx, phone) in phones.iter().enumerate() {
+            let alive = Arc::new(AtomicBool::new(true));
+            let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+            let alive_t = Arc::clone(&alive);
+            let task = tokio::spawn(async move {
+                while alive_t.load(Ordering::Acquire) && !*shutdown_rx.borrow() {
+                    if sleep_or_shutdown(Duration::from_secs(30), &mut shutdown_rx).await {
+                        break;
+                    }
+                }
+            });
+            streams.write().await.insert(
+                phone.udid.clone(),
+                Arc::new(FakeStreamSlot {
+                    id: (idx + 1) as u64,
+                    alive,
+                    shutdown_tx: Arc::new(shutdown_tx),
+                    task,
+                }),
+            );
+        }
+
+        // Phase 1: Concurrently probe /health on all 5 UDIDs -> all 5 populate isolated caches + keep-alive slots.
+        let health_results = join_all(phones.iter().map(|p| {
+            let pool_c = pool.clone();
+            let udid = p.udid.clone();
+            let addr = p.addr;
+            async move {
+                pool_c
+                    .probe_health(
+                        &udid,
+                        addr.port(),
+                        Duration::from_secs(2),
+                        Duration::from_secs(10),
+                        POOLED_CONN_MAX_IDLE,
+                        move || async move {
+                            TcpStream::connect(addr)
+                                .await
+                                .map_err(|e| BackendError::Unavailable(e.to_string()))
+                        },
+                    )
+                    .await
+            }
+        }))
+        .await;
+
+        for (idx, (res, phone)) in health_results.into_iter().zip(phones.iter()).enumerate() {
+            let h = res.expect("every iPhone /health probe must succeed");
+            assert!(h.ok);
+            assert_eq!(h.runner.as_deref(), Some(phone.udid.as_str()));
+            assert_eq!(h.screen_pixels.unwrap().width, 1171 + idx as u32);
+            assert_eq!(phone.accepts.load(Ordering::SeqCst), 1);
+            assert!(pool.has_pooled_conn(&phone.udid));
+            assert!(pool.is_recently_ready(&phone.udid, 10_000));
+            assert!(
+                pool.health_cache()
+                    .get_fresh(&phone.udid, Duration::from_secs(10))
+                    .is_some()
+            );
+        }
+        assert_eq!(pool.tracked_slot_count(), 5);
+
+        // Concurrent POST /tap across all 5 iPhones reuses each UDID's existing keep-alive connection.
+        let tap_results = join_all(phones.iter().map(|p| {
+            let pool_c = pool.clone();
+            let udid = p.udid.clone();
+            let addr = p.addr;
+            async move {
+                for _ in 0..3 {
+                    let (status, body) = pool_c
+                        .execute_request(
+                            &udid,
+                            addr.port(),
+                            "POST",
+                            "/tap",
+                            Some(b"{\"x\":100,\"y\":200}"),
+                            Duration::from_secs(2),
+                            POOLED_CONN_MAX_IDLE,
+                            move || async move {
+                                TcpStream::connect(addr)
+                                    .await
+                                    .map_err(|e| BackendError::Unavailable(e.to_string()))
+                            },
+                        )
+                        .await?;
+                    assert_eq!(status, 200);
+                    assert!(
+                        String::from_utf8_lossy(&body).contains(&udid),
+                        "response must match exact UDID {udid}"
+                    );
+                }
+                Ok::<(), BackendError>(())
+            }
+        }))
+        .await;
+        for (res, phone) in tap_results.into_iter().zip(phones.iter()) {
+            res.expect("concurrent keep-alive taps must succeed");
+            assert_eq!(
+                phone.accepts.load(Ordering::SeqCst),
+                1,
+                "{} must reuse its single keep-alive socket",
+                phone.udid
+            );
+            assert_eq!(phone.requests.load(Ordering::SeqCst), 4); // 1 /health + 3 /tap
+        }
+
+        // Phase 2: Stall iPhone #2 (index 1) and prove iPhones #1, #3, #4, #5 run concurrently
+        // without waiting behind iPhone #2's stalled socket!
+        phones[1].stall_next.store(true, Ordering::Release);
+        let pool_stall = pool.clone();
+        let udid2 = phones[1].udid.clone();
+        let addr2 = phones[1].addr;
+        let stalled_req = tokio::spawn(async move {
+            pool_stall
+                .execute_request(
+                    &udid2,
+                    addr2.port(),
+                    "POST",
+                    "/tap",
+                    Some(b"{\"x\":1,\"y\":1}"),
+                    Duration::from_millis(250),
+                    POOLED_CONN_MAX_IDLE,
+                    move || async move {
+                        TcpStream::connect(addr2)
+                            .await
+                            .map_err(|e| BackendError::Unavailable(e.to_string()))
+                    },
+                )
+                .await
+        });
+        sleep(Duration::from_millis(20)).await;
+
+        let t_other = std::time::Instant::now();
+        let other_results = join_all([0usize, 2, 3, 4].into_iter().map(|i| {
+            let pool_c = pool.clone();
+            let udid = phones[i].udid.clone();
+            let addr = phones[i].addr;
+            async move {
+                pool_c
+                    .execute_request(
+                        &udid,
+                        addr.port(),
+                        "POST",
+                        "/tap",
+                        Some(b"{\"x\":50,\"y\":60}"),
+                        Duration::from_secs(2),
+                        POOLED_CONN_MAX_IDLE,
+                        move || async move {
+                            TcpStream::connect(addr)
+                                .await
+                                .map_err(|e| BackendError::Unavailable(e.to_string()))
+                        },
+                    )
+                    .await
+            }
+        }))
+        .await;
+        let other_elapsed = t_other.elapsed();
+        assert!(
+            other_elapsed < Duration::from_millis(180),
+            "siblings #1,#3,#4,#5 must NOT block behind stalled iPhone #2 (took {other_elapsed:?})"
+        );
+        for res in other_results {
+            assert_eq!(res.unwrap().0, 200);
+        }
+
+        // Phase 3: iPhone #2 times out / disconnects -> ONLY iPhone #2's pool, health cache,
+        // and stream are invalidated/pruned while iPhones #1, #3, #4, #5 stay warm and live!
+        let err2 = stalled_req.await.unwrap().unwrap_err();
+        assert!(matches!(err2, BackendError::Unavailable(_)));
+
+        // Also stop/disconnect iPhone #2's stream slot cleanly.
+        if let Some(st2) = streams.read().await.get(&phones[1].udid).cloned() {
+            mark_stream_dead(&st2.alive, &st2.shutdown_tx);
+            let _ = timeout(Duration::from_millis(200), async {
+                while !st2.task.is_finished() {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+        }
+        assert!(
+            get_live_stream_or_prune(&streams, &phones[1].udid)
+                .await
+                .is_none(),
+            "disconnected iPhone #2 stream must be pruned"
+        );
+
+        // Verify iPhone #2 is completely invalidated & pruned.
+        assert!(
+            pool.health_cache()
+                .get_fresh(&phones[1].udid, Duration::from_secs(10))
+                .is_none(),
+            "iPhone #2 health cache must be invalidated immediately on failure"
+        );
+        assert!(!pool.is_recently_ready(&phones[1].udid, 10_000));
+        assert!(!pool.has_pooled_conn(&phones[1].udid));
+        assert_eq!(pool.tracked_slot_count(), 4);
+
+        // Verify transport drop on iPhone #2 also stays fail-closed on fresh probe.
+        phones[1].stall_next.store(false, Ordering::Release);
+        phones[1].drop_next.store(true, Ordering::Release);
+        let probe2 = pool
+            .probe_health(
+                &phones[1].udid,
+                phones[1].addr.port(),
+                Duration::from_millis(300),
+                Duration::from_secs(10),
+                POOLED_CONN_MAX_IDLE,
+                || {
+                    let a = phones[1].addr;
+                    async move {
+                        TcpStream::connect(a)
+                            .await
+                            .map_err(|e| BackendError::Unavailable(e.to_string()))
+                    }
+                },
+            )
+            .await;
+        assert!(probe2.is_none(), "disconnected iPhone #2 must fail closed");
+
+        // Verify iPhones #1, #3, #4, #5 are STILL completely warm, cached, pooled, and streaming!
+        for i in [0usize, 2, 3, 4] {
+            let p = &phones[i];
+            assert!(
+                pool.health_cache()
+                    .get_fresh(&p.udid, Duration::from_secs(10))
+                    .is_some(),
+                "sibling {} health cache must remain warm",
+                p.udid
+            );
+            assert!(pool.is_recently_ready(&p.udid, 10_000));
+            assert!(
+                pool.has_pooled_conn(&p.udid),
+                "sibling {} keep-alive pool entry must remain warm",
+                p.udid
+            );
+            let live_st = get_live_stream_or_prune(&streams, &p.udid)
+                .await
+                .expect("sibling stream must stay live");
+            assert_eq!(live_st.stream_id(), (i + 1) as u64);
+
+            let (status, _) = pool
+                .execute_request(
+                    &p.udid,
+                    p.addr.port(),
+                    "POST",
+                    "/tap",
+                    Some(b"{\"x\":9,\"y\":9}"),
+                    Duration::from_secs(2),
+                    POOLED_CONN_MAX_IDLE,
+                    || {
+                        let a = p.addr;
+                        async move {
+                            TcpStream::connect(a)
+                                .await
+                                .map_err(|e| BackendError::Unavailable(e.to_string()))
+                        }
+                    },
+                )
+                .await
+                .expect("sibling iPhone must continue executing actions uninterrupted");
+            assert_eq!(status, 200);
+            assert_eq!(
+                p.accepts.load(Ordering::SeqCst),
+                1,
+                "sibling {} must still be on its original warm keep-alive TCP connection",
+                p.udid
+            );
+        }
+
+        // Verify `prune_absent_udids` evicts ONLY absent UDIDs while keeping present ones warm.
+        let keep_subset: HashSet<&str> = [phones[0].udid.as_str(), phones[2].udid.as_str()]
+            .into_iter()
+            .collect();
+        pool.prune_absent_udids(&keep_subset);
+        assert!(pool.has_pooled_conn(&phones[0].udid));
+        assert!(pool.has_pooled_conn(&phones[2].udid));
+        assert!(!pool.has_pooled_conn(&phones[3].udid));
+        assert!(!pool.has_pooled_conn(&phones[4].udid));
+        assert!(
+            pool.health_cache()
+                .get_fresh(&phones[3].udid, Duration::from_secs(10))
+                .is_none()
+        );
+        assert!(
+            pool.health_cache()
+                .get_fresh(&phones[0].udid, Duration::from_secs(10))
+                .is_some()
+        );
+
+        // Clean up background server & stream tasks.
+        for (_, st) in streams.write().await.drain() {
+            mark_stream_dead(&st.alive, &st.shutdown_tx);
+            st.task.abort();
+        }
+        for p in phones {
+            p.server_task.abort();
         }
     }
 }

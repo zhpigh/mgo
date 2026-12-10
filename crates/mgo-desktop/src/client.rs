@@ -9,8 +9,8 @@
 use crate::decoder::{DecodedFrame, DecoderBackendKind, FrameDecoder};
 use futures_util::{SinkExt, StreamExt};
 use mgo_core::{
-    ConnectionState, ControlOwner, DeviceDescriptor, HumanInputEvent, LatencyStats, LatencyTracker,
-    SessionView, TargetKind,
+    ApprovalToken, ConnectionState, ControlOwner, DeviceDescriptor, HumanInputEvent, LatencyStats,
+    LatencyTracker, PendingApproval, SessionView, TargetKind, now_ms,
 };
 use mgo_daemon::DevicesResponse;
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,14 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 const RECONNECT_BACKOFF_MS: [u64; 4] = [500, 1_000, 2_000, 5_000];
+/// Default low-cadence polling interval for pending high-risk approvals on active sessions.
+pub const DEFAULT_APPROVAL_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const APPROVAL_HTTP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Returns `true` while a [`PendingApproval`] has not yet passed its `expires_at_ms` deadline.
+pub fn is_pending_approval_active(pending: &PendingApproval, now: u64) -> bool {
+    pending.expires_at_ms > now
+}
 
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
@@ -39,6 +47,7 @@ pub struct TileSnapshot {
     pub frames_decoded: u64,
     pub last_backend: Option<DecoderBackendKind>,
     pub latency: LatencyStats,
+    pub pending_approval: Option<PendingApproval>,
 }
 
 impl TileSnapshot {
@@ -81,6 +90,7 @@ struct TileEntry {
     last_backend: Option<DecoderBackendKind>,
     latency_ms: LatencyTracker,
     input_tx: Option<mpsc::UnboundedSender<WsClientMessage>>,
+    pending_approval: Option<PendingApproval>,
 }
 
 impl TileEntry {
@@ -97,10 +107,11 @@ impl TileEntry {
             last_backend: None,
             latency_ms: LatencyTracker::new(256),
             input_tx: None,
+            pending_approval: None,
         }
     }
 
-    fn snapshot(&self) -> TileSnapshot {
+    fn snapshot_at(&self, now: u64) -> TileSnapshot {
         TileSnapshot {
             descriptor: self.descriptor.clone(),
             session_id: self.session_id,
@@ -112,6 +123,11 @@ impl TileEntry {
             frames_decoded: self.frames_decoded,
             last_backend: self.last_backend,
             latency: self.latency_ms.stats(),
+            pending_approval: self
+                .pending_approval
+                .as_ref()
+                .filter(|p| is_pending_approval_active(p, now))
+                .cloned(),
         }
     }
 }
@@ -124,7 +140,38 @@ pub struct TileStore {
 
 impl TileStore {
     pub fn snapshots(&self) -> Vec<TileSnapshot> {
-        self.tiles.values().map(TileEntry::snapshot).collect()
+        let now = now_ms();
+        self.tiles.values().map(|t| t.snapshot_at(now)).collect()
+    }
+
+    /// Removes any pending approvals whose `expires_at_ms <= now`.
+    /// Returns `true` if at least one stale pending approval was cleared.
+    pub fn prune_expired_approvals(&mut self, now: u64) -> bool {
+        let mut changed = false;
+        for tile in self.tiles.values_mut() {
+            if let Some(ref p) = tile.pending_approval
+                && !is_pending_approval_active(p, now)
+            {
+                tile.pending_approval = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn set_pending_approval(
+        &mut self,
+        device_id: &str,
+        pending: Option<PendingApproval>,
+    ) -> bool {
+        let Some(tile) = self.tiles.get_mut(device_id) else {
+            return false;
+        };
+        if tile.pending_approval != pending {
+            tile.pending_approval = pending;
+            return true;
+        }
+        false
     }
 
     pub fn daemon_connected(&self) -> bool {
@@ -152,10 +199,29 @@ impl TileStore {
 }
 
 enum ClientCommand {
-    Takeover { device_id: String, reason: String },
-    Release { device_id: String },
-    Dismiss { device_id: String },
-    Shutdown { done: oneshot::Sender<usize> },
+    Takeover {
+        device_id: String,
+        reason: String,
+    },
+    Release {
+        device_id: String,
+    },
+    Dismiss {
+        device_id: String,
+    },
+    ApprovePending {
+        device_id: String,
+        approval_id: Uuid,
+        reply: Option<oneshot::Sender<Result<ApprovalToken, String>>>,
+    },
+    DismissPending {
+        device_id: String,
+        approval_id: Uuid,
+        reply: Option<oneshot::Sender<bool>>,
+    },
+    Shutdown {
+        done: oneshot::Sender<usize>,
+    },
 }
 
 #[derive(Clone)]
@@ -192,6 +258,24 @@ impl DaemonClientHandle {
         include_local_desktop: bool,
         wake: WakeCallback,
     ) -> Self {
+        Self::spawn_with_approval_poll_interval(
+            rt,
+            base_url,
+            poll_interval,
+            DEFAULT_APPROVAL_POLL_INTERVAL,
+            include_local_desktop,
+            wake,
+        )
+    }
+
+    pub fn spawn_with_approval_poll_interval(
+        rt: &tokio::runtime::Handle,
+        base_url: String,
+        poll_interval: Duration,
+        approval_poll_interval: Duration,
+        include_local_desktop: bool,
+        wake: WakeCallback,
+    ) -> Self {
         let base_url = base_url.trim_end_matches('/').to_string();
         let store = Arc::new(Mutex::new(TileStore::default()));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -203,6 +287,7 @@ impl DaemonClientHandle {
             orchestrator_store,
             cmd_rx,
             poll_interval,
+            approval_poll_interval,
             include_local_desktop,
             wake,
         ));
@@ -216,6 +301,13 @@ impl DaemonClientHandle {
 
     pub fn snapshots(&self) -> Vec<TileSnapshot> {
         self.store.lock().expect("tile store lock").snapshots()
+    }
+
+    pub fn prune_expired_approvals(&self, now: u64) -> bool {
+        self.store
+            .lock()
+            .expect("tile store lock")
+            .prune_expired_approvals(now)
     }
 
     pub fn daemon_connected(&self) -> bool {
@@ -267,6 +359,88 @@ impl DaemonClientHandle {
         });
     }
 
+    /// Approves a pending high-risk action for `device_id` via `POST /api/v2/sessions/{id}/human/approve`.
+    pub fn approve_pending(&self, device_id: impl Into<String>, approval_id: Uuid) {
+        let _ = self.cmd_tx.send(ClientCommand::ApprovePending {
+            device_id: device_id.into(),
+            approval_id,
+            reply: None,
+        });
+    }
+
+    /// Async variant of [`approve_pending`] returning the daemon-signed [`ApprovalToken`].
+    pub async fn approve_pending_async(
+        &self,
+        device_id: &str,
+        approval_id: Uuid,
+    ) -> Result<ApprovalToken, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ClientCommand::ApprovePending {
+                device_id: device_id.to_string(),
+                approval_id,
+                reply: Some(tx),
+            })
+            .map_err(|_| "desktop client orchestrator shut down".to_string())?;
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .map_err(|_| "approve_pending timed out".to_string())?
+            .map_err(|_| "approve_pending channel closed".to_string())?
+    }
+
+    /// Dismisses a pending high-risk action locally (instant UI clear) and best-effort on daemon.
+    pub fn dismiss_pending(&self, device_id: impl Into<String>, approval_id: Uuid) {
+        let device_id = device_id.into();
+        {
+            let mut guard = self.store.lock().expect("tile store lock");
+            if let Some(tile) = guard.tiles.get_mut(&device_id)
+                && tile
+                    .pending_approval
+                    .as_ref()
+                    .is_some_and(|p| p.pending_id == approval_id)
+            {
+                tile.pending_approval = None;
+            }
+        }
+        let _ = self.cmd_tx.send(ClientCommand::DismissPending {
+            device_id,
+            approval_id,
+            reply: None,
+        });
+    }
+
+    /// Async variant of [`dismiss_pending`] that waits for best-effort daemon dismissal.
+    pub async fn dismiss_pending_async(&self, device_id: &str, approval_id: Uuid) -> bool {
+        {
+            let mut guard = self.store.lock().expect("tile store lock");
+            if let Some(tile) = guard.tiles.get_mut(device_id)
+                && tile
+                    .pending_approval
+                    .as_ref()
+                    .is_some_and(|p| p.pending_id == approval_id)
+            {
+                tile.pending_approval = None;
+            }
+        }
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(ClientCommand::DismissPending {
+                device_id: device_id.to_string(),
+                approval_id,
+                reply: Some(tx),
+            })
+            .is_err()
+        {
+            return false;
+        }
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false)
+    }
+
     /// Stops all device streams and sends `DELETE /api/v2/sessions/{id}` for every active session.
     pub async fn shutdown_async(&self) -> usize {
         let (tx, rx) = oneshot::channel();
@@ -299,6 +473,7 @@ async fn run_orchestrator(
     store: Arc<Mutex<TileStore>>,
     mut cmd_rx: mpsc::UnboundedReceiver<ClientCommand>,
     poll_interval: Duration,
+    approval_poll_interval: Duration,
     include_local_desktop: bool,
     wake: WakeCallback,
 ) {
@@ -322,6 +497,7 @@ async fn run_orchestrator(
                     &store,
                     &mut workers,
                     &mut dismissed_devices,
+                    approval_poll_interval,
                     include_local_desktop,
                     &wake,
                 )
@@ -338,6 +514,34 @@ async fn run_orchestrator(
                     dismissed_devices.insert(device_id.clone());
                     teardown_single_device(&http, &base_url, &store, &mut workers, &device_id).await;
                     wake();
+                }
+                Some(ClientCommand::ApprovePending { device_id, approval_id, reply }) => {
+                    let res = handle_approve_pending(
+                        &http,
+                        &base_url,
+                        &store,
+                        &device_id,
+                        approval_id,
+                        &wake,
+                    )
+                    .await;
+                    if let Some(tx) = reply {
+                        let _ = tx.send(res);
+                    }
+                }
+                Some(ClientCommand::DismissPending { device_id, approval_id, reply }) => {
+                    let ok = handle_dismiss_pending(
+                        &http,
+                        &base_url,
+                        &store,
+                        &device_id,
+                        approval_id,
+                        &wake,
+                    )
+                    .await;
+                    if let Some(tx) = reply {
+                        let _ = tx.send(ok);
+                    }
                 }
                 Some(ClientCommand::Shutdown { done }) => {
                     let cleaned = shutdown_all(&http, &base_url, &store, &mut workers).await;
@@ -378,12 +582,14 @@ async fn teardown_single_device(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn poll_devices(
     http: &reqwest::Client,
     base_url: &str,
     store: &Arc<Mutex<TileStore>>,
     workers: &mut HashMap<String, WorkerHandle>,
     dismissed_devices: &mut HashSet<String>,
+    approval_poll_interval: Duration,
     include_local_desktop: bool,
     wake: &WakeCallback,
 ) {
@@ -451,6 +657,7 @@ async fn poll_devices(
                 dev.id,
                 Arc::clone(store),
                 cancel_rx,
+                approval_poll_interval,
                 Arc::clone(wake),
             ));
             slot.insert(WorkerHandle { cancel_tx, join });
@@ -545,6 +752,180 @@ async fn handle_release(
     }
 }
 
+async fn handle_approve_pending(
+    http: &reqwest::Client,
+    base_url: &str,
+    store: &Arc<Mutex<TileStore>>,
+    device_id: &str,
+    approval_id: Uuid,
+    wake: &WakeCallback,
+) -> Result<ApprovalToken, String> {
+    let now = now_ms();
+    let target_session_id = {
+        let guard = store.lock().expect("tile store lock");
+        guard.tiles.get(device_id).and_then(|t| {
+            t.pending_approval
+                .as_ref()
+                .filter(|p| {
+                    p.pending_id == approval_id
+                        && p.device_id == device_id
+                        && is_pending_approval_active(p, now)
+                })
+                .map(|p| p.session_id)
+        })
+    }
+    .ok_or_else(|| {
+        format!("no active matching pending approval {approval_id} for device {device_id}")
+    })?;
+
+    let resp = http
+        .post(format!(
+            "{base_url}/api/v2/sessions/{target_session_id}/human/approve"
+        ))
+        .timeout(APPROVAL_HTTP_TIMEOUT)
+        .json(&json!({
+            "pending_id": approval_id,
+            "approver": "mgo-desktop",
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("approve HTTP request failed: {e}"))?;
+
+    let status = resp.status();
+    if status.is_success() {
+        let token = resp
+            .json::<ApprovalToken>()
+            .await
+            .map_err(|e| format!("invalid approval token response: {e}"))?;
+        {
+            let mut guard = store.lock().expect("tile store lock");
+            if let Some(tile) = guard.tiles.get_mut(device_id)
+                && tile
+                    .pending_approval
+                    .as_ref()
+                    .is_some_and(|p| p.pending_id == approval_id)
+            {
+                tile.pending_approval = None;
+            }
+        }
+        wake();
+        return Ok(token);
+    }
+
+    if status == reqwest::StatusCode::NOT_FOUND {
+        let mut guard = store.lock().expect("tile store lock");
+        if let Some(tile) = guard.tiles.get_mut(device_id)
+            && tile
+                .pending_approval
+                .as_ref()
+                .is_some_and(|p| p.pending_id == approval_id)
+        {
+            tile.pending_approval = None;
+        }
+        drop(guard);
+        wake();
+    }
+
+    Err(format!("daemon rejected human/approve with HTTP {status}"))
+}
+
+async fn handle_dismiss_pending(
+    http: &reqwest::Client,
+    base_url: &str,
+    store: &Arc<Mutex<TileStore>>,
+    device_id: &str,
+    approval_id: Uuid,
+    wake: &WakeCallback,
+) -> bool {
+    {
+        let mut guard = store.lock().expect("tile store lock");
+        if let Some(tile) = guard.tiles.get_mut(device_id)
+            && tile
+                .pending_approval
+                .as_ref()
+                .is_some_and(|p| p.pending_id == approval_id)
+        {
+            tile.pending_approval = None;
+        }
+    }
+    wake();
+
+    http.delete(format!("{base_url}/api/v2/approvals/pending/{approval_id}"))
+        .timeout(APPROVAL_HTTP_TIMEOUT)
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success() || r.status() == reqwest::StatusCode::NOT_FOUND)
+}
+
+/// Polls the explicit local loopback human-UI pending-approval endpoint scoped to `device_id`
+/// (`GET /api/v2/approvals/pending?device_id=<url_encoded_device_id>`).
+///
+/// Strictly verifies `p.device_id == device_id` and `is_pending_approval_active(p, now)` before
+/// surfacing any entry on the tile (no ambiguous 404 fallback across endpoints).
+async fn fetch_device_pending_approval(
+    http: &reqwest::Client,
+    base_url: &str,
+    device_id: &str,
+) -> Result<Option<PendingApproval>, ()> {
+    let resp = http
+        .get(format!("{base_url}/api/v2/approvals/pending"))
+        .query(&[("device_id", device_id)])
+        .timeout(APPROVAL_HTTP_TIMEOUT)
+        .send()
+        .await
+        .map_err(|_| ())?;
+
+    if !resp.status().is_success() {
+        return Err(());
+    }
+
+    let list: Vec<PendingApproval> = resp.json().await.map_err(|_| ())?;
+    let now = now_ms();
+    Ok(list
+        .into_iter()
+        .find(|p| p.device_id == device_id && is_pending_approval_active(p, now)))
+}
+
+async fn run_device_approval_poller(
+    http: reqwest::Client,
+    base_url: String,
+    device_id: String,
+    store: Arc<Mutex<TileStore>>,
+    mut stop_rx: watch::Receiver<bool>,
+    poll_interval: Duration,
+    wake: WakeCallback,
+) {
+    let mut ticker = tokio::time::interval(poll_interval.max(Duration::from_millis(25)));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut stop_rx) => break,
+            _ = ticker.tick() => {
+                let fetched = tokio::select! {
+                    biased;
+                    _ = wait_for_cancel(&mut stop_rx) => break,
+                    res = fetch_device_pending_approval(&http, &base_url, &device_id) => res,
+                };
+                let changed = match fetched {
+                    Ok(pending) => store
+                        .lock()
+                        .expect("tile store lock")
+                        .set_pending_approval(&device_id, pending),
+                    Err(()) => store
+                        .lock()
+                        .expect("tile store lock")
+                        .prune_expired_approvals(now_ms()),
+                };
+                if changed {
+                    wake();
+                }
+            }
+        }
+    }
+}
+
 async fn shutdown_all(
     http: &reqwest::Client,
     base_url: &str,
@@ -605,6 +986,7 @@ async fn run_device_worker(
     device_id: String,
     store: Arc<Mutex<TileStore>>,
     mut cancel_rx: watch::Receiver<bool>,
+    approval_poll_interval: Duration,
     wake: WakeCallback,
 ) {
     let mut backoff_idx = 0usize;
@@ -685,6 +1067,16 @@ async fn run_device_worker(
         wake();
 
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
+        let (approval_stop_tx, approval_stop_rx) = watch::channel(false);
+        let approval_task = tokio::spawn(run_device_approval_poller(
+            http.clone(),
+            base_url.clone(),
+            device_id.clone(),
+            Arc::clone(&store),
+            approval_stop_rx,
+            approval_poll_interval,
+            Arc::clone(&wake),
+        ));
         let mut session_lost = false;
 
         loop {
@@ -756,10 +1148,13 @@ async fn run_device_worker(
             }
         }
 
+        let _ = approval_stop_tx.send(true);
+        approval_task.abort();
         {
             let mut guard = store.lock().expect("tile store lock");
             if let Some(tile) = guard.tiles.get_mut(&device_id) {
                 tile.input_tx = None;
+                tile.pending_approval = None;
             }
         }
 
@@ -1005,5 +1400,326 @@ mod tests {
         assert!(should_mirror_device(&remote, false));
         assert!(!should_mirror_device(&offline_phone, false));
         assert!(!should_mirror_device(&offline_phone, true));
+    }
+
+    #[test]
+    fn pending_approval_ttl_expiration_clears_stale_entries_and_preserves_fresh_ones() {
+        let mut store = TileStore::default();
+        store.tiles.insert(
+            "phone-1".to_string(),
+            TileEntry::new(make_dev(
+                "phone-1",
+                TargetKind::AttachedPhone,
+                ConnectionState::Ready,
+            )),
+        );
+        store.tiles.insert(
+            "phone-2".to_string(),
+            TileEntry::new(make_dev(
+                "phone-2",
+                TargetKind::AttachedPhone,
+                ConnectionState::Ready,
+            )),
+        );
+
+        let now = now_ms();
+        let stale = PendingApproval {
+            pending_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            device_id: "phone-1".to_string(),
+            app_id: Some("com.example.wallet".to_string()),
+            action_kind: "text".to_string(),
+            payload_digest: "a".repeat(64),
+            created_at_ms: now.saturating_sub(120_000),
+            expires_at_ms: now.saturating_sub(1),
+        };
+        let fresh = PendingApproval {
+            pending_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            device_id: "phone-2".to_string(),
+            app_id: Some("com.example.bank".to_string()),
+            action_kind: "tap".to_string(),
+            payload_digest: "b".repeat(64),
+            created_at_ms: now,
+            expires_at_ms: now.saturating_add(60_000),
+        };
+
+        assert!(store.set_pending_approval("phone-1", Some(stale.clone())));
+        assert!(store.set_pending_approval("phone-2", Some(fresh.clone())));
+
+        // Even before explicit prune, `snapshots()` filters out expired entries fail-closed.
+        let snaps = store.snapshots();
+        let snap1 = snaps
+            .iter()
+            .find(|s| s.descriptor.id == "phone-1")
+            .expect("phone-1 snapshot");
+        let snap2 = snaps
+            .iter()
+            .find(|s| s.descriptor.id == "phone-2")
+            .expect("phone-2 snapshot");
+        assert!(
+            snap1.pending_approval.is_none(),
+            "expired pending approval must never surface in snapshots"
+        );
+        assert_eq!(snap2.pending_approval.as_ref(), Some(&fresh));
+
+        // Explicit prune clears stale entry and returns true once, then false when already clean.
+        assert!(store.prune_expired_approvals(now));
+        assert!(!store.prune_expired_approvals(now));
+        assert!(store.tiles["phone-1"].pending_approval.is_none());
+        assert_eq!(
+            store.tiles["phone-2"].pending_approval.as_ref(),
+            Some(&fresh)
+        );
+
+        // Advancing time past `fresh.expires_at_ms` expires phone-2 as well.
+        assert!(store.prune_expired_approvals(fresh.expires_at_ms));
+        assert!(store.tiles["phone-2"].pending_approval.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn end_to_end_loopback_daemon_fetches_and_approves_real_high_risk_pending_entry() {
+        use mgo_core::{Action, ActionOutcome, ErrorCode};
+        use mgo_daemon::{AiActionResponse, DaemonConfig, start_daemon};
+        use std::net::SocketAddr;
+
+        let daemon = start_daemon(DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            mock: true,
+            mock_devices: 2,
+            node_id: Some("node-desktop-approval-e2e".to_string()),
+            node_name: "approval-e2e".to_string(),
+            audit_path: None,
+            ..Default::default()
+        })
+        .await
+        .expect("start loopback mock daemon");
+        let base = daemon.base_url();
+
+        let client = DaemonClientHandle::spawn_with_approval_poll_interval(
+            &tokio::runtime::Handle::current(),
+            base.clone(),
+            Duration::from_millis(60),
+            Duration::from_millis(50),
+            false,
+            Arc::new(|| {}),
+        );
+
+        // 1. Wait for mgo-desktop client to mirror `mock-android-01` with an active session & idle approval bar.
+        let mut device_ready = false;
+        for _ in 0..80 {
+            if client
+                .snapshots()
+                .iter()
+                .any(|s| s.descriptor.id == "mock-android-01" && s.session_id.is_some())
+            {
+                device_ready = true;
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        assert!(device_ready, "desktop client should mirror mock-android-01");
+        assert!(
+            client
+                .snapshots()
+                .iter()
+                .all(|s| s.pending_approval.is_none()),
+            "idle tiles must have zero pending approvals"
+        );
+
+        // 2. Open an independent AI session on `mock-android-01` and trigger a real APPROVAL_REQUIRED block.
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let ai_session: SessionView = http
+            .post(format!("{base}/api/v2/sessions"))
+            .json(&json!({ "device_id": "mock-android-01" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let acq: SessionView = http
+            .post(format!(
+                "{base}/api/v2/sessions/{}/ai/acquire",
+                ai_session.session_id
+            ))
+            .json(&json!({ "actor": "ai-approval-e2e" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let lease_id = match acq.owner {
+            ControlOwner::Ai { lease_id, .. } => lease_id,
+            other => panic!("expected AI lease, got {other:?}"),
+        };
+
+        let high_risk_action = Action::Text {
+            text: "confirm_payment 42".to_string(),
+        };
+        let blocked_resp: AiActionResponse = http
+            .post(format!(
+                "{base}/api/v2/sessions/{}/ai/action",
+                ai_session.session_id
+            ))
+            .json(&json!({
+                "lease_id": lease_id,
+                "expected_fence_epoch": acq.fence_epoch,
+                "operation_id": Uuid::new_v4(),
+                "action": high_risk_action,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(matches!(
+            blocked_resp.outcome,
+            ActionOutcome::NotSent {
+                code: ErrorCode::ApprovalRequired,
+                ..
+            }
+        ));
+
+        // 3. Verify `client.rs` polls `GET /api/v2/approvals/pending?device_id=...` and surfaces
+        //    the entry strictly on `mock-android-01`.
+        let mut fetched_pending: Option<PendingApproval> = None;
+        for _ in 0..80 {
+            if let Some(p) = client
+                .snapshots()
+                .into_iter()
+                .find(|s| s.descriptor.id == "mock-android-01")
+                .and_then(|s| s.pending_approval)
+            {
+                fetched_pending = Some(p);
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        let pending = fetched_pending.expect("client.rs should poll and surface pending approval");
+        assert_eq!(pending.device_id, "mock-android-01");
+        assert_eq!(pending.action_kind, "text");
+        assert_eq!(pending.payload_digest, high_risk_action.payload_sha256());
+
+        // Mismatched device or unknown approval_id MUST fail closed without approving.
+        assert!(
+            client
+                .approve_pending_async("mock-desktop-01", pending.pending_id)
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .approve_pending_async("mock-android-01", Uuid::new_v4())
+                .await
+                .is_err()
+        );
+
+        // 4. Approve via `client.approve_pending_async` -> POST `/api/v2/sessions/{p.session_id}/human/approve`.
+        let token = client
+            .approve_pending_async("mock-android-01", pending.pending_id)
+            .await
+            .expect("approve_pending_async must return daemon-signed token");
+        assert_eq!(token.device_id, "mock-android-01");
+        assert_eq!(token.approver, "mgo-desktop");
+        assert!(!token.signature.is_empty());
+
+        // Tile's pending approval is immediately cleared after approval.
+        assert!(
+            client
+                .snapshots()
+                .iter()
+                .find(|s| s.descriptor.id == "mock-android-01")
+                .and_then(|s| s.pending_approval.as_ref())
+                .is_none()
+        );
+
+        // 5. Retrying the AI action with the daemon-signed token now executes cleanly (`Sent`).
+        let approved_exec: AiActionResponse = http
+            .post(format!(
+                "{base}/api/v2/sessions/{}/ai/action",
+                ai_session.session_id
+            ))
+            .json(&json!({
+                "lease_id": lease_id,
+                "expected_fence_epoch": acq.fence_epoch,
+                "operation_id": Uuid::new_v4(),
+                "action": high_risk_action,
+                "approval_token": token,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            matches!(approved_exec.outcome, ActionOutcome::Sent { .. }),
+            "expected Sent with approved token, got {:?}",
+            approved_exec.outcome
+        );
+
+        // 6. Trigger a second high-risk action and verify `dismiss_pending_async` removes it cleanly.
+        let second_action = Action::LaunchApp {
+            app_id: "com.example.wallet".to_string(),
+        };
+        let _: AiActionResponse = http
+            .post(format!(
+                "{base}/api/v2/sessions/{}/ai/action",
+                ai_session.session_id
+            ))
+            .json(&json!({
+                "lease_id": lease_id,
+                "expected_fence_epoch": acq.fence_epoch,
+                "operation_id": Uuid::new_v4(),
+                "action": second_action,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let mut second_pending = None;
+        for _ in 0..80 {
+            if let Some(p) = client
+                .snapshots()
+                .into_iter()
+                .find(|s| s.descriptor.id == "mock-android-01")
+                .and_then(|s| s.pending_approval)
+            {
+                second_pending = Some(p);
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        let p2 = second_pending.expect("second pending approval should appear");
+        assert!(
+            client
+                .dismiss_pending_async("mock-android-01", p2.pending_id)
+                .await
+        );
+        assert!(
+            client
+                .snapshots()
+                .iter()
+                .find(|s| s.descriptor.id == "mock-android-01")
+                .and_then(|s| s.pending_approval.as_ref())
+                .is_none()
+        );
+
+        let _ = client.shutdown_async().await;
+        let _ = http
+            .delete(format!("{base}/api/v2/sessions/{}", ai_session.session_id))
+            .send()
+            .await;
+        daemon.shutdown().await;
     }
 }

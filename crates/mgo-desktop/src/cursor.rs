@@ -8,7 +8,7 @@
 //! - `TouchHover`     -> translucent frosted ~21pt circular touch-point cursor with crisp rim & halo
 //! - `TouchPressed`   -> slightly smaller, crisper ~16.5pt active pressed finger-touch circle
 
-use crate::layout::{PillAction, TileLayout};
+use crate::layout::{ApprovalPillAction, PillAction, TileLayout};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Cursor, CursorIcon, CustomCursor};
 
@@ -245,6 +245,20 @@ pub fn resolve_cursor_state(
     lx: f32,
     ly: f32,
 ) -> CursorState {
+    resolve_cursor_state_with_approvals(layouts, hovered_top_device, dragging_device, &[], lx, ly)
+}
+
+/// Resolves the active cursor state, also accounting for any tiles currently displaying
+/// an on-demand high-risk approval pill so Approve/Dismiss buttons show a crisp pointer hand
+/// and the pill body never previews a phone touch cursor.
+pub fn resolve_cursor_state_with_approvals(
+    layouts: &[TileLayout],
+    hovered_top_device: Option<&str>,
+    dragging_device: Option<&str>,
+    approval_device_ids: &[&str],
+    lx: f32,
+    ly: f32,
+) -> CursorState {
     if dragging_device.is_some() {
         return CursorState::TouchPressed;
     }
@@ -262,6 +276,19 @@ pub fn resolve_cursor_state(
         }
         if tile.hover_zone.contains(lx, ly) && tile.contains_rounded_bezel(lx, ly) {
             return CursorState::TopChromeHover;
+        }
+    }
+
+    for tile in layouts {
+        if approval_device_ids.contains(&tile.device_id.as_str())
+            && let Some(action) = tile.hit_test_approval_pill(lx, ly)
+        {
+            return match action {
+                ApprovalPillAction::Approve | ApprovalPillAction::Dismiss => {
+                    CursorState::TopPillButton
+                }
+                ApprovalPillAction::ConsumeOnly => CursorState::Outside,
+            };
         }
     }
 

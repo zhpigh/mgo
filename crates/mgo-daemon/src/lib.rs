@@ -475,6 +475,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v2/sessions/{id}/human/release", post(human_release))
         .route("/api/v2/sessions/{id}/human/input", post(human_input))
         .route("/api/v2/sessions/{id}/human/approve", post(human_approve))
+        .route(
+            "/api/v2/sessions/{id}/approvals/pending",
+            get(list_session_pending_approvals),
+        )
         .route("/api/v2/approvals/pending", get(list_pending_approvals))
         .route(
             "/api/v2/approvals/pending/{pending_id}",
@@ -971,13 +975,28 @@ async fn human_approve(
 #[derive(Debug, Default, Deserialize)]
 struct PendingApprovalsQuery {
     session_id: Option<Uuid>,
+    device_id: Option<String>,
 }
 
 async fn list_pending_approvals(
     State(st): State<AppState>,
     Query(q): Query<PendingApprovalsQuery>,
 ) -> Json<Vec<PendingApproval>> {
-    Json(st.policy.list_pending(q.session_id))
+    let mut items = st.policy.list_pending(q.session_id);
+    if let Some(dev_id) = q.device_id.as_deref() {
+        items.retain(|p| p.device_id == dev_id);
+    }
+    Json(items)
+}
+
+async fn list_session_pending_approvals(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> axum::response::Response {
+    if let Err(e) = st.sessions.get_session(id) {
+        return err_resp(e.code, e.message);
+    }
+    Json(st.policy.list_pending(Some(id))).into_response()
 }
 
 async fn dismiss_pending_approval(
@@ -2068,5 +2087,157 @@ mod tests {
         assert!(validate_human_text("bad\0nul").is_err());
         assert!(validate_human_text(&"a".repeat(MAX_HUMAN_TEXT_BYTES)).is_ok());
         assert!(validate_human_text(&"a".repeat(MAX_HUMAN_TEXT_BYTES + 1)).is_err());
+    }
+
+    #[tokio::test]
+    async fn session_pending_approvals_strictly_isolates_sibling_sessions_while_device_query_filters()
+     {
+        let daemon = start_daemon(DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            mock: true,
+            mock_devices: 2,
+            node_id: Some("node-pending-isolation".into()),
+            node_name: "pending-isolation".into(),
+            audit_path: None,
+            ..Default::default()
+        })
+        .await
+        .expect("start mock daemon");
+        let base = daemon.base_url();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Open two sibling sessions (`session_a` and `session_b`) on the SAME device.
+        let session_a: SessionView = http
+            .post(format!("{base}/api/v2/sessions"))
+            .json(&serde_json::json!({ "device_id": "mock-android-01" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let session_b: SessionView = http
+            .post(format!("{base}/api/v2/sessions"))
+            .json(&serde_json::json!({ "device_id": "mock-android-01" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // Acquire AI lease on `session_b` and trigger a real APPROVAL_REQUIRED pending entry.
+        let acq_b: SessionView = http
+            .post(format!(
+                "{base}/api/v2/sessions/{}/ai/acquire",
+                session_b.session_id
+            ))
+            .json(&serde_json::json!({ "actor": "ai-b" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let lease_b = match acq_b.owner {
+            mgo_core::ControlOwner::Ai { lease_id, .. } => lease_id,
+            other => panic!("expected AI lease on session_b, got {other:?}"),
+        };
+        let blocked: AiActionResponse = http
+            .post(format!(
+                "{base}/api/v2/sessions/{}/ai/action",
+                session_b.session_id
+            ))
+            .json(&serde_json::json!({
+                "lease_id": lease_b,
+                "expected_fence_epoch": acq_b.fence_epoch,
+                "operation_id": Uuid::new_v4(),
+                "action": Action::Text { text: "confirm_payment 123".into() },
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(matches!(
+            blocked.outcome,
+            ActionOutcome::NotSent {
+                code: ErrorCode::ApprovalRequired,
+                ..
+            }
+        ));
+
+        // 1. Sibling `session_a` MUST NOT see `session_b`'s pending approval!
+        let a_pending: Vec<PendingApproval> = http
+            .get(format!(
+                "{base}/api/v2/sessions/{}/approvals/pending",
+                session_a.session_id
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            a_pending.is_empty(),
+            "session_a must NEVER see sibling session_b's pending approval"
+        );
+
+        // 2. Owning `session_b` DOES see its own pending approval.
+        let b_pending: Vec<PendingApproval> = http
+            .get(format!(
+                "{base}/api/v2/sessions/{}/approvals/pending",
+                session_b.session_id
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(b_pending.len(), 1);
+        assert_eq!(b_pending[0].session_id, session_b.session_id);
+        assert_eq!(b_pending[0].device_id, "mock-android-01");
+
+        // 3. Unknown session ID returns 404 Not Found.
+        let missing_status = http
+            .get(format!(
+                "{base}/api/v2/sessions/{}/approvals/pending",
+                Uuid::new_v4()
+            ))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(missing_status, reqwest::StatusCode::NOT_FOUND);
+
+        // 4. Explicit local loopback device filter returns `session_b`'s pending entry for
+        //    `mock-android-01` and returns empty for other devices (`mock-desktop-01`).
+        let dev_pending: Vec<PendingApproval> = http
+            .get(format!("{base}/api/v2/approvals/pending"))
+            .query(&[("device_id", "mock-android-01")])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(dev_pending.len(), 1);
+        assert_eq!(dev_pending[0].pending_id, b_pending[0].pending_id);
+
+        let other_dev_pending: Vec<PendingApproval> = http
+            .get(format!("{base}/api/v2/approvals/pending"))
+            .query(&[("device_id", "mock-desktop-01")])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(other_dev_pending.is_empty());
+
+        daemon.shutdown().await;
     }
 }

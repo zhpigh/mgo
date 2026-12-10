@@ -7,19 +7,23 @@
 //! forwarding, keyboard shortcuts (`Cmd/Ctrl+W/Q` close, `Cmd/Ctrl+T` takeover, `Cmd/Ctrl+R`
 //! release, `Cmd/Ctrl+H` home, `Escape` back, `Tab` cycle focus), and clean daemon teardown on exit.
 
-use crate::client::{DaemonClientHandle, TileSnapshot};
+use crate::client::{DaemonClientHandle, TileSnapshot, is_pending_approval_active};
 use crate::clipboard::read_host_clipboard_text_async;
-use crate::cursor::{CursorState, MirrorCursors, resolve_cursor_state, sanitize_scale_factor};
+use crate::cursor::{
+    CursorState, MirrorCursors, resolve_cursor_state_with_approvals, sanitize_scale_factor,
+};
 use crate::layout::{
-    PillAction, TileLayout, TileSpec, compute_grid_layout, compute_ideal_window_size,
-    hit_test_physical, map_logical_to_device, monitor_work_area_bounds, physical_to_logical,
+    ApprovalPillAction, PillAction, TileLayout, TileSpec, compute_grid_layout,
+    compute_ideal_window_size, hit_test_physical, map_logical_to_device, monitor_work_area_bounds,
+    physical_to_logical,
 };
 use crate::renderer::GpuRenderer;
-use mgo_core::{ControlOwner, HumanInputEvent};
+use mgo_core::{ControlOwner, HumanInputEvent, now_ms};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::time::Duration;
 use tracing::{error, info, warn};
+use uuid::Uuid;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{
@@ -91,6 +95,8 @@ pub enum KeyDispatchAction {
     CycleFocus,
     Takeover,
     Release,
+    ApprovePending,
+    DismissPending,
     PasteClipboard,
     SendKey(&'static str),
     SendText(String),
@@ -101,7 +107,7 @@ pub enum KeyDispatchAction {
 /// - Ignores key-up (`ElementState::Released`).
 /// - Handles desktop shortcuts (`Cmd` on macOS / `Ctrl` on Linux & Windows):
 ///   `W`/`Q` (close), `V` (host clipboard paste), `H` (Home), `T` (takeover), `R` (release),
-///   `Tab` (cycle focus across multi-device grid).
+///   `Enter` (approve focused tile's pending high-risk action), `Tab` (cycle focus across multi-device grid).
 /// - Suppresses printable text whenever `Cmd`/`Ctrl`/`Alt` shortcut modifiers are held.
 /// - Maps special navigation/editing keys (`Enter`, `Backspace`, `Escape` -> `Back`, `Tab`,
 ///   `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Delete`, `Home`) to WS `KeyPress`.
@@ -129,6 +135,7 @@ pub fn resolve_key_action(
                 "r" => return KeyDispatchAction::Release,
                 _ => return KeyDispatchAction::None,
             },
+            Key::Named(NamedKey::Enter) => return KeyDispatchAction::ApprovePending,
             Key::Named(NamedKey::Tab) => return KeyDispatchAction::CycleFocus,
             _ => return KeyDispatchAction::None,
         }
@@ -172,6 +179,102 @@ pub fn resolve_key_action(
     }
 
     KeyDispatchAction::None
+}
+
+/// Context-aware key resolver accounting for whether the focused tile currently has an active
+/// pending high-risk approval:
+/// - `Cmd/Ctrl+Enter` resolves to `ApprovePending` ONLY when an approval is pending (otherwise `None`).
+/// - Unmodified `Esc` resolves to `DismissPending` when an approval is pending (otherwise `SendKey("Back")`).
+pub fn resolve_key_action_with_approval(
+    logical_key: &Key,
+    text: Option<&str>,
+    mods: ModifiersState,
+    state: ElementState,
+    has_pending_approval: bool,
+) -> KeyDispatchAction {
+    if state == ElementState::Pressed
+        && has_pending_approval
+        && !mods.super_key()
+        && !mods.control_key()
+        && !mods.alt_key()
+        && matches!(logical_key, Key::Named(NamedKey::Escape))
+    {
+        return KeyDispatchAction::DismissPending;
+    }
+    let action = resolve_key_action(logical_key, text, mods, state);
+    if matches!(action, KeyDispatchAction::ApprovePending) && !has_pending_approval {
+        return KeyDispatchAction::None;
+    }
+    action
+}
+
+/// Outcome of hit-testing a click against any active on-demand bottom approval pill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalClickOutcome {
+    Approve {
+        device_id: String,
+        approval_id: Uuid,
+    },
+    Dismiss {
+        device_id: String,
+        approval_id: Uuid,
+    },
+    /// Click landed on the approval pill capsule outside the two buttons: consume so it NEVER
+    /// leaks a touch tap through to the underlying phone screen.
+    Consumed { device_id: String },
+}
+
+/// Hit-tests `(lx, ly)` against all tiles that currently have an active (unexpired) pending approval.
+/// Returns `Some(...)` whenever the click must be handled/consumed by the approval pill and MUST
+/// NOT leak through as a phone screen tap.
+pub fn route_approval_pill_click(
+    tiles: &[TileSnapshot],
+    layouts: &[TileLayout],
+    lx: f32,
+    ly: f32,
+    now: u64,
+) -> Option<ApprovalClickOutcome> {
+    for (tile, layout) in tiles.iter().zip(layouts.iter()) {
+        let Some(pending) = tile
+            .pending_approval
+            .as_ref()
+            .filter(|p| is_pending_approval_active(p, now))
+        else {
+            continue;
+        };
+        if let Some(action) = layout.hit_test_approval_pill(lx, ly) {
+            return Some(match action {
+                ApprovalPillAction::Approve => ApprovalClickOutcome::Approve {
+                    device_id: tile.descriptor.id.clone(),
+                    approval_id: pending.pending_id,
+                },
+                ApprovalPillAction::Dismiss => ApprovalClickOutcome::Dismiss {
+                    device_id: tile.descriptor.id.clone(),
+                    approval_id: pending.pending_id,
+                },
+                ApprovalPillAction::ConsumeOnly => ApprovalClickOutcome::Consumed {
+                    device_id: tile.descriptor.id.clone(),
+                },
+            });
+        }
+    }
+    None
+}
+
+/// Returns `(device_id, pending_id)` for the currently focused tile iff it has an active
+/// (unexpired) pending high-risk approval at `now`.
+pub fn active_pending_approval_for_focused(
+    tiles: &[TileSnapshot],
+    focused_device: Option<&str>,
+    now: u64,
+) -> Option<(String, Uuid)> {
+    let target = focused_device?;
+    let tile = tiles.iter().find(|t| t.descriptor.id == target)?;
+    let pending = tile
+        .pending_approval
+        .as_ref()
+        .filter(|p| is_pending_approval_active(p, now))?;
+    Some((tile.descriptor.id.clone(), pending.pending_id))
 }
 
 #[derive(Debug, Default)]
@@ -258,16 +361,18 @@ impl TrackpadSwipeState {
     }
 }
 
-/// Pure UI interaction state extracted so focus-loss, cursor-leave, and device-disconnect
-/// cleanup can be exhaustively verified in unit tests without a display server.
+/// Pure UI interaction state extracted so focus-loss, cursor-leave, approval-bar visibility,
+/// and device-disconnect cleanup can be exhaustively verified in unit tests without a display server.
 struct InteractionState {
     cursor_state: CursorState,
+    cursor_inside_window: bool,
     focused_device: Option<String>,
     hovered_top_device: Option<String>,
     pill_render_device: Option<String>,
     pill_opacity: f32,
     dragging_device: Option<String>,
     last_sent_move: Option<(i32, i32)>,
+    active_approval_devices: Vec<String>,
     trackpad: TrackpadSwipeState,
     modifiers: Modifiers,
 }
@@ -276,12 +381,14 @@ impl Default for InteractionState {
     fn default() -> Self {
         Self {
             cursor_state: CursorState::Outside,
+            cursor_inside_window: false,
             focused_device: None,
             hovered_top_device: None,
             pill_render_device: None,
             pill_opacity: 0.0,
             dragging_device: None,
             last_sent_move: None,
+            active_approval_devices: Vec::new(),
             trackpad: TrackpadSwipeState::default(),
             modifiers: Modifiers::default(),
         }
@@ -307,12 +414,65 @@ impl InteractionState {
         let had_hover = self.hovered_top_device.take().is_some();
         self.modifiers = Modifiers::default();
         self.trackpad.reset();
+        self.cursor_inside_window = false;
         self.cursor_state = CursorState::Outside;
         (pointer_up, had_hover)
     }
 
-    /// Prunes references to disconnected devices from focus, hover, pill, drag, and trackpad state.
-    /// Returns `true` if a removed device invalidated active drag/hover state and cursor should resync.
+    /// Synchronizes active (unexpired) approval-bar visibility against `tiles` at `now`.
+    ///
+    /// Whenever any tile's approval-bar visibility changes (appears, dismissed, approved, or
+    /// TTL-expired) while the pointer is inside the window, immediately recomputes and updates
+    /// `cursor_state` using the last known physical cursor coordinates so the OS cursor never
+    /// stays stuck in `TopPillButton` or `TouchHover` until the next `CursorMoved` event.
+    fn sync_approval_visibility_and_cursor(
+        &mut self,
+        tiles: &[TileSnapshot],
+        layouts: &[TileLayout],
+        cursor_phys: (f64, f64),
+        scale_factor: f64,
+        now: u64,
+    ) -> Option<CursorState> {
+        let next_approval_devices: Vec<String> = tiles
+            .iter()
+            .filter(|t| {
+                t.pending_approval
+                    .as_ref()
+                    .is_some_and(|p| is_pending_approval_active(p, now))
+            })
+            .map(|t| t.descriptor.id.clone())
+            .collect();
+        let visibility_changed = next_approval_devices != self.active_approval_devices;
+        self.active_approval_devices = next_approval_devices;
+
+        if !visibility_changed || !self.cursor_inside_window {
+            return None;
+        }
+
+        let (lx, ly) = physical_to_logical(cursor_phys.0, cursor_phys.1, scale_factor);
+        let approval_refs: Vec<&str> = self
+            .active_approval_devices
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let next = resolve_cursor_state_with_approvals(
+            layouts,
+            self.hovered_top_device.as_deref(),
+            self.dragging_device.as_deref(),
+            &approval_refs,
+            lx,
+            ly,
+        );
+        if next != self.cursor_state {
+            self.cursor_state = next;
+            Some(next)
+        } else {
+            None
+        }
+    }
+
+    /// Prunes references to disconnected devices from focus, hover, pill, drag, approval, and trackpad state.
+    /// Returns `true` if a removed device invalidated active drag/hover/approval state and cursor should resync.
     fn prune_disconnected(&mut self, live_ids: &[&str]) -> bool {
         let mut invalidated = false;
 
@@ -348,6 +508,13 @@ impl InteractionState {
         {
             self.pill_render_device = None;
             self.pill_opacity = 0.0;
+        }
+
+        let prev_approvals = self.active_approval_devices.len();
+        self.active_approval_devices
+            .retain(|id| live_ids.contains(&id.as_str()));
+        if self.active_approval_devices.len() != prev_approvals {
+            invalidated = true;
         }
 
         invalidated
@@ -478,10 +645,22 @@ impl MirrorApp {
     }
 
     fn sync_cursor_at_logical(&mut self, lx: f32, ly: f32) {
-        let next = resolve_cursor_state(
+        let now = now_ms();
+        let approval_ids: Vec<&str> = self
+            .tiles
+            .iter()
+            .filter(|t| {
+                t.pending_approval
+                    .as_ref()
+                    .is_some_and(|p| is_pending_approval_active(p, now))
+            })
+            .map(|t| t.descriptor.id.as_str())
+            .collect();
+        let next = resolve_cursor_state_with_approvals(
             &self.layouts,
             self.input.hovered_top_device.as_deref(),
             self.input.dragging_device.as_deref(),
+            &approval_ids,
             lx,
             ly,
         );
@@ -549,7 +728,35 @@ impl MirrorApp {
             .collect()
     }
 
+    fn sync_cursor_if_approval_visibility_changed(&mut self, now: u64) {
+        let (_, _, sf) = self.logical_viewport();
+        if let Some(next) = self.input.sync_approval_visibility_and_cursor(
+            &self.tiles,
+            &self.layouts,
+            self.cursor_phys,
+            sf,
+            now,
+        ) && let (Some(win), Some(cursors)) = (&self.window, &self.cursors)
+        {
+            win.set_cursor(cursors.cursor_for(next));
+        }
+    }
+
+    fn clear_local_pending_approval(&mut self, device_id: &str, approval_id: Uuid, now: u64) {
+        if let Some(tile) = self.tiles.iter_mut().find(|t| t.descriptor.id == device_id)
+            && tile
+                .pending_approval
+                .as_ref()
+                .is_some_and(|p| p.pending_id == approval_id)
+        {
+            tile.pending_approval = None;
+        }
+        self.sync_cursor_if_approval_visibility_changed(now);
+    }
+
     fn refresh_layout(&mut self) {
+        let now = now_ms();
+        let _ = self.client.prune_expired_approvals(now);
         self.tiles = self.client.snapshots();
         let specs = Self::build_specs(&self.tiles);
 
@@ -581,9 +788,23 @@ impl MirrorApp {
             .iter()
             .map(|t| t.descriptor.id.as_str())
             .collect();
-        if self.input.prune_disconnected(&live_ids) {
-            let (lx, ly) = physical_to_logical(self.cursor_phys.0, self.cursor_phys.1, sf);
-            self.sync_cursor_at_logical(lx, ly);
+        let disconnected = self.input.prune_disconnected(&live_ids);
+        let approval_cursor = self.input.sync_approval_visibility_and_cursor(
+            &self.tiles,
+            &self.layouts,
+            self.cursor_phys,
+            sf,
+            now,
+        );
+        if disconnected {
+            if self.input.cursor_inside_window {
+                let (lx, ly) = physical_to_logical(self.cursor_phys.0, self.cursor_phys.1, sf);
+                self.sync_cursor_at_logical(lx, ly);
+            }
+        } else if let Some(next) = approval_cursor
+            && let (Some(win), Some(cursors)) = (&self.window, &self.cursors)
+        {
+            win.set_cursor(cursors.cursor_for(next));
         }
     }
 
@@ -668,6 +889,37 @@ impl MirrorApp {
                     }
                 }
 
+                // 1.5 On-demand bottom high-risk approval pill: handle Approve / Dismiss / ConsumeOnly
+                // strictly BEFORE phone screen touch hit-testing so clicks NEVER leak a tap!
+                let now = now_ms();
+                if let Some(outcome) =
+                    route_approval_pill_click(&self.tiles, &self.layouts, lx, ly, now)
+                {
+                    match outcome {
+                        ApprovalClickOutcome::Approve {
+                            device_id,
+                            approval_id,
+                        } => {
+                            self.input.focused_device = Some(device_id.clone());
+                            self.client.approve_pending(&device_id, approval_id);
+                            self.clear_local_pending_approval(&device_id, approval_id, now);
+                        }
+                        ApprovalClickOutcome::Dismiss {
+                            device_id,
+                            approval_id,
+                        } => {
+                            self.input.focused_device = Some(device_id.clone());
+                            self.client.dismiss_pending(&device_id, approval_id);
+                            self.clear_local_pending_approval(&device_id, approval_id, now);
+                        }
+                        ApprovalClickOutcome::Consumed { device_id } => {
+                            self.input.focused_device = Some(device_id);
+                        }
+                    }
+                    self.request_redraw_if_visible();
+                    return;
+                }
+
                 // 2. Inside live phone display -> start touch press/drag with active pressed cursor.
                 if let Some(hit) =
                     hit_test_physical(&self.layouts, self.cursor_phys.0, self.cursor_phys.1, sf)
@@ -715,6 +967,7 @@ impl MirrorApp {
 
     fn handle_pointer_move(&mut self, phys_x: f64, phys_y: f64) {
         self.cursor_phys = (phys_x, phys_y);
+        self.input.cursor_inside_window = true;
         let (_, _, sf) = self.logical_viewport();
         let (lx, ly) = physical_to_logical(phys_x, phys_y, sf);
 
@@ -796,11 +1049,18 @@ impl MirrorApp {
     }
 
     fn handle_key(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) {
-        let action = resolve_key_action(
+        let now = now_ms();
+        let focused_pending = active_pending_approval_for_focused(
+            &self.tiles,
+            self.input.focused_device.as_deref(),
+            now,
+        );
+        let action = resolve_key_action_with_approval(
             &event.logical_key,
             event.text.as_deref(),
             self.input.modifiers.state(),
             event.state,
+            focused_pending.is_some(),
         );
 
         match action {
@@ -831,6 +1091,20 @@ impl MirrorApp {
             KeyDispatchAction::Release => {
                 if let Some(target) = self.input.focused_device.clone() {
                     self.client.release(&target);
+                    self.request_redraw_if_visible();
+                }
+            }
+            KeyDispatchAction::ApprovePending => {
+                if let Some((target, approval_id)) = focused_pending {
+                    self.client.approve_pending(&target, approval_id);
+                    self.clear_local_pending_approval(&target, approval_id, now);
+                    self.request_redraw_if_visible();
+                }
+            }
+            KeyDispatchAction::DismissPending => {
+                if let Some((target, approval_id)) = focused_pending {
+                    self.client.dismiss_pending(&target, approval_id);
+                    self.clear_local_pending_approval(&target, approval_id, now);
                     self.request_redraw_if_visible();
                 }
             }
@@ -1034,6 +1308,7 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                 self.handle_pointer_move(position.x, position.y);
             }
             WindowEvent::CursorLeft { .. } => {
+                self.input.cursor_inside_window = false;
                 self.input.trackpad.reset();
                 self.apply_cursor_state(CursorState::Outside);
                 if self.input.hovered_top_device.take().is_some() {
@@ -1124,14 +1399,20 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        APP_DISPLAY_NAME, InteractionState, KeyDispatchAction, TrackpadSwipeState,
-        compute_trackpad_swipe_points, rescale_cursor_physical, resolve_key_action,
-        resolve_window_title, should_skip_redraw, step_pill_opacity,
+        APP_DISPLAY_NAME, ApprovalClickOutcome, InteractionState, KeyDispatchAction,
+        TrackpadSwipeState, active_pending_approval_for_focused, compute_trackpad_swipe_points,
+        rescale_cursor_physical, resolve_key_action, resolve_key_action_with_approval,
+        resolve_window_title, route_approval_pill_click, should_skip_redraw, step_pill_opacity,
     };
-    use crate::cursor::CursorState;
+    use crate::client::TileSnapshot;
+    use crate::cursor::{CursorState, resolve_cursor_state_with_approvals};
     use crate::layout::{TileSpec, compute_grid_layout, hit_test_physical};
-    use mgo_core::HumanInputEvent;
+    use mgo_core::{
+        ConnectionState, ControlOwner, DeviceCapabilities, DeviceDescriptor, HumanInputEvent,
+        LatencyStats, PendingApproval, Platform, TargetKind,
+    };
     use std::time::{Duration, Instant};
+    use uuid::Uuid;
     use winit::event::{ElementState, TouchPhase};
     use winit::keyboard::{Key, ModifiersState, NamedKey};
 
@@ -1585,5 +1866,323 @@ mod tests {
         // All devices disconnect -> focused_device becomes None.
         assert!(st.prune_disconnected(&[]));
         assert!(st.focused_device.is_none());
+    }
+
+    fn make_tile_snapshot(id: &str, pending_approval: Option<PendingApproval>) -> TileSnapshot {
+        TileSnapshot {
+            descriptor: DeviceDescriptor {
+                id: id.to_string(),
+                name: id.to_string(),
+                platform: Platform::Ios,
+                target_kind: TargetKind::AttachedPhone,
+                state: ConnectionState::Ready,
+                is_mock: true,
+                width: 1170,
+                height: 2532,
+                node_id: "node-test".to_string(),
+                remote_peer_id: None,
+                capabilities: DeviceCapabilities::default(),
+                detail: None,
+            },
+            session_id: Some(Uuid::new_v4()),
+            owner: ControlOwner::Idle,
+            fence_epoch: 1,
+            reconnecting: false,
+            latest_frame: None,
+            frame_generation: 0,
+            frames_decoded: 0,
+            last_backend: None,
+            latency: LatencyStats::default(),
+            pending_approval,
+        }
+    }
+
+    #[test]
+    fn approval_pill_click_routes_approve_dismiss_and_never_leaks_tap_to_phone() {
+        let now = 5_000_000u64;
+        let approval_id = Uuid::new_v4();
+        let pending = PendingApproval {
+            pending_id: approval_id,
+            session_id: Uuid::new_v4(),
+            device_id: "ios:phone-1".to_string(),
+            app_id: Some("com.example.wallet".to_string()),
+            action_kind: "text".to_string(),
+            payload_digest: "a".repeat(64),
+            created_at_ms: now - 1_000,
+            expires_at_ms: now + 30_000,
+        };
+
+        let tiles = vec![
+            make_tile_snapshot("ios:phone-1", Some(pending.clone())),
+            make_tile_snapshot("ios:phone-2", None),
+        ];
+        let specs = vec![
+            TileSpec {
+                device_id: "ios:phone-1".to_string(),
+                device_width: 1170,
+                device_height: 2532,
+                is_desktop: false,
+            },
+            TileSpec {
+                device_id: "ios:phone-2".to_string(),
+                device_width: 1170,
+                device_height: 2532,
+                is_desktop: false,
+            },
+        ];
+        let layouts = compute_grid_layout(800.0, 720.0, &specs);
+        let tile1 = &layouts[0];
+        let tile2 = &layouts[1];
+
+        // 1. Clicking Approve green check on phone-1 routes to Approve (even though coordinates
+        //    physically overlap `tile1.screen_rect`, the pill intercepts BEFORE phone tap!).
+        let (ax, ay) = tile1.approval_approve_center();
+        assert!(tile1.contains_rounded_screen(ax, ay));
+        assert_eq!(
+            route_approval_pill_click(&tiles, &layouts, ax, ay, now),
+            Some(ApprovalClickOutcome::Approve {
+                device_id: "ios:phone-1".to_string(),
+                approval_id,
+            })
+        );
+        assert_eq!(
+            resolve_cursor_state_with_approvals(&layouts, None, None, &["ios:phone-1"], ax, ay),
+            CursorState::TopPillButton
+        );
+
+        // 2. Clicking Dismiss X on phone-1 routes to Dismiss without leaking to phone screen.
+        let (dx, dy) = tile1.approval_dismiss_center();
+        assert_eq!(
+            route_approval_pill_click(&tiles, &layouts, dx, dy, now),
+            Some(ApprovalClickOutcome::Dismiss {
+                device_id: "ios:phone-1".to_string(),
+                approval_id,
+            })
+        );
+        assert_eq!(
+            resolve_cursor_state_with_approvals(&layouts, None, None, &["ios:phone-1"], dx, dy),
+            CursorState::TopPillButton
+        );
+
+        // 3. Clicking the translucent pill body consumes the click without leaking a phone tap.
+        let body_x = tile1.approval_pill_rect.x + tile1.approval_pill_rect.h * 0.5;
+        let body_y = tile1.approval_pill_rect.y + tile1.approval_pill_rect.h * 0.5;
+        assert_eq!(
+            route_approval_pill_click(&tiles, &layouts, body_x, body_y, now),
+            Some(ApprovalClickOutcome::Consumed {
+                device_id: "ios:phone-1".to_string(),
+            })
+        );
+        assert_eq!(
+            resolve_cursor_state_with_approvals(
+                &layouts,
+                None,
+                None,
+                &["ios:phone-1"],
+                body_x,
+                body_y
+            ),
+            CursorState::Outside
+        );
+
+        // 4. Clicking phone-2 (NO pending approval) at its bottom region is NOT intercepted!
+        let (ax2, ay2) = tile2.approval_approve_center();
+        assert_eq!(
+            route_approval_pill_click(&tiles, &layouts, ax2, ay2, now),
+            None
+        );
+
+        // 5. Once TTL expires (`now >= expires_at_ms`), clicks pass through cleanly to phone-1.
+        assert_eq!(
+            route_approval_pill_click(&tiles, &layouts, ax, ay, pending.expires_at_ms),
+            None
+        );
+    }
+
+    #[test]
+    fn approval_keyboard_shortcuts_route_to_focused_tile_and_respect_ttl() {
+        let now = 9_000_000u64;
+        let p2_id = Uuid::new_v4();
+        let p2 = PendingApproval {
+            pending_id: p2_id,
+            session_id: Uuid::new_v4(),
+            device_id: "ios:phone-2".to_string(),
+            app_id: Some("com.example.bank".to_string()),
+            action_kind: "tap".to_string(),
+            payload_digest: "c".repeat(64),
+            created_at_ms: now - 5_000,
+            expires_at_ms: now + 25_000,
+        };
+        let tiles = vec![
+            make_tile_snapshot("ios:phone-1", None),
+            make_tile_snapshot("ios:phone-2", Some(p2.clone())),
+        ];
+
+        let cmd = ModifiersState::SUPER;
+        let ctrl = ModifiersState::CONTROL;
+        let none = ModifiersState::empty();
+
+        // Focused on phone-1 (no pending approval):
+        // - Cmd/Ctrl+Enter is a safe no-op (`None`).
+        // - Esc continues to forward `Back` to the phone.
+        let f1 = active_pending_approval_for_focused(&tiles, Some("ios:phone-1"), now);
+        assert!(f1.is_none());
+        for m in [cmd, ctrl] {
+            assert_eq!(
+                resolve_key_action_with_approval(
+                    &Key::Named(NamedKey::Enter),
+                    None,
+                    m,
+                    ElementState::Pressed,
+                    f1.is_some(),
+                ),
+                KeyDispatchAction::None
+            );
+        }
+        assert_eq!(
+            resolve_key_action_with_approval(
+                &Key::Named(NamedKey::Escape),
+                None,
+                none,
+                ElementState::Pressed,
+                f1.is_some(),
+            ),
+            KeyDispatchAction::SendKey("Back")
+        );
+
+        // Focused on phone-2 (active pending approval):
+        // - Cmd+Enter and Ctrl+Enter both route `ApprovePending` to phone-2's `p2_id`.
+        // - Esc routes `DismissPending` instead of leaking `Back` to phone-2.
+        let f2 = active_pending_approval_for_focused(&tiles, Some("ios:phone-2"), now);
+        assert_eq!(f2, Some(("ios:phone-2".to_string(), p2_id)));
+        for m in [cmd, ctrl] {
+            assert_eq!(
+                resolve_key_action_with_approval(
+                    &Key::Named(NamedKey::Enter),
+                    None,
+                    m,
+                    ElementState::Pressed,
+                    f2.is_some(),
+                ),
+                KeyDispatchAction::ApprovePending
+            );
+        }
+        assert_eq!(
+            resolve_key_action_with_approval(
+                &Key::Named(NamedKey::Escape),
+                None,
+                none,
+                ElementState::Pressed,
+                f2.is_some(),
+            ),
+            KeyDispatchAction::DismissPending
+        );
+
+        // After TTL expiration, phone-2's approval is no longer active so shortcuts revert cleanly.
+        let f2_expired =
+            active_pending_approval_for_focused(&tiles, Some("ios:phone-2"), p2.expires_at_ms);
+        assert!(f2_expired.is_none());
+        assert_eq!(
+            resolve_key_action_with_approval(
+                &Key::Named(NamedKey::Enter),
+                None,
+                cmd,
+                ElementState::Pressed,
+                f2_expired.is_some(),
+            ),
+            KeyDispatchAction::None
+        );
+        assert_eq!(
+            resolve_key_action_with_approval(
+                &Key::Named(NamedKey::Escape),
+                None,
+                none,
+                ElementState::Pressed,
+                f2_expired.is_some(),
+            ),
+            KeyDispatchAction::SendKey("Back")
+        );
+    }
+
+    #[test]
+    fn cursor_state_resyncs_immediately_when_approval_bar_appears_dismisses_or_expires() {
+        let now = 7_000_000u64;
+        let specs = vec![TileSpec {
+            device_id: "ios:phone-1".to_string(),
+            device_width: 1170,
+            device_height: 2532,
+            is_desktop: false,
+        }];
+        let layouts = compute_grid_layout(346.0, 720.0, &specs);
+        let tile = &layouts[0];
+        let (ax, ay) = tile.approval_approve_center();
+        let cursor_phys = (ax as f64 * 2.0, ay as f64 * 2.0);
+
+        // Pointer is stationary inside the window over the Approve button spot (currently idle screen).
+        let mut st = InteractionState {
+            cursor_state: CursorState::TouchHover,
+            cursor_inside_window: true,
+            focused_device: Some("ios:phone-1".to_string()),
+            ..Default::default()
+        };
+
+        let idle_tiles = vec![make_tile_snapshot("ios:phone-1", None)];
+        // Initial idle sync: no visibility change, stays TouchHover.
+        assert_eq!(
+            st.sync_approval_visibility_and_cursor(&idle_tiles, &layouts, cursor_phys, 2.0, now),
+            None
+        );
+        assert_eq!(st.cursor_state, CursorState::TouchHover);
+
+        // 1. Approval bar appears via poll (ZERO CursorMoved event!) -> cursor immediately becomes TopPillButton.
+        let pending = PendingApproval {
+            pending_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            device_id: "ios:phone-1".to_string(),
+            app_id: Some("com.example.wallet".to_string()),
+            action_kind: "text".to_string(),
+            payload_digest: "d".repeat(64),
+            created_at_ms: now,
+            expires_at_ms: now + 30_000,
+        };
+        let active_tiles = vec![make_tile_snapshot("ios:phone-1", Some(pending.clone()))];
+        assert_eq!(
+            st.sync_approval_visibility_and_cursor(&active_tiles, &layouts, cursor_phys, 2.0, now),
+            Some(CursorState::TopPillButton)
+        );
+        assert_eq!(st.cursor_state, CursorState::TopPillButton);
+
+        // 2. Approval bar disappears via Dismiss/Approve (ZERO CursorMoved event!) -> cursor immediately reverts to TouchHover.
+        assert_eq!(
+            st.sync_approval_visibility_and_cursor(&idle_tiles, &layouts, cursor_phys, 2.0, now),
+            Some(CursorState::TouchHover)
+        );
+        assert_eq!(st.cursor_state, CursorState::TouchHover);
+
+        // 3. Approval bar appears again, then expires by TTL (`now = expires_at_ms`, ZERO CursorMoved!) -> reverts to TouchHover.
+        assert_eq!(
+            st.sync_approval_visibility_and_cursor(&active_tiles, &layouts, cursor_phys, 2.0, now),
+            Some(CursorState::TopPillButton)
+        );
+        assert_eq!(
+            st.sync_approval_visibility_and_cursor(
+                &active_tiles,
+                &layouts,
+                cursor_phys,
+                2.0,
+                pending.expires_at_ms
+            ),
+            Some(CursorState::TouchHover)
+        );
+        assert_eq!(st.cursor_state, CursorState::TouchHover);
+
+        // 4. When pointer is outside the window, approval visibility change must NOT hijack Outside cursor.
+        st.cursor_inside_window = false;
+        st.cursor_state = CursorState::Outside;
+        assert_eq!(
+            st.sync_approval_visibility_and_cursor(&active_tiles, &layouts, cursor_phys, 2.0, now),
+            None
+        );
+        assert_eq!(st.cursor_state, CursorState::Outside);
     }
 }
