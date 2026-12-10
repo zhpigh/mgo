@@ -601,6 +601,7 @@ async fn run_device_worker(
                                     }
                                 }
                                 wake();
+                                tokio::task::yield_now().await;
                             }
                             Ok(None) => {}
                             Err(err) => {

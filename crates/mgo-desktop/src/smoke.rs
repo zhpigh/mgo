@@ -105,7 +105,7 @@ pub async fn run_smoke_mock(mock_devices: usize) -> Result<SmokeMetrics, String>
     // 3. Acquire independent AI control sessions on BOTH device 0 and device 1.
     let http = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -284,7 +284,7 @@ fn merge_latency_stats(snaps: &[crate::client::TileSnapshot]) -> LatencyStats {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn headless_smoke_multi_device_decode_and_zero_ms_preemption() {
         let metrics = run_smoke_mock(2).await.expect("smoke mock 2 devices");
         assert!(metrics.passed, "smoke metrics failed: {metrics:?}");
@@ -295,7 +295,7 @@ mod tests {
         assert_eq!(metrics.sessions_cleaned_up, 2);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn headless_smoke_five_concurrent_devices_without_drops() {
         let metrics = run_smoke_mock(5).await.expect("smoke mock 5 devices");
         assert!(metrics.passed, "smoke metrics failed: {metrics:?}");

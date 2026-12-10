@@ -18,6 +18,7 @@ use openh264::decoder::Decoder as OpenH264Decoder;
 use openh264::formats::YUVSource;
 use serde::Serialize;
 use std::time::Instant;
+#[cfg(target_os = "macos")]
 use tracing::warn;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -142,13 +143,17 @@ impl FrameDecoder {
 
     /// Creates a decoder forcing the cross-platform `openh264` software path (useful for tests).
     pub fn new_software_only() -> Self {
-        let mut dec = Self::new();
         #[cfg(target_os = "macos")]
         {
+            let mut dec = Self::new();
             dec.vt = None;
             dec.vt_disabled = true;
+            dec
         }
-        dec
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self::new()
+        }
     }
 
     pub fn cached_sps_pps(&self) -> Option<&[u8]> {
