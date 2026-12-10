@@ -6,7 +6,10 @@ pub mod peer;
 pub mod session;
 pub mod verifier;
 
-pub use approval::{ApprovalToken, HighRiskPolicy, compute_approval_digest};
+pub use approval::{
+    ApprovalToken, DEFAULT_APPROVAL_TTL_MS, HighRiskPolicy, MAX_APPROVAL_TTL_MS, PendingApproval,
+    compute_approval_digest,
+};
 pub use audit::{AuditEntry, AuditGap, AuditJournal, AuditReport};
 pub use backend::{ActionExecResult, BackendError, CompositeBackend, ControlBackend, StreamHandle};
 pub use domain::{

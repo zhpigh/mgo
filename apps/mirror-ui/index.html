@@ -114,6 +114,42 @@
     }
     .dot.ai { background: var(--ai); box-shadow: 0 0 8px var(--ai); }
     .dot.human { background: var(--human); box-shadow: 0 0 8px var(--human); }
+    .dot.reconnecting {
+      background: var(--warn);
+      box-shadow: 0 0 8px var(--warn);
+      animation: pulse-warn 1.2s ease-in-out infinite;
+    }
+    @keyframes pulse-warn {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.4; transform: scale(0.85); }
+    }
+    .reconnect-badge {
+      position: absolute; top: 10px; left: 10px; z-index: 9;
+      display: flex; align-items: center; gap: 6px;
+      padding: 4px 9px; border-radius: 999px;
+      background: rgba(10, 15, 28, 0.78);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+      font-size: 10px; color: #fde68a; letter-spacing: 0.2px;
+      opacity: 0; pointer-events: none;
+      transition: opacity 160ms ease;
+    }
+    .phone-frame.reconnecting .reconnect-badge { opacity: 1; }
+    .approval-bar {
+      position: absolute; left: 10px; right: 10px; bottom: 10px; z-index: 12;
+      display: none; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 7px 10px; border-radius: 14px;
+      background: rgba(10, 15, 28, 0.88);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+      font-size: 11px; color: var(--text); line-height: 1.3;
+    }
+    .approval-bar.visible { display: flex; }
+    .approval-meta {
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      color: #fde68a; font-size: 10px;
+    }
+    .approval-actions { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
     .dev-title { font-weight: 600; max-width: 120px; overflow: hidden; text-overflow: ellipsis; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); font-size: 10px; }
     .mock-badge {
@@ -188,6 +224,8 @@
 
     /** Active device cards keyed by `device.id` */
     const cards = new Map();
+    const RECONNECT_DELAYS_MS = [500, 1000, 2000, 5000];
+    let unloading = false;
 
     function escapeHtml(value) {
       return String(value ?? "")
@@ -244,6 +282,12 @@
         this.codecConfigured = false;
         this.latencies = [];
         this.disposed = false;
+        this.reconnectAttempt = 0;
+        this.reconnectTimer = null;
+        this.reconnecting = false;
+        this.lastOwner = { kind: "idle" };
+        this.lastFenceEpoch = 0;
+        this.pendingApproval = null;
         this.el = this.buildDom(dev);
         stage.appendChild(this.el);
         this.connect();
@@ -324,7 +368,27 @@
           this.sendHuman({ type: "pointer_up", x, y });
         });
 
-        wrap.appendChild(this.canvas);
+        const reconnectBadge = document.createElement("div");
+        reconnectBadge.className = "reconnect-badge";
+        const reconnectDot = document.createElement("span");
+        reconnectDot.className = "dot reconnecting";
+        const reconnectText = document.createElement("span");
+        reconnectText.textContent = "reconnecting…";
+        reconnectBadge.append(reconnectDot, reconnectText);
+
+        this.approvalBarEl = document.createElement("div");
+        this.approvalBarEl.className = "approval-bar";
+        this.approvalMetaEl = document.createElement("span");
+        this.approvalMetaEl.className = "approval-meta";
+        const approvalActions = document.createElement("div");
+        approvalActions.className = "approval-actions";
+        approvalActions.append(
+          mkBtn("Approve", "human", () => this.approvePending()),
+          mkBtn("Deny", "release", () => this.dismissPending())
+        );
+        this.approvalBarEl.append(this.approvalMetaEl, approvalActions);
+
+        wrap.append(this.canvas, reconnectBadge, this.approvalBarEl);
         frame.append(pill, wrap);
         return frame;
       }
@@ -340,11 +404,90 @@
       }
 
       updateState(owner, fenceEpoch) {
-        const kind = owner && owner.kind ? owner.kind : "idle";
-        this.dotEl.className = "dot " + kind;
+        this.lastOwner = owner || { kind: "idle" };
+        this.lastFenceEpoch = fenceEpoch || 0;
+        const kind = this.lastOwner.kind || "idle";
+        this.dotEl.className = this.reconnecting ? "dot reconnecting" : "dot " + kind;
         this.el.classList.toggle("owner-human", kind === "human");
         this.el.classList.toggle("owner-ai", kind === "ai");
-        this.fenceEl.textContent = "#" + (fenceEpoch || 0);
+        this.fenceEl.textContent = "#" + this.lastFenceEpoch;
+      }
+
+      setReconnecting(active) {
+        this.reconnecting = active;
+        this.el.classList.toggle("reconnecting", active);
+        if (active) {
+          this.dotEl.className = "dot reconnecting";
+        } else {
+          this.updateState(this.lastOwner, this.lastFenceEpoch);
+        }
+      }
+
+      setPendingApproval(pending) {
+        this.pendingApproval = pending;
+        if (!pending) {
+          this.approvalBarEl.classList.remove("visible");
+          return;
+        }
+        const shortDigest = String(pending.payload_digest || "").slice(0, 10);
+        const appPart = pending.app_id ? ` · ${pending.app_id}` : "";
+        this.approvalMetaEl.textContent = `Approve ${pending.action_kind}${appPart} (${shortDigest}…)`;
+        this.approvalBarEl.classList.add("visible");
+      }
+
+      async approvePending() {
+        const pending = this.pendingApproval;
+        if (!pending) return;
+        try {
+          const res = await fetch(`/api/v2/sessions/${pending.session_id}/human/approve`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              pending_id: pending.pending_id,
+              approver: "mirror-ui",
+            }),
+          });
+          if (res.ok) {
+            const token = await res.json();
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(JSON.stringify(token)).catch(() => {});
+            }
+            this.setPendingApproval(null);
+          }
+        } catch (e) {
+          console.warn("human approval failed:", e);
+        }
+      }
+
+      async dismissPending() {
+        const pending = this.pendingApproval;
+        if (!pending) return;
+        try {
+          await fetch(`/api/v2/approvals/pending/${pending.pending_id}`, {
+            method: "DELETE",
+          });
+        } catch (_) {}
+        this.setPendingApproval(null);
+      }
+
+      resetDecoder() {
+        if (this.videoDecoder) {
+          try {
+            if (this.videoDecoder.state !== "closed") this.videoDecoder.close();
+          } catch (_) {}
+          this.videoDecoder = null;
+        }
+        this.codecConfigured = false;
+      }
+
+      deleteSession(sessionId) {
+        if (!sessionId) return;
+        try {
+          fetch(`/api/v2/sessions/${sessionId}`, {
+            method: "DELETE",
+            keepalive: true,
+          }).catch(() => {});
+        } catch (_) {}
       }
 
       recordLatency(tsMs) {
@@ -381,7 +524,7 @@
       }
 
       handleH264(kind, tsMs, payload) {
-        if (!("VideoDecoder" in window)) return;
+        if (!("VideoDecoder" in window)) return false;
         if (kind === 1) {
           // Cache SPS/PPS config NALs and configure VideoDecoder with dynamic avc1.PPCCLL
           this.spsPps = new Uint8Array(payload);
@@ -396,13 +539,13 @@
           } catch (e) {
             console.warn("H264 SPS configure failed:", e);
           }
-          return;
+          return false;
         }
         if (!this.codecConfigured) {
           try {
             this.ensureDecoder(deriveAvcCodecFromSps(this.spsPps));
           } catch (_) {
-            return;
+            return false;
           }
         }
         // Prepend cached SPS/PPS to every keyframe (`kind === 2`) so WebCodecs decodes reliably
@@ -413,22 +556,30 @@
             timestamp: Number(tsMs) * 1000,
             data,
           }));
+          return true;
         } catch (e) {
           console.warn("H264 decode failed:", e);
+          return false;
         }
       }
 
       async handlePng(payload) {
-        const blob = new Blob([payload], { type: "image/png" });
-        const bmp = await createImageBitmap(blob);
-        if (this.canvas.width !== bmp.width || this.canvas.height !== bmp.height) {
-          this.canvas.width = bmp.width;
-          this.canvas.height = bmp.height;
-          this.devWidth = bmp.width;
-          this.devHeight = bmp.height;
+        try {
+          const blob = new Blob([payload], { type: "image/png" });
+          const bmp = await createImageBitmap(blob);
+          if (this.canvas.width !== bmp.width || this.canvas.height !== bmp.height) {
+            this.canvas.width = bmp.width;
+            this.canvas.height = bmp.height;
+            this.devWidth = bmp.width;
+            this.devHeight = bmp.height;
+          }
+          this.ctx.drawImage(bmp, 0, 0);
+          bmp.close();
+          return true;
+        } catch (e) {
+          console.warn("PNG decode failed:", e);
+          return false;
         }
-        this.ctx.drawImage(bmp, 0, 0);
-        bmp.close();
       }
 
       sendHuman(msg) {
@@ -463,25 +614,71 @@
         }
       }
 
-      async connect() {
-        try {
-          const res = await fetch("/api/v2/sessions", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ device_id: this.dev.id }),
-          });
-          if (!res.ok || this.disposed) return;
-          const sess = await res.json();
-          this.sessionId = sess.session_id;
-          this.updateState(sess.owner, sess.fence_epoch);
+      async ensureSession() {
+        if (this.sessionId) {
+          try {
+            const check = await fetch(`/api/v2/sessions/${this.sessionId}`);
+            if (check.ok) {
+              const sess = await check.json();
+              if (!this.disposed) this.updateState(sess.owner, sess.fence_epoch);
+              return !this.disposed;
+            }
+          } catch (_) {
+            return false;
+          }
+          this.sessionId = null;
+        }
 
+        const res = await fetch("/api/v2/sessions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ device_id: this.dev.id }),
+        });
+        if (!res.ok) return false;
+        const sess = await res.json();
+        if (this.disposed || unloading) {
+          this.deleteSession(sess.session_id);
+          return false;
+        }
+        this.sessionId = sess.session_id;
+        this.updateState(sess.owner, sess.fence_epoch);
+        return true;
+      }
+
+      scheduleReconnect() {
+        if (this.disposed || unloading || this.reconnectTimer !== null) return;
+        this.setReconnecting(true);
+        const delay = RECONNECT_DELAYS_MS[Math.min(this.reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)];
+        this.reconnectAttempt = Math.min(this.reconnectAttempt + 1, RECONNECT_DELAYS_MS.length - 1);
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          if (!this.disposed && !unloading) {
+            this.connect();
+          }
+        }, delay);
+      }
+
+      async connect() {
+        if (this.disposed || unloading) return;
+        if (this.reconnectTimer !== null) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        try {
+          const ready = await this.ensureSession();
+          if (!ready || this.disposed || unloading) {
+            if (!this.disposed && !unloading) this.scheduleReconnect();
+            return;
+          }
+
+          this.resetDecoder();
           const proto = location.protocol === "https:" ? "wss:" : "ws:";
           const ws = new WebSocket(`${proto}//${location.host}/ws/v2/sessions/${this.sessionId}/mirror`);
           ws.binaryType = "arraybuffer";
           this.ws = ws;
 
           ws.onmessage = async (evt) => {
-            if (this.disposed) return;
+            if (this.disposed || this.ws !== ws) return;
             if (typeof evt.data === "string") {
               const msg = JSON.parse(evt.data);
               if (msg.type === "init") {
@@ -502,26 +699,75 @@
             const tsMs = view.getBigUint64(5, false);
             const payload = buf.subarray(13);
             this.recordLatency(tsMs);
-            if (kind === 4) {
-              await this.handlePng(payload);
-            } else {
-              this.handleH264(kind, tsMs, payload);
+            const frameOk = kind === 4
+              ? await this.handlePng(payload)
+              : this.handleH264(kind, tsMs, payload);
+            if (frameOk) {
+              // Reset backoff only upon successful frame receipt.
+              this.reconnectAttempt = 0;
+              if (this.reconnecting) {
+                this.setReconnecting(false);
+              }
             }
+          };
+
+          ws.onerror = () => {
+            if (this.disposed || this.ws !== ws) return;
+            try { ws.close(); } catch (_) {}
+          };
+
+          ws.onclose = () => {
+            if (this.disposed || this.ws !== ws) return;
+            this.ws = null;
+            this.scheduleReconnect();
           };
         } catch (e) {
           console.warn("session connect failed:", e);
+          this.scheduleReconnect();
         }
       }
 
       dispose() {
         this.disposed = true;
-        if (this.ws) { try { this.ws.close(); } catch (_) {} }
-        if (this.videoDecoder) { try { this.videoDecoder.close(); } catch (_) {} }
+        if (this.reconnectTimer !== null) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        const sid = this.sessionId;
+        this.sessionId = null;
+        if (this.ws) {
+          this.ws.onclose = null;
+          this.ws.onerror = null;
+          this.ws.onmessage = null;
+          try { this.ws.close(); } catch (_) {}
+          this.ws = null;
+        }
+        this.resetDecoder();
+        this.deleteSession(sid);
         this.el.remove();
       }
     }
 
+    async function syncPendingApprovals() {
+      if (unloading || cards.size === 0) return;
+      try {
+        const res = await fetch("/api/v2/approvals/pending");
+        if (!res.ok) return;
+        const list = await res.json();
+        const byDevice = new Map();
+        for (const item of (list || [])) {
+          if (!byDevice.has(item.device_id)) {
+            byDevice.set(item.device_id, item);
+          }
+        }
+        for (const [devId, card] of cards.entries()) {
+          card.setPendingApproval(byDevice.get(devId) || null);
+        }
+      } catch (_) {}
+    }
+
     async function syncDevices() {
+      if (unloading) return;
       try {
         const res = await fetch("/api/v2/devices");
         if (!res.ok) return;
@@ -543,6 +789,7 @@
         }
         emptyState.style.display = cards.size === 0 ? "block" : "none";
         deviceCount.textContent = `${cards.size} device${cards.size === 1 ? "" : "s"}`;
+        await syncPendingApprovals();
       } catch (_) {}
     }
 
@@ -574,8 +821,21 @@
     });
 
     syncDevices();
-    setInterval(syncDevices, 2000);
-    setInterval(refreshAudit, 1200);
+    const syncInterval = setInterval(syncDevices, 2000);
+    const auditInterval = setInterval(refreshAudit, 1200);
+
+    function cleanupAllSessions() {
+      if (unloading) return;
+      unloading = true;
+      clearInterval(syncInterval);
+      clearInterval(auditInterval);
+      for (const card of cards.values()) {
+        card.dispose();
+      }
+      cards.clear();
+    }
+    window.addEventListener("pagehide", cleanupAllSessions);
+    window.addEventListener("beforeunload", cleanupAllSessions);
   </script>
 </body>
 </html>

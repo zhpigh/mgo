@@ -3,7 +3,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
@@ -12,8 +12,8 @@ use mgo_core::{
     Action, ActionOutcome, ApprovalToken, AuditJournal, AuditReport, CompositeBackend,
     ConnectionState, ControlBackend, DeviceDescriptor, EffectEvidence, EffectVerdict,
     EffectVerifyConfig, ErrorCode, HighRiskPolicy, HumanInputEvent, MgoNodeInfo, ObserveSnapshot,
-    PeerChallenge, PeerPublicView, PeerRegistry, Platform, SessionManager, SessionView,
-    encode_rgba_to_png, now_ms, verify_frame_effect,
+    PeerChallenge, PeerPublicView, PeerRegistry, PendingApproval, Platform, SessionManager,
+    SessionView, encode_rgba_to_png, now_ms, verify_frame_effect,
 };
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -203,6 +203,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v2/sessions/{id}/human/takeover", post(human_takeover))
         .route("/api/v2/sessions/{id}/human/release", post(human_release))
         .route("/api/v2/sessions/{id}/human/input", post(human_input))
+        .route("/api/v2/sessions/{id}/human/approve", post(human_approve))
+        .route("/api/v2/approvals/pending", get(list_pending_approvals))
+        .route(
+            "/api/v2/approvals/pending/{pending_id}",
+            delete(dismiss_pending_approval),
+        )
         .route("/api/v2/sessions/{id}/ai/acquire", post(ai_acquire))
         .route("/api/v2/sessions/{id}/ai/action", post(ai_action))
         .route("/api/v2/sessions/{id}/observe", get(observe_session))
@@ -515,6 +521,122 @@ async fn human_input(
 }
 
 #[derive(Debug, Deserialize)]
+struct HumanApproveRequest {
+    #[serde(default)]
+    action: Option<Action>,
+    #[serde(default)]
+    action_kind: Option<String>,
+    #[serde(default)]
+    payload_digest: Option<String>,
+    #[serde(default)]
+    app_id: Option<String>,
+    #[serde(default = "default_approver")]
+    approver: String,
+    #[serde(default)]
+    ttl_ms: Option<u64>,
+    #[serde(default)]
+    pending_id: Option<Uuid>,
+}
+
+fn default_approver() -> String {
+    "human".into()
+}
+
+async fn human_approve(
+    State(st): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<HumanApproveRequest>,
+) -> axum::response::Response {
+    let view = match st.sessions.get_session(id) {
+        Ok(v) => v,
+        Err(e) => return err_resp(e.code, e.message),
+    };
+
+    let token = if let Some(pending_id) = req.pending_id {
+        let pending = match st.policy.take_pending(pending_id, id) {
+            Ok(p) => p,
+            Err((code, msg)) => return err_resp(code, msg),
+        };
+        match st.policy.issue_token_for_digest(
+            &view.device_id,
+            pending.app_id.as_deref(),
+            &pending.action_kind,
+            &pending.payload_digest,
+            &req.approver,
+            req.ttl_ms,
+        ) {
+            Ok(tok) => tok,
+            Err((code, msg)) => return err_resp(code, msg),
+        }
+    } else if let Some(action) = req.action {
+        st.policy.issue_token(
+            &view.device_id,
+            req.app_id.as_deref(),
+            &action,
+            &req.approver,
+            req.ttl_ms,
+        )
+    } else if let (Some(kind), Some(digest)) = (req.action_kind, req.payload_digest) {
+        match st.policy.issue_token_for_digest(
+            &view.device_id,
+            req.app_id.as_deref(),
+            &kind,
+            &digest,
+            &req.approver,
+            req.ttl_ms,
+        ) {
+            Ok(tok) => tok,
+            Err((code, msg)) => return err_resp(code, msg),
+        }
+    } else {
+        return err_resp(
+            ErrorCode::InvalidInput,
+            "human/approve requires `action`, `pending_id`, or (`action_kind` + `payload_digest`)",
+        );
+    };
+
+    st.audit.record(
+        Some(view.session_id),
+        &view.device_id,
+        &token.approver,
+        "human_approve",
+        view.fence_epoch,
+        None,
+        Some(token.action_kind.clone()),
+        Some(token.payload_digest.clone()),
+        format!(
+            "issued_ttl_ms={}",
+            token.expires_at_ms.saturating_sub(token.issued_at_ms)
+        ),
+        view.is_mock,
+    );
+    Json(token).into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PendingApprovalsQuery {
+    session_id: Option<Uuid>,
+}
+
+async fn list_pending_approvals(
+    State(st): State<AppState>,
+    Query(q): Query<PendingApprovalsQuery>,
+) -> Json<Vec<PendingApproval>> {
+    Json(st.policy.list_pending(q.session_id))
+}
+
+async fn dismiss_pending_approval(
+    State(st): State<AppState>,
+    Path(pending_id): Path<Uuid>,
+) -> axum::response::Response {
+    if st.policy.dismiss_pending(pending_id) {
+        Json(serde_json::json!({ "dismissed": true, "pending_id": pending_id })).into_response()
+    } else {
+        err_resp(ErrorCode::NotFound, "pending approval not found")
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct AcquireRequest {
     #[serde(default = "default_actor")]
     actor: String,
@@ -620,11 +742,16 @@ async fn ai_action(
     }
 
     if let Err((code, reason)) = st.policy.evaluate(
+        &view.device_id,
         req.app_id.as_deref(),
         &req.action,
         req.approval_token.as_ref(),
     ) {
         st.sessions.cancel_in_flight(id, req.operation_id);
+        if req.approval_token.is_none() {
+            st.policy
+                .record_pending(id, &view.device_id, req.app_id.as_deref(), &req.action);
+        }
         st.audit_action(
             Some(id),
             &view.device_id,
@@ -1018,6 +1145,7 @@ async fn peer_remote_action(
         return err_resp(e.code, e.message);
     }
     if let Err((code, reason)) = st.policy.evaluate(
+        &req.device_id,
         req.app_id.as_deref(),
         &req.action,
         req.approval_token.as_ref(),

@@ -219,42 +219,130 @@ pub async fn run_verify(
         ),
     });
 
-    // 4. High-risk action rejected (APPROVAL_REQUIRED) without token, succeeds with content-bound token
+    // 4. High-risk action: missing/forged plain-SHA256 rejected, daemon-signed human token accepted
+    // once, replay rejected, and expired token rejected.
     let hr_action = Action::Text {
         text: "confirm_payment 42".into(),
     };
+    let approve_url = format!("{base}/api/v2/sessions/{sid}/human/approve");
     let hr_rej: AiActionResponse = post_json(
         &http,
         &act_url,
         &json!({ "lease_id": lease_id, "expected_fence_epoch": fence, "operation_id": Uuid::new_v4(), "action": hr_action }),
     )
     .await?;
-    let rejected = matches!(
+    let rejected_without_token = matches!(
         hr_rej.outcome,
         ActionOutcome::NotSent {
             code: ErrorCode::ApprovalRequired,
             ..
         }
     );
+
+    // Forged / plain-SHA256 token MUST be rejected with APPROVAL_REQUIRED
+    let forged_plain_tok = ApprovalToken {
+        device_id: target_dev.id.clone(),
+        app_id: None,
+        action_kind: hr_action.kind_name().into(),
+        payload_digest: hr_action.payload_sha256(),
+        nonce: Uuid::new_v4().simple().to_string(),
+        approver: "ai-forger".into(),
+        issued_at_ms: now_ms(),
+        expires_at_ms: now_ms() + 60_000,
+        signature: compute_approval_digest(None, &hr_action),
+    };
+    let hr_forged: AiActionResponse = post_json(
+        &http,
+        &act_url,
+        &json!({
+            "lease_id": lease_id, "expected_fence_epoch": fence, "operation_id": Uuid::new_v4(),
+            "action": hr_action,
+            "approval_token": forged_plain_tok,
+        }),
+    )
+    .await?;
+    let forged_rejected = matches!(
+        hr_forged.outcome,
+        ActionOutcome::NotSent {
+            code: ErrorCode::ApprovalRequired,
+            ..
+        }
+    );
+
+    // Valid daemon-issued human token accepted once
+    let signed_tok: ApprovalToken = post_json(
+        &http,
+        &approve_url,
+        &json!({ "action": hr_action, "approver": "verify-owner" }),
+    )
+    .await?;
     let hr_ok: AiActionResponse = post_json(
         &http,
         &act_url,
         &json!({
             "lease_id": lease_id, "expected_fence_epoch": fence, "operation_id": Uuid::new_v4(),
             "action": hr_action,
-            "approval_token": ApprovalToken {
-                digest: compute_approval_digest(None, &hr_action),
-                approver: "verify-owner".into(),
-                issued_at_ms: now_ms(),
-            }
+            "approval_token": signed_tok,
         }),
     )
     .await?;
-    let accepted = matches!(hr_ok.outcome, ActionOutcome::Sent { .. });
+    let accepted_once = matches!(hr_ok.outcome, ActionOutcome::Sent { .. });
+
+    // Replay of the same token with a new operation_id MUST be rejected
+    let hr_replay: AiActionResponse = post_json(
+        &http,
+        &act_url,
+        &json!({
+            "lease_id": lease_id, "expected_fence_epoch": fence, "operation_id": Uuid::new_v4(),
+            "action": hr_action,
+            "approval_token": signed_tok,
+        }),
+    )
+    .await?;
+    let replay_rejected = matches!(
+        hr_replay.outcome,
+        ActionOutcome::NotSent {
+            code: ErrorCode::ApprovalRequired,
+            ..
+        }
+    );
+
+    // Short-TTL token allowed to expire MUST be rejected
+    let short_tok: ApprovalToken = post_json(
+        &http,
+        &approve_url,
+        &json!({ "action": hr_action, "approver": "verify-owner", "ttl_ms": 25 }),
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    let hr_expired: AiActionResponse = post_json(
+        &http,
+        &act_url,
+        &json!({
+            "lease_id": lease_id, "expected_fence_epoch": fence, "operation_id": Uuid::new_v4(),
+            "action": hr_action,
+            "approval_token": short_tok,
+        }),
+    )
+    .await?;
+    let expired_rejected = matches!(
+        hr_expired.outcome,
+        ActionOutcome::NotSent {
+            code: ErrorCode::ApprovalRequired,
+            ..
+        }
+    );
+
     checks.push(CheckResult {
         id: "4_high_risk_content_bound_approval".into(),
-        passed: rejected && accepted,
-        detail: format!("rejected_without_token={rejected} accepted_with_token={accepted}"),
+        passed: rejected_without_token
+            && forged_rejected
+            && accepted_once
+            && replay_rejected
+            && expired_rejected,
+        detail: format!(
+            "missing_rejected={rejected_without_token} forged_rejected={forged_rejected} accepted_once={accepted_once} replay_rejected={replay_rejected} expired_rejected={expired_rejected}"
+        ),
     });
 
     // 5. OutcomeUnknown returned & permanently sealed
@@ -577,10 +665,11 @@ async fn run_real_macos_scratch_checks(
         ),
     });
 
-    // 4. High-risk content-bound approval gate (rejected without token; accepted with token into scratch)
+    // 4. High-risk content-bound approval gate (missing/forged rejected; human-issued token accepted once; replay rejected)
     let hr_action = Action::Text {
         text: " confirm_payment 42".into(),
     };
+    let approve_url = format!("{base}/api/v2/sessions/{}/human/approve", s2.session_id);
     let hr_rej: AiActionResponse = post_json(
         &http,
         &act_url,
@@ -599,6 +688,45 @@ async fn run_real_macos_scratch_checks(
             ..
         }
     );
+    let forged_tok = ApprovalToken {
+        device_id: target_dev.id.clone(),
+        app_id: None,
+        action_kind: hr_action.kind_name().into(),
+        payload_digest: hr_action.payload_sha256(),
+        nonce: Uuid::new_v4().simple().to_string(),
+        approver: "forged".into(),
+        issued_at_ms: now_ms(),
+        expires_at_ms: now_ms() + 60_000,
+        signature: compute_approval_digest(None, &hr_action),
+    };
+    let hr_forged: AiActionResponse = post_json(
+        &http,
+        &act_url,
+        &json!({
+            "lease_id": lease_id,
+            "expected_fence_epoch": fence,
+            "operation_id": Uuid::new_v4(),
+            "action": hr_action,
+            "approval_token": forged_tok
+        }),
+    )
+    .await?;
+    let forged_rejected = matches!(
+        hr_forged.outcome,
+        ActionOutcome::NotSent {
+            code: ErrorCode::ApprovalRequired,
+            ..
+        }
+    );
+    let signed_tok: ApprovalToken = post_json(
+        &http,
+        &approve_url,
+        &json!({
+            "action": hr_action,
+            "approver": "verify-macos-owner"
+        }),
+    )
+    .await?;
     let hr_ok: AiActionResponse = post_json(
         &http,
         &act_url,
@@ -607,19 +735,36 @@ async fn run_real_macos_scratch_checks(
             "expected_fence_epoch": fence,
             "operation_id": Uuid::new_v4(),
             "action": hr_action,
-            "approval_token": ApprovalToken {
-                digest: compute_approval_digest(None, &hr_action),
-                approver: "verify-macos-owner".into(),
-                issued_at_ms: now_ms(),
-            }
+            "approval_token": signed_tok
         }),
     )
     .await?;
     let accepted = matches!(hr_ok.outcome, ActionOutcome::Sent { .. });
+    let hr_replay: AiActionResponse = post_json(
+        &http,
+        &act_url,
+        &json!({
+            "lease_id": lease_id,
+            "expected_fence_epoch": fence,
+            "operation_id": Uuid::new_v4(),
+            "action": hr_action,
+            "approval_token": signed_tok
+        }),
+    )
+    .await?;
+    let replay_rejected = matches!(
+        hr_replay.outcome,
+        ActionOutcome::NotSent {
+            code: ErrorCode::ApprovalRequired,
+            ..
+        }
+    );
     checks.push(CheckResult {
         id: "4_high_risk_content_bound_approval".into(),
-        passed: rejected && accepted,
-        detail: format!("rejected_without_token={rejected} accepted_with_token={accepted}"),
+        passed: rejected && forged_rejected && accepted && replay_rejected,
+        detail: format!(
+            "rejected_without_token={rejected} forged_rejected={forged_rejected} accepted_once={accepted} replay_rejected={replay_rejected}"
+        ),
     });
 
     // 5. OutcomeUnknown returned & permanently sealed without side effects
@@ -962,6 +1107,7 @@ async fn verify_desktop_and_remote_peer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mgo_core::PendingApproval;
 
     #[tokio::test]
     async fn cross_session_human_preemption_blocks_same_device_ai_only() {
@@ -1199,5 +1345,315 @@ mod tests {
 
             daemon.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn high_risk_approval_server_signed_single_use_and_expiry_over_http() {
+        let daemon = start_daemon(DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            mock: true,
+            mock_devices: 2,
+            node_id: Some("node-approval-test".into()),
+            node_name: "approval-test".into(),
+            audit_path: None,
+        })
+        .await
+        .unwrap();
+        let base = daemon.base_url();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let s_phone: SessionView = post_json(
+            &http,
+            &format!("{base}/api/v2/sessions"),
+            &json!({ "device_id": "mock-android-01" }),
+        )
+        .await
+        .unwrap();
+        let s_desk: SessionView = post_json(
+            &http,
+            &format!("{base}/api/v2/sessions"),
+            &json!({ "device_id": "mock-desktop-01" }),
+        )
+        .await
+        .unwrap();
+        let acq: SessionView = post_json(
+            &http,
+            &format!("{base}/api/v2/sessions/{}/ai/acquire", s_phone.session_id),
+            &json!({ "actor": "approval-ai" }),
+        )
+        .await
+        .unwrap();
+        let lease = extract_lease(&acq).unwrap();
+        let act_url = format!("{base}/api/v2/sessions/{}/ai/action", s_phone.session_id);
+        let hr_action = Action::Text {
+            text: "confirm_payment 777".into(),
+        };
+
+        // 1. Missing token -> APPROVAL_REQUIRED + redacted pending prompt recorded
+        let missing: AiActionResponse = post_json(
+            &http,
+            &act_url,
+            &json!({
+                "lease_id": lease,
+                "expected_fence_epoch": acq.fence_epoch,
+                "operation_id": Uuid::new_v4(),
+                "action": hr_action
+            }),
+        )
+        .await
+        .unwrap();
+        match &missing.outcome {
+            ActionOutcome::NotSent { code, reason } => {
+                assert_eq!(*code, ErrorCode::ApprovalRequired);
+                assert!(!reason.contains("confirm_payment"));
+            }
+            other => panic!("expected NotSent, got {other:?}"),
+        }
+
+        // Verify pending approval prompt is redacted and surfaced for Mirror UI
+        let pending: Vec<PendingApproval> = get_json(
+            &http,
+            &format!(
+                "{base}/api/v2/approvals/pending?session_id={}",
+                s_phone.session_id
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].device_id, "mock-android-01");
+        assert_eq!(pending[0].action_kind, "text");
+        assert_eq!(pending[0].payload_digest, hr_action.payload_sha256());
+
+        // 2. Legacy plain-SHA256 JSON token rejected with APPROVAL_REQUIRED
+        let legacy: AiActionResponse = post_json(
+            &http,
+            &act_url,
+            &json!({
+                "lease_id": lease,
+                "expected_fence_epoch": acq.fence_epoch,
+                "operation_id": Uuid::new_v4(),
+                "action": hr_action,
+                "approval_token": {
+                    "digest": compute_approval_digest(None, &hr_action),
+                    "approver": "ai",
+                    "issued_at_ms": now_ms()
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            legacy.outcome,
+            ActionOutcome::NotSent {
+                code: ErrorCode::ApprovalRequired,
+                ..
+            }
+        ));
+
+        // 3. Token issued for wrong device (desktop) rejected on phone
+        let wrong_dev_tok: ApprovalToken = post_json(
+            &http,
+            &format!("{base}/api/v2/sessions/{}/human/approve", s_desk.session_id),
+            &json!({ "action": hr_action, "approver": "human" }),
+        )
+        .await
+        .unwrap();
+        let wrong_dev_res: AiActionResponse = post_json(
+            &http,
+            &act_url,
+            &json!({
+                "lease_id": lease,
+                "expected_fence_epoch": acq.fence_epoch,
+                "operation_id": Uuid::new_v4(),
+                "action": hr_action,
+                "approval_token": wrong_dev_tok
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            wrong_dev_res.outcome,
+            ActionOutcome::NotSent {
+                code: ErrorCode::ApprovalRequired,
+                ..
+            }
+        ));
+
+        // 4. Approve via pending_id (as Mirror UI does) -> succeeds ONCE, replay rejected
+        let approved_tok: ApprovalToken = post_json(
+            &http,
+            &format!(
+                "{base}/api/v2/sessions/{}/human/approve",
+                s_phone.session_id
+            ),
+            &json!({
+                "pending_id": pending[0].pending_id,
+                "approver": "mirror-ui"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(approved_tok.device_id, "mock-android-01");
+        assert!(!approved_tok.signature.is_empty());
+
+        let pending_after: Vec<PendingApproval> = get_json(
+            &http,
+            &format!(
+                "{base}/api/v2/approvals/pending?session_id={}",
+                s_phone.session_id
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(pending_after.is_empty());
+
+        let ok: AiActionResponse = post_json(
+            &http,
+            &act_url,
+            &json!({
+                "lease_id": lease,
+                "expected_fence_epoch": acq.fence_epoch,
+                "operation_id": Uuid::new_v4(),
+                "action": hr_action,
+                "approval_token": approved_tok
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(ok.outcome, ActionOutcome::Sent { .. }));
+
+        let replay: AiActionResponse = post_json(
+            &http,
+            &act_url,
+            &json!({
+                "lease_id": lease,
+                "expected_fence_epoch": acq.fence_epoch,
+                "operation_id": Uuid::new_v4(),
+                "action": hr_action,
+                "approval_token": approved_tok
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            replay.outcome,
+            ActionOutcome::NotSent {
+                code: ErrorCode::ApprovalRequired,
+                ..
+            }
+        ));
+
+        // 5. Expired daemon-issued token rejected
+        let expiring: ApprovalToken = post_json(
+            &http,
+            &format!(
+                "{base}/api/v2/sessions/{}/human/approve",
+                s_phone.session_id
+            ),
+            &json!({
+                "action": hr_action,
+                "approver": "human",
+                "ttl_ms": 25
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let exp_res: AiActionResponse = post_json(
+            &http,
+            &act_url,
+            &json!({
+                "lease_id": lease,
+                "expected_fence_epoch": acq.fence_epoch,
+                "operation_id": Uuid::new_v4(),
+                "action": hr_action,
+                "approval_token": expiring
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            exp_res.outcome,
+            ActionOutcome::NotSent {
+                code: ErrorCode::ApprovalRequired,
+                ..
+            }
+        ));
+
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hotplug_15_device_session_cleanup_and_mirror_ui_resilience_contract() {
+        let daemon = start_daemon(DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            mock: true,
+            mock_devices: 15,
+            node_id: Some("node-hotplug-15".into()),
+            node_name: "hotplug-15".into(),
+            audit_path: None,
+        })
+        .await
+        .unwrap();
+        let base = daemon.base_url();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let devs: DevicesResponse = get_json(&http, &format!("{base}/api/v2/devices"))
+            .await
+            .unwrap();
+        assert_eq!(devs.devices.len(), 15);
+
+        // Simulate 2 hotplug cycles across all 15 devices and verify zero leaked sessions.
+        for _cycle in 0..2 {
+            let mut sids = Vec::with_capacity(15);
+            for dev in &devs.devices {
+                let s: SessionView = post_json(
+                    &http,
+                    &format!("{base}/api/v2/sessions"),
+                    &json!({ "device_id": dev.id }),
+                )
+                .await
+                .unwrap();
+                sids.push(s.session_id);
+            }
+            let health_open: Value = get_json(&http, &format!("{base}/api/v2/health"))
+                .await
+                .unwrap();
+            assert_eq!(health_open["active_sessions"], 15);
+
+            for sid in sids {
+                let resp = http
+                    .delete(format!("{base}/api/v2/sessions/{sid}"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(resp.status().is_success());
+            }
+            let health_closed: Value = get_json(&http, &format!("{base}/api/v2/health"))
+                .await
+                .unwrap();
+            assert_eq!(health_closed["active_sessions"], 0);
+        }
+
+        // Verify Mirror UI serves hotplug DELETE cleanup, unload hooks, and WS backoff reconnect.
+        let html = http
+            .get(format!("{base}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(html.contains("method: \"DELETE\""));
+        assert!(html.contains("keepalive: true"));
+        assert!(html.contains("beforeunload"));
+        assert!(html.contains("pagehide"));
+        assert!(html.contains("[500, 1000, 2000, 5000]"));
+        assert!(html.contains("reconnecting"));
+        assert!(html.contains("/api/v2/approvals/pending"));
+        assert!(html.contains("/human/approve"));
+
+        daemon.shutdown().await;
     }
 }
