@@ -1,53 +1,40 @@
 [workspace]
-resolver = "2"
-exclude = ["experiments/desktop-stack"]
+resolver = "3"
 members = [
     "crates/mgo-core",
+    "crates/mgo-backends",
     "crates/mgo-daemon",
-    "crates/mgo-desktop-runtime",
     "crates/mgo-cli",
-    "crates/mgo-backend-android",
-    "crates/mgo-backend-macos",
-    "crates/mgo-backend-windows",
-    "crates/mgo-backend-linux",
-    "crates/mgo-desktop-host",
-    "crates/mgo-backend-ios",
-    "crates/mgo-backend-harmonyos",
-    "crates/mgo-protocol",
-    "crates/mgo-client",
-    "crates/mgo-mcp",
-    "crates/mgo-conformance",
-    "crates/mgo-peer",
-    "crates/mgo-phone-runtime",
-    "crates/mgo-harness",
-    "crates/mgo-observation",
-    "crates/mgo-integration",
-    "sdk/mgo-sdk",
 ]
 
 [workspace.package]
+version = "2.0.0-alpha.1"
 edition = "2024"
-license = "MIT"
-version = "0.1.0"
+license = "Apache-2.0"
+repository = "https://github.com/zhpigh/mgo"
 
 [workspace.dependencies]
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+bytes = "1"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+hmac = "0.12"
+png = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+subtle = "2"
 thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
 mgo-core = { path = "crates/mgo-core" }
-mgo-protocol = { path = "crates/mgo-protocol" }
-mgo-backend-android = { path = "crates/mgo-backend-android" }
-mgo-backend-macos = { path = "crates/mgo-backend-macos" }
-mgo-backend-windows = { path = "crates/mgo-backend-windows" }
-mgo-backend-linux = { path = "crates/mgo-backend-linux" }
-mgo-desktop-host = { path = "crates/mgo-desktop-host" }
-mgo-backend-ios = { path = "crates/mgo-backend-ios" }
-mgo-backend-harmonyos = { path = "crates/mgo-backend-harmonyos" }
-mgo-client = { path = "crates/mgo-client" }
+mgo-backends = { path = "crates/mgo-backends" }
 mgo-daemon = { path = "crates/mgo-daemon" }
-mgo-peer = { path = "crates/mgo-peer" }
-mgo-phone-runtime = { path = "crates/mgo-phone-runtime" }
-mgo-harness = { path = "crates/mgo-harness" }
-mgo-observation = { path = "crates/mgo-observation" }
-mgo-conformance = { path = "crates/mgo-conformance" }

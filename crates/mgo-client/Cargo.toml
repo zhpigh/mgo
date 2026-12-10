@@ -1,9 +1,0 @@
-[package]
-name = "mgo-client"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-mgo-protocol.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true

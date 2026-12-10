@@ -1,0 +1,45 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mgo-v2-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit & workspace tests
+        run: cargo test --workspace
+      - name: End-to-end mock verification
+        run: cargo run -p mgo-cli -- verify --mock --json
+      - name: AI Harness script smoke (CLI --json + MCP stdio)
+        run: |
+          cargo build -p mgo-cli
+          ./target/debug/mgo daemon --mock --bind 127.0.0.1:17329 &
+          DAEMON_PID=$!
+          trap "kill ${DAEMON_PID} 2>/dev/null || true" EXIT
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:17329/api/v2/health >/dev/null; then break; fi
+            sleep 0.1
+          done
+          MGO_BIN=./target/debug/mgo ./examples/scripts/drive-target.sh mock-android-01 http://127.0.0.1:17329
+          MGO_BIN=./target/debug/mgo python3 ./examples/scripts/mcp-smoke.py mock-android-01 http://127.0.0.1:17329
+          MGO_BIN=./target/debug/mgo node ./examples/scripts/mcp-smoke.mjs mock-desktop-01 http://127.0.0.1:17329

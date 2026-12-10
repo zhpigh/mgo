@@ -1,302 +1,472 @@
-mod desktop;
-mod phase1;
+mod doctor;
+mod mcp;
+mod verify;
 
-use mgo_client::DaemonClient;
-use mgo_core::Action;
-use mgo_protocol::Request;
-use serde_json::json;
-use std::{
-    env,
-    io::{self, BufRead},
-    net::SocketAddr,
-    process,
-};
+use clap::{Parser, Subcommand};
+use mgo_core::{Action, ApprovalToken, ControlOwner, Platform, SessionView, now_ms};
+use mgo_daemon::{DaemonConfig, start_daemon};
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
 
-const MAX_TEXT_BYTES: usize = 65_536;
+#[derive(Parser)]
+#[command(
+    name = "mgo",
+    version,
+    about = "mgo v2 — Unified Human-First Multi-Device Control"
+)]
+struct Cli {
+    #[arg(long, default_value = "http://127.0.0.1:17320", global = true)]
+    daemon_url: String,
 
-const USAGE: &str = "mgo — mock-only shared phone-control client
+    /// Emit machine-readable JSON on stdout (supported across all subcommands)
+    #[arg(long, global = true)]
+    json: bool,
 
-Usage:
-  mgo phase1 <command> [options]   Additive Phase 1 phone-control surface
-  mgo desktop <command> [options]  Additive desktop-direction surface
-  mgo [--addr 127.0.0.1:8787] list-devices|status|backend
-  mgo [--addr ADDR] acquire [ttl_ms] [actor_id]
-  mgo [--addr ADDR] release <lease_id> <fence> <session_id>
-  mgo [--addr ADDR] takeover|release-human|pause|resume|reconnect
-  mgo [--addr ADDR] tap <lease_id> <fence> <session_id> <x> <y> [timeout_ms]
-  mgo [--addr ADDR] swipe <lease_id> <fence> <session_id> <x1> <y1> <x2> <y2> [timeout_ms]
-  mgo [--addr ADDR] input-text <lease_id> <fence> <session_id> [timeout_ms] < text
-  mgo [--addr ADDR] press-key <lease_id> <fence> <session_id> <key> [timeout_ms]
-  mgo [--addr ADDR] human-tap <x> <y> [timeout_ms]
-  mgo [--addr ADDR] human-swipe <x1> <y1> <x2> <y2> [timeout_ms]
-  mgo [--addr ADDR] human-text [timeout_ms] < text
-  mgo [--addr ADDR] human-key <key> [timeout_ms]
-
-All commands connect to the running daemon. Coordinates are mock-device coordinates,
-never desktop/window coordinates. Text is read from stdin and is never echoed.";
-
-fn number<T: std::str::FromStr>(value: &str, name: &str) -> Result<T, String> {
-    value
-        .parse()
-        .map_err(|_| format!("invalid {name}: {value}"))
+    #[command(subcommand)]
+    command: Commands,
 }
 
-fn text_from_stdin() -> Result<String, String> {
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
-    let mut bytes = Vec::with_capacity(MAX_TEXT_BYTES.min(8 * 1024));
-    loop {
-        let available = reader
-            .fill_buf()
-            .map_err(|error| format!("stdin: {error}"))?;
-        if available.is_empty() {
-            break;
+#[derive(Subcommand)]
+enum Commands {
+    /// Run loopback-only mgo-daemon serving REST v2, WebSocket mirror, and Mirror UI
+    Daemon {
+        #[arg(long, default_value = "127.0.0.1:17320")]
+        bind: SocketAddr,
+        #[arg(long)]
+        mock: bool,
+        #[arg(long, default_value_t = 2)]
+        mock_devices: usize,
+        #[arg(long, default_value = "mgo-local")]
+        node_name: String,
+        #[arg(long)]
+        audit_path: Option<PathBuf>,
+    },
+    /// Probe local environment capabilities (adb, scrcpy-server, ffmpeg, hdc, TCC, daemon)
+    Doctor,
+    /// Run self-contained end-to-end invariant verification over loopback HTTP + WebSocket
+    Verify {
+        #[arg(long)]
+        mock: bool,
+        #[arg(long)]
+        serial: Option<String>,
+    },
+    /// List discovered local, attached, mobile-self, and paired remote devices
+    Devices,
+    /// Manage fenced control/observation sessions
+    Sessions {
+        #[command(subcommand)]
+        cmd: SessionCmd,
+    },
+    /// Capture read-only observe snapshot (PNG + UI tree) for a session
+    Observe {
+        #[arg(long)]
+        session: Uuid,
+    },
+    /// Execute a fenced, idempotent AI action
+    Action {
+        #[arg(long)]
+        session: Uuid,
+        #[arg(long)]
+        operation_id: Option<Uuid>,
+        #[arg(long)]
+        app_id: Option<String>,
+        #[arg(long)]
+        approval_digest: Option<String>,
+        #[arg(long, default_value = "cli-owner")]
+        approver: String,
+        #[command(subcommand)]
+        kind: ActionCmd,
+    },
+    /// 0ms immediate human takeover preempting any AI lease
+    Takeover {
+        #[arg(long)]
+        session: Uuid,
+        #[arg(long, default_value = "cli_takeover")]
+        reason: String,
+    },
+    /// Release human control back to Idle
+    Release {
+        #[arg(long)]
+        session: Uuid,
+    },
+    /// Query redacted audit trail and coverage status
+    Audit {
+        #[arg(long)]
+        session: Option<Uuid>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Manage paired remote MgoNode peers (pairing != authorization)
+    Pair {
+        #[command(subcommand)]
+        cmd: PairCmd,
+    },
+    /// Start stdio JSON-RPC 2.0 MCP server backed by mgo-daemon
+    Mcp,
+}
+
+#[derive(Subcommand)]
+enum SessionCmd {
+    List,
+    Open {
+        #[arg(long)]
+        device: String,
+    },
+    Status {
+        #[arg(long)]
+        session: Uuid,
+    },
+    Close {
+        #[arg(long)]
+        session: Uuid,
+    },
+}
+
+#[derive(Subcommand)]
+enum ActionCmd {
+    Tap {
+        x: i32,
+        y: i32,
+    },
+    Swipe {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        #[arg(default_value_t = 250)]
+        duration_ms: u32,
+    },
+    Key {
+        key: String,
+    },
+    Text {
+        text: String,
+    },
+    LaunchApp {
+        app_id: String,
+    },
+    Home,
+    Back,
+}
+
+#[derive(Subcommand)]
+enum PairCmd {
+    Init {
+        #[arg(long)]
+        peer_name: String,
+        #[arg(long)]
+        base_url: String,
+        #[arg(long)]
+        peer_id: Option<String>,
+    },
+    Confirm {
+        #[arg(long)]
+        pairing_id: Uuid,
+        #[arg(long)]
+        code: String,
+    },
+    Authorize {
+        #[arg(long)]
+        peer_id: String,
+    },
+    List,
+    Revoke {
+        #[arg(long)]
+        peer_id: String,
+    },
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(EnvFilter::from_default_env())
+        .init();
+
+    let cli = Cli::parse();
+    let as_json = cli.json;
+    if let Err(err) = run(cli).await {
+        if !as_json {
+            eprintln!("error: {err}");
         }
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let needed = newline.map_or(available.len(), |index| index + 1);
-        if bytes.len() + needed > MAX_TEXT_BYTES {
-            return Err("text input exceeds 64 KiB".into());
-        }
-        bytes.extend_from_slice(&available[..needed]);
-        reader.consume(needed);
-        if newline.is_some() {
-            break;
-        }
+        std::process::exit(1);
     }
-    let text = String::from_utf8(bytes).map_err(|_| "stdin is not valid UTF-8".to_string())?;
-    Ok(text.trim_end_matches(['\r', '\n']).to_string())
 }
 
-fn request(command: &str, args: &[String]) -> Result<Request, String> {
-    let device = || "local".to_string();
-    let timeout = |values: &[String], required: usize| -> Result<u64, String> {
-        if values.len() == required {
-            Ok(2_000)
-        } else if values.len() == required + 1 {
-            number(&values[required], "timeout_ms")
-        } else {
-            Err("wrong number of arguments".into())
+async fn send_and_emit(req: reqwest::RequestBuilder, as_json: bool) -> Result<Value, String> {
+    let resp = req.send().await.map_err(|e| {
+        if as_json {
+            println!("{}", json!({ "error": e.to_string() }));
         }
-    };
-    match command {
-        "list-devices" => Ok(Request::ListDevices),
-        "status" => Ok(Request::GetStatus {
-            device_id: device(),
-        }),
-        "backend" => Ok(Request::GetBackend {
-            device_id: device(),
-        }),
-        "acquire" => {
-            let ttl_ms = args
-                .first()
-                .map(|v| number(v, "ttl_ms"))
-                .transpose()?
-                .unwrap_or(5_000);
-            let actor_id = args.get(1).cloned().unwrap_or_else(|| "cli".into());
-            Ok(Request::AcquireLease {
-                device_id: device(),
-                ttl_ms,
-                actor_id,
+        e.to_string()
+    })?;
+    let status = resp.status();
+    let val: Value = resp.json().await.map_err(|e| {
+        if as_json {
+            println!("{}", json!({ "error": e.to_string() }));
+        }
+        e.to_string()
+    })?;
+    println!("{}", serde_json::to_string_pretty(&val).unwrap());
+    if !status.is_success() {
+        return Err(format!("daemon returned HTTP {status}"));
+    }
+    Ok(val)
+}
+
+async fn run(cli: Cli) -> Result<(), String> {
+    let base = cli.daemon_url.trim_end_matches('/').to_string();
+    let as_json = cli.json;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    match cli.command {
+        Commands::Daemon {
+            bind,
+            mock,
+            mock_devices,
+            node_name,
+            audit_path,
+        } => {
+            let running = start_daemon(DaemonConfig {
+                bind_addr: bind,
+                mock,
+                mock_devices,
+                node_id: None,
+                node_name,
+                audit_path,
             })
-        }
-        "release" => Ok(Request::ReleaseLease {
-            device_id: device(),
-            lease_id: number(args.first().ok_or("release needs lease_id")?, "lease_id")?,
-            fence: number(args.get(1).ok_or("release needs fence")?, "fence")?,
-            session_id: number(args.get(2).ok_or("release needs session_id")?, "session_id")?,
-        }),
-        "takeover" => Ok(Request::TakeOver {
-            device_id: device(),
-        }),
-        "release-human" => Ok(Request::ReleaseHuman {
-            device_id: device(),
-        }),
-        "pause" => Ok(Request::Pause {
-            device_id: device(),
-        }),
-        "resume" => Ok(Request::Resume {
-            device_id: device(),
-        }),
-        "reconnect" => Ok(Request::Reconnect {
-            device_id: device(),
-        }),
-        "tap" => Ok(Request::Execute {
-            device_id: device(),
-            lease_id: number(args.first().ok_or("tap needs lease_id")?, "lease_id")?,
-            fence: number(args.get(1).ok_or("tap needs fence")?, "fence")?,
-            session_id: number(args.get(2).ok_or("tap needs session_id")?, "session_id")?,
-            action: Action::Tap {
-                x: number(args.get(3).ok_or("tap needs x")?, "x")?,
-                y: number(args.get(4).ok_or("tap needs y")?, "y")?,
-            },
-            timeout_ms: timeout(args, 5)?,
-        }),
-        "swipe" => Ok(Request::Execute {
-            device_id: device(),
-            lease_id: number(args.first().ok_or("swipe needs lease_id")?, "lease_id")?,
-            fence: number(args.get(1).ok_or("swipe needs fence")?, "fence")?,
-            session_id: number(args.get(2).ok_or("swipe needs session_id")?, "session_id")?,
-            action: Action::Swipe {
-                x1: number(args.get(3).ok_or("swipe needs x1")?, "x1")?,
-                y1: number(args.get(4).ok_or("swipe needs y1")?, "y1")?,
-                x2: number(args.get(5).ok_or("swipe needs x2")?, "x2")?,
-                y2: number(args.get(6).ok_or("swipe needs y2")?, "y2")?,
-            },
-            timeout_ms: timeout(args, 7)?,
-        }),
-        "input-text" => Ok(Request::Execute {
-            device_id: device(),
-            lease_id: number(args.first().ok_or("input-text needs lease_id")?, "lease_id")?,
-            fence: number(args.get(1).ok_or("input-text needs fence")?, "fence")?,
-            session_id: number(
-                args.get(2).ok_or("input-text needs session_id")?,
-                "session_id",
-            )?,
-            action: Action::InputText {
-                text: text_from_stdin()?,
-            },
-            timeout_ms: timeout(args, 3)?,
-        }),
-        "press-key" => Ok(Request::Execute {
-            device_id: device(),
-            lease_id: number(args.first().ok_or("press-key needs lease_id")?, "lease_id")?,
-            fence: number(args.get(1).ok_or("press-key needs fence")?, "fence")?,
-            session_id: number(
-                args.get(2).ok_or("press-key needs session_id")?,
-                "session_id",
-            )?,
-            action: Action::PressKey {
-                key: args.get(3).ok_or("press-key needs key")?.clone(),
-            },
-            timeout_ms: timeout(args, 4)?,
-        }),
-        "human-tap" => Ok(Request::HumanInput {
-            device_id: device(),
-            action: Action::Tap {
-                x: number(args.first().ok_or("human-tap needs x")?, "x")?,
-                y: number(args.get(1).ok_or("human-tap needs y")?, "y")?,
-            },
-            timeout_ms: timeout(args, 2)?,
-        }),
-        "human-swipe" => Ok(Request::HumanInput {
-            device_id: device(),
-            action: Action::Swipe {
-                x1: number(args.first().ok_or("human-swipe needs x1")?, "x1")?,
-                y1: number(args.get(1).ok_or("human-swipe needs y1")?, "y1")?,
-                x2: number(args.get(2).ok_or("human-swipe needs x2")?, "x2")?,
-                y2: number(args.get(3).ok_or("human-swipe needs y2")?, "y2")?,
-            },
-            timeout_ms: timeout(args, 4)?,
-        }),
-        "human-text" => Ok(Request::HumanInput {
-            device_id: device(),
-            action: Action::InputText {
-                text: text_from_stdin()?,
-            },
-            timeout_ms: timeout(args, 0)?,
-        }),
-        "human-key" => Ok(Request::HumanInput {
-            device_id: device(),
-            action: Action::PressKey {
-                key: args.first().ok_or("human-key needs key")?.clone(),
-            },
-            timeout_ms: timeout(args, 1)?,
-        }),
-        _ => Err(format!("unknown command: {command}")),
-    }
-}
-
-fn address(args: &[String]) -> Result<SocketAddr, String> {
-    if let Some(index) = args.iter().position(|arg| arg == "--addr") {
-        let value = args.get(index + 1).ok_or("--addr needs a value")?;
-        return value
-            .parse()
-            .map_err(|_| format!("invalid address: {value}"));
-    }
-    match env::var("MGO_DAEMON_ADDR") {
-        Ok(value) => value
-            .parse()
-            .map_err(|_| format!("invalid MGO_DAEMON_ADDR: {value}")),
-        Err(_) => "127.0.0.1:8787"
-            .parse()
-            .map_err(|_| "invalid default address".into()),
-    }
-}
-
-fn main() {
-    let mut args: Vec<String> = env::args().skip(1).collect();
-    // The Phase 1 surface is additive and opt-in. Dispatch it before the
-    // legacy address/command parser so legacy behaviour stays unchanged.
-    if args.first().map(String::as_str) == Some("phase1") {
-        process::exit(phase1::run(&args[1..]));
-    }
-    if args.first().map(String::as_str) == Some("desktop") {
-        process::exit(desktop::run(&args[1..]));
-    }
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("{USAGE}");
-        return;
-    }
-    let addr = match address(&args) {
-        Ok(addr) => addr,
-        Err(error) => {
-            eprintln!("{error}\n{USAGE}");
-            process::exit(2);
-        }
-    };
-    if let Some(index) = args.iter().position(|arg| arg == "--addr") {
-        args.drain(index..=index + 1);
-    }
-    let Some((command, command_args)) = args.split_first() else {
-        eprintln!("{USAGE}");
-        process::exit(2);
-    };
-    let req = match request(command, command_args) {
-        Ok(req) => req,
-        Err(error) => {
-            eprintln!("{error}\n{USAGE}");
-            process::exit(2);
-        }
-    };
-    let response = match DaemonClient::new(addr).request(&req) {
-        Ok(response) => response,
-        Err(error) => {
+            .await?;
             println!(
-                "{}",
-                json!({"ok":false,"data":{"error":{"code":"daemon_transport"}}})
+                "mgo daemon listening on {} (mock={mock})",
+                running.base_url()
             );
-            eprintln!("{error}");
-            process::exit(3);
+            tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;
+            running.shutdown().await;
+            Ok(())
         }
-    };
-    let ok = response.ok;
-    println!("{}", serde_json::to_string(&response).unwrap());
-    if !ok {
-        process::exit(1);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cli_builds_session_aware_requests() {
-        let args = vec!["1".into(), "2".into(), "3".into(), "10".into(), "20".into()];
-        assert!(matches!(
-            request("tap", &args).unwrap(),
-            Request::Execute {
-                lease_id: 1,
-                fence: 2,
-                session_id: 3,
-                ..
+        Commands::Doctor => {
+            let report = doctor::run_doctor(&base).await;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "host={:?} adb={} scrcpy_server={} ffmpeg={} hdc={} android_ready={}/{} daemon_reachable={}",
+                    report.host_platform,
+                    report.adb_path.as_deref().unwrap_or("missing"),
+                    report.scrcpy_server_path.as_deref().unwrap_or("missing"),
+                    report.ffmpeg_path.as_deref().unwrap_or("missing"),
+                    report.hdc_path.as_deref().unwrap_or("missing"),
+                    report.android_devices_ready,
+                    report.android_devices_total,
+                    report.daemon_reachable
+                );
             }
-        ));
-    }
-
-    #[test]
-    fn cli_rejects_malformed_numbers() {
-        let args = vec!["no".into()];
-        assert!(request("acquire", &args).is_err());
+            Ok(())
+        }
+        Commands::Verify { mock, serial } => {
+            let report = verify::run_verify(mock, serial).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                for c in &report.checks {
+                    println!(
+                        "[{}] {} — {}",
+                        if c.passed { "PASS" } else { "FAIL" },
+                        c.id,
+                        c.detail
+                    );
+                }
+                println!(
+                    "verify passed={} is_mock={} duration_ms={} ws_p95_ms={}",
+                    report.passed, report.is_mock, report.duration_ms, report.ws_active_p95_ms
+                );
+            }
+            if !report.passed {
+                return Err("verification failed".to_string());
+            }
+            Ok(())
+        }
+        Commands::Devices => {
+            let _ = send_and_emit(http.get(format!("{base}/api/v2/devices")), as_json).await?;
+            Ok(())
+        }
+        Commands::Sessions { cmd } => {
+            match cmd {
+                SessionCmd::List => {
+                    let _ =
+                        send_and_emit(http.get(format!("{base}/api/v2/sessions")), as_json).await?;
+                }
+                SessionCmd::Open { device } => {
+                    let _ = send_and_emit(
+                        http.post(format!("{base}/api/v2/sessions"))
+                            .json(&json!({ "device_id": device })),
+                        as_json,
+                    )
+                    .await?;
+                }
+                SessionCmd::Status { session } => {
+                    let _ = send_and_emit(
+                        http.get(format!("{base}/api/v2/sessions/{session}")),
+                        as_json,
+                    )
+                    .await?;
+                }
+                SessionCmd::Close { session } => {
+                    let _ = send_and_emit(
+                        http.delete(format!("{base}/api/v2/sessions/{session}")),
+                        as_json,
+                    )
+                    .await?;
+                }
+            }
+            Ok(())
+        }
+        Commands::Observe { session } => {
+            let _ = send_and_emit(
+                http.get(format!("{base}/api/v2/sessions/{session}/observe")),
+                as_json,
+            )
+            .await?;
+            Ok(())
+        }
+        Commands::Action {
+            session,
+            operation_id,
+            app_id,
+            approval_digest,
+            approver,
+            kind,
+        } => {
+            let acq_resp = http
+                .post(format!("{base}/api/v2/sessions/{session}/ai/acquire"))
+                .json(&json!({ "actor": "mgo-cli" }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !acq_resp.status().is_success() {
+                let status = acq_resp.status();
+                let val: Value = acq_resp.json().await.unwrap_or_else(|_| json!({}));
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                return Err(format!("ai/acquire failed with HTTP {status}"));
+            }
+            let acquired: SessionView = acq_resp.json().await.map_err(|e| e.to_string())?;
+            let lease_id = match acquired.owner {
+                ControlOwner::Ai { lease_id, .. } => lease_id,
+                _ => return Err("failed to acquire AI lease".to_string()),
+            };
+            let action = match kind {
+                ActionCmd::Tap { x, y } => Action::Tap { x, y },
+                ActionCmd::Swipe {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    duration_ms,
+                } => Action::Swipe {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    duration_ms,
+                },
+                ActionCmd::Key { key } => Action::Key { key },
+                ActionCmd::Text { text } => Action::Text { text },
+                ActionCmd::LaunchApp { app_id } => Action::LaunchApp { app_id },
+                ActionCmd::Home => Action::Home,
+                ActionCmd::Back => Action::Back,
+            };
+            let mut body = json!({
+                "lease_id": lease_id,
+                "expected_fence_epoch": acquired.fence_epoch,
+                "operation_id": operation_id.unwrap_or_else(Uuid::new_v4),
+                "action": action,
+            });
+            if let Some(app) = app_id {
+                body["app_id"] = json!(app);
+            }
+            if let Some(digest) = approval_digest {
+                body["approval_token"] = json!(ApprovalToken {
+                    digest,
+                    approver,
+                    issued_at_ms: now_ms(),
+                });
+            }
+            let _ = send_and_emit(
+                http.post(format!("{base}/api/v2/sessions/{session}/ai/action"))
+                    .json(&body),
+                as_json,
+            )
+            .await?;
+            Ok(())
+        }
+        Commands::Takeover { session, reason } => {
+            let _ = send_and_emit(
+                http.post(format!("{base}/api/v2/sessions/{session}/human/takeover"))
+                    .json(&json!({ "reason": reason })),
+                as_json,
+            )
+            .await?;
+            Ok(())
+        }
+        Commands::Release { session } => {
+            let _ = send_and_emit(
+                http.post(format!("{base}/api/v2/sessions/{session}/human/release")),
+                as_json,
+            )
+            .await?;
+            Ok(())
+        }
+        Commands::Audit { session, limit } => {
+            let mut url = format!("{base}/api/v2/audit");
+            let mut qs = Vec::new();
+            if let Some(sid) = session {
+                qs.push(format!("session_id={sid}"));
+            }
+            if let Some(lim) = limit {
+                qs.push(format!("limit={lim}"));
+            }
+            if !qs.is_empty() {
+                url.push('?');
+                url.push_str(&qs.join("&"));
+            }
+            let _ = send_and_emit(http.get(url), as_json).await?;
+            Ok(())
+        }
+        Commands::Pair { cmd } => {
+            let req = match cmd {
+                PairCmd::Init {
+                    peer_name,
+                    base_url,
+                    peer_id,
+                } => http
+                    .post(format!("{base}/api/v2/peer/pair/init"))
+                    .json(&json!({
+                        "peer_id": peer_id,
+                        "peer_name": peer_name,
+                        "base_url": base_url,
+                        "platform": Platform::current_host(),
+                    })),
+                PairCmd::Confirm { pairing_id, code } => http
+                    .post(format!("{base}/api/v2/peer/pair/confirm"))
+                    .json(&json!({ "pairing_id": pairing_id, "code": code })),
+                PairCmd::Authorize { peer_id } => http
+                    .post(format!("{base}/api/v2/peer/authorize"))
+                    .json(&json!({ "peer_id": peer_id, "scopes": ["observe", "control"] })),
+                PairCmd::List => http.get(format!("{base}/api/v2/peer/peers")),
+                PairCmd::Revoke { peer_id } => http
+                    .post(format!("{base}/api/v2/peer/revoke"))
+                    .json(&json!({ "peer_id": peer_id })),
+            };
+            let _ = send_and_emit(req, as_json).await?;
+            Ok(())
+        }
+        Commands::Mcp => mcp::run_mcp_server(base).await,
     }
 }
