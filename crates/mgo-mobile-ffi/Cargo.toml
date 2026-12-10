@@ -1,0 +1,24 @@
+[package]
+name = "mgo-mobile-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared Rust C-ABI & Android JNI mobile core library embedding loopback mgo-daemon, Direction C mobile-self, Ed25519 LAN discovery, and AEAD peer mesh"
+
+[lib]
+name = "mgo_mobile_ffi"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+mgo-core.workspace = true
+mgo-backends.workspace = true
+mgo-daemon.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+base64.workspace = true

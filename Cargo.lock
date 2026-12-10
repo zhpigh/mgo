@@ -1578,6 +1578,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "mgo-mobile-ffi"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "base64 0.22.1",
+ "mgo-backends",
+ "mgo-core",
+ "mgo-daemon",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
