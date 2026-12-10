@@ -1,7 +1,8 @@
 use crate::domain::{ActionOutcome, ErrorCode, now_ms};
+use crate::metrics::{SessionMetrics, SessionTelemetry};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +18,16 @@ pub enum ControlOwner {
         since_ms: u64,
         reason: String,
     },
+}
+
+impl ControlOwner {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Ai { .. } => "ai",
+            Self::Human { .. } => "human",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +51,7 @@ enum OperationState {
 pub struct DeviceSession {
     pub view: SessionView,
     ledger: HashMap<Uuid, OperationState>,
+    telemetry: Arc<SessionTelemetry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +114,7 @@ impl SessionManager {
             DeviceSession {
                 view: view.clone(),
                 ledger: HashMap::new(),
+                telemetry: Arc::new(SessionTelemetry::new()),
             },
         );
         view
@@ -114,6 +127,49 @@ impl SessionManager {
             .get(&session_id)
             .map(|s| s.view.clone())
             .ok_or_else(|| SessionError::new(ErrorCode::NotFound, "session not found"))
+    }
+
+    /// Retrieves a session view together with its lock-free per-session WS telemetry handle
+    /// so the hot mirror loop never acquires `SessionManager`'s lock again.
+    pub fn get_session_with_telemetry(
+        &self,
+        session_id: Uuid,
+    ) -> Result<(SessionView, Arc<SessionTelemetry>), SessionError> {
+        self.sessions
+            .read()
+            .expect("session lock")
+            .get(&session_id)
+            .map(|s| (s.view.clone(), Arc::clone(&s.telemetry)))
+            .ok_or_else(|| SessionError::new(ErrorCode::NotFound, "session not found"))
+    }
+
+    /// Collects redacted real-time metrics for all active sessions sorted deterministically
+    /// by `(device_id, session_id)`.
+    pub fn list_session_metrics(&self) -> Vec<SessionMetrics> {
+        let map = self.sessions.read().expect("session lock");
+        let mut out: Vec<SessionMetrics> = map
+            .values()
+            .map(|s| {
+                let snap = s.telemetry.snapshot();
+                SessionMetrics {
+                    session_id: s.view.session_id,
+                    device_id: s.view.device_id.clone(),
+                    owner_kind: s.view.owner.kind_name().to_string(),
+                    fence_epoch: s.view.fence_epoch,
+                    frames_sent: snap.frames_sent,
+                    frames_dropped: snap.frames_dropped,
+                    ws_latency_p50_ms: snap.ws_latency_p50_ms,
+                    ws_latency_p95_ms: snap.ws_latency_p95_ms,
+                    last_activity_ms: s.view.last_activity_ms.max(snap.last_frame_activity_ms),
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.device_id
+                .cmp(&b.device_id)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        out
     }
 
     pub fn find_by_device(&self, device_id: &str) -> Option<SessionView> {

@@ -539,6 +539,16 @@ impl HighRiskPolicy {
             .expect("pending approvals lock");
         map.remove(&pending_id).is_some()
     }
+
+    /// Returns the count of currently active (non-expired) pending high-risk approvals.
+    pub fn pending_count(&self) -> usize {
+        let now = now_ms();
+        let map = self
+            .pending_approvals
+            .lock()
+            .expect("pending approvals lock");
+        map.values().filter(|p| p.expires_at_ms > now).count()
+    }
 }
 
 #[cfg(test)]

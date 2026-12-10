@@ -4,7 +4,7 @@ mod mcp;
 mod verify;
 
 use clap::{Parser, Subcommand};
-use mgo_core::{Action, ApprovalToken, ControlOwner, Platform, SessionView};
+use mgo_core::{Action, ApprovalToken, ControlOwner, DaemonMetrics, Platform, SessionView};
 use mgo_daemon::{DaemonConfig, start_daemon, wait_for_shutdown_signal};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -128,6 +128,8 @@ enum Commands {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// Show real-time daemon metrics, audit stats, and per-session WS telemetry
+    Stats,
     /// Discover, pair, authorize, and manage remote MgoNode peers (pairing != authorization)
     #[command(visible_alias = "pair")]
     Peer {
@@ -506,6 +508,15 @@ async fn run(cli: Cli) -> Result<(), String> {
             let _ = send_and_emit(http.get(url), as_json).await?;
             Ok(())
         }
+        Commands::Stats => {
+            let metrics = fetch_stats(&http, &base, as_json).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&metrics).unwrap());
+            } else {
+                print!("{}", format_stats_human(&metrics));
+            }
+            Ok(())
+        }
         Commands::Peer { cmd } => {
             let req = match cmd {
                 PeerCmd::Discover => http.get(format!("{base}/api/v2/peer/discovered")),
@@ -591,6 +602,123 @@ fn launch_desktop_ui(
     Ok(())
 }
 
+async fn fetch_stats(
+    http: &reqwest::Client,
+    base: &str,
+    as_json: bool,
+) -> Result<DaemonMetrics, String> {
+    let url = format!("{base}/api/v2/metrics");
+    let resp = http.get(&url).send().await.map_err(|e| {
+        if as_json {
+            println!("{}", json!({ "error": e.to_string() }));
+        }
+        e.to_string()
+    })?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        if as_json {
+            println!(
+                "{}",
+                json!({ "error": format!("HTTP {status}"), "body": body })
+            );
+        }
+        return Err(format!("daemon returned HTTP {status}"));
+    }
+    resp.json::<DaemonMetrics>().await.map_err(|e| {
+        if as_json {
+            println!("{}", json!({ "error": e.to_string() }));
+        }
+        e.to_string()
+    })
+}
+
+fn format_uptime_human(uptime_ms: u64) -> String {
+    if uptime_ms < 1_000 {
+        format!("{uptime_ms}ms")
+    } else if uptime_ms < 60_000 {
+        format!("{:.1}s", uptime_ms as f64 / 1_000.0)
+    } else {
+        let total_secs = uptime_ms / 1_000;
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        if mins < 60 {
+            format!("{mins}m {secs}s")
+        } else {
+            let hours = mins / 60;
+            let rem_mins = mins % 60;
+            format!("{hours}h {rem_mins}m {secs}s")
+        }
+    }
+}
+
+fn format_stats_human(metrics: &DaemonMetrics) -> String {
+    let mode = if metrics.is_mock { "mock" } else { "live" };
+    let uptime_str = if metrics.uptime_ms < 1_000 {
+        format!("{}ms", metrics.uptime_ms)
+    } else {
+        format!(
+            "{} ({}ms)",
+            format_uptime_human(metrics.uptime_ms),
+            metrics.uptime_ms
+        )
+    };
+    let mut out = String::new();
+    out.push_str(&format!(
+        "mgo stats — uptime={} mode={} sessions={} ws_clients={} pending_approvals={}\n",
+        uptime_str,
+        mode,
+        metrics.active_sessions,
+        metrics.total_ws_mirror_clients,
+        metrics.pending_approvals,
+    ));
+    out.push_str(&format!(
+        "audit: current_file_bytes={} rotations={} total_entries={}\n",
+        metrics.audit.current_file_bytes, metrics.audit.rotation_count, metrics.audit.total_entries,
+    ));
+    if metrics.sessions.is_empty() {
+        out.push_str("\n(no active sessions)\n");
+        return out;
+    }
+
+    let dev_width = metrics
+        .sessions
+        .iter()
+        .map(|s| s.device_id.len())
+        .max()
+        .unwrap_or(6)
+        .max("DEVICE".len());
+    out.push('\n');
+    out.push_str(&format!(
+        "{:<8}  {:<dev_width$}  {:<6}  {:>5}  {:>11}  {:>7}  {:>6}  {:>6}  {:>15}\n",
+        "SESSION",
+        "DEVICE",
+        "OWNER",
+        "FENCE",
+        "FRAMES_SENT",
+        "DROPPED",
+        "P50_MS",
+        "P95_MS",
+        "LAST_ACT_MS"
+    ));
+    for s in &metrics.sessions {
+        let sid_short = &s.session_id.simple().to_string()[..8];
+        out.push_str(&format!(
+            "{:<8}  {:<dev_width$}  {:<6}  {:>5}  {:>11}  {:>7}  {:>6}  {:>6}  {:>15}\n",
+            sid_short,
+            s.device_id,
+            s.owner_kind,
+            s.fence_epoch,
+            s.frames_sent,
+            s.frames_dropped,
+            s.ws_latency_p50_ms,
+            s.ws_latency_p95_ms,
+            s.last_activity_ms,
+        ));
+    }
+    out
+}
+
 fn action_from_cmd(kind: ActionCmd) -> Action {
     match kind {
         ActionCmd::Tap { x, y } => Action::Tap { x, y },
@@ -618,6 +746,8 @@ fn action_from_cmd(kind: ActionCmd) -> Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::error::ErrorKind;
+    use mgo_core::{AuditMetrics, SessionMetrics};
 
     #[test]
     fn cli_parses_doctor_default_json_and_strict_flags() {
@@ -646,5 +776,126 @@ mod tests {
         assert!(cli.json);
         assert_eq!(cli.daemon_url, "http://127.0.0.1:19999");
         assert!(matches!(cli.command, Commands::Doctor { strict: true }));
+    }
+
+    #[test]
+    fn cli_parses_stats_flags_and_help() {
+        let cli = Cli::try_parse_from(["mgo", "stats"]).expect("parse stats");
+        assert!(!cli.json);
+        assert!(matches!(cli.command, Commands::Stats));
+
+        let cli = Cli::try_parse_from(["mgo", "stats", "--json"]).expect("parse stats --json");
+        assert!(cli.json);
+        assert!(matches!(cli.command, Commands::Stats));
+
+        let cli = Cli::try_parse_from([
+            "mgo",
+            "--daemon-url",
+            "http://127.0.0.1:18888",
+            "--json",
+            "stats",
+        ])
+        .expect("parse global flags + stats");
+        assert!(cli.json);
+        assert_eq!(cli.daemon_url, "http://127.0.0.1:18888");
+        assert!(matches!(cli.command, Commands::Stats));
+
+        let help_err = Cli::try_parse_from(["mgo", "stats", "--help"])
+            .err()
+            .expect("stats --help should exit via DisplayHelp");
+        assert_eq!(help_err.kind(), ErrorKind::DisplayHelp);
+    }
+
+    #[test]
+    fn format_stats_human_renders_summary_and_session_table() {
+        let empty = DaemonMetrics {
+            uptime_ms: 450,
+            is_mock: false,
+            active_sessions: 0,
+            total_ws_mirror_clients: 0,
+            pending_approvals: 0,
+            audit: AuditMetrics {
+                current_file_bytes: 0,
+                rotation_count: 0,
+                total_entries: 0,
+            },
+            sessions: Vec::new(),
+        };
+        let empty_text = format_stats_human(&empty);
+        assert!(empty_text.contains("uptime=450ms"));
+        assert!(empty_text.contains("mode=live"));
+        assert!(empty_text.contains("(no active sessions)"));
+
+        let sid = Uuid::new_v4();
+        let populated = DaemonMetrics {
+            uptime_ms: 65_000,
+            is_mock: true,
+            active_sessions: 1,
+            total_ws_mirror_clients: 1,
+            pending_approvals: 2,
+            audit: AuditMetrics {
+                current_file_bytes: 4096,
+                rotation_count: 1,
+                total_entries: 25,
+            },
+            sessions: vec![SessionMetrics {
+                session_id: sid,
+                device_id: "mock-android-01".to_string(),
+                owner_kind: "ai".to_string(),
+                fence_epoch: 3,
+                frames_sent: 120,
+                frames_dropped: 2,
+                ws_latency_p50_ms: 5,
+                ws_latency_p95_ms: 14,
+                last_activity_ms: 1_700_000_000_123,
+            }],
+        };
+        let table = format_stats_human(&populated);
+        assert!(table.contains("uptime=1m 5s (65000ms)"));
+        assert!(table.contains("mode=mock"));
+        assert!(table.contains("pending_approvals=2"));
+        assert!(table.contains("current_file_bytes=4096 rotations=1 total_entries=25"));
+        assert!(table.contains("mock-android-01"));
+        assert!(table.contains("FRAMES_SENT"));
+        assert!(table.contains("120"));
+    }
+
+    #[tokio::test]
+    async fn fetch_stats_reads_live_loopback_daemon_metrics() {
+        let daemon = start_daemon(DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            mock: true,
+            mock_devices: 2,
+            node_id: Some("node-cli-stats".into()),
+            node_name: "cli-stats".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("start mock daemon");
+        let base = daemon.base_url();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let opened: SessionView = http
+            .post(format!("{base}/api/v2/sessions"))
+            .json(&json!({ "device_id": "mock-android-01" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let metrics = fetch_stats(&http, &base, false)
+            .await
+            .expect("fetch_stats ok");
+        assert!(metrics.is_mock);
+        assert_eq!(metrics.active_sessions, 1);
+        assert_eq!(metrics.sessions.len(), 1);
+        assert_eq!(metrics.sessions[0].session_id, opened.session_id);
+        assert_eq!(metrics.sessions[0].device_id, "mock-android-01");
+        assert_eq!(metrics.sessions[0].owner_kind, "idle");
+        assert_eq!(metrics.sessions[0].fence_epoch, 1);
+
+        daemon.shutdown().await;
     }
 }
