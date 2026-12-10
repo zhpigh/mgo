@@ -39,7 +39,8 @@ targets:
           - UIInterfaceOrientationLandscapeRight
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.mgo.app
+        PRODUCT_BUNDLE_IDENTIFIER: $(MGO_APP_BUNDLE_ID)
+        MGO_APP_BUNDLE_ID: dev.mgo.app
         GENERATE_INFOPLIST_FILE: NO
         SWIFT_OBJC_BRIDGING_HEADER: MgoApp-Bridging-Header.h
         HEADER_SEARCH_PATHS:
@@ -47,7 +48,8 @@ targets:
         LIBRARY_SEARCH_PATHS:
           - "$(SRCROOT)/../../../target/aarch64-apple-ios/release"
         OTHER_LDFLAGS:
-          - "-lmgo_mobile_ffi"
+          - "$(SRCROOT)/../../../target/aarch64-apple-ios/release/libmgo_mobile_ffi.a"
+          - "-Wl,-dead_strip"
     dependencies:
       - sdk: AVFoundation.framework
       - sdk: CoreMedia.framework

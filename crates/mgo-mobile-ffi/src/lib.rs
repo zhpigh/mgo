@@ -166,6 +166,8 @@ pub struct MobileStartConfig {
     pub ios_self_url: Option<String>,
     #[serde(default)]
     pub harmony_self_addr: Option<String>,
+    #[serde(default)]
+    pub audit_path: Option<String>,
 }
 
 impl Default for MobileStartConfig {
@@ -185,6 +187,7 @@ impl Default for MobileStartConfig {
             android_self_addr: None,
             ios_self_url: None,
             harmony_self_addr: None,
+            audit_path: None,
         }
     }
 }
@@ -440,7 +443,12 @@ fn build_daemon_config(cfg: &MobileStartConfig) -> Result<DaemonConfig, String> 
         mock_devices: cfg.mock_devices,
         node_id: cfg.node_id.clone(),
         node_name: cfg.node_name.clone(),
-        audit_path: None,
+        audit_path: cfg
+            .audit_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from),
         peer_bind_addr,
         lan_discovery,
         disable_lan_discovery,
@@ -524,7 +532,8 @@ fn start_inner(config_json: Option<&str>) -> Result<MobileInstance, String> {
     let peer_base_url = daemon.peer_base_url();
     let http = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| format!("reqwest client init failed: {e}"))?;
 

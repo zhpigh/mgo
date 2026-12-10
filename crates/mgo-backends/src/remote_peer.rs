@@ -78,7 +78,8 @@ impl RemotePeerBackend {
     pub fn new(local_node_id: impl Into<String>, peers: Arc<PeerRegistry>) -> Self {
         let http = reqwest::Client::builder()
             .no_proxy()
-            .timeout(std::time::Duration::from_secs(5))
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(20))
             .build()
             .expect("reqwest client");
         Self {

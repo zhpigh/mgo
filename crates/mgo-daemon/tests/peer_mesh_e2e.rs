@@ -245,6 +245,16 @@ async fn dual_daemon_lan_discovery_x25519_pairing_encrypted_stream_preemption_an
         .expect_err("PairedUnauth must block remote audit");
     assert_eq!(unauth_audit_err.error_code(), ErrorCode::PeerNotAuthorized);
 
+    // Local admin proxy route `/api/v2/peer/peers/{peer_id}/audit` must also fail closed when PairedUnauth
+    let unauth_proxy_audit = http
+        .get(format!(
+            "{a_admin}/api/v2/peer/peers/node-peer-target/audit?limit=10"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_proxy_audit.status(), reqwest::StatusCode::FORBIDDEN);
+
     let unauth_resp: AiActionResponse = http
         .post(format!(
             "{a_admin}/api/v2/sessions/{}/ai/action",
@@ -430,6 +440,21 @@ async fn dual_daemon_lan_discovery_x25519_pairing_encrypted_stream_preemption_an
             .iter()
             .any(|e| e.event_type == "remote_mirror_open")
     );
+    let proxy_audit_resp = http
+        .get(format!(
+            "{a_admin}/api/v2/peer/peers/node-peer-target/audit?limit=20"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(proxy_audit_resp.status(), reqwest::StatusCode::OK);
+    let proxy_audit: mgo_core::AuditReport = proxy_audit_resp.json().await.unwrap();
+    assert!(
+        proxy_audit
+            .entries
+            .iter()
+            .any(|e| e.event_type == "remote_action")
+    );
 
     // 6. Remote local human takeover -> IMMEDIATELY blocks remote AI in 0ms (`HUMAN_CONTROL_ACTIVE`)
     let b_loc: SessionView = http
@@ -553,6 +578,15 @@ async fn dual_daemon_lan_discovery_x25519_pairing_encrypted_stream_preemption_an
         "expected PEER_REVOKED after revocation, got {:?}",
         revoked_act.outcome
     );
+
+    let revoked_proxy_audit = http
+        .get(format!(
+            "{a_admin}/api/v2/peer/peers/node-peer-target/audit?limit=10"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked_proxy_audit.status(), reqwest::StatusCode::FORBIDDEN);
 
     node_a.shutdown().await;
     node_b.shutdown().await;
