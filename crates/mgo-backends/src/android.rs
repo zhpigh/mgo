@@ -47,6 +47,7 @@ use uuid::Uuid;
 const MAX_GOP_PACKETS: usize = 60;
 const MAX_PORT_ALLOC_ATTEMPTS: usize = 64;
 const MAX_FORWARD_BIND_RETRIES: usize = 3;
+const CONTROL_WRITE_TIMEOUT_MS: u64 = 2_500;
 const CLIPBOARD_ACK_TIMEOUT_MS: u64 = 500;
 
 /// Returns `true` iff `text` is safe for scrcpy 5.0.1 `TYPE_INJECT_TEXT`:
@@ -560,7 +561,7 @@ struct ScrcpyStreamState {
     /// Retains the current GOP (`[latest_keyframe, delta1, ...]`, capped at `MAX_GOP_PACKETS`)
     /// so `ffmpeg` can decode the genuinely latest frame rather than a stale keyframe.
     gop_frames: Arc<RwLock<Vec<FramePacket>>>,
-    control_writer: Arc<Mutex<tokio::net::tcp::OwnedWriteHalf>>,
+    control_writer: Arc<Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>>,
     last_clipboard: Arc<RwLock<Option<String>>>,
     last_clipboard_ack: Arc<AtomicU64>,
     clipboard_ack_notify: Arc<Notify>,
@@ -574,12 +575,89 @@ struct ScrcpyStreamState {
 
 impl ScrcpyStreamState {
     async fn write_ctrl(&self, data: &[u8]) -> Result<(), BackendError> {
-        self.control_writer
-            .lock()
+        self.write_ctrl_with_timeout(data, Duration::from_millis(CONTROL_WRITE_TIMEOUT_MS))
             .await
-            .write_all(data)
+    }
+
+    /// Writes a complete scrcpy control frame under a total bounded deadline covering
+    /// both mutex acquisition and `write_all`.
+    ///
+    /// Cancellation & framing safety: takes `OwnedWriteHalf` out of `Option` before
+    /// `write_all` and only restores it on `Ok(())`. On timeout, I/O error, or async
+    /// cancellation mid-write, the socket half is dropped immediately so a partial
+    /// frame can never desynchronize subsequent control messages.
+    async fn write_ctrl_with_timeout(
+        &self,
+        data: &[u8],
+        limit: Duration,
+    ) -> Result<(), BackendError> {
+        let deadline = Instant::now() + limit;
+        let mut guard = timeout(limit, self.control_writer.lock())
             .await
-            .map_err(|e| BackendError::Unavailable(e.to_string()))
+            .map_err(|_| {
+                BackendError::Unavailable("timed out waiting for scrcpy control writer lock".into())
+            })?;
+        Self::write_frame_locked(&mut guard, data, deadline).await
+    }
+
+    async fn write_frame_locked(
+        writer_slot: &mut Option<tokio::net::tcp::OwnedWriteHalf>,
+        data: &[u8],
+        deadline: Instant,
+    ) -> Result<(), BackendError> {
+        let mut writer = writer_slot
+            .take()
+            .ok_or_else(|| BackendError::Unavailable("scrcpy control socket is closed".into()))?;
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            drop(writer);
+            return Err(BackendError::Unavailable(
+                "timed out writing scrcpy control frame".into(),
+            ));
+        };
+        match timeout(remaining, writer.write_all(data)).await {
+            Ok(Ok(())) => {
+                *writer_slot = Some(writer);
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                drop(writer);
+                Err(BackendError::Unavailable(format!(
+                    "scrcpy control write failed: {e}"
+                )))
+            }
+            Err(_) => {
+                drop(writer);
+                Err(BackendError::Unavailable(
+                    "timed out writing scrcpy control frame".into(),
+                ))
+            }
+        }
+    }
+
+    /// Acquires `control_writer` under the bounded write timeout, allocates the next
+    /// strictly monotonic non-zero `sequence`, encodes `TYPE_SET_CLIPBOARD`, and writes
+    /// the frame while still holding the lock.
+    ///
+    /// Assigning `seq` AFTER acquiring `control_writer` guarantees wire transmission
+    /// order is strictly monotonic with `seq`, so `last_clipboard_ack.fetch_max` can
+    /// never prematurely acknowledge an out-of-order lower sequence.
+    async fn write_clipboard_set(&self, paste: bool, text: &str) -> Result<u64, BackendError> {
+        let limit = Duration::from_millis(CONTROL_WRITE_TIMEOUT_MS);
+        let deadline = Instant::now() + limit;
+        let mut guard = timeout(limit, self.control_writer.lock())
+            .await
+            .map_err(|_| {
+                BackendError::Unavailable("timed out waiting for scrcpy control writer lock".into())
+            })?;
+        if guard.is_none() {
+            return Err(BackendError::Unavailable(
+                "scrcpy control socket is closed".into(),
+            ));
+        }
+        let seq = self.next_clipboard_sequence();
+        let pkt = encode_set_clipboard(seq, paste, text);
+        Self::write_frame_locked(&mut guard, &pkt, deadline).await?;
+        Ok(seq)
     }
 
     /// Per scrcpy 5.0.1 `POINTER_ID_GENERIC_FINGER`, `action_button` and `buttons` MUST be 0.
@@ -649,6 +727,9 @@ impl ScrcpyStreamState {
         }
         self.reader_task.abort();
         self.control_reader_task.abort();
+        if let Ok(mut writer) = self.control_writer.try_lock() {
+            *writer = None;
+        }
         self.child.lock().await.kill().await;
         let args = vec![
             "-s".to_string(),
@@ -1195,7 +1276,7 @@ impl AndroidBackend {
             tx,
             cached_config,
             gop_frames,
-            control_writer: Arc::new(Mutex::new(ctrl_write)),
+            control_writer: Arc::new(Mutex::new(Some(ctrl_write))),
             last_clipboard,
             last_clipboard_ack,
             clipboard_ack_notify,
@@ -1584,10 +1665,9 @@ impl ControlBackend for AndroidBackend {
                     } else {
                         // Non-ASCII (Chinese / Unicode / Emoji), multiline, or >300B routed
                         // via scrcpy 5.0.1 TYPE_SET_CLIPBOARD(paste=true) + ACK_CLIPBOARD.
-                        let seq = stream.next_clipboard_sequence();
-                        stream
-                            .write_ctrl(&encode_set_clipboard(seq, true, text))
-                            .await?;
+                        // `write_clipboard_set` allocates `seq` while holding `control_writer`
+                        // so wire order is strictly monotonic with `seq`.
+                        let seq = stream.write_clipboard_set(true, text).await?;
                         let deadline =
                             Instant::now() + Duration::from_millis(CLIPBOARD_ACK_TIMEOUT_MS);
                         loop {
@@ -2793,5 +2873,202 @@ mod tests {
                 vec!["-s", &serial, "shell", "input", "text", "'hello%sworld'"],
             ]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_control_socket_times_out_within_bound_and_closes_writer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+
+        let client_fut = TcpStream::connect(addr);
+        let accept_fut = listener.accept();
+        let (client, (_server_peer, _)) =
+            tokio::try_join!(client_fut, accept_fut).expect("connect loopback control socket");
+        let (_read_half, write_half) = client.into_split();
+
+        let alloc = Arc::new(ScidPortAllocator::new());
+        let reservation = alloc.allocate().expect("allocate reservation");
+        let (tx, _) = broadcast::channel(4);
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let stream = ScrcpyStreamState {
+            serial: "STALL-SER-01".to_string(),
+            adb: Arc::new(MockAdbRunner::new(vec!["STALL-SER-01".to_string()])),
+            allocation: reservation,
+            width: Arc::new(RwLock::new(1080)),
+            height: Arc::new(RwLock::new(2400)),
+            tx,
+            cached_config: Arc::new(RwLock::new(None)),
+            gop_frames: Arc::new(RwLock::new(Vec::new())),
+            control_writer: Arc::new(Mutex::new(Some(write_half))),
+            last_clipboard: Arc::new(RwLock::new(None)),
+            last_clipboard_ack: Arc::new(AtomicU64::new(0)),
+            clipboard_ack_notify: Arc::new(Notify::new()),
+            clipboard_seq: Arc::new(AtomicU64::new(1)),
+            latency: Arc::new(Mutex::new(LatencyTracker::new(16))),
+            child: Mutex::new(Box::new(MockScrcpyProcess {
+                killed: Arc::new(AtomicBool::new(false)),
+                shutdown_tx,
+            })),
+            reader_task: tokio::spawn(async {}),
+            control_reader_task: tokio::spawn(async {}),
+            cleaned_up: AtomicBool::new(false),
+        };
+
+        // 1. Bounded timeout on mutex lock contention (must not hang if another caller holds lock)
+        let held_guard = stream.control_writer.lock().await;
+        let lock_t0 = Instant::now();
+        let lock_err = stream
+            .write_ctrl_with_timeout(b"ping", Duration::from_millis(80))
+            .await
+            .expect_err("must time out waiting for held writer lock");
+        assert!(
+            lock_t0.elapsed() < Duration::from_secs(2),
+            "lock timeout exceeded bound: {:?}",
+            lock_t0.elapsed()
+        );
+        assert!(
+            matches!(&lock_err, BackendError::Unavailable(m) if m.contains("timed out")),
+            "expected timeout error on lock contention, got {lock_err:?}"
+        );
+        drop(held_guard);
+        assert!(
+            stream.control_writer.lock().await.is_some(),
+            "lock contention timeout must not close a healthy socket"
+        );
+
+        // 2. Real kernel TCP backpressure stall: peer `_server_peer` never reads, so loopback
+        //    send/recv buffers fill and `write_all` blocks until our 120ms deadline expires.
+        let chunk = vec![0x55u8; 256 * 1024];
+        let mut timed_out_err = None;
+        let mut stalled_elapsed = Duration::ZERO;
+        for _ in 0..128 {
+            let t0 = Instant::now();
+            match stream
+                .write_ctrl_with_timeout(&chunk, Duration::from_millis(120))
+                .await
+            {
+                Ok(()) => continue,
+                Err(e) => {
+                    stalled_elapsed = t0.elapsed();
+                    timed_out_err = Some(e);
+                    break;
+                }
+            }
+        }
+        let err = timed_out_err.expect("backpressured loopback socket must time out");
+        assert!(
+            stalled_elapsed < Duration::from_secs(2),
+            "stalled write must return promptly within bound, took {stalled_elapsed:?}"
+        );
+        assert!(
+            matches!(&err, BackendError::Unavailable(m) if m.contains("timed out")),
+            "expected write timeout error, got {err:?}"
+        );
+
+        // 3. Dead/partial-frame writer MUST have been dropped so subsequent frames fail closed
+        //    immediately rather than desyncing the control stream.
+        assert!(
+            stream.control_writer.lock().await.is_none(),
+            "timed-out control writer must be dropped/closed"
+        );
+        let closed_t0 = Instant::now();
+        let closed_err = stream
+            .write_ctrl_with_timeout(b"after-timeout", Duration::from_millis(120))
+            .await
+            .expect_err("subsequent write on closed control writer must fail immediately");
+        assert!(
+            closed_t0.elapsed() < Duration::from_millis(100),
+            "closed writer check must fail immediately, took {:?}",
+            closed_t0.elapsed()
+        );
+        assert!(
+            matches!(&closed_err, BackendError::Unavailable(m) if m.contains("closed")),
+            "expected closed-socket error, got {closed_err:?}"
+        );
+
+        stream.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_clipboard_calls_preserve_strictly_increasing_wire_sequence_order() {
+        use crate::android_protocol::CTRL_TYPE_SET_CLIPBOARD;
+
+        let serial = "ANDROID-CLIP-CONC-01".to_string();
+        let dev_id = format!("android:{serial}");
+        let runner = Arc::new(MockAdbRunner::new(vec![serial.clone()]));
+        let backend = Arc::new(AndroidBackend::with_adb_runner(
+            "node-clip-conc",
+            Arc::clone(&runner) as Arc<dyn AdbRunner>,
+            Some(PathBuf::from("/fake/scrcpy-server")),
+        ));
+
+        let _handle = backend
+            .start_stream(&dev_id)
+            .await
+            .expect("start_stream ok");
+
+        // Fire 12 concurrent Unicode clipboard injections simultaneously
+        let count = 12usize;
+        let futs = (0..count).map(|i| {
+            let b = Arc::clone(&backend);
+            let id = dev_id.clone();
+            async move {
+                let res = b
+                    .execute_action(
+                        &id,
+                        &Action::Text {
+                            text: format!("你好并发-{i:02}"),
+                        },
+                        false,
+                    )
+                    .await
+                    .expect("concurrent clipboard text ok");
+                assert!(
+                    !res.unknown_outcome,
+                    "expected ACKed clipboard paste for {i}"
+                );
+                assert_eq!(res.detail, "scrcpy clipboard paste acked");
+            }
+        });
+        futures_util::future::join_all(futs).await;
+
+        // Collect all 12 frames from the loopback TCP fake scrcpy server in exact wire arrival order
+        let mut frames = Vec::new();
+        for _ in 0..40 {
+            let spawns = runner.spawns.lock().await;
+            let got = spawns[&serial].control_frames.lock().await.clone();
+            if got.len() >= count {
+                frames = got;
+                break;
+            }
+            drop(spawns);
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(frames.len(), count);
+
+        // Wire sequences MUST be strictly 1, 2, ..., 12 with zero inversions
+        let mut seen_payloads = HashSet::new();
+        for (idx, frame) in frames.iter().enumerate() {
+            assert_eq!(frame[0], CTRL_TYPE_SET_CLIPBOARD);
+            let seq = u64::from_be_bytes(frame[1..9].try_into().unwrap());
+            assert_eq!(
+                seq,
+                (idx as u64) + 1,
+                "wire sequence at index {idx} must be strictly monotonic"
+            );
+            assert_eq!(frame[9], 1, "paste flag must be 1");
+            let text_len = u32::from_be_bytes(frame[10..14].try_into().unwrap()) as usize;
+            assert_eq!(frame.len(), 14 + text_len);
+            let text = std::str::from_utf8(&frame[14..]).expect("valid utf8 payload");
+            assert!(
+                seen_payloads.insert(text.to_string()),
+                "duplicate payload {text}"
+            );
+        }
+        assert_eq!(seen_payloads.len(), count);
+
+        backend.stop_stream(&dev_id).await.unwrap();
     }
 }
