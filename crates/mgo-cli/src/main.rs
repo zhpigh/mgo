@@ -4,7 +4,7 @@ mod mcp;
 mod verify;
 
 use clap::{Parser, Subcommand};
-use mgo_core::{Action, ApprovalToken, ControlOwner, Platform, SessionView, now_ms};
+use mgo_core::{Action, ApprovalToken, ControlOwner, Platform, SessionView};
 use mgo_daemon::{DaemonConfig, start_daemon};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -80,10 +80,22 @@ enum Commands {
         operation_id: Option<Uuid>,
         #[arg(long)]
         app_id: Option<String>,
+        /// Daemon-signed human ApprovalToken JSON (issued via `mgo approve` or POST /human/approve)
         #[arg(long)]
-        approval_digest: Option<String>,
+        approval_token: Option<String>,
+        #[command(subcommand)]
+        kind: ActionCmd,
+    },
+    /// Issue a daemon-signed, single-use human approval token bound to a high-risk action
+    Approve {
+        #[arg(long)]
+        session: Uuid,
+        #[arg(long)]
+        app_id: Option<String>,
         #[arg(long, default_value = "cli-owner")]
         approver: String,
+        #[arg(long)]
+        ttl_ms: Option<u64>,
         #[command(subcommand)]
         kind: ActionCmd,
     },
@@ -352,8 +364,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             session,
             operation_id,
             app_id,
-            approval_digest,
-            approver,
+            approval_token,
             kind,
         } => {
             let acq_resp = http
@@ -373,27 +384,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 ControlOwner::Ai { lease_id, .. } => lease_id,
                 _ => return Err("failed to acquire AI lease".to_string()),
             };
-            let action = match kind {
-                ActionCmd::Tap { x, y } => Action::Tap { x, y },
-                ActionCmd::Swipe {
-                    x1,
-                    y1,
-                    x2,
-                    y2,
-                    duration_ms,
-                } => Action::Swipe {
-                    x1,
-                    y1,
-                    x2,
-                    y2,
-                    duration_ms,
-                },
-                ActionCmd::Key { key } => Action::Key { key },
-                ActionCmd::Text { text } => Action::Text { text },
-                ActionCmd::LaunchApp { app_id } => Action::LaunchApp { app_id },
-                ActionCmd::Home => Action::Home,
-                ActionCmd::Back => Action::Back,
-            };
+            let action = action_from_cmd(kind);
             let mut body = json!({
                 "lease_id": lease_id,
                 "expected_fence_epoch": acquired.fence_epoch,
@@ -403,15 +394,39 @@ async fn run(cli: Cli) -> Result<(), String> {
             if let Some(app) = app_id {
                 body["app_id"] = json!(app);
             }
-            if let Some(digest) = approval_digest {
-                body["approval_token"] = json!(ApprovalToken {
-                    digest,
-                    approver,
-                    issued_at_ms: now_ms(),
-                });
+            if let Some(tok_raw) = approval_token {
+                let tok: ApprovalToken = serde_json::from_str(&tok_raw)
+                    .map_err(|e| format!("invalid --approval-token JSON: {e}"))?;
+                body["approval_token"] = json!(tok);
             }
             let _ = send_and_emit(
                 http.post(format!("{base}/api/v2/sessions/{session}/ai/action"))
+                    .json(&body),
+                as_json,
+            )
+            .await?;
+            Ok(())
+        }
+        Commands::Approve {
+            session,
+            app_id,
+            approver,
+            ttl_ms,
+            kind,
+        } => {
+            let action = action_from_cmd(kind);
+            let mut body = json!({
+                "action": action,
+                "approver": approver,
+            });
+            if let Some(app) = app_id {
+                body["app_id"] = json!(app);
+            }
+            if let Some(ttl) = ttl_ms {
+                body["ttl_ms"] = json!(ttl);
+            }
+            let _ = send_and_emit(
+                http.post(format!("{base}/api/v2/sessions/{session}/human/approve"))
                     .json(&body),
                 as_json,
             )
@@ -480,5 +495,29 @@ async fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Commands::Mcp => mcp::run_mcp_server(base).await,
+    }
+}
+
+fn action_from_cmd(kind: ActionCmd) -> Action {
+    match kind {
+        ActionCmd::Tap { x, y } => Action::Tap { x, y },
+        ActionCmd::Swipe {
+            x1,
+            y1,
+            x2,
+            y2,
+            duration_ms,
+        } => Action::Swipe {
+            x1,
+            y1,
+            x2,
+            y2,
+            duration_ms,
+        },
+        ActionCmd::Key { key } => Action::Key { key },
+        ActionCmd::Text { text } => Action::Text { text },
+        ActionCmd::LaunchApp { app_id } => Action::LaunchApp { app_id },
+        ActionCmd::Home => Action::Home,
+        ActionCmd::Back => Action::Back,
     }
 }
