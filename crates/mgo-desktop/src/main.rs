@@ -76,6 +76,7 @@ fn main() {
                 node_id: None,
                 node_name: "mgo-desktop-local".to_string(),
                 audit_path: None,
+                ..Default::default()
             }))
             .unwrap_or_else(|e| {
                 eprintln!("failed to start embedded mgo-daemon: {e}");

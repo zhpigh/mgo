@@ -16,9 +16,13 @@ pub use harmonyos::{HarmonyOsBackend, discover_hdc_binary};
 pub use ios::IosBackend;
 pub use linux::LinuxDesktopBackend;
 pub use macos::{MacosDesktopBackend, macos_accessibility_trusted, macos_display_size};
-pub use mobile_self::MobileSelfBackend;
+pub use mobile_self::{
+    ANDROID_SELF_ABSTRACT_SOCKET, AndroidSelfBackend, DEFAULT_ANDROID_SELF_PORT,
+    DEFAULT_HARMONY_SELF_PORT, DEFAULT_IOS_SELF_PORT, HarmonySelfBackend, IosSelfBackend,
+    MAX_MOBILE_BRIDGE_LINE_BYTES, MobileBridgeRequest, MobileBridgeResponse, MobileSelfBackend,
+};
 pub use mock::MockBackend;
-pub use remote_peer::RemotePeerBackend;
+pub use remote_peer::{PEER_ACTION_AAD, RemotePeerBackend};
 pub use windows::WindowsDesktopBackend;
 
 use mgo_core::{CompositeBackend, ControlBackend, PeerRegistry};

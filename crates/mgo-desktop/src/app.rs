@@ -30,6 +30,10 @@ pub struct DesktopAppConfig {
     pub poll_interval_ms: u64,
 }
 
+fn should_skip_redraw(width: u32, height: u32) -> bool {
+    width == 0 || height == 0
+}
+
 pub fn run_native_window(rt: tokio::runtime::Handle, cfg: DesktopAppConfig) -> Result<(), String> {
     let event_loop = EventLoop::<UserWakeEvent>::with_user_event()
         .build()
@@ -332,11 +336,13 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                 event_loop.exit();
             }
             WindowEvent::Resized(new_size) => {
-                if let Some(renderer) = &mut self.renderer {
-                    renderer.resize(new_size.width, new_size.height);
-                }
-                if let Some(w) = &self.window {
-                    w.request_redraw();
+                if !should_skip_redraw(new_size.width, new_size.height) {
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.resize(new_size.width, new_size.height);
+                    }
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
@@ -361,6 +367,12 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                 self.handle_key(&event);
             }
             WindowEvent::RedrawRequested => {
+                if let Some(win) = &self.window {
+                    let sz = win.inner_size();
+                    if should_skip_redraw(sz.width, sz.height) {
+                        return;
+                    }
+                }
                 self.refresh_layout();
                 let (vw, vh, _) = self.logical_viewport();
                 let connected = self.client.daemon_connected();
@@ -371,8 +383,10 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                         Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                             if let Some(win) = &self.window {
                                 let sz = win.inner_size();
-                                renderer.resize(sz.width, sz.height);
-                                win.request_redraw();
+                                if !should_skip_redraw(sz.width, sz.height) {
+                                    renderer.resize(sz.width, sz.height);
+                                    win.request_redraw();
+                                }
                             }
                         }
                         Err(err) => {
@@ -387,5 +401,18 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.ensure_cleanup();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_skip_redraw;
+
+    #[test]
+    fn skips_redraw_when_minimized_zero_size() {
+        assert!(should_skip_redraw(0, 0));
+        assert!(should_skip_redraw(0, 760));
+        assert!(should_skip_redraw(1120, 0));
+        assert!(!should_skip_redraw(1120, 760));
     }
 }

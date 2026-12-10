@@ -1,30 +1,80 @@
 use axum::body::Bytes;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{OriginalUri, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
-use mgo_backends::{build_live_backends, build_mock_backends_with_count};
+use mgo_backends::{
+    PEER_ACTION_AAD, RemotePeerBackend, build_live_backends, build_mock_backends_with_count,
+};
 use mgo_core::{
     Action, ActionOutcome, ApprovalToken, AuditJournal, AuditReport, CompositeBackend,
-    ConnectionState, ControlBackend, DeviceDescriptor, EffectEvidence, EffectVerdict,
-    EffectVerifyConfig, ErrorCode, HighRiskPolicy, HumanInputEvent, MgoNodeInfo, ObserveSnapshot,
-    PeerChallenge, PeerPublicView, PeerRegistry, PendingApproval, Platform, SessionManager,
-    SessionView, encode_rgba_to_png, now_ms, verify_frame_effect,
+    ConnectionState, ControlBackend, DEFAULT_DISCOVERY_STALE_TTL_MS, DeviceDescriptor,
+    DiscoveredPeer, EffectEvidence, EffectVerdict, EffectVerifyConfig, ErrorCode, HighRiskPolicy,
+    HumanInputEvent, LAN_DISCOVERY_MULTICAST_ADDR, LAN_DISCOVERY_PORT, MgoNodeInfo, NodeBeacon,
+    ObserveSnapshot, PairConfirmOptions, PeerChallenge, PeerPublicView, PeerRegistry,
+    PeerTrustState, PendingApproval, Platform, SessionManager, SessionView, encode_rgba_to_png,
+    hex_decode, now_ms, open_peer_envelope, random_bytes_32, seal_peer_envelope,
+    verify_frame_effect,
 };
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
+use socket2::{Domain, Protocol, Socket, Type};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
-use tracing::{info, warn};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::watch;
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 const MIRROR_UI_HTML: &str = include_str!("../../../apps/mirror-ui/index.html");
+
+/// Configuration for UDP LAN auto-discovery beacons (`NodeBeacon`).
+#[derive(Debug, Clone)]
+pub struct LanDiscoveryConfig {
+    pub bind_addr: SocketAddr,
+    pub target_addr: SocketAddr,
+    pub multicast_group: Option<Ipv4Addr>,
+    pub advertise_peer_addr: String,
+    pub interval_ms: u64,
+    pub stale_ttl_ms: u64,
+}
+
+impl LanDiscoveryConfig {
+    /// Production LAN multicast configuration (`239.255.173.20:17321`).
+    pub fn lan_multicast(advertise_peer_addr: impl Into<String>) -> Self {
+        Self {
+            bind_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, LAN_DISCOVERY_PORT)),
+            target_addr: SocketAddr::V4(SocketAddrV4::new(
+                LAN_DISCOVERY_MULTICAST_ADDR,
+                LAN_DISCOVERY_PORT,
+            )),
+            multicast_group: Some(LAN_DISCOVERY_MULTICAST_ADDR),
+            advertise_peer_addr: advertise_peer_addr.into(),
+            interval_ms: 1_500,
+            stale_ttl_ms: DEFAULT_DISCOVERY_STALE_TTL_MS,
+        }
+    }
+
+    /// Deterministic loopback UDP beacon config for automated tests (no multicast routing required).
+    pub fn loopback_unicast(
+        bind_addr: SocketAddr,
+        target_addr: SocketAddr,
+        advertise_peer_addr: impl Into<String>,
+    ) -> Self {
+        Self {
+            bind_addr,
+            target_addr,
+            multicast_group: None,
+            advertise_peer_addr: advertise_peer_addr.into(),
+            interval_ms: 100,
+            stale_ttl_ms: DEFAULT_DISCOVERY_STALE_TTL_MS,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -34,6 +84,13 @@ pub struct DaemonConfig {
     pub node_id: Option<String>,
     pub node_name: String,
     pub audit_path: Option<PathBuf>,
+    /// Optional peer mesh listener address (e.g. `0.0.0.0:17321` or `127.0.0.1:0`).
+    /// Serves ONLY authenticated peer routes; enables LAN UDP discovery by default unless disabled.
+    pub peer_bind_addr: Option<SocketAddr>,
+    /// Explicit LAN UDP discovery configuration (overrides default when `peer_bind_addr` is set).
+    pub lan_discovery: Option<LanDiscoveryConfig>,
+    /// Disables automatic LAN UDP discovery even when `peer_bind_addr` is set.
+    pub disable_lan_discovery: bool,
 }
 
 impl Default for DaemonConfig {
@@ -45,6 +102,9 @@ impl Default for DaemonConfig {
             node_id: None,
             node_name: "mgo-local".into(),
             audit_path: None,
+            peer_bind_addr: None,
+            lan_discovery: None,
+            disable_lan_discovery: false,
         }
     }
 }
@@ -72,6 +132,15 @@ impl AppState {
         } else {
             build_live_backends(&node_id, Arc::clone(&peers))
         });
+        Self::from_config_with_parts(cfg, node_id, peers, backend)
+    }
+
+    pub fn from_config_with_parts(
+        cfg: &DaemonConfig,
+        node_id: String,
+        peers: Arc<PeerRegistry>,
+        backend: Arc<CompositeBackend>,
+    ) -> Self {
         let audit = Arc::new(match &cfg.audit_path {
             Some(path) => AuditJournal::open_jsonl(path),
             None => AuditJournal::in_memory(),
@@ -139,9 +208,10 @@ impl AppState {
 
 pub struct RunningDaemon {
     pub addr: SocketAddr,
+    pub peer_addr: Option<SocketAddr>,
     pub state: AppState,
-    shutdown_tx: Option<oneshot::Sender<()>>,
-    join: tokio::task::JoinHandle<()>,
+    shutdown_tx: Option<watch::Sender<bool>>,
+    joins: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl RunningDaemon {
@@ -149,45 +219,202 @@ impl RunningDaemon {
         format!("http://{}", self.addr)
     }
 
+    pub fn peer_base_url(&self) -> Option<String> {
+        self.peer_addr.map(|a| format!("http://{a}"))
+    }
+
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
+            let _ = tx.send(true);
         }
-        let _ = self.join.await;
+        for join in self.joins.drain(..) {
+            let _ = join.await;
+        }
     }
 }
 
 pub async fn start_daemon(cfg: DaemonConfig) -> Result<RunningDaemon, String> {
+    let state = AppState::from_config(&cfg);
+    start_daemon_with_state(cfg, state).await
+}
+
+pub async fn start_daemon_with_state(
+    cfg: DaemonConfig,
+    state: AppState,
+) -> Result<RunningDaemon, String> {
     if !cfg.bind_addr.ip().is_loopback() {
         return Err(format!(
             "refusing non-loopback bind address {}; mgo-daemon is loopback-only",
             cfg.bind_addr
         ));
     }
-    let state = AppState::from_config(&cfg);
     let listener = TcpListener::bind(cfg.bind_addr)
         .await
         .map_err(|e| format!("bind failed: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let mut joins = Vec::new();
+
     let router = build_router(state.clone());
-    let join = tokio::spawn(async move {
+    joins.push(tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, router)
-            .with_graceful_shutdown(async {
-                let _ = shutdown_rx.await;
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.wait_for(|v| *v).await;
             })
             .await
         {
             warn!(error = %e, "daemon server exited with error");
         }
-    });
+    }));
+
+    // Optional dedicated peer mesh listener (`--peer-bind`), serving ONLY peer routes.
+    let peer_addr = if let Some(peer_bind) = cfg.peer_bind_addr {
+        let peer_listener = TcpListener::bind(peer_bind)
+            .await
+            .map_err(|e| format!("peer bind {peer_bind} failed: {e}"))?;
+        let actual_peer_addr = peer_listener.local_addr().map_err(|e| e.to_string())?;
+        let mut peer_shutdown = shutdown_tx.subscribe();
+        let peer_router = build_peer_router(state.clone());
+        joins.push(tokio::spawn(async move {
+            if let Err(e) = axum::serve(peer_listener, peer_router)
+                .with_graceful_shutdown(async move {
+                    let _ = peer_shutdown.wait_for(|v| *v).await;
+                })
+                .await
+            {
+                warn!(error = %e, "peer mesh server exited with error");
+            }
+        }));
+        info!(peer_addr = %actual_peer_addr, node_id = %state.node_info.node_id, "mgo-daemon peer listener active");
+        Some(actual_peer_addr)
+    } else {
+        None
+    };
+
+    // Opt-in LAN auto-discovery UDP beacon (default on when `--peer-bind` is set, disabled in unit tests unless configured).
+    let discovery_cfg = if let Some(explicit) = cfg.lan_discovery.clone() {
+        Some(explicit)
+    } else if !cfg.disable_lan_discovery
+        && let Some(pa) = peer_addr
+    {
+        let advertise = if pa.ip().is_unspecified() {
+            format!("http://127.0.0.1:{}", pa.port())
+        } else {
+            format!("http://{pa}")
+        };
+        Some(LanDiscoveryConfig::lan_multicast(advertise))
+    } else {
+        None
+    };
+
+    if let Some(dcfg) = discovery_cfg {
+        match spawn_lan_discovery(dcfg, state.clone(), shutdown_tx.subscribe()) {
+            Ok(handle) => joins.push(handle),
+            Err(err) => {
+                warn!(error = %err, "LAN UDP auto-discovery could not bind; continuing without beacons");
+            }
+        }
+    }
+
     info!(addr = %addr, mock = cfg.mock, node_id = %state.node_info.node_id, "mgo-daemon listening");
     Ok(RunningDaemon {
         addr,
+        peer_addr,
         state,
         shutdown_tx: Some(shutdown_tx),
-        join,
+        joins,
     })
+}
+
+fn spawn_lan_discovery(
+    cfg: LanDiscoveryConfig,
+    state: AppState,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+        .map_err(|e| format!("udp socket create failed: {e}"))?;
+    sock.set_reuse_address(true)
+        .map_err(|e| format!("SO_REUSEADDR failed: {e}"))?;
+    #[cfg(unix)]
+    let _ = sock.set_reuse_port(true);
+    sock.set_nonblocking(true)
+        .map_err(|e| format!("set_nonblocking failed: {e}"))?;
+    sock.bind(&cfg.bind_addr.into())
+        .map_err(|e| format!("udp bind {} failed: {e}", cfg.bind_addr))?;
+
+    if let Some(group) = cfg.multicast_group {
+        let _ = sock.set_multicast_loop_v4(true);
+        let _ = sock.join_multicast_v4(&group, &Ipv4Addr::UNSPECIFIED);
+    }
+
+    let std_udp: std::net::UdpSocket = sock.into();
+    let udp = UdpSocket::from_std(std_udp).map_err(|e| format!("tokio udp wrap failed: {e}"))?;
+
+    Ok(tokio::spawn(async move {
+        let mut ticker =
+            tokio::time::interval(std::time::Duration::from_millis(cfg.interval_ms.max(50)));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut buf = [0u8; 4096];
+
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let beacon = state.peers.sign_beacon(
+                        state.node_info.node_id.clone(),
+                        state.node_info.node_name.clone(),
+                        state.node_info.platform,
+                        cfg.advertise_peer_addr.clone(),
+                    );
+                    if let Ok(bytes) = serde_json::to_vec(&beacon) {
+                        let _ = udp.send_to(&bytes, cfg.target_addr).await;
+                    }
+                }
+                recv = udp.recv_from(&mut buf) => {
+                    if let Ok((len, src)) = recv
+                        && let Ok(beacon) = serde_json::from_slice::<NodeBeacon>(&buf[..len])
+                    {
+                        match state.peers.record_discovered_beacon(
+                            &state.node_info.node_id,
+                            beacon,
+                            Some(src.to_string()),
+                        ) {
+                            Ok(true) => debug!(from = %src, "discovered LAN peer beacon"),
+                            Ok(false) => {}
+                            Err(err) => debug!(from = %src, error = %err, "ignored invalid LAN beacon"),
+                        }
+                    }
+                }
+            }
+        }
+    }))
+}
+
+/// Router exposed on optional `--peer-bind` listener: ONLY peer pairing confirmation and
+/// HMAC-authenticated/AEAD-encrypted remote mesh routes (never unauthenticated local control).
+pub fn build_peer_router(state: AppState) -> Router {
+    Router::new()
+        .route("/api/v2/peer/pair/confirm", post(peer_pair_confirm))
+        .route("/api/v2/peer/remote/devices", get(peer_remote_devices))
+        .route("/api/v2/peer/remote/action", post(peer_remote_action))
+        .route(
+            "/api/v2/peer/remote/observe/{device_id}",
+            get(peer_remote_observe),
+        )
+        .route("/api/v2/peer/remote/audit", get(peer_remote_audit))
+        .route(
+            "/ws/v2/peer/remote/mirror/{device_id}",
+            get(ws_peer_remote_mirror),
+        )
+        .with_state(state)
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -213,6 +440,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v2/sessions/{id}/ai/action", post(ai_action))
         .route("/api/v2/sessions/{id}/observe", get(observe_session))
         .route("/api/v2/audit", get(get_audit))
+        .route("/api/v2/peer/discovered", get(peer_discovered))
         .route("/api/v2/peer/pair/init", post(peer_pair_init))
         .route("/api/v2/peer/pair/confirm", post(peer_pair_confirm))
         .route("/api/v2/peer/register", post(peer_register_confirmed))
@@ -224,6 +452,11 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v2/peer/remote/observe/{device_id}",
             get(peer_remote_observe),
+        )
+        .route("/api/v2/peer/remote/audit", get(peer_remote_audit))
+        .route(
+            "/ws/v2/peer/remote/mirror/{device_id}",
+            get(ws_peer_remote_mirror),
         )
         .route("/ws/v2/sessions/{id}/mirror", get(ws_mirror))
         .with_state(state)
@@ -882,7 +1115,11 @@ async fn get_audit(State(st): State<AppState>, Query(q): Query<AuditQuery>) -> J
     Json(st.audit.query(q.session_id, q.limit))
 }
 
-// ---------- Peer Pairing & Authenticated Remote Control ----------
+// ---------- Peer Pairing, LAN Discovery & Authenticated Remote Control ----------
+
+async fn peer_discovered(State(st): State<AppState>) -> Json<Vec<DiscoveredPeer>> {
+    Json(st.peers.list_discovered(DEFAULT_DISCOVERY_STALE_TTL_MS))
+}
 
 #[derive(Debug, Deserialize)]
 struct PairInitRequest {
@@ -917,13 +1154,36 @@ async fn peer_pair_init(
 struct PairConfirmRequest {
     pairing_id: Uuid,
     code: String,
+    #[serde(default)]
+    remote_x25519_pubkey_hex: Option<String>,
+    #[serde(default)]
+    remote_identity_pubkey_hex: Option<String>,
+    #[serde(default)]
+    remote_peer_id: Option<String>,
+    #[serde(default)]
+    remote_peer_name: Option<String>,
+    #[serde(default)]
+    remote_base_url: Option<String>,
+    #[serde(default)]
+    remote_platform: Option<Platform>,
 }
 
 async fn peer_pair_confirm(
     State(st): State<AppState>,
     Json(req): Json<PairConfirmRequest>,
 ) -> axum::response::Response {
-    match st.peers.confirm_pairing(req.pairing_id, &req.code) {
+    let opts = PairConfirmOptions {
+        remote_x25519_pubkey_hex: req.remote_x25519_pubkey_hex,
+        remote_identity_pubkey_hex: req.remote_identity_pubkey_hex,
+        remote_peer_id: req.remote_peer_id,
+        remote_peer_name: req.remote_peer_name,
+        remote_base_url: req.remote_base_url,
+        remote_platform: req.remote_platform,
+    };
+    match st
+        .peers
+        .confirm_pairing_with_options(req.pairing_id, &req.code, opts)
+    {
         Ok(v) => {
             st.audit_simple(
                 None,
@@ -1092,6 +1352,22 @@ async fn peer_remote_observe(
     }
 }
 
+async fn peer_remote_audit(
+    State(st): State<AppState>,
+    uri: OriginalUri,
+    Query(q): Query<AuditQuery>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let path = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or(uri.path());
+    if let Err(resp) = verify_peer_headers(&st, &headers, "GET", path, b"", false) {
+        return resp;
+    }
+    Json(st.audit.query(q.session_id, q.limit)).into_response()
+}
+
 #[derive(Debug, Deserialize)]
 struct RemoteActionPayload {
     device_id: String,
@@ -1120,7 +1396,46 @@ async fn peer_remote_action(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let req: RemoteActionPayload = match serde_json::from_slice(&body) {
+
+    let decrypted_owned: Vec<u8>;
+    let payload_bytes: &[u8] = if headers.get("X-Mgo-Encrypted").and_then(|v| v.to_str().ok())
+        == Some("chacha20poly1305")
+    {
+        let Some(nonce_hex) = headers
+            .get("X-Mgo-Aead-Nonce")
+            .and_then(|v| v.to_str().ok())
+        else {
+            return err_resp(
+                ErrorCode::PeerNotAuthorized,
+                "missing X-Mgo-Aead-Nonce for encrypted remote action",
+            );
+        };
+        let Ok(nonce_vec) = hex_decode(nonce_hex) else {
+            return err_resp(ErrorCode::InvalidInput, "invalid X-Mgo-Aead-Nonce hex");
+        };
+        let Ok(nonce12): Result<[u8; 12], _> = nonce_vec.try_into() else {
+            return err_resp(ErrorCode::InvalidInput, "X-Mgo-Aead-Nonce must be 12 bytes");
+        };
+        let Some(rec) = st.peers.get_record(&peer.peer_id) else {
+            return err_resp(ErrorCode::PeerNotPaired, "peer record disappeared");
+        };
+        match open_peer_envelope(&rec.shared_key, &nonce12, PEER_ACTION_AAD, &body) {
+            Ok(pt) => {
+                decrypted_owned = pt;
+                &decrypted_owned
+            }
+            Err(_) => {
+                return err_resp(
+                    ErrorCode::PeerNotAuthorized,
+                    "AEAD decryption failed for remote action",
+                );
+            }
+        }
+    } else {
+        &body
+    };
+
+    let req: RemoteActionPayload = match serde_json::from_slice(payload_bytes) {
         Ok(r) => r,
         Err(e) => {
             return err_resp(
@@ -1181,6 +1496,154 @@ async fn peer_remote_action(
         _ => StatusCode::OK,
     };
     (status, Json(serde_json::json!({ "outcome": outcome }))).into_response()
+}
+
+/// Authenticated, ChaCha20-Poly1305 AEAD encrypted live mirror WebSocket relay for paired peers.
+/// Requires explicit `Authorized` peer state and terminates immediately (0ms) on `peer/revoke`.
+async fn ws_peer_remote_mirror(
+    ws: WebSocketUpgrade,
+    State(st): State<AppState>,
+    Path(device_id): Path<String>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let path = format!("/ws/v2/peer/remote/mirror/{device_id}");
+    let peer = match verify_peer_headers(&st, &headers, "GET", &path, b"", false) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if peer.state != PeerTrustState::Authorized {
+        return err_resp(
+            ErrorCode::PeerNotAuthorized,
+            "peer must be explicitly authorized before opening live mirror stream",
+        );
+    }
+    let Some(rec) = st.peers.get_record(&peer.peer_id) else {
+        return err_resp(ErrorCode::PeerNotPaired, "peer record not found");
+    };
+    let shared_key = rec.shared_key;
+    let peer_id = peer.peer_id;
+    st.audit_simple(
+        None,
+        &device_id,
+        &format!("remote:{peer_id}"),
+        "remote_mirror_open",
+        0,
+        "encrypted_ws_relay",
+        st.node_info.is_mock,
+    );
+    ws.on_upgrade(move |socket| {
+        handle_peer_remote_mirror_socket(socket, st, peer_id, device_id, shared_key)
+    })
+}
+
+fn seal_remote_mirror_frame(
+    shared_key: &[u8; 32],
+    aad: &[u8],
+    pkt: &mgo_core::FramePacket,
+) -> Result<Vec<u8>, String> {
+    let seed = random_bytes_32();
+    let mut nonce12 = [0u8; 12];
+    nonce12.copy_from_slice(&seed[..12]);
+    let plaintext = pkt.to_ws_binary();
+    let ciphertext = seal_peer_envelope(shared_key, &nonce12, aad, &plaintext)?;
+    let mut framed = Vec::with_capacity(12 + ciphertext.len());
+    framed.extend_from_slice(&nonce12);
+    framed.extend_from_slice(&ciphertext);
+    Ok(framed)
+}
+
+async fn handle_peer_remote_mirror_socket(
+    socket: WebSocket,
+    st: AppState,
+    peer_id: String,
+    device_id: String,
+    shared_key: [u8; 32],
+) {
+    // Subscribe BEFORE checking revocation state so no revocation race window exists.
+    let mut rev_rx = st.peers.subscribe_revocations();
+    if st.peers.is_revoked(&peer_id) {
+        return;
+    }
+
+    let Ok(stream) = st.backend.start_stream(&device_id).await else {
+        return;
+    };
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let init = serde_json::json!({
+        "type": "init",
+        "device_id": device_id,
+        "codec": stream.codec,
+        "width": stream.width,
+        "height": stream.height,
+        "encrypted": true,
+    });
+    if ws_tx
+        .send(Message::Text(init.to_string().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let aad = RemotePeerBackend::mirror_frame_aad(&peer_id, &device_id).into_bytes();
+    if let Some(cfg_pkt) = stream.initial_config
+        && let Ok(sealed) = seal_remote_mirror_frame(&shared_key, &aad, &cfg_pkt)
+        && ws_tx.send(Message::Binary(sealed.into())).await.is_err()
+    {
+        return;
+    }
+
+    let mut rx = stream.rx;
+    loop {
+        tokio::select! {
+            biased;
+            rev = rev_rx.recv() => {
+                let revoked_now = match rev {
+                    Ok(id) => id == peer_id,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => st.peers.is_revoked(&peer_id),
+                    Err(_) => true,
+                };
+                if revoked_now {
+                    let _ = ws_tx.send(Message::Close(Some(CloseFrame {
+                        code: 4003,
+                        reason: "PEER_REVOKED".into(),
+                    }))).await;
+                    st.audit_simple(
+                        None,
+                        &device_id,
+                        &format!("remote:{peer_id}"),
+                        "remote_mirror_revoked",
+                        0,
+                        "terminated_0ms",
+                        st.node_info.is_mock,
+                    );
+                    break;
+                }
+            }
+            frame = rx.recv() => match frame {
+                Ok(pkt) => {
+                    if st.peers.is_revoked(&peer_id) {
+                        let _ = ws_tx.send(Message::Close(Some(CloseFrame {
+                            code: 4003,
+                            reason: "PEER_REVOKED".into(),
+                        }))).await;
+                        break;
+                    }
+                    if let Ok(sealed) = seal_remote_mirror_frame(&shared_key, &aad, &pkt)
+                        && ws_tx.send(Message::Binary(sealed.into())).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            },
+            incoming = ws_rx.next() => match incoming {
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                _ => {}
+            }
+        }
+    }
 }
 
 // ---------- Live Mirror WebSocket ----------

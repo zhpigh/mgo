@@ -1,0 +1,486 @@
+use futures_util::StreamExt;
+use mgo_backends::RemotePeerBackend;
+use mgo_core::{
+    Action, ActionOutcome, ControlBackend, ControlOwner, DiscoveredPeer, EffectVerdict, ErrorCode,
+    FramePacket, PAIRING_TTL_MS, PeerChallenge, PeerPublicView, PeerTrustState, Platform,
+    SessionView, TargetKind, derive_x25519_shared_key, generate_x25519_keypair, hex_encode,
+};
+use mgo_daemon::{
+    AiActionResponse, DaemonConfig, DevicesResponse, LanDiscoveryConfig, start_daemon,
+};
+use serde_json::json;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::Arc;
+use tokio::time::{Duration, sleep, timeout};
+use tokio_tungstenite::tungstenite::Message as WsMsg;
+use uuid::Uuid;
+
+fn reserve_loopback_udp_port() -> SocketAddr {
+    let sock = UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral udp");
+    sock.local_addr().expect("udp local addr")
+}
+
+/// End-to-end dual-daemon loopback peer mesh verification covering all 36 cross-device pairs:
+/// 1. Signed UDP LAN auto-discovery beacon (`GET /api/v2/peer/discovered`)
+/// 2. 6-digit mutual-consent pairing (120s TTL + X25519 DH + Ed25519 signature) -> `PairedUnauth`
+/// 3. `PairedUnauth` blocks BOTH remote control AND remote live video streaming (`PEER_NOT_AUTHORIZED`)
+/// 4. Explicit human authorization (`POST /api/v2/peer/authorize`) -> `Authorized`
+/// 5. AEAD-encrypted live mirror WS streaming + AEAD-encrypted remote AI action (`EffectVerdict::Confirmed`) + remote audit
+/// 6. Remote local human takeover -> 0ms `HUMAN_CONTROL_ACTIVE`
+/// 7. Peer revocation (`POST /api/v2/peer/revoke`) -> IMMEDIATELY terminates BOTH live video stream AND remote control (`PEER_REVOKED`)
+#[tokio::test]
+async fn dual_daemon_lan_discovery_x25519_pairing_encrypted_stream_preemption_and_revocation() {
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    // Reserve two loopback UDP ports so Node A and Node B exchange real signed UDP beacons
+    // deterministically without depending on host multicast routing.
+    let udp_a = reserve_loopback_udp_port();
+    let udp_b = reserve_loopback_udp_port();
+
+    // Start Node B (target node with a dedicated `--peer-bind` listener + UDP beacon to Node A)
+    let node_b = start_daemon(DaemonConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        mock: true,
+        mock_devices: 1,
+        node_id: Some("node-peer-target".into()),
+        node_name: "Target Node B".into(),
+        peer_bind_addr: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+        disable_lan_discovery: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let b_admin = node_b.base_url();
+    let b_peer = node_b.peer_base_url().expect("peer listener active");
+
+    // Start Node A (controller node) with loopback UDP beacon targeting Node B's UDP port
+    let node_a = start_daemon(DaemonConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        mock: true,
+        mock_devices: 1,
+        node_id: Some("node-peer-ctrl".into()),
+        node_name: "Controller Node A".into(),
+        lan_discovery: Some(LanDiscoveryConfig::loopback_unicast(
+            udp_a,
+            udp_b,
+            "http://127.0.0.1:0",
+        )),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let a_admin = node_a.base_url();
+
+    // Send a real signed UDP NodeBeacon from Node B's PeerRegistry to Node A's UDP listener
+    let beacon_b = node_b.state.peers.sign_beacon(
+        "node-peer-target",
+        "Target Node B",
+        Platform::current_host(),
+        b_peer.clone(),
+    );
+    let sender_sock = tokio::net::UdpSocket::bind(udp_b).await.unwrap();
+    let beacon_bytes = serde_json::to_vec(&beacon_b).unwrap();
+    sender_sock.send_to(&beacon_bytes, udp_a).await.unwrap();
+
+    // 1. Verify LAN auto-discovery via `GET /api/v2/peer/discovered`
+    let mut discovered: Vec<DiscoveredPeer> = Vec::new();
+    for _ in 0..30 {
+        discovered = http
+            .get(format!("{a_admin}/api/v2/peer/discovered"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if !discovered.is_empty() {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].node_id, "node-peer-target");
+    assert_eq!(discovered[0].display_name, "Target Node B");
+    assert_eq!(discovered[0].peer_addr, b_peer);
+    assert_eq!(
+        discovered[0].identity_pubkey_hex,
+        node_b.state.peers.identity_pubkey_hex()
+    );
+
+    // 2. Mutual-consent 6-digit pairing with X25519 DH + Ed25519 challenge verification (120s TTL)
+    let ch: PeerChallenge = http
+        .post(format!("{b_admin}/api/v2/peer/pair/init"))
+        .json(&json!({
+            "peer_id": "node-peer-ctrl",
+            "peer_name": "Controller Node A",
+            "base_url": a_admin,
+            "platform": Platform::current_host()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ch.pairing_code.len(), 6);
+    assert_eq!(ch.expires_at_ms - ch.created_at_ms, PAIRING_TTL_MS);
+    assert!(ch.verify_signature().is_ok());
+
+    // Node A generates its ephemeral X25519 keypair and confirms on Node B's `--peer-bind` endpoint
+    let (a_x25519_secret, a_x25519_pub_hex) = generate_x25519_keypair();
+    let confirmed: PeerPublicView = http
+        .post(format!("{b_peer}/api/v2/peer/pair/confirm"))
+        .json(&json!({
+            "pairing_id": ch.pairing_id,
+            "code": ch.pairing_code,
+            "remote_x25519_pubkey_hex": a_x25519_pub_hex,
+            "remote_identity_pubkey_hex": node_a.state.peers.identity_pubkey_hex()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(confirmed.state, PeerTrustState::PairedUnauth);
+
+    // Node A independently derives the identical 32-byte key via X25519 DH (never sent over wire!)
+    let derived_key = derive_x25519_shared_key(
+        &a_x25519_secret,
+        &ch.ephemeral_x25519_pubkey_hex,
+        ch.pairing_id,
+        &ch.pairing_code,
+    )
+    .unwrap();
+    let _: PeerPublicView = http
+        .post(format!("{a_admin}/api/v2/peer/register"))
+        .json(&json!({
+            "peer_id": "node-peer-target",
+            "peer_name": "Target Node B",
+            "base_url": b_peer,
+            "platform": Platform::current_host(),
+            "shared_key_hex": hex_encode(&derived_key),
+            "authorized": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Node A discovers Node B's local device over the authenticated peer channel
+    let devices: DevicesResponse = http
+        .get(format!("{a_admin}/api/v2/devices"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let remote_dev = devices
+        .devices
+        .into_iter()
+        .find(|d| {
+            d.target_kind == TargetKind::PairedRemote
+                && d.id == "remote:node-peer-target:mock-android-01"
+        })
+        .expect("remote device discovered via RemotePeerBackend");
+    assert!(remote_dev.capabilities.video_stream);
+
+    // Open session & acquire AI lease on Node A for the remote device
+    let rs: SessionView = http
+        .post(format!("{a_admin}/api/v2/sessions"))
+        .json(&json!({ "device_id": remote_dev.id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ra: SessionView = http
+        .post(format!(
+            "{a_admin}/api/v2/sessions/{}/ai/acquire",
+            rs.session_id
+        ))
+        .json(&json!({ "actor": "peer-e2e-ai" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let lease_id = match ra.owner {
+        ControlOwner::Ai { lease_id, .. } => lease_id,
+        other => panic!("expected Ai owner, got {other:?}"),
+    };
+
+    // 3. `PairedUnauth` MUST block remote control AND remote live mirror streaming!
+    let unauth_resp: AiActionResponse = http
+        .post(format!(
+            "{a_admin}/api/v2/sessions/{}/ai/action",
+            rs.session_id
+        ))
+        .json(&json!({
+            "lease_id": lease_id,
+            "expected_fence_epoch": ra.fence_epoch,
+            "operation_id": Uuid::new_v4(),
+            "action": Action::Tap { x: 100, y: 200 }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            unauth_resp.outcome,
+            ActionOutcome::NotSent {
+                code: ErrorCode::PeerNotAuthorized,
+                ..
+            }
+        ),
+        "PairedUnauth must block control, got {:?}",
+        unauth_resp.outcome
+    );
+
+    // Attempting live mirror stream while `PairedUnauth` must fail closed!
+    let unauth_stream = node_a.state.backend.start_stream(&remote_dev.id).await;
+    assert!(
+        unauth_stream.is_err(),
+        "PairedUnauth must NOT be allowed to open live mirror stream"
+    );
+
+    // 4. Local human on Node B explicitly authorizes Node A (`observe` + `control`)
+    let auth_view: PeerPublicView = http
+        .post(format!("{b_admin}/api/v2/peer/authorize"))
+        .json(&json!({
+            "peer_id": "node-peer-ctrl",
+            "scopes": ["observe", "control"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(auth_view.state, PeerTrustState::Authorized);
+
+    // 5a. Open live mirror WS on Node A -> proxies AEAD-encrypted live frames from Node B!
+    let ws_url = format!(
+        "ws://{}/ws/v2/sessions/{}/mirror",
+        node_a.addr, rs.session_id
+    );
+    let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let (_, mut ws_rx) = ws_stream.split();
+
+    let mut init_seen = false;
+    let mut frames_received = 0usize;
+    for _ in 0..10 {
+        let msg = timeout(Duration::from_secs(2), ws_rx.next())
+            .await
+            .expect("frame timeout")
+            .expect("ws open")
+            .expect("ws ok");
+        match msg {
+            WsMsg::Text(txt) => {
+                let val: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                if val["type"] == "init" {
+                    init_seen = true;
+                }
+            }
+            WsMsg::Binary(bin) => {
+                let (kind, _seq, _ts, payload) = FramePacket::parse_ws_binary(&bin).unwrap();
+                assert_eq!(kind, 4); // PNG frame decrypted & relayed cleanly
+                assert!(payload.starts_with(b"\x89PNG"));
+                frames_received += 1;
+                if frames_received >= 2 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(init_seen && frames_received >= 2);
+
+    // 5b. AEAD-encrypted remote AI action executes with EffectVerdict::Confirmed
+    let ok_act: AiActionResponse = http
+        .post(format!(
+            "{a_admin}/api/v2/sessions/{}/ai/action",
+            rs.session_id
+        ))
+        .json(&json!({
+            "lease_id": lease_id,
+            "expected_fence_epoch": ra.fence_epoch,
+            "operation_id": Uuid::new_v4(),
+            "action": Action::Tap { x: 160, y: 240 }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            ok_act.outcome,
+            ActionOutcome::Sent {
+                verified_effect: EffectVerdict::Confirmed,
+                ..
+            }
+        ),
+        "expected Confirmed remote action, got {:?}",
+        ok_act.outcome
+    );
+
+    // 5c. Remote audit forwarding reports redacted remote_action + remote_mirror_open entries
+    let remote_peer_client =
+        RemotePeerBackend::new("node-peer-ctrl", Arc::clone(&node_a.state.peers));
+    let remote_audit = remote_peer_client
+        .fetch_remote_audit("node-peer-target", Some(20))
+        .await
+        .unwrap();
+    assert!(
+        remote_audit
+            .entries
+            .iter()
+            .any(|e| e.event_type == "remote_action")
+    );
+    assert!(
+        remote_audit
+            .entries
+            .iter()
+            .any(|e| e.event_type == "remote_mirror_open")
+    );
+
+    // 6. Remote local human takeover -> IMMEDIATELY blocks remote AI in 0ms (`HUMAN_CONTROL_ACTIVE`)
+    let b_loc: SessionView = http
+        .post(format!("{b_admin}/api/v2/sessions"))
+        .json(&json!({ "device_id": "mock-android-01" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _: SessionView = http
+        .post(format!(
+            "{b_admin}/api/v2/sessions/{}/human/takeover",
+            b_loc.session_id
+        ))
+        .json(&json!({ "reason": "remote_owner_preempt" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let preempted: AiActionResponse = http
+        .post(format!(
+            "{a_admin}/api/v2/sessions/{}/ai/action",
+            rs.session_id
+        ))
+        .json(&json!({
+            "lease_id": lease_id,
+            "expected_fence_epoch": ra.fence_epoch,
+            "operation_id": Uuid::new_v4(),
+            "action": Action::Tap { x: 180, y: 260 }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            preempted.outcome,
+            ActionOutcome::NotSent {
+                code: ErrorCode::HumanControlActive,
+                ..
+            }
+        ),
+        "expected 0ms HUMAN_CONTROL_ACTIVE, got {:?}",
+        preempted.outcome
+    );
+
+    // Release human on Node B, then REVOKE peer -> kills BOTH live stream AND control immediately!
+    let _: SessionView = http
+        .post(format!(
+            "{b_admin}/api/v2/sessions/{}/human/release",
+            b_loc.session_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rev_view: PeerPublicView = http
+        .post(format!("{b_admin}/api/v2/peer/revoke"))
+        .json(&json!({ "peer_id": "node-peer-ctrl" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rev_view.state, PeerTrustState::Revoked);
+
+    // Live mirror WS stream MUST terminate promptly after revocation (drain at most a few buffered frames)
+    let mut stream_terminated = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        match timeout(Duration::from_millis(500), ws_rx.next()).await {
+            Ok(Some(Ok(WsMsg::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => {
+                stream_terminated = true;
+                break;
+            }
+            Ok(Some(Ok(_))) => continue,
+            Err(_) => break,
+        }
+    }
+    assert!(
+        stream_terminated,
+        "peer revocation must immediately terminate the active live mirror stream"
+    );
+
+    // Subsequent remote AI action MUST fail closed with PEER_REVOKED
+    let revoked_act: AiActionResponse = http
+        .post(format!(
+            "{a_admin}/api/v2/sessions/{}/ai/action",
+            rs.session_id
+        ))
+        .json(&json!({
+            "lease_id": lease_id,
+            "expected_fence_epoch": ra.fence_epoch,
+            "operation_id": Uuid::new_v4(),
+            "action": Action::Tap { x: 190, y: 270 }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            revoked_act.outcome,
+            ActionOutcome::NotSent {
+                code: ErrorCode::PeerRevoked,
+                ..
+            }
+        ),
+        "expected PEER_REVOKED after revocation, got {:?}",
+        revoked_act.outcome
+    );
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}

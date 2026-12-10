@@ -557,6 +557,7 @@ mod tests {
             node_id: Some("node-mcp-primary".into()),
             node_name: "mcp-primary".into(),
             audit_path: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -567,6 +568,7 @@ mod tests {
             node_id: Some("node-mcp-remote".into()),
             node_name: "mcp-remote".into(),
             audit_path: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -744,5 +746,287 @@ mod tests {
 
         remote.shutdown().await;
         primary.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn direction_c_mobile_self_exposed_via_daemon_and_mcp_with_preemption_and_audit() {
+        use base64::Engine as _;
+        use mgo_backends::{MobileBridgeRequest, MobileBridgeResponse, MobileSelfBackend};
+        use mgo_core::{
+            CompositeBackend, ControlBackend, ErrorCode, PeerRegistry, RgbaFrame, UiNode,
+            encode_rgba_to_png, now_ms,
+        };
+        use mgo_daemon::{AppState, start_daemon_with_state};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        fn synth_png(seed: u8) -> Vec<u8> {
+            let (w, h) = (180u32, 320u32);
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = ((y * w + x) * 4) as usize;
+                    rgba[i] = seed.wrapping_add((x * 2) as u8);
+                    rgba[i + 1] = seed.wrapping_add(y as u8);
+                    rgba[i + 2] = 200;
+                    rgba[i + 3] = 255;
+                }
+            }
+            encode_rgba_to_png(&RgbaFrame {
+                width: w,
+                height: h,
+                captured_at_ms: now_ms(),
+                rgba,
+            })
+            .unwrap()
+        }
+
+        // Spawn loopback Android on-device bridge + HarmonyOS on-device bridge (iOS left absent to verify fail-closed).
+        let android_human = Arc::new(AtomicBool::new(false));
+        let android_actions = Arc::new(AtomicU32::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let android_addr = listener.local_addr().unwrap();
+        let ah = Arc::clone(&android_human);
+        let aa = Arc::clone(&android_actions);
+        let bridge_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let ah = Arc::clone(&ah);
+                let aa = Arc::clone(&aa);
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    if br.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: MobileBridgeRequest = match serde_json::from_str(&line) {
+                        Ok(v) => v,
+                        Err(_) => return,
+                    };
+                    let resp = match req {
+                        MobileBridgeRequest::Health => MobileBridgeResponse {
+                            ok: true,
+                            bridge: Some("android-accessibility-service".into()),
+                            version: Some("2.0".into()),
+                            width: Some(180),
+                            height: Some(320),
+                            human_active: Some(ah.load(Ordering::SeqCst)),
+                            ..Default::default()
+                        },
+                        MobileBridgeRequest::Screenshot => {
+                            let png = synth_png((aa.load(Ordering::SeqCst) * 60) as u8);
+                            MobileBridgeResponse {
+                                ok: true,
+                                width: Some(180),
+                                height: Some(320),
+                                captured_at_ms: Some(now_ms()),
+                                png_base64: Some(
+                                    base64::engine::general_purpose::STANDARD.encode(png),
+                                ),
+                                ..Default::default()
+                            }
+                        }
+                        MobileBridgeRequest::UiTree => MobileBridgeResponse {
+                            ok: true,
+                            nodes: Some(vec![UiNode {
+                                id: "android_self_ok".into(),
+                                text: "Open".into(),
+                                class_name: "android.widget.Button".into(),
+                                bounds: [4, 4, 28, 28],
+                                clickable: true,
+                            }]),
+                            ..Default::default()
+                        },
+                        MobileBridgeRequest::Action { .. } => {
+                            if ah.load(Ordering::SeqCst) {
+                                MobileBridgeResponse {
+                                    ok: false,
+                                    code: Some(ErrorCode::HumanControlActive),
+                                    error: Some("human touch active".into()),
+                                    ..Default::default()
+                                }
+                            } else {
+                                aa.fetch_add(1, Ordering::SeqCst);
+                                MobileBridgeResponse {
+                                    ok: true,
+                                    detail: Some("executed".into()),
+                                    ..Default::default()
+                                }
+                            }
+                        }
+                        MobileBridgeRequest::HumanInput { .. } => {
+                            ah.store(true, Ordering::SeqCst);
+                            MobileBridgeResponse {
+                                ok: true,
+                                detail: Some("preempted".into()),
+                                ..Default::default()
+                            }
+                        }
+                    };
+                    let mut bytes = serde_json::to_vec(&resp).unwrap();
+                    bytes.push(b'\n');
+                    let _ = w.write_all(&bytes).await;
+                });
+            }
+        });
+
+        let cfg = DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            mock: false,
+            mock_devices: 0,
+            node_id: Some("node-mobile-self-c".into()),
+            node_name: "mobile-self-phone".into(),
+            ..Default::default()
+        };
+        let peers = Arc::new(PeerRegistry::new());
+        let mobile_self = MobileSelfBackend::with_endpoints(
+            "node-mobile-self-c",
+            Some(android_addr),
+            Some("http://127.0.0.1:1".into()), // absent iOS runner -> fail-closed
+            Some(SocketAddr::from(([127, 0, 0, 1], 1))), // absent HarmonyOS bridge -> fail-closed
+        );
+        let composite = Arc::new(CompositeBackend::new(vec![
+            Arc::new(mobile_self) as Arc<dyn ControlBackend>
+        ]));
+        let state =
+            AppState::from_config_with_parts(&cfg, "node-mobile-self-c".into(), peers, composite);
+        let daemon = start_daemon_with_state(cfg, state).await.unwrap();
+        let base = daemon.base_url();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. MCP `mgo_devices` discovers all 3 Direction C devices (Android Ready; iOS & HarmonyOS strictly Unavailable)
+        let devs = call_rpc(
+            &http,
+            &base,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mgo_devices","arguments":{}}}),
+        )
+        .await;
+        let arr = devs["result"]["structuredContent"]["devices"]
+            .as_array()
+            .unwrap();
+        assert_eq!(arr.len(), 3);
+        let android_dev = arr
+            .iter()
+            .find(|d| d["id"] == "mobile-self:android")
+            .unwrap();
+        assert_eq!(android_dev["state"], "ready");
+        assert_eq!(android_dev["target_kind"], "local_mobile");
+        let ios_dev = arr.iter().find(|d| d["id"] == "mobile-self:ios").unwrap();
+        assert_eq!(ios_dev["state"], "unavailable");
+        let harmony_dev = arr
+            .iter()
+            .find(|d| d["id"] == "mobile-self:harmonyos")
+            .unwrap();
+        assert_eq!(harmony_dev["state"], "unavailable");
+
+        // 2. Drive `mobile-self:android` through MCP open_session -> observe -> acquire -> action -> Confirmed
+        let opened = call_rpc(
+            &http,
+            &base,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mgo_open_session","arguments":{"device_id":"mobile-self:android"}}}),
+        )
+        .await;
+        let sid = opened["result"]["structuredContent"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let obs = call_rpc(
+            &http,
+            &base,
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mgo_observe","arguments":{"session_id":sid}}}),
+        )
+        .await;
+        assert_eq!(obs["result"]["structuredContent"]["width"], 180);
+        assert_eq!(
+            obs["result"]["structuredContent"]["ui_nodes"][0]["id"],
+            "android_self_ok"
+        );
+
+        let acq = call_rpc(
+            &http,
+            &base,
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mgo_ai_acquire","arguments":{"session_id":sid,"actor":"on-device-ai"}}}),
+        )
+        .await;
+        let lease_id = acq["result"]["structuredContent"]["owner"]["lease_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let epoch = acq["result"]["structuredContent"]["fence_epoch"]
+            .as_u64()
+            .unwrap();
+
+        let act = call_rpc(
+            &http,
+            &base,
+            json!({
+                "jsonrpc":"2.0","id":5,"method":"tools/call",
+                "params":{"name":"mgo_action","arguments":{
+                    "session_id":sid,
+                    "lease_id":lease_id,
+                    "expected_fence_epoch":epoch,
+                    "action":{"kind":"tap","x":12,"y":12}
+                }}
+            }),
+        )
+        .await;
+        assert_eq!(
+            act["result"]["structuredContent"]["outcome"]["status"],
+            "sent"
+        );
+        assert_eq!(
+            act["result"]["structuredContent"]["outcome"]["verified_effect"],
+            "confirmed"
+        );
+
+        // 3. High-risk payment action blocked by approval gate (`APPROVAL_REQUIRED`)
+        let blocked = call_rpc(
+            &http,
+            &base,
+            json!({
+                "jsonrpc":"2.0","id":6,"method":"tools/call",
+                "params":{"name":"mgo_action","arguments":{
+                    "session_id":sid,
+                    "lease_id":lease_id,
+                    "expected_fence_epoch":epoch,
+                    "app_id":"com.example.wallet",
+                    "action":{"kind":"text","text":"transfer 100"}
+                }}
+            }),
+        )
+        .await;
+        assert_eq!(blocked["result"]["isError"], true);
+
+        // 4. 0ms human takeover blocks AI + redacted audit complete
+        let _ = call_rpc(
+            &http,
+            &base,
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mgo_human_takeover","arguments":{"session_id":sid,"reason":"phone_owner"}}}),
+        )
+        .await;
+        let blocked_ai = call_rpc(
+            &http,
+            &base,
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"mgo_ai_acquire","arguments":{"session_id":sid,"actor":"on-device-ai"}}}),
+        )
+        .await;
+        assert_eq!(blocked_ai["result"]["isError"], true);
+
+        let audit = call_rpc(
+            &http,
+            &base,
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"mgo_audit","arguments":{"session_id":sid,"limit":20}}}),
+        )
+        .await;
+        assert_eq!(
+            audit["result"]["structuredContent"]["coverage_complete"],
+            true
+        );
+
+        daemon.shutdown().await;
+        bridge_task.abort();
     }
 }

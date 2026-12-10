@@ -36,6 +36,12 @@ enum Commands {
     Daemon {
         #[arg(long, default_value = "127.0.0.1:17320")]
         bind: SocketAddr,
+        /// Optional peer mesh listener address (e.g. `0.0.0.0:17321`); enables LAN UDP discovery by default
+        #[arg(long)]
+        peer_bind: Option<SocketAddr>,
+        /// Disable LAN UDP multicast auto-discovery even when `--peer-bind` is set
+        #[arg(long)]
+        no_lan_discovery: bool,
         #[arg(long)]
         mock: bool,
         #[arg(long, default_value_t = 2)]
@@ -118,10 +124,11 @@ enum Commands {
         #[arg(long)]
         limit: Option<usize>,
     },
-    /// Manage paired remote MgoNode peers (pairing != authorization)
-    Pair {
+    /// Discover, pair, authorize, and manage remote MgoNode peers (pairing != authorization)
+    #[command(visible_alias = "pair")]
+    Peer {
         #[command(subcommand)]
-        cmd: PairCmd,
+        cmd: PeerCmd,
     },
     /// Start stdio JSON-RPC 2.0 MCP server backed by mgo-daemon
     Mcp,
@@ -188,7 +195,9 @@ enum ActionCmd {
 }
 
 #[derive(Subcommand)]
-enum PairCmd {
+enum PeerCmd {
+    /// List auto-discovered MgoNode peers on the local LAN (`GET /api/v2/peer/discovered`)
+    Discover,
     Init {
         #[arg(long)]
         peer_name: String,
@@ -264,6 +273,8 @@ async fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Commands::Daemon {
             bind,
+            peer_bind,
+            no_lan_discovery,
             mock,
             mock_devices,
             node_name,
@@ -276,11 +287,15 @@ async fn run(cli: Cli) -> Result<(), String> {
                 node_id: None,
                 node_name,
                 audit_path,
+                peer_bind_addr: peer_bind,
+                lan_discovery: None,
+                disable_lan_discovery: no_lan_discovery,
             })
             .await?;
             println!(
-                "mgo daemon listening on {} (mock={mock})",
-                running.base_url()
+                "mgo daemon listening on {} (mock={mock}, peer={})",
+                running.base_url(),
+                running.peer_base_url().as_deref().unwrap_or("disabled")
             );
             tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;
             running.shutdown().await;
@@ -482,9 +497,10 @@ async fn run(cli: Cli) -> Result<(), String> {
             let _ = send_and_emit(http.get(url), as_json).await?;
             Ok(())
         }
-        Commands::Pair { cmd } => {
+        Commands::Peer { cmd } => {
             let req = match cmd {
-                PairCmd::Init {
+                PeerCmd::Discover => http.get(format!("{base}/api/v2/peer/discovered")),
+                PeerCmd::Init {
                     peer_name,
                     base_url,
                     peer_id,
@@ -496,14 +512,14 @@ async fn run(cli: Cli) -> Result<(), String> {
                         "base_url": base_url,
                         "platform": Platform::current_host(),
                     })),
-                PairCmd::Confirm { pairing_id, code } => http
+                PeerCmd::Confirm { pairing_id, code } => http
                     .post(format!("{base}/api/v2/peer/pair/confirm"))
                     .json(&json!({ "pairing_id": pairing_id, "code": code })),
-                PairCmd::Authorize { peer_id } => http
+                PeerCmd::Authorize { peer_id } => http
                     .post(format!("{base}/api/v2/peer/authorize"))
                     .json(&json!({ "peer_id": peer_id, "scopes": ["observe", "control"] })),
-                PairCmd::List => http.get(format!("{base}/api/v2/peer/peers")),
-                PairCmd::Revoke { peer_id } => http
+                PeerCmd::List => http.get(format!("{base}/api/v2/peer/peers")),
+                PeerCmd::Revoke { peer_id } => http
                     .post(format!("{base}/api/v2/peer/revoke"))
                     .json(&json!({ "peer_id": peer_id })),
             };
