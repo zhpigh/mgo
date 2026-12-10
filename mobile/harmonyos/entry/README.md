@@ -4,7 +4,7 @@ Ultra-thin ArkTS Stage Model shell supporting **HarmonyOS Phone, Tablet, and Har
 
 ## Layout
 
-- `src/main/module.json5` — Stage Model manifest declaring `deviceTypes: ["phone", "tablet", "2in1"]`, `EntryAbility`, `MgoSelfBridgeExtension`, and network permissions.
+- `src/main/module.json5` & `src/main/resources/base/element/string.json` — Stage Model manifest declaring `deviceTypes: ["phone", "tablet", "2in1"]`, unified lowercase `mgo` label (`$string:app_name`), `EntryAbility`, `MgoSelfBridgeExtension`, and network permissions.
 - `src/main/cpp/mgo_napi.c` & `CMakeLists.txt` — C11 N-API glue exporting every symbol declared in `index.d.ts` directly over `crates/mgo-mobile-ffi/include/mgo_mobile.h`.
 - `src/main/cpp/types/libmgo_mobile_ffi/index.d.ts` — N-API declarations matching `mgo_napi.c` and `mgo_mobile.h`.
 - `src/main/ets/bridge/MgoNativeBridge.ets` — ArkTS wrapper around `libmgo_mobile_ffi.so` and `DEFAULT_HARMONY_SELF_PORT`.

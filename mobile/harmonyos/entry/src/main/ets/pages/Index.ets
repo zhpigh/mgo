@@ -300,7 +300,7 @@ struct Index {
   @Builder
   private ControlSidebar() {
     Column({ space: 12 }) {
-      Text(this.isDesktopLayout ? 'mgo • HarmonyOS Desktop' : 'mgo')
+      Text('mgo')
         .fontSize(22)
         .fontWeight(FontWeight.Bold)
         .fontColor('#FFFFFF')

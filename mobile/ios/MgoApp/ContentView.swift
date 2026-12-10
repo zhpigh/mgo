@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Minimal Apple iPhone Mirroring aesthetic SwiftUI shell for mgo v2.
+// Minimal Apple iPhone Mirroring aesthetic SwiftUI shell for mgo.
 
 import SwiftUI
 

@@ -16,6 +16,7 @@
       {
         "name": "EntryAbility",
         "srcEntry": "./ets/entryability/EntryAbility.ets",
+        "label": "$string:app_name",
         "description": "mgo primary UI ability",
         "exported": true,
         "skills": [
@@ -35,6 +36,7 @@
         "name": "MgoSelfBridgeExtension",
         "type": "accessibility",
         "srcEntry": "../../../MgoSelfBridgeExtension.ets",
+        "label": "$string:app_name",
         "description": "Direction C3 loopback-only HarmonyOS self-control AccessibilityExtensionAbility (127.0.0.1:17333)",
         "exported": false
       }

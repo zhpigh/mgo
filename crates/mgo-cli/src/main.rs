@@ -16,7 +16,7 @@ use uuid::Uuid;
 #[command(
     name = "mgo",
     version,
-    about = "mgo v2 — Unified Human-First Multi-Device Control"
+    about = "mgo — Unified Human-First Multi-Device Control"
 )]
 struct Cli {
     #[arg(long, default_value = "http://127.0.0.1:17320", global = true)]

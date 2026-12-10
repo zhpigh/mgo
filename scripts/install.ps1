@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    mgo v2 installer & auto-discovery helper for Windows (PowerShell).
+    mgo installer & auto-discovery helper for Windows (PowerShell).
 .DESCRIPTION
     Installs mgo.exe and mgo-desktop.exe from a GitHub Release zip, a local
     archive, or a local Cargo target\release build; configures user PATH;
@@ -39,7 +39,7 @@ Set-StrictMode -Version Latest
 
 function Show-Usage {
     @'
-mgo v2 Installer & Auto-Discover Script (Windows PowerShell)
+mgo Installer & Auto-Discover Script (Windows PowerShell)
 
 Usage:
   .\scripts\install.ps1 [OPTIONS]
