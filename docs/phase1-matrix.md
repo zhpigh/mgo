@@ -2,7 +2,7 @@
 
 All 4 directions (A/B/C/D) and all 6 platforms (`macOS`, `Windows`, `Linux`, `Android`, `iOS`, `HarmonyOS`) are unified under a single `MgoNode` + `ControlBackend` architecture in 4 crates (`mgo-core`, `mgo-backends`, `mgo-daemon`, `mgo-cli`).
 
-> **Truthful Verification Summary: `0/42` real-device verified.**
+> **Truthful Verification Summary: `1/42` real-device verified (P0: `0/4`, Local: `1/6`, Cross-Device: `0/36`).**
 > Synthetic `--mock` runs verify protocol invariants and multi-direction wiring over loopback HTTP + WebSocket, and ALWAYS report `is_mock: true`. No row below may be marked `verified` without recorded named-device hardware evidence.
 
 ## Direction Summary
@@ -16,7 +16,7 @@ All 4 directions (A/B/C/D) and all 6 platforms (`macOS`, `Windows`, `Linux`, `An
 
 | # | Link ID | Direction | Controller → Target | Priority | Transport / Backend | Hardware Status |
 |---|---|---|---|---|---|---|
-| 1 | A1 | A (Desktop → Self) | macOS → macOS | P1 | `MacosDesktopBackend` (read-only TCC + CoreGraphics + `open -b`) | unverified |
+| 1 | A1 | A (Desktop → Self) | macOS → macOS | P1 | `MacosDesktopBackend` (read-only TCC + CoreGraphics + bounded `screencapture` live mirror + `open -b`) | verified ([evidence/a1-macos-local-2026-12-10.md](../evidence/a1-macos-local-2026-12-10.md)) |
 | 2 | A2 | A (Desktop → Self) | Windows → Windows | P1 | `WindowsDesktopBackend` (Win32 `SendInput` + `start`) | unverified |
 | 3 | A3 | A (Desktop → Self) | Linux → Linux | P1 | `LinuxDesktopBackend` (X11 `xdotool`, Wayland fail-closed) | unverified |
 | 4 | C1 | C (Phone → Self) | Android → Android | P1 | `MobileSelfBackend` (`app_process` uid 2000 / Accessibility contract) | unverified |
@@ -66,6 +66,6 @@ All 4 directions (A/B/C/D) and all 6 platforms (`macOS`, `Windows`, `Linux`, `An
 
 ## Totals
 
-- Local links: `0/6` hardware-verified
-- Cross-device links: `0/36` hardware-verified
-- **Grand total: `0/42` hardware-verified**
+- Local links: `1/6` hardware-verified (A1 verified; A2/A3/C1/C2/C3 unverified)
+- Cross-device links: `0/36` hardware-verified (P0 B1/B2/B4/B5: `0/4`)
+- **Grand total: `1/42` hardware-verified**
