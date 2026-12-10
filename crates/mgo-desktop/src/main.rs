@@ -2,6 +2,7 @@ use clap::Parser;
 use mgo_daemon::{DaemonConfig, start_daemon};
 use mgo_desktop::app::{APP_DISPLAY_NAME, DesktopAppConfig, run_native_window};
 use mgo_desktop::smoke::run_smoke_mock;
+use mgo_desktop::telemetry::{DecodeTelemetrySnapshot, format_verbose_telemetry_line};
 use std::net::SocketAddr;
 use tracing_subscriber::EnvFilter;
 
@@ -39,6 +40,10 @@ struct Args {
     /// Opt-in debugging flag to include the host's own LocalDesktop in the mirror window (disabled by default to prevent Hall-of-Mirrors)
     #[arg(long, default_value_t = false)]
     include_local_desktop: bool,
+
+    /// Emit periodic per-device decode & FPS telemetry logs to stdout (zero UI chrome)
+    #[arg(long, short = 'v', default_value_t = false)]
+    verbose: bool,
 }
 
 fn main() {
@@ -57,6 +62,20 @@ fn main() {
         let result = rt.block_on(run_smoke_mock(args.mock_devices));
         match result {
             Ok(metrics) => {
+                if args.verbose {
+                    for dev in &metrics.device_telemetry {
+                        let snap = DecodeTelemetrySnapshot {
+                            frames_decoded: dev.frames_decoded,
+                            frames_dropped: dev.frames_dropped,
+                            decode_p50_us: dev.decode_p50_us,
+                            decode_p95_us: dev.decode_p95_us,
+                            decode_max_us: dev.decode_max_us,
+                            avg_fps: dev.avg_fps,
+                            decoder_backend: dev.decoder_backend,
+                        };
+                        eprintln!("{}", format_verbose_telemetry_line(&dev.device_id, &snap));
+                    }
+                }
                 println!("{}", serde_json::to_string_pretty(&metrics).unwrap());
                 if !metrics.passed {
                     std::process::exit(1);
@@ -100,6 +119,7 @@ fn main() {
             window_title: args.title,
             poll_interval_ms: 2_000,
             include_local_desktop: args.include_local_desktop,
+            verbose_telemetry: args.verbose,
         },
     );
 
@@ -122,5 +142,14 @@ mod tests {
     fn default_cli_window_title_is_strictly_mgo() {
         let args = Args::parse_from(["mgo-desktop"]);
         assert_eq!(args.title, "mgo");
+        assert!(!args.verbose);
+    }
+
+    #[test]
+    fn cli_parses_verbose_flag() {
+        let long = Args::parse_from(["mgo-desktop", "--verbose"]);
+        assert!(long.verbose);
+        let short = Args::parse_from(["mgo-desktop", "-v"]);
+        assert!(short.verbose);
     }
 }

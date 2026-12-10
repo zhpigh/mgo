@@ -964,6 +964,7 @@ mod tests {
             frames_decoded: 0,
             last_backend: None,
             latency: LatencyStats::default(),
+            telemetry: crate::telemetry::DecodeTelemetrySnapshot::default(),
             pending_approval,
         }
     }

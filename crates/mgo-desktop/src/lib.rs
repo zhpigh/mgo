@@ -6,5 +6,6 @@ pub mod decoder;
 pub mod layout;
 pub mod renderer;
 pub mod smoke;
+pub mod telemetry;
 #[cfg(target_os = "macos")]
 pub mod videotoolbox;

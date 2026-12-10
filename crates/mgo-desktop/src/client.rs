@@ -7,6 +7,9 @@
 //! tears down sessions (`DELETE /api/v2/sessions/{id}`) on device removal or window exit.
 
 use crate::decoder::{DecodedFrame, DecoderBackendKind, FrameDecoder};
+use crate::telemetry::{
+    DecodeTelemetrySnapshot, DecodeTelemetryTracker, format_verbose_telemetry_line,
+};
 use futures_util::{SinkExt, StreamExt};
 use mgo_core::{
     ApprovalToken, ConnectionState, ControlOwner, DeviceDescriptor, HumanInputEvent, LatencyStats,
@@ -27,6 +30,7 @@ const RECONNECT_BACKOFF_MS: [u64; 4] = [500, 1_000, 2_000, 5_000];
 /// Default low-cadence polling interval for pending high-risk approvals on active sessions.
 pub const DEFAULT_APPROVAL_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const APPROVAL_HTTP_TIMEOUT: Duration = Duration::from_secs(2);
+const VERBOSE_TELEMETRY_LOG_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Returns `true` while a [`PendingApproval`] has not yet passed its `expires_at_ms` deadline.
 pub fn is_pending_approval_active(pending: &PendingApproval, now: u64) -> bool {
@@ -47,6 +51,7 @@ pub struct TileSnapshot {
     pub frames_decoded: u64,
     pub last_backend: Option<DecoderBackendKind>,
     pub latency: LatencyStats,
+    pub telemetry: DecodeTelemetrySnapshot,
     pub pending_approval: Option<PendingApproval>,
 }
 
@@ -89,6 +94,7 @@ struct TileEntry {
     frames_decoded: u64,
     last_backend: Option<DecoderBackendKind>,
     latency_ms: LatencyTracker,
+    telemetry: DecodeTelemetryTracker,
     input_tx: Option<mpsc::UnboundedSender<WsClientMessage>>,
     pending_approval: Option<PendingApproval>,
 }
@@ -106,6 +112,7 @@ impl TileEntry {
             frames_decoded: 0,
             last_backend: None,
             latency_ms: LatencyTracker::new(256),
+            telemetry: DecodeTelemetryTracker::new(),
             input_tx: None,
             pending_approval: None,
         }
@@ -123,6 +130,7 @@ impl TileEntry {
             frames_decoded: self.frames_decoded,
             last_backend: self.last_backend,
             latency: self.latency_ms.stats(),
+            telemetry: self.telemetry.snapshot(),
             pending_approval: self
                 .pending_approval
                 .as_ref()
@@ -276,6 +284,26 @@ impl DaemonClientHandle {
         include_local_desktop: bool,
         wake: WakeCallback,
     ) -> Self {
+        Self::spawn_with_telemetry_options(
+            rt,
+            base_url,
+            poll_interval,
+            approval_poll_interval,
+            include_local_desktop,
+            false,
+            wake,
+        )
+    }
+
+    pub fn spawn_with_telemetry_options(
+        rt: &tokio::runtime::Handle,
+        base_url: String,
+        poll_interval: Duration,
+        approval_poll_interval: Duration,
+        include_local_desktop: bool,
+        verbose_telemetry: bool,
+        wake: WakeCallback,
+    ) -> Self {
         let base_url = base_url.trim_end_matches('/').to_string();
         let store = Arc::new(Mutex::new(TileStore::default()));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -289,6 +317,7 @@ impl DaemonClientHandle {
             poll_interval,
             approval_poll_interval,
             include_local_desktop,
+            verbose_telemetry,
             wake,
         ));
 
@@ -468,6 +497,7 @@ struct WorkerHandle {
     join: tokio::task::JoinHandle<()>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_orchestrator(
     base_url: String,
     store: Arc<Mutex<TileStore>>,
@@ -475,6 +505,7 @@ async fn run_orchestrator(
     poll_interval: Duration,
     approval_poll_interval: Duration,
     include_local_desktop: bool,
+    verbose_telemetry: bool,
     wake: WakeCallback,
 ) {
     let http = reqwest::Client::builder()
@@ -499,6 +530,7 @@ async fn run_orchestrator(
                     &mut dismissed_devices,
                     approval_poll_interval,
                     include_local_desktop,
+                    verbose_telemetry,
                     &wake,
                 )
                 .await;
@@ -591,6 +623,7 @@ async fn poll_devices(
     dismissed_devices: &mut HashSet<String>,
     approval_poll_interval: Duration,
     include_local_desktop: bool,
+    verbose_telemetry: bool,
     wake: &WakeCallback,
 ) {
     let resp = match http.get(format!("{base_url}/api/v2/devices")).send().await {
@@ -658,6 +691,7 @@ async fn poll_devices(
                 Arc::clone(store),
                 cancel_rx,
                 approval_poll_interval,
+                verbose_telemetry,
                 Arc::clone(wake),
             ));
             slot.insert(WorkerHandle { cancel_tx, join });
@@ -980,6 +1014,7 @@ fn http_to_ws_url(base_url: &str, session_id: Uuid) -> String {
     format!("{ws_base}/ws/v2/sessions/{session_id}/mirror")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_device_worker(
     http: reqwest::Client,
     base_url: String,
@@ -987,11 +1022,13 @@ async fn run_device_worker(
     store: Arc<Mutex<TileStore>>,
     mut cancel_rx: watch::Receiver<bool>,
     approval_poll_interval: Duration,
+    verbose_telemetry: bool,
     wake: WakeCallback,
 ) {
     let mut backoff_idx = 0usize;
     let mut decoder = FrameDecoder::new();
     let mut active_session: Option<Uuid> = None;
+    let mut last_verbose_log: Option<tokio::time::Instant> = None;
 
     while !*cancel_rx.borrow() {
         // 1. Ensure an open daemon session for this device (cancellable on shutdown).
@@ -1115,11 +1152,16 @@ async fn run_device_worker(
                         }
                     }
                     Some(Ok(WsMsg::Binary(bin))) => {
+                        let prev_dropped = decoder.frames_dropped();
                         match decoder.decode_ws_binary(&bin) {
                             Ok(Some(frame)) => {
-                                let ms = frame.decode_us / 1_000;
+                                let decode_us = frame.decode_us;
+                                let ms = decode_us / 1_000;
                                 let backend = frame.backend;
+                                let dropped_delta =
+                                    decoder.frames_dropped().saturating_sub(prev_dropped);
                                 let arc_frame = Arc::new(frame);
+                                let mut verbose_line: Option<String> = None;
                                 {
                                     let mut guard = store.lock().expect("tile store lock");
                                     if let Some(tile) = guard.tiles.get_mut(&device_id) {
@@ -1128,13 +1170,46 @@ async fn run_device_worker(
                                         tile.frames_decoded += 1;
                                         tile.last_backend = Some(backend);
                                         tile.latency_ms.record(ms);
+                                        tile.telemetry.record_dropped(dropped_delta);
+                                        tile.telemetry.record_decoded(decode_us, backend);
+                                        if verbose_telemetry
+                                            && last_verbose_log.is_none_or(|t| {
+                                                t.elapsed() >= VERBOSE_TELEMETRY_LOG_INTERVAL
+                                            })
+                                        {
+                                            let snap = tile.telemetry.snapshot();
+                                            verbose_line = Some(format_verbose_telemetry_line(
+                                                &device_id, &snap,
+                                            ));
+                                            last_verbose_log = Some(tokio::time::Instant::now());
+                                        }
                                     }
+                                }
+                                if let Some(line) = verbose_line {
+                                    println!("{line}");
                                 }
                                 wake();
                                 tokio::task::yield_now().await;
                             }
-                            Ok(None) => {}
+                            Ok(None) => {
+                                let dropped_delta =
+                                    decoder.frames_dropped().saturating_sub(prev_dropped);
+                                if dropped_delta > 0 {
+                                    let mut guard = store.lock().expect("tile store lock");
+                                    if let Some(tile) = guard.tiles.get_mut(&device_id) {
+                                        tile.telemetry.record_dropped(dropped_delta);
+                                    }
+                                }
+                            }
                             Err(err) => {
+                                let dropped_delta =
+                                    decoder.frames_dropped().saturating_sub(prev_dropped).max(1);
+                                {
+                                    let mut guard = store.lock().expect("tile store lock");
+                                    if let Some(tile) = guard.tiles.get_mut(&device_id) {
+                                        tile.telemetry.record_dropped(dropped_delta);
+                                    }
+                                }
                                 warn!(device = %device_id, error = %err, "frame decode error");
                             }
                         }

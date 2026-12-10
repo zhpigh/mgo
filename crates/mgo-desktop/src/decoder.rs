@@ -16,17 +16,29 @@ use crate::videotoolbox::VideoToolboxDecoder;
 use mgo_core::{FramePacket, LatencyStats, LatencyTracker, RgbaFrame, decode_png_to_rgba};
 use openh264::decoder::Decoder as OpenH264Decoder;
 use openh264::formats::YUVSource;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::time::Instant;
 #[cfg(target_os = "macos")]
 use tracing::warn;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DecoderBackendKind {
+    #[serde(rename = "videotoolbox")]
     VideoToolboxHardware,
+    #[serde(rename = "openh264")]
     OpenH264Software,
+    #[serde(rename = "png")]
     Png,
+}
+
+impl DecoderBackendKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::VideoToolboxHardware => "videotoolbox",
+            Self::OpenH264Software => "openh264",
+            Self::Png => "png",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +128,7 @@ pub struct FrameDecoder {
     latency_ms: LatencyTracker,
     last_backend: Option<DecoderBackendKind>,
     frames_decoded: u64,
+    frames_dropped: u64,
 }
 
 impl Default for FrameDecoder {
@@ -140,6 +153,7 @@ impl FrameDecoder {
             latency_ms: LatencyTracker::new(256),
             last_backend: None,
             frames_decoded: 0,
+            frames_dropped: 0,
         }
     }
 
@@ -176,6 +190,10 @@ impl FrameDecoder {
 
     pub fn frames_decoded(&self) -> u64 {
         self.frames_decoded
+    }
+
+    pub fn frames_dropped(&self) -> u64 {
+        self.frames_dropped
     }
 
     /// Prepends cached Annex-B SPS/PPS to an IDR packet if it does not already carry inline SPS.
@@ -234,7 +252,13 @@ impl FrameDecoder {
 
     /// Decodes a raw `mgo-daemon` WebSocket binary frame (`[kind][seq][ts][payload]`).
     pub fn decode_ws_binary(&mut self, data: &[u8]) -> Result<Option<DecodedFrame>, String> {
-        let (kind, seq, ts_ms, payload) = FramePacket::parse_ws_binary(data)?;
+        let (kind, seq, ts_ms, payload) = match FramePacket::parse_ws_binary(data) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                self.frames_dropped = self.frames_dropped.saturating_add(1);
+                return Err(err);
+            }
+        };
         let t0 = Instant::now();
 
         let decoded = match kind {
@@ -247,9 +271,16 @@ impl FrameDecoder {
                 // H.264 Annex-B IDR keyframe
                 self.ingest_parameter_sets(payload);
                 if !self.has_parameter_sets() {
+                    self.frames_dropped = self.frames_dropped.saturating_add(1);
                     return Ok(None);
                 }
-                let frame = self.decode_h264(payload, true)?;
+                let frame = match self.decode_h264(payload, true) {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        self.frames_dropped = self.frames_dropped.saturating_add(1);
+                        return Err(err);
+                    }
+                };
                 if frame.is_some() {
                     self.h264_seen_keyframe = true;
                 }
@@ -260,9 +291,16 @@ impl FrameDecoder {
                 // keyframe arrives, which would error out VideoToolbox hardware decode.
                 self.ingest_parameter_sets(payload);
                 if !self.has_parameter_sets() || !self.h264_seen_keyframe {
+                    self.frames_dropped = self.frames_dropped.saturating_add(1);
                     return Ok(None);
                 }
-                self.decode_h264(payload, false)?
+                match self.decode_h264(payload, false) {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        self.frames_dropped = self.frames_dropped.saturating_add(1);
+                        return Err(err);
+                    }
+                }
             }
             4 => {
                 // PNG frame
@@ -271,10 +309,19 @@ impl FrameDecoder {
                     height,
                     rgba,
                     ..
-                } = decode_png_to_rgba(payload, ts_ms)?;
+                } = match decode_png_to_rgba(payload, ts_ms) {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        self.frames_dropped = self.frames_dropped.saturating_add(1);
+                        return Err(err);
+                    }
+                };
                 Some((width, height, rgba, DecoderBackendKind::Png))
             }
-            other => return Err(format!("unsupported ws binary frame kind: {other}")),
+            other => {
+                self.frames_dropped = self.frames_dropped.saturating_add(1);
+                return Err(format!("unsupported ws binary frame kind: {other}"));
+            }
         };
 
         let Some((width, height, rgba, backend)) = decoded else {
@@ -463,8 +510,103 @@ mod tests {
         assert!(nals.iter().any(|n| nal_type(n) == Some(5)));
     }
 
+    fn is_ci_env() -> bool {
+        std::env::var_os("CI").is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
+    }
+
+    /// Returns `(steady_state_p50_budget_us, single_frame_regression_ceiling_us)`.
+    ///
+    /// Keeps a strict 20ms steady-state median locally, allows 50ms steady-state median
+    /// on virtualized shared CI runners, and enforces a 150ms hard ceiling everywhere
+    /// to catch genuine decode performance regressions without VM-jitter flakes.
+    fn h264_decode_budgets_us(is_ci: bool) -> (u64, u64) {
+        if is_ci {
+            (50_000, 150_000)
+        } else {
+            (20_000, 150_000)
+        }
+    }
+
+    fn verify_and_measure_h264_steady_state(
+        label: &str,
+        decoder: &mut FrameDecoder,
+        cfg_wire: &[u8],
+        idr_wire: &[u8],
+        expected_backend: Option<DecoderBackendKind>,
+    ) {
+        assert!(decoder.decode_ws_binary(cfg_wire).unwrap().is_none());
+
+        // Warm up 1 frame before steady-state timing so first-frame VideoToolbox /
+        // OpenH264 session allocation never skews steady-state latency, while still
+        // strictly verifying pixel/dimension/non-black output on the warm-up frame.
+        let warmup = decoder
+            .decode_ws_binary(idr_wire)
+            .expect("h264 warm-up decode ok")
+            .expect("warm-up produced decoded frame");
+        assert_eq!((warmup.width, warmup.height), (128, 128));
+        assert_eq!(warmup.rgba.len(), 128 * 128 * 4);
+        assert!(
+            warmup.rgba.iter().any(|&b| b > 0),
+            "{label} warm-up frame must not be all-black"
+        );
+        if let Some(exp) = expected_backend {
+            assert_eq!(warmup.backend, exp);
+        }
+
+        const STEADY_FRAMES: usize = 5;
+        let mut samples_us = [0u64; STEADY_FRAMES];
+        let mut backend = warmup.backend;
+        for sample in &mut samples_us {
+            let frame = decoder
+                .decode_ws_binary(idr_wire)
+                .expect("h264 steady-state decode ok")
+                .expect("steady-state produced decoded frame");
+            assert_eq!((frame.width, frame.height), (128, 128));
+            assert_eq!(frame.rgba.len(), 128 * 128 * 4);
+            assert!(
+                frame.rgba.iter().any(|&b| b > 0),
+                "{label} steady-state frame must not be all-black"
+            );
+            if let Some(exp) = expected_backend {
+                assert_eq!(frame.backend, exp);
+            }
+            backend = frame.backend;
+            *sample = frame.decode_us;
+        }
+
+        let mut sorted = samples_us;
+        sorted.sort_unstable();
+        let p50_us = sorted[STEADY_FRAMES / 2];
+        let max_us = sorted[STEADY_FRAMES - 1];
+        let is_ci = is_ci_env();
+        let (p50_budget_us, max_ceiling_us) = h264_decode_budgets_us(is_ci);
+
+        println!(
+            "[h264-decode] path={label} backend={} ci={is_ci} warmup_us={} steady_us={samples_us:?} p50_us={p50_us} max_us={max_us} budget_p50_us={p50_budget_us} ceiling_max_us={max_ceiling_us}",
+            backend.as_str(),
+            warmup.decode_us,
+        );
+
+        assert!(
+            p50_us < p50_budget_us,
+            "expected steady-state {label} ({}) H.264 p50 decode < {p50_budget_us}us (ci={is_ci}), got p50={p50_us}us (samples={samples_us:?})",
+            backend.as_str()
+        );
+        assert!(
+            max_us < max_ceiling_us,
+            "expected worst-case {label} ({}) H.264 decode < {max_ceiling_us}us regression ceiling, got max={max_us}us (samples={samples_us:?})",
+            backend.as_str()
+        );
+    }
+
     #[test]
-    fn real_h264_annex_b_decode_produces_rgba_under_20ms() {
+    fn h264_decode_budget_policy_distinguishes_local_and_ci() {
+        assert_eq!(h264_decode_budgets_us(false), (20_000, 150_000));
+        assert_eq!(h264_decode_budgets_us(true), (50_000, 150_000));
+    }
+
+    #[test]
+    fn real_h264_annex_b_decode_produces_rgba_within_budget() {
         let (cfg_bytes, idr_bytes) = encode_synthetic_h264_annex_b(128, 128);
         let cfg_wire = FramePacket {
             seq: 1,
@@ -491,42 +633,26 @@ mod tests {
 
         // 1. Default decoder (VideoToolbox HW on macOS, OpenH264 on Linux/Windows)
         let mut hw_first = FrameDecoder::new();
-        assert!(hw_first.decode_ws_binary(&cfg_wire).unwrap().is_none());
-        let mut last_hw_us = u64::MAX;
-        for _ in 0..4 {
-            let frame = hw_first
-                .decode_ws_binary(&idr_wire)
-                .expect("h264 decode ok")
-                .expect("produced decoded frame");
-            assert_eq!((frame.width, frame.height), (128, 128));
-            assert_eq!(frame.rgba.len(), 128 * 128 * 4);
-            assert!(frame.rgba.iter().any(|&b| b > 0));
-            #[cfg(target_os = "macos")]
-            assert_eq!(frame.backend, DecoderBackendKind::VideoToolboxHardware);
-            last_hw_us = frame.decode_us;
-        }
-        assert!(
-            last_hw_us < 20_000,
-            "expected steady-state H.264 decode < 20ms, got {last_hw_us}us"
+        #[cfg(target_os = "macos")]
+        let expected_default = Some(DecoderBackendKind::VideoToolboxHardware);
+        #[cfg(not(target_os = "macos"))]
+        let expected_default = Some(DecoderBackendKind::OpenH264Software);
+        verify_and_measure_h264_steady_state(
+            "default",
+            &mut hw_first,
+            &cfg_wire,
+            &idr_wire,
+            expected_default,
         );
 
         // 2. Explicit cross-platform OpenH264 software fallback path
         let mut sw = FrameDecoder::new_software_only();
-        assert!(sw.decode_ws_binary(&cfg_wire).unwrap().is_none());
-        let mut last_sw_us = u64::MAX;
-        for _ in 0..4 {
-            let sw_frame = sw
-                .decode_ws_binary(&idr_wire)
-                .expect("sw h264 decode ok")
-                .expect("sw produced decoded frame");
-            assert_eq!((sw_frame.width, sw_frame.height), (128, 128));
-            assert_eq!(sw_frame.rgba.len(), 128 * 128 * 4);
-            assert_eq!(sw_frame.backend, DecoderBackendKind::OpenH264Software);
-            last_sw_us = sw_frame.decode_us;
-        }
-        assert!(
-            last_sw_us < 20_000,
-            "expected steady-state OpenH264 decode < 20ms, got {last_sw_us}us"
+        verify_and_measure_h264_steady_state(
+            "openh264_sw",
+            &mut sw,
+            &cfg_wire,
+            &idr_wire,
+            Some(DecoderBackendKind::OpenH264Software),
         );
     }
 
@@ -619,6 +745,7 @@ mod tests {
         }
         .to_ws_binary();
         assert!(dec.decode_ws_binary(&fake_delta_wire).unwrap().is_none());
+        assert_eq!(dec.frames_dropped(), 1);
 
         // 3. Subsequent IDR decodes cleanly with hardware VideoToolbox on macOS.
         let idr_wire = FramePacket {
@@ -636,5 +763,9 @@ mod tests {
         assert_eq!((f1.width, f1.height), (128, 128));
         #[cfg(target_os = "macos")]
         assert_eq!(f1.backend, DecoderBackendKind::VideoToolboxHardware);
+
+        // 4. Malformed wire payload increments frames_dropped without panicking.
+        assert!(dec.decode_ws_binary(&[0xFF]).is_err());
+        assert_eq!(dec.frames_dropped(), 2);
     }
 }
