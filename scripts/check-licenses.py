@@ -297,7 +297,14 @@ def audit_cargo_workspace(manifest_path: str | None) -> dict[str, Any]:
     if manifest_path:
         cmd.extend(["--manifest-path", manifest_path])
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="strict",
+        check=False,
+    )
     if proc.returncode != 0:
         raise RuntimeError(
             f"`{' '.join(cmd)}` failed (exit {proc.returncode}): {proc.stderr.strip()}"
@@ -410,7 +417,7 @@ def main() -> int:
 
     print(
         f"PASS: audited {report['total_packages']} locked Cargo packages across "
-        f"{report['unique_expressions']} unique SPDX expressions — 0 GPL/AGPL/copyleft-only crates."
+        f"{report['unique_expressions']} unique SPDX expressions -- 0 GPL/AGPL/copyleft-only crates."
     )
     for dual in report["dual_licensed_permissive_branch"]:
         print(

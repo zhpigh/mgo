@@ -50,6 +50,7 @@ class McpClient:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
         )
         assert self._proc.stdin is not None and self._proc.stdout is not None
 
@@ -174,6 +175,7 @@ def run_doctor_preflight(mgo_bin: str, daemon_url: str) -> dict[str, Any]:
         [mgo_bin, "--daemon-url", daemon_url, "doctor", "--json"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=20,
         check=False,
     )
@@ -293,6 +295,7 @@ def main() -> int:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
             )
             wait_for_daemon_health(daemon_url, timeout_s=10.0)
         else:
