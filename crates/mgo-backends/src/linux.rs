@@ -229,10 +229,15 @@ fn percent_decode_file_uri(uri: &str) -> Result<PathBuf, BackendError> {
     }
     let path_str = String::from_utf8(decoded)
         .map_err(|_| BackendError::InvalidInput("non-UTF8 portal screenshot path".into()))?;
-    let path = PathBuf::from(path_str);
-    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+    if !path_str.starts_with('/') || path_str.split('/').any(|seg| seg == "..") {
         return Err(BackendError::InvalidInput(
-            "portal screenshot path rejected (must be normalized absolute path)".into(),
+            "portal screenshot path rejected (must be normalized absolute POSIX path)".into(),
+        ));
+    }
+    let path = PathBuf::from(path_str);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(BackendError::InvalidInput(
+            "portal screenshot path rejected (must be normalized absolute POSIX path)".into(),
         ));
     }
     Ok(path)
