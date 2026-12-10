@@ -8,7 +8,7 @@
 //! release, `Cmd/Ctrl+H` home, `Escape` back, `Tab` cycle focus), and clean daemon teardown on exit.
 
 use crate::client::{DaemonClientHandle, TileSnapshot};
-use crate::clipboard::read_host_clipboard_text;
+use crate::clipboard::read_host_clipboard_text_async;
 use crate::cursor::{CursorState, MirrorCursors, resolve_cursor_state, sanitize_scale_factor};
 use crate::layout::{
     PillAction, TileLayout, TileSpec, compute_grid_layout, compute_ideal_window_size,
@@ -838,9 +838,7 @@ impl MirrorApp {
                 if let Some(target) = self.input.focused_device.clone() {
                     let client = self.client.clone();
                     self.rt.spawn(async move {
-                        if let Ok(Some(text)) =
-                            tokio::task::spawn_blocking(read_host_clipboard_text).await
-                        {
+                        if let Some(text) = read_host_clipboard_text_async().await {
                             let _ = client.send_text(&target, text);
                         }
                     });

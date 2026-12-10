@@ -1,14 +1,17 @@
 //! Native zero-dependency host clipboard UTF-8 reader for `Cmd/Ctrl + V` forwarding.
 //!
-//! Strictly bounds pasted payloads to [`MAX_CLIPBOARD_BYTES`] (4096 bytes), ignores empty
-//! or binary/non-UTF-8 clipboard contents, strips unsafe control characters, and NEVER logs
-//! raw clipboard text.
+//! Strictly bounds pasted payloads to [`MAX_CLIPBOARD_BYTES`] (4096 bytes), enforces an async
+//! subprocess timeout (`CLIPBOARD_CMD_TIMEOUT`) with `.kill_on_drop(true)` so stalled clipboard
+//! providers never leak processes or block shutdown, ignores empty or binary/non-UTF-8 clipboard
+//! contents, strips unsafe control characters, and NEVER logs raw clipboard text.
+
+use std::time::Duration;
 
 /// Maximum UTF-8 byte length forwarded from the host clipboard on `Cmd/Ctrl + V`.
 pub const MAX_CLIPBOARD_BYTES: usize = 4096;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-const MAX_RAW_CLIPBOARD_READ_BYTES: usize = MAX_CLIPBOARD_BYTES * 4;
+/// Upper bound on waiting for a host clipboard provider command before killing it and failing closed.
+pub const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// Sanitizes and bounds raw clipboard bytes into clean UTF-8 text suitable for phone injection.
 ///
@@ -63,83 +66,138 @@ fn sanitize_clipboard_bytes_inner(raw: &[u8], truncated_read: bool) -> Option<St
     if out.is_empty() { None } else { Some(out) }
 }
 
-/// Reads bounded UTF-8 text from the host OS clipboard, returning `None` for empty,
-/// unavailable, or binary clipboard contents.
-pub fn read_host_clipboard_text() -> Option<String> {
-    platform::read_clipboard_text()
+/// Reads bounded UTF-8 text asynchronously from the host OS clipboard, returning `None` for
+/// empty, unavailable, timed-out, or binary clipboard contents.
+pub async fn read_host_clipboard_text_async() -> Option<String> {
+    platform::read_clipboard_text_async().await
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn run_bounded_clipboard_cmd(program: &str, args: &[&str], utf8_locale: bool) -> Option<String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+async fn run_bounded_clipboard_cmd(
+    program: &str,
+    args: &[&str],
+    utf8_locale: bool,
+    timeout_dur: Duration,
+) -> Option<String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    use tokio::process::Command;
 
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     if utf8_locale {
         cmd.env("LC_CTYPE", "UTF-8");
     }
 
     let mut child = cmd.spawn().ok()?;
-    let mut buf = Vec::new();
-    let truncated = if let Some(stdout) = child.stdout.take() {
-        let mut reader = stdout.take((MAX_RAW_CLIPBOARD_READ_BYTES + 1) as u64);
-        if reader.read_to_end(&mut buf).is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        if buf.len() > MAX_RAW_CLIPBOARD_READ_BYTES {
-            buf.truncate(MAX_RAW_CLIPBOARD_READ_BYTES);
-            let _ = child.kill();
-            let _ = child.wait();
-            true
-        } else {
-            let status = child.wait().ok()?;
-            if !status.success() {
-                return None;
-            }
-            false
-        }
-    } else {
-        let _ = child.wait();
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill().await;
         return None;
     };
 
-    sanitize_clipboard_bytes_inner(&buf, truncated)
+    let read_and_wait = async {
+        let mut buf = Vec::new();
+        let mut reader = stdout.take(MAX_CLIPBOARD_BYTES as u64 + 1);
+        if reader.read_to_end(&mut buf).await.is_err() {
+            drop(reader);
+            let _ = child.kill().await;
+            return None;
+        }
+        drop(reader);
+
+        if buf.len() > MAX_CLIPBOARD_BYTES {
+            buf.truncate(MAX_CLIPBOARD_BYTES);
+            let _ = child.kill().await;
+            Some((buf, true))
+        } else {
+            let status = child.wait().await.ok()?;
+            if !status.success() {
+                return None;
+            }
+            Some((buf, false))
+        }
+    };
+
+    match tokio::time::timeout(timeout_dur, read_and_wait).await {
+        Ok(Some((buf, truncated))) => sanitize_clipboard_bytes_inner(&buf, truncated),
+        Ok(None) => None,
+        Err(_) => {
+            // Timed out: kill and reap the stalled clipboard provider so it never leaks or hangs exit.
+            let _ = child.kill().await;
+            None
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::run_bounded_clipboard_cmd;
+    use super::{CLIPBOARD_CMD_TIMEOUT, run_bounded_clipboard_cmd};
 
-    pub fn read_clipboard_text() -> Option<String> {
-        run_bounded_clipboard_cmd("/usr/bin/pbpaste", &[], true)
-            .or_else(|| run_bounded_clipboard_cmd("pbpaste", &[], true))
+    pub async fn read_clipboard_text_async() -> Option<String> {
+        let program = if std::path::Path::new("/usr/bin/pbpaste").exists() {
+            "/usr/bin/pbpaste"
+        } else {
+            "pbpaste"
+        };
+        run_bounded_clipboard_cmd(program, &[], true, CLIPBOARD_CMD_TIMEOUT).await
     }
 }
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::run_bounded_clipboard_cmd;
+    use super::{CLIPBOARD_CMD_TIMEOUT, run_bounded_clipboard_cmd};
 
-    pub fn read_clipboard_text() -> Option<String> {
-        if std::env::var_os("WAYLAND_DISPLAY").is_some()
-            && let Some(text) = run_bounded_clipboard_cmd(
-                "wl-paste",
-                &["--no-newline", "--type", "text/plain;charset=utf-8"],
+    pub async fn read_clipboard_text_async() -> Option<String> {
+        tokio::time::timeout(CLIPBOARD_CMD_TIMEOUT, async {
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                if let Some(text) = run_bounded_clipboard_cmd(
+                    "wl-paste",
+                    &["--no-newline", "--type", "text/plain;charset=utf-8"],
+                    false,
+                    CLIPBOARD_CMD_TIMEOUT,
+                )
+                .await
+                {
+                    return Some(text);
+                }
+                if let Some(text) = run_bounded_clipboard_cmd(
+                    "wl-paste",
+                    &["--no-newline"],
+                    false,
+                    CLIPBOARD_CMD_TIMEOUT,
+                )
+                .await
+                {
+                    return Some(text);
+                }
+            }
+
+            if let Some(text) = run_bounded_clipboard_cmd(
+                "xclip",
+                &["-selection", "clipboard", "-o"],
                 false,
+                CLIPBOARD_CMD_TIMEOUT,
             )
-            .or_else(|| run_bounded_clipboard_cmd("wl-paste", &["--no-newline"], false))
-        {
-            return Some(text);
-        }
+            .await
+            {
+                return Some(text);
+            }
 
-        run_bounded_clipboard_cmd("xclip", &["-selection", "clipboard", "-o"], false)
-            .or_else(|| run_bounded_clipboard_cmd("xsel", &["--clipboard", "--output"], false))
+            run_bounded_clipboard_cmd(
+                "xsel",
+                &["--clipboard", "--output"],
+                false,
+                CLIPBOARD_CMD_TIMEOUT,
+            )
+            .await
+        })
+        .await
+        .ok()
+        .flatten()
     }
 }
 
@@ -180,6 +238,10 @@ mod platform {
                 let _ = GlobalUnlock(self.0);
             }
         }
+    }
+
+    pub async fn read_clipboard_text_async() -> Option<String> {
+        read_clipboard_text()
     }
 
     pub fn read_clipboard_text() -> Option<String> {
@@ -224,7 +286,7 @@ mod platform {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod platform {
-    pub fn read_clipboard_text() -> Option<String> {
+    pub async fn read_clipboard_text_async() -> Option<String> {
         None
     }
 }
@@ -285,5 +347,45 @@ mod tests {
         // Non-truncated invalid byte is still rejected as binary.
         cut[0] = 0xFF;
         assert_eq!(sanitize_clipboard_bytes_inner(&cut, true), None);
+    }
+
+    #[tokio::test]
+    async fn stalled_clipboard_command_times_out_cleanly_and_terminates_child() {
+        let started = std::time::Instant::now();
+        let timeout = Duration::from_millis(200);
+
+        #[cfg(unix)]
+        let result = run_bounded_clipboard_cmd("sleep", &["10"], false, timeout).await;
+        #[cfg(windows)]
+        let result =
+            run_bounded_clipboard_cmd("ping", &["-n", "11", "127.0.0.1"], false, timeout).await;
+
+        let elapsed = started.elapsed();
+        assert_eq!(result, None, "stalled clipboard command must return None");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "stalled clipboard command should abort promptly after timeout (took {elapsed:?})"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oversized_clipboard_command_stdout_is_bounded_and_child_terminated() {
+        let started = std::time::Instant::now();
+        let result = run_bounded_clipboard_cmd(
+            "sh",
+            &[
+                "-c",
+                "dd if=/dev/zero bs=1024 count=64 2>/dev/null | tr '\\0' 'a'",
+            ],
+            false,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        let text = result.expect("oversized UTF-8 stdout should truncate cleanly");
+        assert_eq!(text.len(), MAX_CLIPBOARD_BYTES);
+        assert!(text.bytes().all(|b| b == b'a'));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
