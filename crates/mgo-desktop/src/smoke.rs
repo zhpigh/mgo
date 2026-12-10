@@ -6,6 +6,7 @@
 
 use crate::client::DaemonClientHandle;
 use crate::layout::{TileSpec, compute_grid_layout, hit_test_physical};
+use crate::telemetry::DeviceDecodeTelemetry;
 use mgo_core::{
     Action, ActionOutcome, ControlOwner, ErrorCode, HumanInputEvent, LatencyStats, SessionView,
     now_ms,
@@ -24,13 +25,18 @@ pub struct SmokeMetrics {
     pub is_mock: bool,
     pub devices_rendered: usize,
     pub frames_decoded: u64,
+    pub frames_dropped: u64,
     pub decode_latency_p50_ms: u64,
     pub decode_latency_p95_ms: u64,
     pub decode_latency_max_ms: u64,
+    pub decode_p50_us: u64,
+    pub decode_p95_us: u64,
+    pub decode_max_us: u64,
     pub preemption_verified: bool,
     pub isolation_verified: bool,
     pub sessions_cleaned_up: usize,
     pub duration_ms: u64,
+    pub device_telemetry: Vec<DeviceDecodeTelemetry>,
 }
 
 pub async fn run_smoke_mock(mock_devices: usize) -> Result<SmokeMetrics, String> {
@@ -64,7 +70,8 @@ pub async fn run_smoke_mock(mock_devices: usize) -> Result<SmokeMetrics, String>
     );
 
     // 1. Wait for all mock devices to open sessions and decode >= 2 real WS frames each.
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let wait_secs = if device_count > 5 { 15 } else { 8 };
+    let deadline = Instant::now() + Duration::from_secs(wait_secs);
     let ready_snaps = loop {
         let snaps = client.snapshots();
         let all_ready = snaps.len() == device_count
@@ -190,14 +197,34 @@ pub async fn run_smoke_mock(mock_devices: usize) -> Result<SmokeMetrics, String>
     let ai1_parsed: AiActionResponse = ai1_resp.json().await.map_err(|e| e.to_string())?;
     let isolation_verified = ai1_ok && matches!(ai1_parsed.outcome, ActionOutcome::Sent { .. });
 
-    // Collect aggregate metrics before clean teardown.
+    // Collect aggregate and per-device decode telemetry before clean teardown.
     let final_snaps = client.snapshots();
     let devices_rendered = final_snaps
         .iter()
         .filter(|s| s.latest_frame.is_some())
         .count();
     let frames_decoded: u64 = final_snaps.iter().map(|s| s.frames_decoded).sum();
+    let frames_dropped: u64 = final_snaps.iter().map(|s| s.telemetry.frames_dropped).sum();
     let agg_latency = merge_latency_stats(&final_snaps);
+    let device_telemetry: Vec<DeviceDecodeTelemetry> = final_snaps
+        .iter()
+        .map(|s| DeviceDecodeTelemetry::from_snapshot(s.descriptor.id.clone(), s.telemetry))
+        .collect();
+    let decode_p50_us = device_telemetry
+        .iter()
+        .map(|d| d.decode_p50_us)
+        .max()
+        .unwrap_or(0);
+    let decode_p95_us = device_telemetry
+        .iter()
+        .map(|d| d.decode_p95_us)
+        .max()
+        .unwrap_or(0);
+    let decode_max_us = device_telemetry
+        .iter()
+        .map(|d| d.decode_max_us)
+        .max()
+        .unwrap_or(0);
 
     // 7. Cleanly close desktop client sessions and auxiliary AI test sessions.
     let sessions_cleaned_up = client.shutdown_async().await;
@@ -233,13 +260,18 @@ pub async fn run_smoke_mock(mock_devices: usize) -> Result<SmokeMetrics, String>
         is_mock: true,
         devices_rendered,
         frames_decoded,
+        frames_dropped,
         decode_latency_p50_ms: agg_latency.p50_ms,
         decode_latency_p95_ms: agg_latency.p95_ms,
         decode_latency_max_ms: agg_latency.max_ms,
+        decode_p50_us,
+        decode_p95_us,
+        decode_max_us,
         preemption_verified,
         isolation_verified,
         sessions_cleaned_up,
         duration_ms: now_ms().saturating_sub(started),
+        device_telemetry,
     })
 }
 
@@ -351,9 +383,61 @@ mod tests {
         assert!(metrics.passed, "smoke metrics failed: {metrics:?}");
         assert_eq!(metrics.devices_rendered, 5);
         assert!(metrics.frames_decoded >= 10);
+        assert_eq!(metrics.frames_dropped, 0);
+        assert_eq!(metrics.device_telemetry.len(), 5);
         assert!(metrics.preemption_verified);
         assert!(metrics.isolation_verified);
         assert_eq!(metrics.sessions_cleaned_up, 5);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn headless_smoke_fifteen_devices_emits_per_device_decode_telemetry() {
+        use crate::decoder::DecoderBackendKind;
+
+        let metrics = run_smoke_mock(15).await.expect("smoke mock 15 devices");
+        assert!(metrics.passed, "smoke metrics failed: {metrics:?}");
+        assert_eq!(metrics.devices_rendered, 15);
+        assert!(metrics.frames_decoded >= 30);
+        assert_eq!(metrics.frames_dropped, 0);
+        assert_eq!(metrics.sessions_cleaned_up, 15);
+        assert_eq!(
+            metrics.device_telemetry.len(),
+            15,
+            "expected per-device decode telemetry for all 15 devices"
+        );
+
+        let mut seen_ids = std::collections::HashSet::new();
+        for dev in &metrics.device_telemetry {
+            assert!(
+                seen_ids.insert(dev.device_id.clone()),
+                "duplicate device_id in telemetry: {}",
+                dev.device_id
+            );
+            assert!(
+                dev.frames_decoded >= 2,
+                "device {} expected >=2 decoded frames, got {}",
+                dev.device_id,
+                dev.frames_decoded
+            );
+            assert_eq!(dev.frames_dropped, 0);
+            assert_eq!(dev.decoder_backend, Some(DecoderBackendKind::Png));
+            assert!(dev.decode_p50_us <= dev.decode_p95_us);
+            assert!(dev.decode_p95_us <= dev.decode_max_us);
+            assert!(dev.avg_fps.is_finite() && dev.avg_fps >= 0.0);
+        }
+
+        let json_out = serde_json::to_value(&metrics).expect("serialize SmokeMetrics");
+        let telemetry_arr = json_out
+            .get("device_telemetry")
+            .and_then(Value::as_array)
+            .expect("device_telemetry JSON array");
+        assert_eq!(telemetry_arr.len(), 15);
+        assert_eq!(
+            telemetry_arr[0]
+                .get("decoder_backend")
+                .and_then(Value::as_str),
+            Some("png")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

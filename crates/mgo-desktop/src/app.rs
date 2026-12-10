@@ -7,7 +7,9 @@
 //! forwarding, keyboard shortcuts (`Cmd/Ctrl+W/Q` close, `Cmd/Ctrl+T` takeover, `Cmd/Ctrl+R`
 //! release, `Cmd/Ctrl+H` home, `Escape` back, `Tab` cycle focus), and clean daemon teardown on exit.
 
-use crate::client::{DaemonClientHandle, TileSnapshot, is_pending_approval_active};
+use crate::client::{
+    DEFAULT_APPROVAL_POLL_INTERVAL, DaemonClientHandle, TileSnapshot, is_pending_approval_active,
+};
 use crate::clipboard::read_host_clipboard_text_async;
 use crate::cursor::{
     CursorState, MirrorCursors, resolve_cursor_state_with_approvals, sanitize_scale_factor,
@@ -58,6 +60,7 @@ pub struct DesktopAppConfig {
     pub window_title: String,
     pub poll_interval_ms: u64,
     pub include_local_desktop: bool,
+    pub verbose_telemetry: bool,
 }
 
 pub fn resolve_window_title(requested: &str) -> String {
@@ -574,11 +577,13 @@ pub fn run_native_window(rt: tokio::runtime::Handle, cfg: DesktopAppConfig) -> R
     let wake = Arc::new(move || {
         let _ = proxy.send_event(UserWakeEvent::Redraw);
     });
-    let client = DaemonClientHandle::spawn_with_options(
+    let client = DaemonClientHandle::spawn_with_telemetry_options(
         &rt,
         cfg.daemon_url.clone(),
         Duration::from_millis(cfg.poll_interval_ms.max(200)),
+        DEFAULT_APPROVAL_POLL_INTERVAL,
         cfg.include_local_desktop,
+        cfg.verbose_telemetry,
         wake,
     );
 
@@ -1893,6 +1898,7 @@ mod tests {
             frames_decoded: 0,
             last_backend: None,
             latency: LatencyStats::default(),
+            telemetry: crate::telemetry::DecodeTelemetrySnapshot::default(),
             pending_approval,
         }
     }
