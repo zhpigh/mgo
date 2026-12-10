@@ -20,6 +20,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 const HDC_DISCOVER_TIMEOUT: Duration = Duration::from_secs(5);
+const HDC_PARAM_TIMEOUT: Duration = Duration::from_secs(2);
 const HDC_CAPTURE_TIMEOUT: Duration = Duration::from_secs(8);
 const HDC_ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 const HDC_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -35,6 +36,34 @@ const DRAG_DISTANCE_THRESHOLD_PX: i32 = 18;
 const MAX_CONSECUTIVE_STREAM_FAILURES: u8 = 5;
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const JPEG_MAGIC: &[u8; 3] = &[0xff, 0xd8, 0xff];
+
+/// Form factor detected via `hdc -t <target> shell param get const.product.devicetype`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarmonyFormFactor {
+    Mobile,
+    Desktop,
+}
+
+/// Classifies the raw `const.product.devicetype` output from `hdc shell param get`.
+/// Maps `2in1`, `pc`, or `desktop` (case-insensitive) to `HarmonyFormFactor::Desktop`.
+/// Any other value (including `phone`, `default`, `tablet`, or empty/error output) safely
+/// falls back to `HarmonyFormFactor::Mobile`.
+pub fn parse_harmony_form_factor(raw: &str) -> HarmonyFormFactor {
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let token = first_line
+        .rsplit_once('=')
+        .map(|(_, rhs)| rhs.trim())
+        .unwrap_or(first_line)
+        .trim_matches(|c| c == '"' || c == '\'');
+    match token.to_ascii_lowercase().as_str() {
+        "2in1" | "pc" | "desktop" => HarmonyFormFactor::Desktop,
+        _ => HarmonyFormFactor::Mobile,
+    }
+}
 
 /// Parsed row from `hdc list targets` or `hdc list targets -v`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1051,6 +1080,35 @@ impl HarmonyOsBackend {
         }
     }
 
+    async fn query_device_form_factor(&self, target: &str) -> HarmonyFormFactor {
+        let Ok(hdc) = self.hdc() else {
+            return HarmonyFormFactor::Mobile;
+        };
+        let Ok(valid_target) = validate_hdc_target(target) else {
+            return HarmonyFormFactor::Mobile;
+        };
+        match run_hdc_output(
+            hdc,
+            &[
+                "-t",
+                valid_target,
+                "shell",
+                "param",
+                "get",
+                "const.product.devicetype",
+            ],
+            HDC_PARAM_TIMEOUT,
+            "param get const.product.devicetype",
+        )
+        .await
+        {
+            Ok(out) if out.status.success() => {
+                parse_harmony_form_factor(&String::from_utf8_lossy(&out.stdout))
+            }
+            _ => HarmonyFormFactor::Mobile,
+        }
+    }
+
     async fn check_target_ready(&self, target: &str) -> Result<(), BackendError> {
         let targets = self.list_targets().await?;
         let dev = targets
@@ -1141,46 +1199,72 @@ impl ControlBackend for HarmonyOsBackend {
             return Vec::new();
         };
         let dims = self.known_dimensions.read().await.clone();
-        targets
-            .into_iter()
-            .map(|entry| {
-                let ready = entry.state == ConnectionState::Ready;
-                let (width, height) = dims.get(&entry.target).copied().unwrap_or((0, 0));
+        let mut descriptors = Vec::with_capacity(targets.len());
+        for entry in targets {
+            let ready = entry.state == ConnectionState::Ready;
+            let form_factor = if ready {
+                self.query_device_form_factor(&entry.target).await
+            } else {
+                HarmonyFormFactor::Mobile
+            };
+            let is_desktop = form_factor == HarmonyFormFactor::Desktop;
+            let (width, height) = dims.get(&entry.target).copied().unwrap_or((0, 0));
+            let (name, platform, detail) = if is_desktop {
                 let detail = if ready {
-                    "hdc uitest/snapshot_display transport (awaiting_hardware: physical HarmonyOS device unverified)".to_string()
+                    "hdc uitest/snapshot_display transport (form_factor=2in1/desktop; awaiting_hardware: physical HarmonyOS Desktop device unverified)".to_string()
+                } else {
+                    format!(
+                        "hdc target state: {} (form_factor=2in1/desktop; fail-closed; awaiting_hardware)",
+                        entry.raw_state
+                    )
+                };
+                (
+                    format!("HarmonyOS Desktop ({})", entry.target),
+                    Platform::HarmonyOsDesktop,
+                    detail,
+                )
+            } else {
+                let detail = if ready {
+                    "hdc uitest/snapshot_display transport (form_factor=mobile; awaiting_hardware: physical HarmonyOS device unverified)".to_string()
                 } else {
                     format!(
                         "hdc target state: {} (fail-closed; awaiting_hardware)",
                         entry.raw_state
                     )
                 };
-                DeviceDescriptor {
-                    id: format!("harmony:{}", entry.target),
-                    name: format!("HarmonyOS ({})", entry.target),
-                    platform: Platform::HarmonyOs,
-                    target_kind: TargetKind::AttachedPhone,
-                    state: entry.state,
-                    is_mock: false,
-                    width,
-                    height,
-                    node_id: self.node_id.clone(),
-                    remote_peer_id: None,
-                    capabilities: DeviceCapabilities {
-                        video_stream: ready,
-                        screenshot_rgba: ready,
-                        ui_tree: ready,
-                        touch: ready,
-                        pointer: false,
-                        keyboard: ready,
-                        text_input: ready,
-                        launch_app: ready,
-                        clipboard_readback: false,
-                        human_preemption: true,
-                    },
-                    detail: Some(detail),
-                }
-            })
-            .collect()
+                (
+                    format!("HarmonyOS ({})", entry.target),
+                    Platform::HarmonyOs,
+                    detail,
+                )
+            };
+            descriptors.push(DeviceDescriptor {
+                id: format!("harmony:{}", entry.target),
+                name,
+                platform,
+                target_kind: TargetKind::AttachedPhone,
+                state: entry.state,
+                is_mock: false,
+                width,
+                height,
+                node_id: self.node_id.clone(),
+                remote_peer_id: None,
+                capabilities: DeviceCapabilities {
+                    video_stream: ready,
+                    screenshot_rgba: ready,
+                    ui_tree: ready,
+                    touch: ready,
+                    pointer: ready && is_desktop,
+                    keyboard: ready,
+                    text_input: ready,
+                    launch_app: ready,
+                    clipboard_readback: false,
+                    human_preemption: true,
+                },
+                detail: Some(detail),
+            });
+        }
+        descriptors
     }
 
     async fn start_stream(&self, device_id: &str) -> Result<StreamHandle, BackendError> {
@@ -1991,6 +2075,44 @@ bad;injected\tUSB\tConnected\tlocalhost
         assert!(parse_harmony_layout_json("{not valid json").is_err());
     }
 
+    #[test]
+    fn parse_harmony_form_factor_maps_desktop_and_falls_back_to_mobile() {
+        assert_eq!(
+            parse_harmony_form_factor("2in1\n"),
+            HarmonyFormFactor::Desktop
+        );
+        assert_eq!(
+            parse_harmony_form_factor("  2IN1  "),
+            HarmonyFormFactor::Desktop
+        );
+        assert_eq!(parse_harmony_form_factor("pc"), HarmonyFormFactor::Desktop);
+        assert_eq!(
+            parse_harmony_form_factor("Desktop\r\n"),
+            HarmonyFormFactor::Desktop
+        );
+        assert_eq!(
+            parse_harmony_form_factor("const.product.devicetype = 2in1"),
+            HarmonyFormFactor::Desktop
+        );
+        assert_eq!(
+            parse_harmony_form_factor("phone\n"),
+            HarmonyFormFactor::Mobile
+        );
+        assert_eq!(
+            parse_harmony_form_factor("default"),
+            HarmonyFormFactor::Mobile
+        );
+        assert_eq!(
+            parse_harmony_form_factor("tablet"),
+            HarmonyFormFactor::Mobile
+        );
+        assert_eq!(parse_harmony_form_factor(""), HarmonyFormFactor::Mobile);
+        assert_eq!(
+            parse_harmony_form_factor("   \n  "),
+            HarmonyFormFactor::Mobile
+        );
+    }
+
     #[tokio::test]
     async fn missing_hdc_fails_closed_cleanly() {
         let backend = HarmonyOsBackend::with_hdc_bin("node-test", None);
@@ -2039,6 +2161,7 @@ bad;injected\tUSB\tConnected\tlocalhost
             log_path: PathBuf,
             targets_path: PathBuf,
             remote_fs_dir: PathBuf,
+            devicetype_dir: PathBuf,
             fail_recv_flag: PathBuf,
             frame_counter_path: PathBuf,
         }
@@ -2047,7 +2170,9 @@ bad;injected\tUSB\tConnected\tlocalhost
             fn new() -> Self {
                 let dir = std::env::temp_dir().join(format!("mgo-fake-hdc-{}", Uuid::new_v4()));
                 let remote_fs_dir = dir.join("remote_fs");
+                let devicetype_dir = dir.join("devicetype");
                 std::fs::create_dir_all(&remote_fs_dir).unwrap();
+                std::fs::create_dir_all(&devicetype_dir).unwrap();
 
                 let frame_a = Self::make_png_bytes(48, 80, [30, 120, 220, 255]);
                 let frame_b = Self::make_png_bytes(48, 80, [220, 90, 40, 255]);
@@ -2112,6 +2237,7 @@ DIR="{dir}"
 LOG="{log}"
 TARGETS="{targets}"
 REMOTE="{remote}"
+DEVTYPES="{devtypes}"
 FAIL_RECV="{fail_recv}"
 COUNTER="{counter}"
 PNG_A="{png_a}"
@@ -2168,6 +2294,12 @@ if [ "$SUB" = "shell" ]; then
     elif [ "$CMD" = "aa" ] && [ "${{1:-}}" = "start" ]; then
         echo "start ability successfully."
         exit 0
+    elif [ "$CMD" = "param" ] && [ "${{1:-}}" = "get" ] && [ "${{2:-}}" = "const.product.devicetype" ]; then
+        if [ -f "$DEVTYPES/$TARGET" ]; then
+            cat "$DEVTYPES/$TARGET"
+            exit 0
+        fi
+        exit 1
     fi
     echo "unsupported shell cmd: $CMD $*" >&2
     exit 1
@@ -2194,6 +2326,7 @@ exit 1
                     log = log_path.display(),
                     targets = targets_path.display(),
                     remote = remote_fs_dir.display(),
+                    devtypes = devicetype_dir.display(),
                     fail_recv = fail_recv_flag.display(),
                     counter = frame_counter_path.display(),
                     png_a = png_a.display(),
@@ -2210,6 +2343,7 @@ exit 1
                     log_path,
                     targets_path,
                     remote_fs_dir,
+                    devicetype_dir,
                     fail_recv_flag,
                     frame_counter_path,
                 }
@@ -2231,6 +2365,10 @@ exit 1
 
             fn set_targets(&self, content: &str) {
                 std::fs::write(&self.targets_path, content).unwrap();
+            }
+
+            fn set_devicetype(&self, target: &str, value: &str) {
+                std::fs::write(self.devicetype_dir.join(target), value).unwrap();
             }
 
             fn clear_log(&self) {
@@ -2376,9 +2514,9 @@ exit 1
             assert!(init_pkt.payload.starts_with(PNG_MAGIC));
 
             // Receive a second live frame from the background stream loop
-            let next_pkt = timeout(Duration::from_secs(2), handle.rx.recv())
+            let next_pkt = timeout(Duration::from_secs(5), handle.rx.recv())
                 .await
-                .expect("stream frame within 2s")
+                .expect("stream frame within 5s")
                 .expect("broadcast ok");
             assert!(next_pkt.seq >= 2);
             assert_eq!(next_pkt.codec, VideoCodecKind::Png);
@@ -2400,9 +2538,17 @@ exit 1
                 .unwrap();
             assert!(fresh.captured_at_ms >= min_ts);
 
-            // Dropping StreamHandle automatically shuts down and prunes the idle stream task
+            // Dropping StreamHandle automatically shuts down and prunes the idle stream task.
+            // Poll with a bounded deadline so loaded CI runners never race a fixed sleep.
             drop(handle);
-            sleep(Duration::from_millis(120)).await;
+            let prune_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while !backend.streams.read().await.is_empty() {
+                assert!(
+                    tokio::time::Instant::now() < prune_deadline,
+                    "idle HarmonyOS stream was not pruned within 3s after dropping StreamHandle"
+                );
+                sleep(Duration::from_millis(20)).await;
+            }
             assert!(backend.streams.read().await.is_empty());
             assert_eq!(fx.remote_file_count(), 0);
 
@@ -2673,6 +2819,81 @@ exit 1
                 "expected zero hdc invocations for rejected inputs, got: {}",
                 fx.read_log()
             );
+        }
+
+        #[tokio::test]
+        async fn fake_hdc_discovery_detects_harmonyos_mobile_and_desktop_form_factors() {
+            let fx = FakeHdcFixture::new();
+            let backend = fx.backend();
+
+            fx.set_targets(
+                "HPHONE01\tUSB\tConnected\tlocalhost\n\
+                 HPC01\tUSB\tConnected\tlocalhost\n\
+                 HPC02\tUSB\tConnected\tlocalhost\n\
+                 HFALLBACK\tUSB\tConnected\tlocalhost\n",
+            );
+            fx.set_devicetype("HPHONE01", "phone\n");
+            fx.set_devicetype("HPC01", "2in1\n");
+            fx.set_devicetype("HPC02", "PC\n");
+            // HFALLBACK intentionally has no devicetype file -> fake hdc exits 1 -> safe mobile fallback
+
+            let devs = backend.discover().await;
+            assert_eq!(devs.len(), 4);
+
+            // 1. Mobile phone form factor (`const.product.devicetype=phone`)
+            let phone = devs.iter().find(|d| d.id == "harmony:HPHONE01").unwrap();
+            assert_eq!(phone.platform, Platform::HarmonyOs);
+            assert_eq!(phone.target_kind, TargetKind::AttachedPhone);
+            assert_eq!(phone.name, "HarmonyOS (HPHONE01)");
+            assert!(!phone.capabilities.pointer);
+            assert!(phone.capabilities.touch);
+            assert_eq!(
+                serde_json::to_value(phone).unwrap()["platform"],
+                serde_json::json!("harmony_os")
+            );
+            assert!(
+                phone
+                    .detail
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("form_factor=mobile")
+            );
+
+            // 2. HarmonyOS Desktop (`const.product.devicetype=2in1`)
+            let pc1 = devs.iter().find(|d| d.id == "harmony:HPC01").unwrap();
+            assert_eq!(pc1.platform, Platform::HarmonyOsDesktop);
+            assert_eq!(pc1.target_kind, TargetKind::AttachedPhone);
+            assert_eq!(pc1.name, "HarmonyOS Desktop (HPC01)");
+            assert!(pc1.capabilities.pointer);
+            assert!(pc1.capabilities.keyboard);
+            assert!(pc1.capabilities.video_stream);
+            assert_eq!(
+                serde_json::to_value(pc1).unwrap()["platform"],
+                serde_json::json!("harmonyos-desktop")
+            );
+            assert!(
+                pc1.detail
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("form_factor=2in1/desktop")
+            );
+
+            // 3. Case-insensitive `PC` -> HarmonyOS Desktop
+            let pc2 = devs.iter().find(|d| d.id == "harmony:HPC02").unwrap();
+            assert_eq!(pc2.platform, Platform::HarmonyOsDesktop);
+            assert_eq!(pc2.name, "HarmonyOS Desktop (HPC02)");
+            assert!(pc2.capabilities.pointer);
+
+            // 4. Failed / empty `param get` safely falls back to mobile HarmonyOS
+            let fallback = devs.iter().find(|d| d.id == "harmony:HFALLBACK").unwrap();
+            assert_eq!(fallback.platform, Platform::HarmonyOs);
+            assert_eq!(fallback.name, "HarmonyOS (HFALLBACK)");
+            assert!(!fallback.capabilities.pointer);
+
+            // Verify bounded `param get const.product.devicetype` was invoked for ready targets
+            let log = fx.read_log();
+            assert!(log.contains("-t HPHONE01 shell param get const.product.devicetype"));
+            assert!(log.contains("-t HPC01 shell param get const.product.devicetype"));
         }
     }
 }

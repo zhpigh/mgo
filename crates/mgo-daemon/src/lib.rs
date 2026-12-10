@@ -26,6 +26,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
@@ -119,9 +120,25 @@ pub struct AppState {
     pub audit: Arc<AuditJournal>,
     pub peers: Arc<PeerRegistry>,
     pub verify_cfg: EffectVerifyConfig,
+    active_mirror_streams: Arc<AtomicUsize>,
+}
+
+struct ActiveStreamGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl AppState {
+    /// Number of currently active WebSocket mirror stream connections.
+    pub fn active_mirror_streams(&self) -> usize {
+        self.active_mirror_streams.load(Ordering::SeqCst)
+    }
+
     pub fn from_config(cfg: &DaemonConfig) -> Self {
         let node_id = cfg
             .node_id
@@ -160,6 +177,7 @@ impl AppState {
             audit,
             peers,
             verify_cfg: EffectVerifyConfig::default(),
+            active_mirror_streams: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -606,6 +624,7 @@ async fn health(State(st): State<AppState>) -> Json<serde_json::Value> {
         "status": "ok",
         "node": st.node_info,
         "active_sessions": st.sessions.list_sessions().len(),
+        "active_mirror_streams": st.active_mirror_streams(),
         "paired_peers": st.peers.list_peers().len(),
         "timestamp_ms": now_ms(),
     }))
@@ -1797,6 +1816,10 @@ async fn ws_mirror(
 }
 
 async fn handle_mirror_socket(socket: WebSocket, st: AppState, view: SessionView) {
+    st.active_mirror_streams.fetch_add(1, Ordering::SeqCst);
+    let _stream_guard = ActiveStreamGuard {
+        counter: Arc::clone(&st.active_mirror_streams),
+    };
     let Ok(stream) = st.backend.start_stream(&view.device_id).await else {
         return;
     };

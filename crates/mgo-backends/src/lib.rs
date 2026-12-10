@@ -12,7 +12,9 @@ pub mod windows;
 pub use android::{
     AndroidBackend, discover_adb_binary, discover_ffmpeg_binary, discover_scrcpy_server_jar,
 };
-pub use harmonyos::{HarmonyOsBackend, discover_hdc_binary};
+pub use harmonyos::{
+    HarmonyFormFactor, HarmonyOsBackend, discover_hdc_binary, parse_harmony_form_factor,
+};
 pub use ios::IosBackend;
 pub use linux::LinuxDesktopBackend;
 pub use macos::{MacosDesktopBackend, macos_accessibility_trusted, macos_display_size};

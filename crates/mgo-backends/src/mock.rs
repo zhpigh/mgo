@@ -8,8 +8,19 @@ use mgo_core::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock, broadcast};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::{Mutex, Notify, RwLock, broadcast};
 use tokio::time::{Duration, interval};
+
+struct StreamTaskGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for StreamTaskGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 struct MockDeviceState {
     descriptor: DeviceDescriptor,
@@ -21,6 +32,7 @@ struct MockDeviceState {
     seq: u32,
     latency: LatencyTracker,
     stream_running: bool,
+    stop_notify: Arc<Notify>,
 }
 
 impl MockDeviceState {
@@ -43,6 +55,7 @@ impl MockDeviceState {
             seq: 0,
             latency: LatencyTracker::new(256),
             stream_running: false,
+            stop_notify: Arc::new(Notify::new()),
         };
         s.render_frame();
         s
@@ -132,6 +145,7 @@ impl MockDeviceState {
 /// ALWAYS reports `is_mock: true`.
 pub struct MockBackend {
     devices: Arc<RwLock<HashMap<String, Arc<Mutex<MockDeviceState>>>>>,
+    active_stream_tasks: Arc<AtomicUsize>,
 }
 
 impl MockBackend {
@@ -244,7 +258,13 @@ impl MockBackend {
 
         Self {
             devices: Arc::new(RwLock::new(map)),
+            active_stream_tasks: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Number of currently running background stream emitter tasks across all mock devices.
+    pub fn active_stream_tasks(&self) -> usize {
+        self.active_stream_tasks.load(Ordering::SeqCst)
     }
 
     async fn get_state(
@@ -282,33 +302,55 @@ impl ControlBackend for MockBackend {
 
     async fn start_stream(&self, device_id: &str) -> Result<StreamHandle, BackendError> {
         let state = self.get_state(device_id).await?;
-        let (rx, width, height, initial_pkt, should_spawn) = {
+        let (rx, width, height, initial_pkt, should_spawn, stop_notify) = {
             let mut guard = state.lock().await;
             let pkt = guard.emit_png_packet()?;
             let spawn = !guard.stream_running;
             guard.stream_running = true;
+            let stop_notify = Arc::new(Notify::new());
+            if spawn {
+                guard.stop_notify = Arc::clone(&stop_notify);
+            }
             (
                 guard.tx.subscribe(),
                 guard.frame.width,
                 guard.frame.height,
                 pkt,
                 spawn,
+                stop_notify,
             )
         };
 
         if should_spawn {
             let state_bg = Arc::clone(&state);
+            let active_tasks = Arc::clone(&self.active_stream_tasks);
+            active_tasks.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
+                let _task_guard = StreamTaskGuard {
+                    counter: active_tasks,
+                };
                 let mut ticker = interval(Duration::from_millis(60));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut idle_ticks: u8 = 0;
                 loop {
-                    ticker.tick().await;
+                    tokio::select! {
+                        biased;
+                        _ = stop_notify.notified() => break,
+                        _ = ticker.tick() => {}
+                    }
                     let mut guard = state_bg.lock().await;
                     if !guard.stream_running {
                         break;
                     }
                     if guard.tx.receiver_count() > 0 {
+                        idle_ticks = 0;
                         let _ = guard.emit_png_packet();
+                    } else {
+                        idle_ticks = idle_ticks.saturating_add(1);
+                        if idle_ticks >= 2 {
+                            guard.stream_running = false;
+                            break;
+                        }
                     }
                 }
             });
@@ -326,7 +368,9 @@ impl ControlBackend for MockBackend {
 
     async fn stop_stream(&self, device_id: &str) -> Result<(), BackendError> {
         if let Ok(state) = self.get_state(device_id).await {
-            state.lock().await.stream_running = false;
+            let mut guard = state.lock().await;
+            guard.stream_running = false;
+            guard.stop_notify.notify_waiters();
         }
         Ok(())
     }
