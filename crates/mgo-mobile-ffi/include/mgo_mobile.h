@@ -49,6 +49,7 @@ typedef struct MgoMobileHandle MgoMobileHandle;
  *                    - "android_self_addr": optional loopback TCP addr for Android bridge
  *                    - "ios_self_url": optional loopback HTTP URL for iOS XCUITest bridge
  *                    - "harmony_self_addr": optional loopback TCP addr for HarmonyOS bridge
+ *                    - "audit_path": optional local JSONL audit file path
  * @return Non-NULL handle on success, or NULL on invalid config / bind failure.
  */
 MgoMobileHandle *mgo_mobile_start(const char *config_json);

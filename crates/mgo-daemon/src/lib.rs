@@ -490,6 +490,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v2/peer/register", post(peer_register_confirmed))
         .route("/api/v2/peer/authorize", post(peer_authorize))
         .route("/api/v2/peer/peers", get(peer_list))
+        .route(
+            "/api/v2/peer/peers/{peer_id}/audit",
+            get(peer_fetch_remote_audit),
+        )
         .route("/api/v2/peer/revoke", post(peer_revoke))
         .route("/api/v2/peer/remote/devices", get(peer_remote_devices))
         .route("/api/v2/peer/remote/action", post(peer_remote_action))
@@ -1510,6 +1514,18 @@ async fn peer_remote_audit(
         };
     let report = st.audit.query(q.session_id, q.limit);
     encrypted_peer_json_response(StatusCode::OK, &shared_key, PEER_AUDIT_AAD, &report)
+}
+
+async fn peer_fetch_remote_audit(
+    State(st): State<AppState>,
+    Path(peer_id): Path<String>,
+    Query(q): Query<AuditQuery>,
+) -> axum::response::Response {
+    let client = RemotePeerBackend::new(st.node_info.node_id.clone(), Arc::clone(&st.peers));
+    match client.fetch_remote_audit(&peer_id, q.limit).await {
+        Ok(report) => Json(report).into_response(),
+        Err(e) => err_resp(e.error_code(), e.to_string()),
+    }
 }
 
 #[derive(Debug, Deserialize)]

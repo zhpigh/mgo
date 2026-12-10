@@ -10,7 +10,11 @@ struct MgoApp: App {
         WindowGroup {
             ContentView(engine: engine)
                 .onAppear {
-                    engine.start(nodeName: UIDevice.current.name, enableLanDiscovery: true)
+                    if MgoVerifyDriver.requestedMode != nil {
+                        MgoVerifyDriver.shared.runIfRequested()
+                    } else {
+                        engine.start(nodeName: UIDevice.current.name, enableLanDiscovery: true)
+                    }
                 }
         }
     }
