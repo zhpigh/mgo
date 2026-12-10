@@ -1,0 +1,46 @@
+name: MgoApp
+options:
+  bundleIdPrefix: dev.mgo
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_STYLE: Automatic
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+targets:
+  MgoApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: .
+        excludes:
+          - Info.plist
+          - project.yml
+          - README.md
+    info:
+      path: Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.mgo.app
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_OBJC_BRIDGING_HEADER: MgoApp-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/../../../crates/mgo-mobile-ffi/include"
+        LIBRARY_SEARCH_PATHS:
+          - "$(SRCROOT)/../../../target/aarch64-apple-ios/release"
+        OTHER_LDFLAGS:
+          - "-lmgo_mobile_ffi"
+    dependencies:
+      - sdk: AVFoundation.framework
+      - sdk: CoreMedia.framework
+      - sdk: VideoToolbox.framework
+      - sdk: Security.framework
+schemes:
+  MgoApp:
+    build:
+      targets:
+        MgoApp: all

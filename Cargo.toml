@@ -6,6 +6,7 @@ members = [
     "crates/mgo-daemon",
     "crates/mgo-cli",
     "crates/mgo-desktop",
+    "crates/mgo-mobile-ffi",
 ]
 
 [workspace.package]

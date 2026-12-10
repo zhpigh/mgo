@@ -1,0 +1,6 @@
+{
+  "name": "libmgo_mobile_ffi.so",
+  "types": "./index.d.ts",
+  "version": "2.0.0",
+  "description": "Shared Rust mgo-mobile-ffi N-API surface for HarmonyOS"
+}
