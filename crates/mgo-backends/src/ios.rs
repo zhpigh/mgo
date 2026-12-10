@@ -17,8 +17,9 @@ use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 #[cfg(target_os = "macos")]
@@ -27,12 +28,10 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, ChildStdin, Command};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use tokio::sync::Mutex;
-use tokio::sync::RwLock;
 #[cfg(target_os = "macos")]
-use tokio::sync::{broadcast, watch};
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-use tokio::time::sleep;
-use tokio::time::{Duration, timeout};
+use tokio::sync::broadcast;
+use tokio::sync::{RwLock, watch};
+use tokio::time::{Duration, sleep, timeout};
 #[cfg(target_os = "macos")]
 use tracing::{debug, warn};
 
@@ -318,6 +317,43 @@ impl CaptureRetryState {
             .min(self.policy.max_backoff);
         self.consecutive_failures = attempt;
         CaptureRetryDecision::RetryAfter { attempt, backoff }
+    }
+}
+
+/// Sleeps for `dur` unless `shutdown_rx` signals `true` or its sender is dropped (`Err(_)`).
+///
+/// Returns `true` if shutdown was signaled or the sender was dropped so callers ALWAYS exit
+/// cleanly instead of spinning in a 0ms `changed() -> Err` busy loop.
+pub async fn sleep_or_shutdown(dur: Duration, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
+    if *shutdown_rx.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = sleep(dur) => *shutdown_rx.borrow(),
+        res = shutdown_rx.changed() => match res {
+            Ok(()) => *shutdown_rx.borrow(),
+            Err(_) => true,
+        },
+    }
+}
+
+/// Marks a stream dead and notifies all sibling stream tasks via `shutdown_tx` so they exit
+/// promptly and `get_live_stream_or_prune` prunes the dead slot for fresh reconnection.
+pub fn mark_stream_dead(alive: &AtomicBool, shutdown_tx: &watch::Sender<bool>) {
+    alive.store(false, Ordering::SeqCst);
+    shutdown_tx.send_replace(true);
+}
+
+#[cfg(target_os = "macos")]
+struct StreamDeathGuard {
+    alive: Arc<AtomicBool>,
+    shutdown_tx: Arc<watch::Sender<bool>>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for StreamDeathGuard {
+    fn drop(&mut self) {
+        mark_stream_dead(&self.alive, &self.shutdown_tx);
     }
 }
 
@@ -988,7 +1024,7 @@ struct IosStreamState {
     cached_keyframe: Arc<RwLock<Option<FramePacket>>>,
     snap_rx: watch::Receiver<Option<RgbaFrame>>,
     alive: Arc<AtomicBool>,
-    shutdown_tx: watch::Sender<bool>,
+    shutdown_tx: Arc<watch::Sender<bool>>,
     last_h264_ms: Arc<AtomicU64>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     latency: Arc<Mutex<LatencyTracker>>,
@@ -1025,8 +1061,7 @@ impl IosStreamState {
     }
 
     async fn shutdown(&self) {
-        self.alive.store(false, Ordering::Release);
-        let _ = self.shutdown_tx.send(true);
+        mark_stream_dead(&self.alive, &self.shutdown_tx);
         // Send QUIT\n and wait briefly for mgo-ios-capture to run `session.stopRunning()`
         // BEFORE aborting the stdout reader task so the stdout pipe does not break while
         // the helper is processing QUIT.
@@ -1056,10 +1091,14 @@ impl IosStreamState {
 #[cfg(target_os = "macos")]
 impl Drop for IosStreamState {
     fn drop(&mut self) {
-        self.alive.store(false, Ordering::Release);
-        let _ = self.shutdown_tx.send(true);
+        mark_stream_dead(&self.alive, &self.shutdown_tx);
         for task in &self.tasks {
             task.abort();
+        }
+        if let Ok(mut guard) = self.child.try_lock()
+            && let Some(mut child) = guard.take()
+        {
+            let _ = child.start_kill();
         }
     }
 }
@@ -1926,12 +1965,13 @@ impl ControlBackend for IosBackend {
             let capture_bin = self.ensure_capture_binary().await.ok();
             let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
             let (tx, _) = broadcast::channel::<FramePacket>(128);
-            let (dims_tx, mut dims_rx) = watch::channel::<(u32, u32)>((0, 0));
+            let (dims_tx, dims_rx) = watch::channel::<(u32, u32)>((0, 0));
             let (snap_tx, snap_rx) = watch::channel::<Option<RgbaFrame>>(None);
             let cached_config = Arc::new(RwLock::new(None::<FramePacket>));
             let cached_keyframe = Arc::new(RwLock::new(None::<FramePacket>));
             let alive = Arc::new(AtomicBool::new(true));
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let shutdown_tx = Arc::new(shutdown_tx);
             let last_h264_ms = Arc::new(AtomicU64::new(0));
             let seq_counter = Arc::new(AtomicU32::new(0));
             let latency = Arc::new(Mutex::new(LatencyTracker::new(64)));
@@ -1943,12 +1983,15 @@ impl ControlBackend for IosBackend {
             // Task 1: Hardware-encoded CoreMediaIO USB H.264 stream (60fps) with bounded
             // auto-recovery (up to 2 retries with short bounded backoff when the device is
             // still attached over USB) on transient CoreMediaIO USB re-enumeration exits/EOFs.
+            // Exiting Task 1 for any reason marks the stream dead via `StreamDeathGuard` so
+            // Task 2 exits promptly and `get_live_stream_or_prune` prunes the dead slot.
             if let Some(bin) = capture_bin {
                 let tx_c = tx.clone();
                 let dims_tx_c = dims_tx.clone();
                 let cfg_c = Arc::clone(&cached_config);
                 let kf_c = Arc::clone(&cached_keyframe);
                 let alive_c = Arc::clone(&alive);
+                let shutdown_tx_c = Arc::clone(&shutdown_tx);
                 let mut shutdown_rx_c = shutdown_rx.clone();
                 let last_h264_c = Arc::clone(&last_h264_ms);
                 let seq_c = Arc::clone(&seq_counter);
@@ -1958,6 +2001,10 @@ impl ControlBackend for IosBackend {
                 let udid_c = udid.clone();
 
                 tasks.push(tokio::spawn(async move {
+                    let _death_guard = StreamDeathGuard {
+                        alive: Arc::clone(&alive_c),
+                        shutdown_tx: Arc::clone(&shutdown_tx_c),
+                    };
                     let mut retry_state = CaptureRetryState::new(CaptureRetryPolicy::default());
                     while alive_c.load(Ordering::Acquire) && !*shutdown_rx_c.borrow() {
                         let spawned = Command::new(&bin)
@@ -1986,13 +2033,8 @@ impl ControlBackend for IosBackend {
                                             backoff_ms = backoff.as_millis() as u64,
                                             "mgo-ios-capture spawn failed; bounded retry"
                                         );
-                                        tokio::select! {
-                                            _ = sleep(backoff) => {}
-                                            _ = shutdown_rx_c.changed() => {
-                                                if *shutdown_rx_c.borrow() {
-                                                    break;
-                                                }
-                                            }
+                                        if sleep_or_shutdown(backoff, &mut shutdown_rx_c).await {
+                                            break;
                                         }
                                         continue;
                                     }
@@ -2108,13 +2150,8 @@ impl ControlBackend for IosBackend {
                                     backoff_ms = backoff.as_millis() as u64,
                                     "mgo-ios-capture transient exit/EOF with USB connected; retrying"
                                 );
-                                tokio::select! {
-                                    _ = sleep(backoff) => {}
-                                    _ = shutdown_rx_c.changed() => {
-                                        if *shutdown_rx_c.borrow() {
-                                            break;
-                                        }
-                                    }
+                                if sleep_or_shutdown(backoff, &mut shutdown_rx_c).await {
+                                    break;
                                 }
                             }
                             CaptureRetryDecision::GiveUp(reason) => {
@@ -2150,13 +2187,10 @@ impl ControlBackend for IosBackend {
                         let last_h264 = last_h264_c.load(Ordering::Acquire);
                         if last_h264 > 0 && now_ms().saturating_sub(last_h264) < 2_500 {
                             // Live 60fps CoreMediaIO H.264 is healthy; stay idle with zero overhead.
-                            tokio::select! {
-                                _ = sleep(Duration::from_millis(400)) => {}
-                                _ = shutdown_rx_c.changed() => {
-                                    if *shutdown_rx_c.borrow() {
-                                        break;
-                                    }
-                                }
+                            if sleep_or_shutdown(Duration::from_millis(400), &mut shutdown_rx_c)
+                                .await
+                            {
+                                break;
                             }
                             continue;
                         }
@@ -2189,23 +2223,17 @@ impl ControlBackend for IosBackend {
                                 *kf_c.write().await = Some(pkt.clone());
                                 let _ = tx_c.send(pkt);
                                 let _ = dims_tx_c.send((w, h));
-                                tokio::select! {
-                                    _ = sleep(Duration::from_millis(120)) => {}
-                                    _ = shutdown_rx_c.changed() => {
-                                        if *shutdown_rx_c.borrow() {
-                                            break;
-                                        }
-                                    }
+                                if sleep_or_shutdown(Duration::from_millis(120), &mut shutdown_rx_c)
+                                    .await
+                                {
+                                    break;
                                 }
                             }
                             Err(_) => {
-                                tokio::select! {
-                                    _ = sleep(Duration::from_millis(600)) => {}
-                                    _ = shutdown_rx_c.changed() => {
-                                        if *shutdown_rx_c.borrow() {
-                                            break;
-                                        }
-                                    }
+                                if sleep_or_shutdown(Duration::from_millis(600), &mut shutdown_rx_c)
+                                    .await
+                                {
+                                    break;
                                 }
                             }
                         }
@@ -2213,27 +2241,11 @@ impl ControlBackend for IosBackend {
                 }));
             }
 
-            // Wait for the first non-black frame (typically ~250ms from runner PNG warm-up
-            // or immediate H.264 IDR if CoreMediaIO is already warm; bounded at 8s total).
-            let got_first = matches!(
-                timeout(
-                    Duration::from_secs(8),
-                    dims_rx.wait_for(|&(w, h)| w > 0 && h > 0),
-                )
-                .await,
-                Ok(Ok(_))
-            );
-
-            let (w, h) = *dims_rx.borrow();
-            let rx = tx.subscribe();
-            let init_cfg = cached_config.read().await.clone();
-            let init_kf = cached_keyframe.read().await.clone();
-            let codec = if last_h264_ms.load(Ordering::Acquire) > 0 || init_cfg.is_some() {
-                VideoCodecKind::H264
-            } else {
-                VideoCodecKind::Png
-            };
-
+            // Construct `state` BEFORE awaiting startup frames so dropping/cancelling
+            // `start_stream` mid-startup runs `IosStreamState::drop` immediately (signaling
+            // `shutdown_tx`, aborting both tasks, and killing any spawned capture helper).
+            let mut startup_dims_rx = dims_rx.clone();
+            let mut startup_shutdown_rx = shutdown_rx;
             let state = Arc::new(IosStreamState {
                 stream_id,
                 dims_rx,
@@ -2249,6 +2261,35 @@ impl ControlBackend for IosBackend {
                 child: child_slot,
                 tasks,
             });
+
+            // Wait for the first non-black frame (typically ~250ms from runner PNG warm-up
+            // or immediate H.264 IDR if CoreMediaIO is already warm; bounded at 8s total).
+            let got_first = tokio::select! {
+                res = timeout(
+                    Duration::from_secs(8),
+                    startup_dims_rx.wait_for(|&(w, h)| w > 0 && h > 0),
+                ) => matches!(res, Ok(Ok(_))),
+                _ = async {
+                    loop {
+                        if *startup_shutdown_rx.borrow() {
+                            break;
+                        }
+                        if startup_shutdown_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                } => false,
+            };
+
+            let (w, h) = state.dimensions();
+            let rx = state.tx.subscribe();
+            let init_cfg = state.cached_config.read().await.clone();
+            let init_kf = state.cached_keyframe.read().await.clone();
+            let codec = if state.last_h264_ms.load(Ordering::Acquire) > 0 || init_cfg.is_some() {
+                VideoCodecKind::H264
+            } else {
+                VideoCodecKind::Png
+            };
 
             if !got_first || w == 0 || h == 0 || !state.is_alive() {
                 state.shutdown().await;
@@ -3621,5 +3662,165 @@ mod tests {
                 backoff: Duration::from_millis(1_000),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn watch_shutdown_helper_exits_immediately_when_sender_dropped_without_spinning() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (tx, mut rx) = watch::channel(false);
+        let iterations = Arc::new(AtomicUsize::new(0));
+        let iterations_c = Arc::clone(&iterations);
+
+        let worker = tokio::spawn(async move {
+            loop {
+                iterations_c.fetch_add(1, Ordering::SeqCst);
+                if sleep_or_shutdown(Duration::from_secs(60), &mut rx).await {
+                    break;
+                }
+            }
+        });
+
+        // Give the loop a moment to enter `sleep_or_shutdown`, then drop `tx` without sending `true`.
+        sleep(Duration::from_millis(20)).await;
+        drop(tx);
+
+        timeout(Duration::from_millis(300), worker)
+            .await
+            .expect("watch loop must exit promptly when sender is dropped")
+            .unwrap();
+        assert_eq!(
+            iterations.load(Ordering::SeqCst),
+            1,
+            "watch loop must never busy-spin after sender drop"
+        );
+
+        // Also confirm explicit `send_replace(true)` exits immediately
+        let (tx2, mut rx2) = watch::channel(false);
+        let worker2 = tokio::spawn(async move {
+            assert!(sleep_or_shutdown(Duration::from_secs(60), &mut rx2).await);
+        });
+        sleep(Duration::from_millis(20)).await;
+        tx2.send_replace(true);
+        timeout(Duration::from_millis(300), worker2)
+            .await
+            .expect("watch loop must exit promptly on send_replace(true)")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn capture_give_up_marks_stream_dead_stops_sibling_task_and_allows_prune_and_recreate() {
+        struct SimulatedStreamSlot {
+            id: u64,
+            alive: Arc<AtomicBool>,
+            tasks: Vec<tokio::task::JoinHandle<()>>,
+        }
+
+        impl LiveStreamSlot for SimulatedStreamSlot {
+            fn stream_id(&self) -> u64 {
+                self.id
+            }
+
+            fn is_alive(&self) -> bool {
+                self.alive.load(Ordering::Acquire) && self.tasks.iter().any(|t| !t.is_finished())
+            }
+        }
+
+        let streams: RwLock<HashMap<String, Arc<SimulatedStreamSlot>>> =
+            RwLock::new(HashMap::new());
+        let alive = Arc::new(AtomicBool::new(true));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let shutdown_tx = Arc::new(shutdown_tx);
+        let trigger_disconnect = Arc::new(tokio::sync::Notify::new());
+
+        // Simulated Task 1: waits for USB disconnect, sees `GiveUp(DeviceDisconnectedFromUsb)`,
+        // and calls `mark_stream_dead` so sibling Task 2 exits and slot becomes prunable.
+        let alive_t1 = Arc::clone(&alive);
+        let tx_t1 = Arc::clone(&shutdown_tx);
+        let trigger_t1 = Arc::clone(&trigger_disconnect);
+        let t1 = tokio::spawn(async move {
+            let mut retry_state = CaptureRetryState::new(CaptureRetryPolicy::default());
+            trigger_t1.notified().await;
+            let decision = retry_state.on_capture_exit(true, false);
+            assert_eq!(
+                decision,
+                CaptureRetryDecision::GiveUp(CaptureGiveUpReason::DeviceDisconnectedFromUsb)
+            );
+            mark_stream_dead(&alive_t1, &tx_t1);
+        });
+
+        // Simulated Task 2 (runner PNG fallback sibling): loops on `sleep_or_shutdown`.
+        let alive_t2 = Arc::clone(&alive);
+        let mut rx_t2 = shutdown_rx.clone();
+        let t2 = tokio::spawn(async move {
+            while alive_t2.load(Ordering::Acquire) && !*rx_t2.borrow() {
+                if sleep_or_shutdown(Duration::from_secs(30), &mut rx_t2).await {
+                    break;
+                }
+            }
+        });
+
+        let slot1 = Arc::new(SimulatedStreamSlot {
+            id: 1,
+            alive: Arc::clone(&alive),
+            tasks: vec![t1, t2],
+        });
+        streams
+            .write()
+            .await
+            .insert("UDID-REPLUG".to_string(), Arc::clone(&slot1));
+
+        // While running, slot 1 is live
+        assert!(slot1.is_alive());
+        assert_eq!(
+            get_live_stream_or_prune(&streams, "UDID-REPLUG")
+                .await
+                .unwrap()
+                .stream_id(),
+            1
+        );
+
+        // Trigger USB disconnect in Task 1 -> must mark stream dead and stop Task 2 promptly
+        trigger_disconnect.notify_one();
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while slot1.is_alive() || slot1.tasks.iter().any(|t| !t.is_finished()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "zombie stream stayed alive after capture give-up"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!slot1.is_alive());
+
+        // `get_live_stream_or_prune` prunes the dead stream automatically
+        assert!(
+            get_live_stream_or_prune(&streams, "UDID-REPLUG")
+                .await
+                .is_none()
+        );
+        assert!(!streams.read().await.contains_key("UDID-REPLUG"));
+
+        // Re-creating a fresh stream after USB replug succeeds cleanly
+        let fresh_alive = Arc::new(AtomicBool::new(true));
+        let fresh_task = tokio::spawn(async { sleep(Duration::from_secs(30)).await });
+        let slot2 = Arc::new(SimulatedStreamSlot {
+            id: 2,
+            alive: fresh_alive,
+            tasks: vec![fresh_task],
+        });
+        streams
+            .write()
+            .await
+            .insert("UDID-REPLUG".to_string(), Arc::clone(&slot2));
+        assert_eq!(
+            get_live_stream_or_prune(&streams, "UDID-REPLUG")
+                .await
+                .unwrap()
+                .stream_id(),
+            2
+        );
+        for t in &slot2.tasks {
+            t.abort();
+        }
     }
 }

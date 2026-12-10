@@ -537,28 +537,138 @@ async fn run_argv_bounded(
     })?
 }
 
-async fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, BackendError> {
-    let meta = tokio::fs::metadata(path).await.map_err(|e| {
+/// Returns the default set of local directories where `xdg-desktop-portal` `Screenshot` is
+/// permitted to write screenshot files. Filesystem root (`/`) is never allowed.
+pub fn default_portal_screenshot_allowed_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for env_key in ["XDG_PICTURES_DIR", "XDG_RUNTIME_DIR"] {
+        if let Some(val) = std::env::var_os(env_key)
+            && !val.is_empty()
+        {
+            roots.push(PathBuf::from(val));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        let home_path = PathBuf::from(home);
+        roots.push(home_path.join("Pictures"));
+        roots.push(home_path);
+    }
+    roots.push(std::env::temp_dir());
+    #[cfg(unix)]
+    {
+        roots.push(PathBuf::from("/tmp"));
+        roots.push(PathBuf::from("/var/tmp"));
+    }
+    roots
+}
+
+/// Reads a portal screenshot file with strict security enforcement:
+/// - Rejects symlinks (`symlink_metadata`) and non-regular files fail-closed.
+/// - Canonicalizes allowed root directories, target parent, and target path, requiring strict
+///   containment inside an allowed root (rejecting `/etc/passwd`, parent-dir symlink escapes,
+///   and any path outside allowed screenshot roots).
+/// - Verifies opened file metadata (including `dev`/`ino` match on Unix) and caps read bytes
+///   strictly at `max_bytes`.
+pub async fn read_bounded_portal_screenshot_file(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+    max_bytes: usize,
+) -> Result<Vec<u8>, BackendError> {
+    let sym_meta = tokio::fs::symlink_metadata(path).await.map_err(|e| {
         BackendError::Unavailable(format!(
             "portal screenshot file unreadable ({}): {e}",
             path.display()
         ))
     })?;
-    if !meta.is_file() {
+    if sym_meta.file_type().is_symlink() {
+        return Err(BackendError::InvalidInput(
+            "portal screenshot symlink target rejected fail-closed".into(),
+        ));
+    }
+    if !sym_meta.file_type().is_file() {
         return Err(BackendError::InvalidInput(
             "portal screenshot target is not a regular file".into(),
         ));
     }
-    if meta.len() > max_bytes as u64 {
-        return Err(BackendError::Internal(format!(
-            "portal screenshot file ({} bytes) exceeded {max_bytes}-byte limit",
-            meta.len()
+
+    let canonical_roots: Vec<PathBuf> = allowed_roots
+        .iter()
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .filter(|r| r.is_dir() && r.parent().is_some())
+        .collect();
+    if canonical_roots.is_empty() {
+        return Err(BackendError::Unavailable(
+            "no valid canonical portal screenshot root directories available".into(),
+        ));
+    }
+
+    let parent = path.parent().ok_or_else(|| {
+        BackendError::InvalidInput("portal screenshot path missing parent directory".into())
+    })?;
+    let canonical_parent = tokio::fs::canonicalize(parent).await.map_err(|e| {
+        BackendError::Unavailable(format!(
+            "portal screenshot parent directory canonicalize failed: {e}"
+        ))
+    })?;
+    let canonical_target = tokio::fs::canonicalize(path).await.map_err(|e| {
+        BackendError::Unavailable(format!("portal screenshot path canonicalize failed: {e}"))
+    })?;
+    if canonical_target.parent() != Some(canonical_parent.as_path()) {
+        return Err(BackendError::InvalidInput(
+            "portal screenshot target escaped its parent directory (symlink rejected)".into(),
+        ));
+    }
+
+    let contained = canonical_roots
+        .iter()
+        .any(|root| canonical_parent.starts_with(root) && canonical_target.starts_with(root));
+    if !contained {
+        return Err(BackendError::InvalidInput(format!(
+            "portal screenshot path rejected: outside allowed screenshot directories ({})",
+            canonical_target.display()
         )));
     }
-    let file = tokio::fs::File::open(path).await.map_err(|e| {
-        BackendError::Unavailable(format!("open portal screenshot file failed: {e}"))
+
+    if sym_meta.len() > max_bytes as u64 {
+        return Err(BackendError::Internal(format!(
+            "portal screenshot file ({} bytes) exceeded {max_bytes}-byte limit",
+            sym_meta.len()
+        )));
+    }
+
+    let file = tokio::fs::File::open(&canonical_target)
+        .await
+        .map_err(|e| {
+            BackendError::Unavailable(format!("open portal screenshot file failed: {e}"))
+        })?;
+    let opened_meta = file.metadata().await.map_err(|e| {
+        BackendError::Unavailable(format!("stat opened portal screenshot file failed: {e}"))
     })?;
-    let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
+    if !opened_meta.is_file() {
+        return Err(BackendError::InvalidInput(
+            "opened portal screenshot target is not a regular file".into(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened_meta.dev() != sym_meta.dev() || opened_meta.ino() != sym_meta.ino() {
+            return Err(BackendError::InvalidInput(
+                "portal screenshot file identity changed during open (TOCTOU symlink rejected)"
+                    .into(),
+            ));
+        }
+    }
+    if opened_meta.len() > max_bytes as u64 {
+        return Err(BackendError::Internal(format!(
+            "portal screenshot file ({} bytes) exceeded {max_bytes}-byte limit",
+            opened_meta.len()
+        )));
+    }
+
+    let mut buf = Vec::with_capacity(opened_meta.len().min(max_bytes as u64) as usize);
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)
         .await
@@ -585,6 +695,7 @@ pub struct CommandWaylandPortalAdapter {
     pub max_screenshot_bytes: usize,
     pub require_dbus_session: bool,
     pub require_wayland_socket: bool,
+    pub allowed_screenshot_roots: Option<Vec<PathBuf>>,
 }
 
 impl CommandWaylandPortalAdapter {
@@ -598,6 +709,7 @@ impl CommandWaylandPortalAdapter {
             max_screenshot_bytes: MAX_WAYLAND_SCREENSHOT_BYTES,
             require_dbus_session: true,
             require_wayland_socket: true,
+            allowed_screenshot_roots: None,
         }
     }
 
@@ -765,7 +877,16 @@ impl WaylandPortalAdapter for CommandWaylandPortalAdapter {
             }
             let uri_path = parse_portal_screenshot_response(&text)?;
             let captured_at_ms = now_ms();
-            let bytes = read_bounded_file(&uri_path, self.max_screenshot_bytes).await?;
+            let allowed_roots = self
+                .allowed_screenshot_roots
+                .clone()
+                .unwrap_or_else(default_portal_screenshot_allowed_roots);
+            let bytes = read_bounded_portal_screenshot_file(
+                &uri_path,
+                &allowed_roots,
+                self.max_screenshot_bytes,
+            )
+            .await?;
             return Ok((bytes, captured_at_ms));
         }
 
@@ -2713,6 +2834,7 @@ org.freedesktop.portal.ScreenCast     interface -         -            -
             max_screenshot_bytes: MAX_WAYLAND_SCREENSHOT_BYTES,
             require_dbus_session: false,
             require_wayland_socket: false,
+            allowed_screenshot_roots: Some(vec![dir.clone()]),
         };
 
         let caps = adapter.probe("wayland-stub-0").await;
@@ -2750,6 +2872,118 @@ org.freedesktop.portal.ScreenCast     interface -         -            -
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn portal_screenshot_file_reader_enforces_symlink_rejection_and_root_containment() {
+        let uniq = format!(
+            "mgo-portal-sec-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        );
+        let base = std::env::temp_dir().join(uniq);
+        let allowed_dir = base.join("allowed_pictures");
+        let outside_dir = base.join("outside_secrets");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let png = make_synthetic_png(4, 4, 0x22, 0x66, 0xaa);
+        let valid_png = allowed_dir.join("shot.png");
+        std::fs::write(&valid_png, &png).unwrap();
+
+        let outside_file = outside_dir.join("secret.png");
+        std::fs::write(&outside_file, &png).unwrap();
+
+        let roots = vec![allowed_dir.clone()];
+
+        // 1. Genuine regular PNG inside allowed root succeeds and decodes cleanly
+        let read_ok = read_bounded_portal_screenshot_file(&valid_png, &roots, 1024 * 1024)
+            .await
+            .expect("genuine regular PNG inside allowed dir must succeed");
+        let frame = decode_wayland_screenshot_png(&read_ok, now_ms().max(1), 1024 * 1024).unwrap();
+        assert_eq!(frame.width, 4);
+        assert_eq!(frame.height, 4);
+        assert_eq!(&frame.rgba[..4], &[0x22, 0x66, 0xaa, 0xff]);
+
+        // 2. File outside allowed roots is rejected fail-closed
+        let outside_err = read_bounded_portal_screenshot_file(&outside_file, &roots, 1024 * 1024)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(outside_err, BackendError::InvalidInput(_))
+                && outside_err
+                    .to_string()
+                    .contains("outside allowed screenshot directories"),
+            "expected outside-root InvalidInput rejection, got: {outside_err}"
+        );
+
+        // 3. Directory (non-regular file) is rejected fail-closed
+        let dir_err = read_bounded_portal_screenshot_file(&allowed_dir, &roots, 1024 * 1024)
+            .await
+            .unwrap_err();
+        assert!(matches!(dir_err, BackendError::InvalidInput(_)));
+
+        // 4. Unix-specific: /etc/passwd and symlinks (both in-root and escaping) rejected fail-closed
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // System file `/etc/passwd` rejected fail-closed
+            let etc_passwd = Path::new("/etc/passwd");
+            if etc_passwd.exists() {
+                let etc_err = read_bounded_portal_screenshot_file(etc_passwd, &roots, 1024 * 1024)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(etc_err, BackendError::InvalidInput(_)),
+                    "expected /etc/passwd rejected with InvalidInput, got: {etc_err}"
+                );
+            }
+
+            // Symlink inside allowed dir pointing to a valid file inside allowed dir -> rejected
+            let sym_inside = allowed_dir.join("link_to_valid.png");
+            symlink(&valid_png, &sym_inside).unwrap();
+            let sym_err = read_bounded_portal_screenshot_file(&sym_inside, &roots, 1024 * 1024)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(sym_err, BackendError::InvalidInput(_))
+                    && sym_err.to_string().contains("symlink"),
+                "expected symlink rejection, got: {sym_err}"
+            );
+
+            // Symlink inside allowed dir pointing outside -> rejected
+            let sym_escape = allowed_dir.join("link_escape.png");
+            symlink(&outside_file, &sym_escape).unwrap();
+            let esc_err = read_bounded_portal_screenshot_file(&sym_escape, &roots, 1024 * 1024)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(esc_err, BackendError::InvalidInput(_))
+                    && esc_err.to_string().contains("symlink"),
+                "expected escaping symlink rejection, got: {esc_err}"
+            );
+
+            // Symlinked subdirectory inside allowed dir escaping to outside_dir -> rejected
+            let sym_dir = allowed_dir.join("escape_subdir");
+            symlink(&outside_dir, &sym_dir).unwrap();
+            let dir_esc_err = read_bounded_portal_screenshot_file(
+                &sym_dir.join("secret.png"),
+                &roots,
+                1024 * 1024,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(dir_esc_err, BackendError::InvalidInput(_))
+                    && dir_esc_err
+                        .to_string()
+                        .contains("outside allowed screenshot directories"),
+                "expected symlinked-parent escape rejection, got: {dir_esc_err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
