@@ -757,3 +757,311 @@ async fn daemon_rejects_plaintext_peer_actions_and_transitive_remote_proxying() 
 
     node_b.shutdown().await;
 }
+
+/// Deterministic loopback TCP proxy that counts connections and can abruptly drop all active
+/// connections on demand (simulating a sudden TCP/Wi-Fi outage without a graceful WS CloseFrame).
+struct CountingDropProxy {
+    addr: SocketAddr,
+    connections: Arc<std::sync::atomic::AtomicUsize>,
+    drop_gen: tokio::sync::watch::Sender<u64>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl CountingDropProxy {
+    async fn start(target: SocketAddr) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let conns_srv = Arc::clone(&connections);
+        let (drop_gen, _) = tokio::sync::watch::channel(0u64);
+        let drop_gen_srv = drop_gen.clone();
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    break;
+                };
+                conns_srv.fetch_add(1, Ordering::SeqCst);
+                let mut drop_rx = drop_gen_srv.subscribe();
+                let start_gen = *drop_rx.borrow();
+                tokio::spawn(async move {
+                    let Ok(mut upstream) = tokio::net::TcpStream::connect(target).await else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+                        _ = async {
+                            loop {
+                                if drop_rx.changed().await.is_err() || *drop_rx.borrow() != start_gen {
+                                    break;
+                                }
+                            }
+                        } => {
+                            // Abruptly drop both TCP halves to simulate a transient network drop
+                            drop(client);
+                            drop(upstream);
+                        }
+                    }
+                });
+            }
+        });
+
+        Self {
+            addr,
+            connections,
+            drop_gen,
+            task,
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn connection_count(&self) -> usize {
+        self.connections.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn drop_active_connections(&self) {
+        let next = self.drop_gen.borrow().wrapping_add(1);
+        let _ = self.drop_gen.send(next);
+    }
+
+    fn shutdown(self) {
+        self.drop_active_connections();
+        self.task.abort();
+    }
+}
+
+/// Phase 2 E2E regression (a):
+/// Transient WS/TCP drop triggers automatic exponential-backoff AEAD reconnect with fresh signed
+/// headers and resumes delivering encrypted mirror frames on the SAME outer `StreamHandle`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_peer_mirror_reconnects_after_transient_drop_without_reopening_stream_handle() {
+    let node_b = start_daemon(DaemonConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        mock: true,
+        mock_devices: 1,
+        node_id: Some("node-target-reconn".into()),
+        node_name: "Target Reconnect B".into(),
+        peer_bind_addr: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+        disable_lan_discovery: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let target_peer_addr = node_b.peer_addr.expect("peer listener active");
+    let proxy = CountingDropProxy::start(target_peer_addr).await;
+
+    let shared_key = [77u8; 32];
+    let shared_key_hex = hex_encode(&shared_key);
+    node_b
+        .state
+        .peers
+        .register_confirmed_peer(
+            "node-ctrl-reconn",
+            "Controller A",
+            "http://127.0.0.1:1",
+            Platform::current_host(),
+            &shared_key_hex,
+            true,
+        )
+        .unwrap();
+
+    let ctrl_peers = Arc::new(mgo_core::PeerRegistry::new());
+    ctrl_peers
+        .register_confirmed_peer(
+            "node-target-reconn",
+            "Target Reconnect B",
+            proxy.base_url(),
+            Platform::current_host(),
+            &shared_key_hex,
+            true,
+        )
+        .unwrap();
+    let remote_backend = RemotePeerBackend::new("node-ctrl-reconn", ctrl_peers);
+    let remote_dev_id =
+        RemotePeerBackend::format_remote_id("node-target-reconn", "mock-android-01");
+
+    // Open outer StreamHandle ONCE
+    let mut handle = remote_backend.start_stream(&remote_dev_id).await.unwrap();
+    assert_eq!(proxy.connection_count(), 1);
+
+    let mut pre_drop_frames = usize::from(handle.initial_config.is_some());
+    while pre_drop_frames < 2 {
+        let pkt = timeout(Duration::from_secs(2), handle.rx.recv())
+            .await
+            .expect("pre-drop frame timeout")
+            .expect("stream open before drop");
+        assert!(pkt.payload.starts_with(b"\x89PNG"));
+        pre_drop_frames += 1;
+    }
+
+    // Simulate sudden transient TCP/Wi-Fi drop on the active peer mirror WS
+    proxy.drop_active_connections();
+
+    // Wait for automatic AEAD reconnect (~500ms first backoff) on the SAME outer StreamHandle
+    let mut post_reconnect_frames = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline && post_reconnect_frames < 2 {
+        match timeout(Duration::from_secs(2), handle.rx.recv()).await {
+            Ok(Ok(pkt)) => {
+                assert!(pkt.payload.starts_with(b"\x89PNG"));
+                if proxy.connection_count() >= 2 {
+                    post_reconnect_frames += 1;
+                }
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                panic!("outer StreamHandle closed instead of transparently reconnecting");
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(
+        proxy.connection_count() >= 2,
+        "expected automatic reconnect connection through proxy, got {}",
+        proxy.connection_count()
+    );
+    assert!(
+        post_reconnect_frames >= 2,
+        "expected encrypted mirror frames to resume on the same StreamHandle after reconnect, got {post_reconnect_frames}"
+    );
+
+    // Verify Node B recorded >= 2 authenticated AEAD remote_mirror_open handshakes (fresh nonces)
+    let audit = remote_backend
+        .fetch_remote_audit("node-target-reconn", Some(50))
+        .await
+        .unwrap();
+    let open_count = audit
+        .entries
+        .iter()
+        .filter(|e| e.event_type == "remote_mirror_open")
+        .count();
+    assert!(
+        open_count >= 2,
+        "expected >= 2 remote_mirror_open audit entries across reconnect, got {open_count}"
+    );
+
+    remote_backend.stop_stream(&remote_dev_id).await.unwrap();
+    drop(handle);
+    proxy.shutdown();
+    node_b.shutdown().await;
+}
+
+/// Phase 2 E2E regression (b):
+/// Explicit peer revocation (`PEER_REVOKED`) terminates the remote mirror stream immediately
+/// with ZERO reconnect loops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_peer_revocation_terminates_stream_immediately_with_zero_reconnects() {
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let node_b = start_daemon(DaemonConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        mock: true,
+        mock_devices: 1,
+        node_id: Some("node-target-rev".into()),
+        node_name: "Target Revoke B".into(),
+        peer_bind_addr: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+        disable_lan_discovery: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let b_admin = node_b.base_url();
+    let target_peer_addr = node_b.peer_addr.expect("peer listener active");
+    let proxy = CountingDropProxy::start(target_peer_addr).await;
+
+    let shared_key = [88u8; 32];
+    let shared_key_hex = hex_encode(&shared_key);
+    node_b
+        .state
+        .peers
+        .register_confirmed_peer(
+            "node-ctrl-rev",
+            "Controller Rev",
+            "http://127.0.0.1:1",
+            Platform::current_host(),
+            &shared_key_hex,
+            true,
+        )
+        .unwrap();
+
+    let ctrl_peers = Arc::new(mgo_core::PeerRegistry::new());
+    ctrl_peers
+        .register_confirmed_peer(
+            "node-target-rev",
+            "Target Revoke B",
+            proxy.base_url(),
+            Platform::current_host(),
+            &shared_key_hex,
+            true,
+        )
+        .unwrap();
+    let remote_backend = RemotePeerBackend::new("node-ctrl-rev", ctrl_peers);
+    let remote_dev_id = RemotePeerBackend::format_remote_id("node-target-rev", "mock-android-01");
+
+    let mut handle = remote_backend.start_stream(&remote_dev_id).await.unwrap();
+    assert_eq!(proxy.connection_count(), 1);
+
+    // Receive at least 1 live encrypted frame before revoking
+    let pkt = timeout(Duration::from_secs(2), handle.rx.recv())
+        .await
+        .expect("frame timeout")
+        .expect("stream open");
+    assert!(pkt.payload.starts_with(b"\x89PNG"));
+
+    // Explicitly revoke the controller peer on Node B -> sends CloseFrame(4003, "PEER_REVOKED")
+    let rev_t0 = tokio::time::Instant::now();
+    let rev_view: PeerPublicView = http
+        .post(format!("{b_admin}/api/v2/peer/revoke"))
+        .json(&json!({ "peer_id": "node-ctrl-rev" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rev_view.state, PeerTrustState::Revoked);
+
+    // Drain any buffered frames; StreamHandle MUST close promptly (< 500ms, before first backoff)
+    let mut closed = false;
+    let close_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < close_deadline {
+        match timeout(Duration::from_millis(400), handle.rx.recv()).await {
+            Ok(Ok(_)) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                closed = true;
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(
+        closed,
+        "StreamHandle must close immediately on PEER_REVOKED"
+    );
+    assert!(
+        rev_t0.elapsed() < Duration::from_millis(500),
+        "revocation termination took {:?}, expected immediate (<500ms) shutdown",
+        rev_t0.elapsed()
+    );
+
+    // Wait well past the 500ms first reconnect backoff window to prove ZERO reconnect attempts!
+    sleep(Duration::from_millis(900)).await;
+    assert_eq!(
+        proxy.connection_count(),
+        1,
+        "PEER_REVOKED must terminate immediately with ZERO reconnect attempts"
+    );
+
+    proxy.shutdown();
+    node_b.shutdown().await;
+}

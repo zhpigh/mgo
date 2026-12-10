@@ -15,13 +15,13 @@ use mgo_core::{
     RgbaFrame, StreamHandle, TargetKind, UiNode, VideoCodecKind, decode_png_to_rgba, now_ms,
     validate_app_id,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, RwLock, broadcast};
 use tokio::time::{Duration, sleep, timeout};
@@ -30,6 +30,8 @@ use uuid::Uuid;
 
 const INJECT_TEXT_MAX_LENGTH: usize = 300;
 const MAX_GOP_PACKETS: usize = 60;
+const MAX_PORT_ALLOC_ATTEMPTS: usize = 64;
+const MAX_FORWARD_BIND_RETRIES: usize = 3;
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let bin = if cfg!(windows) {
@@ -249,10 +251,244 @@ pub fn discover_ffmpeg_binary() -> Option<PathBuf> {
     }
 }
 
+#[derive(Debug, Default)]
+struct ActiveScidPorts {
+    scids: HashSet<u32>,
+    ports: HashSet<u16>,
+}
+
+/// Collision-free allocator for concurrent Android scrcpy streams.
+/// Guarantees every active stream receives a unique 31-bit non-zero SCID
+/// (`1..=0x7fff_ffff`) and a unique OS-assigned local TCP port.
+struct ScidPortAllocator {
+    active: std::sync::Mutex<ActiveScidPorts>,
+    scid_seq: AtomicU32,
+}
+
+impl ScidPortAllocator {
+    fn new() -> Self {
+        Self {
+            active: std::sync::Mutex::new(ActiveScidPorts::default()),
+            scid_seq: AtomicU32::new(1),
+        }
+    }
+
+    fn next_candidate_scid(&self) -> u32 {
+        let rand_bits = u32::from_be_bytes(Uuid::new_v4().as_bytes()[0..4].try_into().unwrap());
+        let seq = self.scid_seq.fetch_add(1, Ordering::Relaxed);
+        let mixed = (rand_bits ^ seq.wrapping_mul(0x9e37_79b9)) & 0x7fff_ffff;
+        if mixed == 0 { 1 } else { mixed }
+    }
+
+    fn allocate(self: &Arc<Self>) -> Result<ScidPortReservation, BackendError> {
+        let mut guard = self
+            .active
+            .lock()
+            .map_err(|_| BackendError::Internal("scid/port allocator lock poisoned".into()))?;
+
+        // 1. Allocate a collision-free 31-bit non-zero SCID
+        let mut scid = 0u32;
+        for _ in 0..MAX_PORT_ALLOC_ATTEMPTS {
+            let candidate = self.next_candidate_scid();
+            if candidate != 0 && !guard.scids.contains(&candidate) {
+                scid = candidate;
+                break;
+            }
+        }
+        if scid == 0 {
+            return Err(BackendError::Internal(
+                "failed to allocate unique 31-bit non-zero scrcpy SCID".into(),
+            ));
+        }
+
+        // 2. Allocate a collision-free OS-assigned ephemeral local TCP port.
+        // Hold any colliding temporary listeners until a fresh unused port is chosen so the OS
+        // does not recycle the same port during retries.
+        let mut held_listeners = Vec::new();
+        let mut chosen_port = None;
+        for _ in 0..MAX_PORT_ALLOC_ATTEMPTS {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")
+                .map_err(|e| BackendError::Internal(format!("ephemeral port bind failed: {e}")))?;
+            let port = listener
+                .local_addr()
+                .map_err(|e| BackendError::Internal(format!("ephemeral local_addr failed: {e}")))?
+                .port();
+            if port != 0 && !guard.ports.contains(&port) {
+                chosen_port = Some(port);
+                drop(listener);
+                break;
+            }
+            held_listeners.push(listener);
+        }
+        drop(held_listeners);
+
+        let local_port = chosen_port.ok_or_else(|| {
+            BackendError::Unavailable(
+                "failed to allocate collision-free local TCP port for adb forward".into(),
+            )
+        })?;
+
+        guard.scids.insert(scid);
+        guard.ports.insert(local_port);
+        drop(guard);
+
+        Ok(ScidPortReservation {
+            allocator: Arc::clone(self),
+            scid,
+            local_port,
+            released: AtomicBool::new(false),
+        })
+    }
+
+    fn release(&self, scid: u32, local_port: u16) {
+        if let Ok(mut guard) = self.active.lock() {
+            guard.scids.remove(&scid);
+            guard.ports.remove(&local_port);
+        }
+    }
+
+    #[cfg(test)]
+    fn active_counts(&self) -> (usize, usize) {
+        let guard = self.active.lock().unwrap();
+        (guard.scids.len(), guard.ports.len())
+    }
+}
+
+struct ScidPortReservation {
+    allocator: Arc<ScidPortAllocator>,
+    scid: u32,
+    local_port: u16,
+    released: AtomicBool,
+}
+
+impl ScidPortReservation {
+    fn release(&self) {
+        if !self.released.swap(true, Ordering::SeqCst) {
+            self.allocator.release(self.scid, self.local_port);
+        }
+    }
+}
+
+impl Drop for ScidPortReservation {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+struct AdbOutput {
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+#[async_trait]
+trait ScrcpyProcess: Send + Sync {
+    async fn kill(&mut self);
+    fn try_kill_sync(&mut self);
+}
+
+struct SystemScrcpyProcess {
+    child: Child,
+}
+
+#[async_trait]
+impl ScrcpyProcess for SystemScrcpyProcess {
+    async fn kill(&mut self) {
+        let _ = self.child.kill().await;
+    }
+
+    fn try_kill_sync(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+#[async_trait]
+trait AdbRunner: Send + Sync {
+    fn is_available(&self) -> bool;
+
+    async fn run_adb(&self, args: &[String]) -> Result<AdbOutput, BackendError>;
+
+    async fn spawn_scrcpy_server(
+        &self,
+        serial: &str,
+        scid: u32,
+        local_port: u16,
+        server_args: &[String],
+    ) -> Result<Box<dyn ScrcpyProcess>, BackendError>;
+
+    fn remove_forward_sync(&self, serial: &str, local_port: u16);
+}
+
+struct SystemAdbRunner {
+    adb_bin: Option<PathBuf>,
+}
+
+impl SystemAdbRunner {
+    fn adb(&self) -> Result<&Path, BackendError> {
+        self.adb_bin
+            .as_deref()
+            .ok_or_else(|| BackendError::Unavailable("adb binary not found".into()))
+    }
+}
+
+#[async_trait]
+impl AdbRunner for SystemAdbRunner {
+    fn is_available(&self) -> bool {
+        self.adb_bin.is_some()
+    }
+
+    async fn run_adb(&self, args: &[String]) -> Result<AdbOutput, BackendError> {
+        let out = Command::new(self.adb()?)
+            .args(args)
+            .output()
+            .await
+            .map_err(|e| BackendError::Internal(format!("adb command failed: {e}")))?;
+        Ok(AdbOutput {
+            success: out.status.success(),
+            stdout: out.stdout,
+            stderr: out.stderr,
+        })
+    }
+
+    async fn spawn_scrcpy_server(
+        &self,
+        serial: &str,
+        _scid: u32,
+        _local_port: u16,
+        server_args: &[String],
+    ) -> Result<Box<dyn ScrcpyProcess>, BackendError> {
+        let child = Command::new(self.adb()?)
+            .args(["-s", serial, "shell"])
+            .args(server_args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| BackendError::Internal(format!("spawn scrcpy-server failed: {e}")))?;
+        Ok(Box::new(SystemScrcpyProcess { child }))
+    }
+
+    fn remove_forward_sync(&self, serial: &str, local_port: u16) {
+        if let Some(adb) = self.adb_bin.as_deref() {
+            let _ = std::process::Command::new(adb)
+                .args([
+                    "-s",
+                    serial,
+                    "forward",
+                    "--remove",
+                    &format!("tcp:{local_port}"),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+    }
+}
+
 struct ScrcpyStreamState {
     serial: String,
-    adb_bin: PathBuf,
-    local_port: u16,
+    adb: Arc<dyn AdbRunner>,
+    allocation: ScidPortReservation,
     width: Arc<RwLock<u32>>,
     height: Arc<RwLock<u32>>,
     tx: broadcast::Sender<FramePacket>,
@@ -265,9 +501,10 @@ struct ScrcpyStreamState {
     last_clipboard_ack: Arc<AtomicU64>,
     clipboard_seq: Arc<AtomicU64>,
     latency: Arc<Mutex<LatencyTracker>>,
-    child: Mutex<Child>,
+    child: Mutex<Box<dyn ScrcpyProcess>>,
     reader_task: tokio::task::JoinHandle<()>,
     control_reader_task: tokio::task::JoinHandle<()>,
+    cleaned_up: AtomicBool,
 }
 
 impl ScrcpyStreamState {
@@ -317,77 +554,124 @@ impl ScrcpyStreamState {
     }
 
     async fn shutdown(&self) {
+        if self.cleaned_up.swap(true, Ordering::SeqCst) {
+            return;
+        }
         self.reader_task.abort();
         self.control_reader_task.abort();
-        let _ = self.child.lock().await.kill().await;
-        let _ = Command::new(&self.adb_bin)
-            .args([
-                "-s",
-                &self.serial,
-                "forward",
-                "--remove",
-                &format!("tcp:{}", self.local_port),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+        self.child.lock().await.kill().await;
+        let args = vec![
+            "-s".to_string(),
+            self.serial.clone(),
+            "forward".to_string(),
+            "--remove".to_string(),
+            format!("tcp:{}", self.allocation.local_port),
+        ];
+        let _ = self.adb.run_adb(&args).await;
+        self.allocation.release();
     }
 }
 
 impl Drop for ScrcpyStreamState {
     fn drop(&mut self) {
+        if self.cleaned_up.swap(true, Ordering::SeqCst) {
+            return;
+        }
         self.reader_task.abort();
         self.control_reader_task.abort();
-        let _ = std::process::Command::new(&self.adb_bin)
-            .args([
-                "-s",
-                &self.serial,
-                "forward",
-                "--remove",
-                &format!("tcp:{}", self.local_port),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        if let Ok(mut child) = self.child.try_lock() {
+            child.try_kill_sync();
+        }
+        self.adb
+            .remove_forward_sync(&self.serial, self.allocation.local_port);
+        self.allocation.release();
     }
 }
 
 pub struct AndroidBackend {
     node_id: String,
-    adb_bin: Option<PathBuf>,
+    adb: Arc<dyn AdbRunner>,
     scrcpy_jar: Option<PathBuf>,
     ffmpeg_bin: Option<PathBuf>,
+    allocator: Arc<ScidPortAllocator>,
     streams: RwLock<HashMap<String, Arc<ScrcpyStreamState>>>,
+    serial_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl AndroidBackend {
     pub fn new(node_id: impl Into<String>) -> Self {
         Self {
             node_id: node_id.into(),
-            adb_bin: discover_adb_binary(),
+            adb: Arc::new(SystemAdbRunner {
+                adb_bin: discover_adb_binary(),
+            }),
             scrcpy_jar: discover_scrcpy_server_jar(),
             ffmpeg_bin: discover_ffmpeg_binary(),
+            allocator: Arc::new(ScidPortAllocator::new()),
             streams: RwLock::new(HashMap::new()),
+            serial_locks: Mutex::new(HashMap::new()),
         }
     }
 
-    fn adb(&self) -> Result<&Path, BackendError> {
-        self.adb_bin
-            .as_deref()
-            .ok_or_else(|| BackendError::Unavailable("adb binary not found".into()))
+    #[cfg(test)]
+    fn with_adb_runner(
+        node_id: impl Into<String>,
+        adb: Arc<dyn AdbRunner>,
+        scrcpy_jar: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            node_id: node_id.into(),
+            adb,
+            scrcpy_jar,
+            ffmpeg_bin: None,
+            allocator: Arc::new(ScidPortAllocator::new()),
+            streams: RwLock::new(HashMap::new()),
+            serial_locks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Returns active `(scid, local_port)` allocations keyed by Android serial.
+    pub async fn active_stream_allocations(&self) -> HashMap<String, (u32, u16)> {
+        self.streams
+            .read()
+            .await
+            .iter()
+            .map(|(serial, st)| {
+                (
+                    serial.clone(),
+                    (st.allocation.scid, st.allocation.local_port),
+                )
+            })
+            .collect()
     }
 
     fn parse_serial(device_id: &str) -> &str {
         device_id.strip_prefix("android:").unwrap_or(device_id)
     }
 
+    async fn serial_lock(&self, serial: &str) -> Arc<Mutex<()>> {
+        let mut guard = self.serial_locks.lock().await;
+        Arc::clone(
+            guard
+                .entry(serial.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    async fn remove_forward(&self, serial: &str, local_port: u16) {
+        let args = vec![
+            "-s".to_string(),
+            serial.to_string(),
+            "forward".to_string(),
+            "--remove".to_string(),
+            format!("tcp:{local_port}"),
+        ];
+        let _ = self.adb.run_adb(&args).await;
+    }
+
     async fn check_device_ready(&self, serial: &str) -> Result<(), BackendError> {
-        let out = Command::new(self.adb()?)
-            .args(["devices", "-l"])
-            .output()
-            .await
-            .map_err(|e| BackendError::Internal(format!("adb devices failed: {e}")))?;
+        let args = vec!["devices".to_string(), "-l".to_string()];
+        let out = self.adb.run_adb(&args).await?;
         let parsed = parse_adb_devices_output(&String::from_utf8_lossy(&out.stdout));
         let dev = parsed
             .into_iter()
@@ -406,72 +690,80 @@ impl AndroidBackend {
     }
 
     async fn ensure_stream(&self, device_id: &str) -> Result<Arc<ScrcpyStreamState>, BackendError> {
-        if let Some(existing) = self.streams.read().await.get(device_id).cloned() {
+        let serial = Self::parse_serial(device_id).to_string();
+        if let Some(existing) = self.streams.read().await.get(&serial).cloned() {
             return Ok(existing);
         }
-        let serial = Self::parse_serial(device_id).to_string();
+
+        // Per-serial mutex prevents duplicate startup for the same phone while keeping
+        // 10+ distinct Android serials 100% parallel.
+        let serial_lock = self.serial_lock(&serial).await;
+        let _serial_guard = serial_lock.lock().await;
+        if let Some(existing) = self.streams.read().await.get(&serial).cloned() {
+            return Ok(existing);
+        }
+
         self.check_device_ready(&serial).await?;
 
-        let adb = self.adb()?.to_path_buf();
         let jar = self
             .scrcpy_jar
             .clone()
             .ok_or_else(|| BackendError::Unavailable("scrcpy-server jar not found".into()))?;
 
-        let push = Command::new(&adb)
-            .args([
-                "-s",
-                &serial,
-                "push",
-                jar.to_string_lossy().as_ref(),
-                SCRCPY_REMOTE_JAR_PATH,
-            ])
-            .output()
-            .await
-            .map_err(|e| BackendError::Internal(format!("adb push failed: {e}")))?;
-        if !push.status.success() {
+        let push_args = vec![
+            "-s".to_string(),
+            serial.clone(),
+            "push".to_string(),
+            jar.to_string_lossy().into_owned(),
+            SCRCPY_REMOTE_JAR_PATH.to_string(),
+        ];
+        let push = self.adb.run_adb(&push_args).await?;
+        if !push.success {
             return Err(BackendError::Unavailable(format!(
                 "adb push failed: {}",
                 String::from_utf8_lossy(&push.stderr).trim()
             )));
         }
 
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| BackendError::Internal(e.to_string()))?;
-        let local_port = listener
-            .local_addr()
-            .map_err(|e| BackendError::Internal(e.to_string()))?
-            .port();
-        drop(listener);
-
-        let scid =
-            u32::from_be_bytes(Uuid::new_v4().as_bytes()[0..4].try_into().unwrap()) & 0x7fff_ffff;
-        let fwd = Command::new(&adb)
-            .args([
-                "-s",
-                &serial,
-                "forward",
-                &format!("tcp:{local_port}"),
-                &format!("localabstract:scrcpy_{scid:08x}"),
-            ])
-            .output()
-            .await
-            .map_err(|e| BackendError::Internal(format!("adb forward failed: {e}")))?;
-        if !fwd.status.success() {
-            return Err(BackendError::Unavailable(format!(
-                "adb forward failed: {}",
-                String::from_utf8_lossy(&fwd.stderr).trim()
-            )));
+        // Allocate a guaranteed-unique (31-bit non-zero SCID, ephemeral local TCP port) pair
+        // and bind `adb -s <serial> forward`. Retry port allocation if an external process raced.
+        let mut reservation_opt = None;
+        let mut last_fwd_err = String::new();
+        for _ in 0..MAX_FORWARD_BIND_RETRIES {
+            let candidate = self.allocator.allocate()?;
+            let fwd_args = vec![
+                "-s".to_string(),
+                serial.clone(),
+                "forward".to_string(),
+                format!("tcp:{}", candidate.local_port),
+                format!("localabstract:scrcpy_{:08x}", candidate.scid),
+            ];
+            let fwd = self.adb.run_adb(&fwd_args).await?;
+            if fwd.success {
+                reservation_opt = Some(candidate);
+                break;
+            }
+            last_fwd_err = String::from_utf8_lossy(&fwd.stderr).trim().to_string();
+            // `candidate` drops here and releases its (scid, local_port)
         }
+        let allocation = reservation_opt.ok_or_else(|| {
+            BackendError::Unavailable(format!("adb forward failed: {last_fwd_err}"))
+        })?;
+        let scid = allocation.scid;
+        let local_port = allocation.local_port;
 
-        let child = Command::new(&adb)
-            .args(["-s", &serial, "shell"])
-            .args(build_scrcpy_server_args(scid, 1280, 30))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| BackendError::Internal(format!("spawn scrcpy-server failed: {e}")))?;
+        let server_args = build_scrcpy_server_args(scid, 1280, 30);
+        let mut child = match self
+            .adb
+            .spawn_scrcpy_server(&serial, scid, local_port, &server_args)
+            .await
+        {
+            Ok(c) => c,
+            Err(err) => {
+                self.remove_forward(&serial, local_port).await;
+                return Err(err);
+            }
+        };
 
         let mut video_stream = None;
         for _ in 0..40 {
@@ -492,29 +784,51 @@ impl AndroidBackend {
             }
             sleep(Duration::from_millis(75)).await;
         }
-        let mut video_stream = video_stream.ok_or_else(|| {
-            BackendError::Unavailable("timed out waiting for scrcpy-server video socket".into())
-        })?;
+        let mut video_stream = match video_stream {
+            Some(s) => s,
+            None => {
+                child.kill().await;
+                self.remove_forward(&serial, local_port).await;
+                return Err(BackendError::Unavailable(
+                    "timed out waiting for scrcpy-server video socket".into(),
+                ));
+            }
+        };
 
-        let control_stream = timeout(
+        let control_stream = match timeout(
             Duration::from_secs(3),
             TcpStream::connect(("127.0.0.1", local_port)),
         )
         .await
-        .map_err(|_| BackendError::Unavailable("control socket connect timeout".into()))?
-        .map_err(|e| BackendError::Unavailable(e.to_string()))?;
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                child.kill().await;
+                self.remove_forward(&serial, local_port).await;
+                return Err(BackendError::Unavailable(e.to_string()));
+            }
+            Err(_) => {
+                child.kill().await;
+                self.remove_forward(&serial, local_port).await;
+                return Err(BackendError::Unavailable(
+                    "control socket connect timeout".into(),
+                ));
+            }
+        };
 
         // Read 64B device meta + 4B video codec id
         let mut dev_meta = [0u8; DEVICE_NAME_FIELD_LENGTH];
-        video_stream
-            .read_exact(&mut dev_meta)
-            .await
-            .map_err(|e| BackendError::Unavailable(e.to_string()))?;
+        if let Err(e) = video_stream.read_exact(&mut dev_meta).await {
+            child.kill().await;
+            self.remove_forward(&serial, local_port).await;
+            return Err(BackendError::Unavailable(e.to_string()));
+        }
         let mut codec_buf = [0u8; 4];
-        video_stream
-            .read_exact(&mut codec_buf)
-            .await
-            .map_err(|e| BackendError::Unavailable(e.to_string()))?;
+        if let Err(e) = video_stream.read_exact(&mut codec_buf).await {
+            child.kill().await;
+            self.remove_forward(&serial, local_port).await;
+            return Err(BackendError::Unavailable(e.to_string()));
+        }
 
         // Synchronously read initial SessionMeta + Config (SPS/PPS) before returning StreamHandle
         // so `width`/`height` match `scrcpy-server 5.0.1`'s `videoSize` and `initial_config` is ready on cold start!
@@ -542,10 +856,11 @@ impl AndroidBackend {
                     ..
                 } => {
                     let mut payload = vec![0u8; payload_size as usize];
-                    video_stream
-                        .read_exact(&mut payload)
-                        .await
-                        .map_err(|e| BackendError::Unavailable(e.to_string()))?;
+                    if let Err(e) = video_stream.read_exact(&mut payload).await {
+                        child.kill().await;
+                        self.remove_forward(&serial, local_port).await;
+                        return Err(BackendError::Unavailable(e.to_string()));
+                    }
                     init_seq = init_seq.wrapping_add(1);
                     let pkt = FramePacket {
                         seq: init_seq,
@@ -573,6 +888,8 @@ impl AndroidBackend {
 
         debug!(
             serial = %serial,
+            scid = format_args!("{scid:08x}"),
+            local_port = local_port,
             device = %parse_device_meta_name(&dev_meta),
             codec = ?codec_buf,
             width = init_w,
@@ -698,9 +1015,9 @@ impl AndroidBackend {
         });
 
         let state = Arc::new(ScrcpyStreamState {
-            serial,
-            adb_bin: adb,
-            local_port,
+            serial: serial.clone(),
+            adb: Arc::clone(&self.adb),
+            allocation,
             width,
             height,
             tx,
@@ -714,11 +1031,12 @@ impl AndroidBackend {
             child: Mutex::new(child),
             reader_task,
             control_reader_task,
+            cleaned_up: AtomicBool::new(false),
         });
         self.streams
             .write()
             .await
-            .insert(device_id.to_string(), Arc::clone(&state));
+            .insert(serial, Arc::clone(&state));
         Ok(state)
     }
 
@@ -778,12 +1096,15 @@ impl AndroidBackend {
     }
 
     async fn adb_screencap_rgba(&self, serial: &str) -> Result<RgbaFrame, BackendError> {
-        let out = Command::new(self.adb()?)
-            .args(["-s", serial, "exec-out", "screencap", "-p"])
-            .output()
-            .await
-            .map_err(|e| BackendError::Internal(format!("adb screencap failed: {e}")))?;
-        if !out.status.success() || out.stdout.is_empty() {
+        let args = vec![
+            "-s".to_string(),
+            serial.to_string(),
+            "exec-out".to_string(),
+            "screencap".to_string(),
+            "-p".to_string(),
+        ];
+        let out = self.adb.run_adb(&args).await?;
+        if !out.success || out.stdout.is_empty() {
             return Err(BackendError::Unavailable("adb screencap empty".into()));
         }
         decode_png_to_rgba(&out.stdout, now_ms()).map_err(BackendError::Internal)
@@ -797,7 +1118,7 @@ impl AndroidBackend {
         let serial = Self::parse_serial(device_id);
         self.check_device_ready(serial).await?;
 
-        if let Some(stream) = self.streams.read().await.get(device_id).cloned()
+        if let Some(stream) = self.streams.read().await.get(serial).cloned()
             && let Some(cfg) = stream.cached_config.read().await.clone()
         {
             let gop = stream.gop_frames.read().await.clone();
@@ -839,10 +1160,11 @@ impl ControlBackend for AndroidBackend {
     }
 
     async fn discover(&self) -> Vec<DeviceDescriptor> {
-        let Some(adb) = self.adb_bin.as_ref() else {
+        if !self.adb.is_available() {
             return Vec::new();
-        };
-        let Ok(out) = Command::new(adb).args(["devices", "-l"]).output().await else {
+        }
+        let args = vec!["devices".to_string(), "-l".to_string()];
+        let Ok(out) = self.adb.run_adb(&args).await else {
             return Vec::new();
         };
         let has_scrcpy = self.scrcpy_jar.is_some();
@@ -898,7 +1220,10 @@ impl ControlBackend for AndroidBackend {
     }
 
     async fn stop_stream(&self, device_id: &str) -> Result<(), BackendError> {
-        if let Some(stream) = self.streams.write().await.remove(device_id) {
+        let serial = Self::parse_serial(device_id);
+        let serial_lock = self.serial_lock(serial).await;
+        let _guard = serial_lock.lock().await;
+        if let Some(stream) = self.streams.write().await.remove(serial) {
             stream.shutdown().await;
         }
         Ok(())
@@ -920,11 +1245,15 @@ impl ControlBackend for AndroidBackend {
     async fn ui_tree(&self, device_id: &str) -> Result<Vec<UiNode>, BackendError> {
         let serial = Self::parse_serial(device_id);
         self.check_device_ready(serial).await?;
-        let out = Command::new(self.adb()?)
-            .args(["-s", serial, "exec-out", "uiautomator", "dump", "/dev/tty"])
-            .output()
-            .await
-            .map_err(|e| BackendError::Internal(format!("uiautomator dump failed: {e}")))?;
+        let args = vec![
+            "-s".to_string(),
+            serial.to_string(),
+            "exec-out".to_string(),
+            "uiautomator".to_string(),
+            "dump".to_string(),
+            "/dev/tty".to_string(),
+        ];
+        let out = self.adb.run_adb(&args).await?;
         Ok(parse_uiautomator_xml(&String::from_utf8_lossy(&out.stdout)))
     }
 
@@ -980,22 +1309,19 @@ impl ControlBackend for AndroidBackend {
                     "invalid package name: {app_id}"
                 )));
             }
-            let out = Command::new(self.adb()?)
-                .args([
-                    "-s",
-                    serial,
-                    "shell",
-                    "monkey",
-                    "-p",
-                    app_id,
-                    "-c",
-                    "android.intent.category.LAUNCHER",
-                    "1",
-                ])
-                .output()
-                .await
-                .map_err(|e| BackendError::Internal(e.to_string()))?;
-            if !out.status.success() {
+            let args = vec![
+                "-s".to_string(),
+                serial.to_string(),
+                "shell".to_string(),
+                "monkey".to_string(),
+                "-p".to_string(),
+                app_id.clone(),
+                "-c".to_string(),
+                "android.intent.category.LAUNCHER".to_string(),
+                "1".to_string(),
+            ];
+            let out = self.adb.run_adb(&args).await?;
+            if !out.success {
                 return Err(BackendError::Unavailable(format!(
                     "launch_app failed: {}",
                     String::from_utf8_lossy(&out.stderr).trim()
@@ -1081,7 +1407,8 @@ impl ControlBackend for AndroidBackend {
     }
 
     async fn latency_stats(&self, device_id: &str) -> LatencyStats {
-        if let Some(stream) = self.streams.read().await.get(device_id).cloned() {
+        let serial = Self::parse_serial(device_id);
+        if let Some(stream) = self.streams.read().await.get(serial).cloned() {
             stream.latency.lock().await.stats()
         } else {
             LatencyStats::default()
@@ -1127,5 +1454,531 @@ mod tests {
             let s = p.to_string_lossy();
             s.contains("scoop") && s.ends_with("scrcpy-server")
         }));
+    }
+
+    #[test]
+    fn scid_port_allocator_guarantees_unique_nonzero_31bit_scids_and_ports() {
+        let alloc = Arc::new(ScidPortAllocator::new());
+        let mut reservations = Vec::new();
+        let mut scids = HashSet::new();
+        let mut ports = HashSet::new();
+        for _ in 0..32 {
+            let r = alloc.allocate().expect("allocate unique scid+port");
+            assert_ne!(r.scid, 0, "SCID must be non-zero");
+            assert!(r.scid <= 0x7fff_ffff, "SCID must fit in 31 bits");
+            assert_ne!(r.local_port, 0, "local port must be non-zero");
+            assert!(scids.insert(r.scid), "SCID collision detected");
+            assert!(ports.insert(r.local_port), "port collision detected");
+            reservations.push(r);
+        }
+        assert_eq!(alloc.active_counts(), (32, 32));
+        drop(reservations);
+        assert_eq!(alloc.active_counts(), (0, 0));
+    }
+
+    struct MockScrcpyProcess {
+        killed: Arc<AtomicBool>,
+        shutdown_tx: tokio::sync::watch::Sender<bool>,
+    }
+
+    #[async_trait]
+    impl ScrcpyProcess for MockScrcpyProcess {
+        async fn kill(&mut self) {
+            self.killed.store(true, Ordering::SeqCst);
+            let _ = self.shutdown_tx.send(true);
+        }
+
+        fn try_kill_sync(&mut self) {
+            self.killed.store(true, Ordering::SeqCst);
+            let _ = self.shutdown_tx.send(true);
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct ForwardRecord {
+        serial: String,
+        local_port: u16,
+        abstract_socket: String,
+    }
+
+    #[derive(Clone, Debug)]
+    struct SpawnRecord {
+        serial: String,
+        scid: u32,
+        local_port: u16,
+        killed: Arc<AtomicBool>,
+        control_bytes_received: Arc<AtomicU64>,
+    }
+
+    struct MockAdbRunner {
+        serials: Vec<String>,
+        forwards: Mutex<Vec<ForwardRecord>>,
+        removals: Mutex<Vec<Vec<String>>>,
+        listeners: Mutex<HashMap<(String, u16), tokio::net::TcpListener>>,
+        spawns: Mutex<HashMap<String, SpawnRecord>>,
+    }
+
+    impl MockAdbRunner {
+        fn new(serials: Vec<String>) -> Self {
+            Self {
+                serials,
+                forwards: Mutex::new(Vec::new()),
+                removals: Mutex::new(Vec::new()),
+                listeners: Mutex::new(HashMap::new()),
+                spawns: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    fn build_fake_scrcpy_session_meta(width: u32, height: u32) -> [u8; 12] {
+        let mut h = [0u8; 12];
+        h[0..4].copy_from_slice(&0x8000_0001u32.to_be_bytes());
+        h[4..8].copy_from_slice(&width.to_be_bytes());
+        h[8..12].copy_from_slice(&height.to_be_bytes());
+        h
+    }
+
+    fn build_fake_scrcpy_frame(flags: u64, pts: u64, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + payload.len());
+        out.extend_from_slice(&(flags | pts).to_be_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[async_trait]
+    impl AdbRunner for MockAdbRunner {
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        async fn run_adb(&self, args: &[String]) -> Result<AdbOutput, BackendError> {
+            // `adb devices -l`
+            if args.first().map(String::as_str) == Some("devices") {
+                let mut out = String::from("List of devices attached\n");
+                for (idx, s) in self.serials.iter().enumerate() {
+                    out.push_str(&format!(
+                        "{s}\tdevice product:mock model:Android_Phone_{} transport_id:{}\n",
+                        idx + 1,
+                        idx + 1
+                    ));
+                }
+                return Ok(AdbOutput {
+                    success: true,
+                    stdout: out.into_bytes(),
+                    stderr: Vec::new(),
+                });
+            }
+
+            // `adb -s <serial> <subcmd> ...`
+            if args.len() >= 3 && args[0] == "-s" {
+                let serial = &args[1];
+                match args[2].as_str() {
+                    "push" => {
+                        return Ok(AdbOutput {
+                            success: true,
+                            stdout: b"pushed\n".to_vec(),
+                            stderr: Vec::new(),
+                        });
+                    }
+                    "forward" if args.get(3).map(String::as_str) == Some("--remove") => {
+                        self.removals.lock().await.push(args.to_vec());
+                        if let Some(port_str) = args.get(4).and_then(|s| s.strip_prefix("tcp:"))
+                            && let Ok(port) = port_str.parse::<u16>()
+                        {
+                            self.listeners.lock().await.remove(&(serial.clone(), port));
+                        }
+                        return Ok(AdbOutput {
+                            success: true,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        });
+                    }
+                    "forward" if args.len() >= 5 => {
+                        let port: u16 = args[3]
+                            .strip_prefix("tcp:")
+                            .and_then(|p| p.parse().ok())
+                            .ok_or_else(|| {
+                            BackendError::InvalidInput(format!("bad forward arg: {}", args[3]))
+                        })?;
+                        let abstract_socket = args[4].clone();
+                        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                            .await
+                            .map_err(|e| {
+                                BackendError::Unavailable(format!(
+                                    "mock adb forward bind failed on port {port}: {e}"
+                                ))
+                            })?;
+                        self.listeners
+                            .lock()
+                            .await
+                            .insert((serial.clone(), port), listener);
+                        self.forwards.lock().await.push(ForwardRecord {
+                            serial: serial.clone(),
+                            local_port: port,
+                            abstract_socket,
+                        });
+                        return Ok(AdbOutput {
+                            success: true,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+
+            Ok(AdbOutput {
+                success: false,
+                stdout: Vec::new(),
+                stderr: format!("unsupported mock adb args: {args:?}").into_bytes(),
+            })
+        }
+
+        async fn spawn_scrcpy_server(
+            &self,
+            serial: &str,
+            scid: u32,
+            local_port: u16,
+            server_args: &[String],
+        ) -> Result<Box<dyn ScrcpyProcess>, BackendError> {
+            let expected_scid_arg = format!("scid={scid:08x}");
+            assert!(
+                server_args.iter().any(|a| a == &expected_scid_arg),
+                "server_args missing {expected_scid_arg}: {server_args:?}"
+            );
+
+            let listener = self
+                .listeners
+                .lock()
+                .await
+                .remove(&(serial.to_string(), local_port))
+                .ok_or_else(|| {
+                    BackendError::Unavailable(format!(
+                        "missing mock forward listener for {serial}:{local_port}"
+                    ))
+                })?;
+
+            let killed = Arc::new(AtomicBool::new(false));
+            let control_bytes_received = Arc::new(AtomicU64::new(0));
+            let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+            self.spawns.lock().await.insert(
+                serial.to_string(),
+                SpawnRecord {
+                    serial: serial.to_string(),
+                    scid,
+                    local_port,
+                    killed: Arc::clone(&killed),
+                    control_bytes_received: Arc::clone(&control_bytes_received),
+                },
+            );
+
+            let serial_owned = serial.to_string();
+            let ctrl_counter = Arc::clone(&control_bytes_received);
+            tokio::spawn(async move {
+                use crate::android_protocol::{
+                    PACKET_FLAG_CONFIG, PACKET_FLAG_KEY_FRAME, VIDEO_CODEC_ID_H264,
+                };
+
+                let Ok((mut video, _)) = listener.accept().await else {
+                    return;
+                };
+                // Dummy byte + 64B device meta + 4B "h264" codec id
+                if video.write_all(&[0u8]).await.is_err() {
+                    return;
+                }
+                let Ok((mut control, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut dev_meta = [0u8; DEVICE_NAME_FIELD_LENGTH];
+                let label = format!("Mock-{serial_owned}");
+                let n = label.len().min(DEVICE_NAME_FIELD_LENGTH);
+                dev_meta[..n].copy_from_slice(&label.as_bytes()[..n]);
+                if video.write_all(&dev_meta).await.is_err() {
+                    return;
+                }
+                if video
+                    .write_all(&VIDEO_CODEC_ID_H264.to_be_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if video
+                    .write_all(&build_fake_scrcpy_session_meta(1080, 2400))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let cfg_payload = format!("CFG:{serial_owned}:{scid:08x}");
+                if video
+                    .write_all(&build_fake_scrcpy_frame(
+                        PACKET_FLAG_CONFIG,
+                        0,
+                        cfg_payload.as_bytes(),
+                    ))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+
+                // Spawn control channel reader
+                let mut ctrl_shutdown = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    loop {
+                        tokio::select! {
+                            res = ctrl_shutdown.changed() => {
+                                if res.is_err() || *ctrl_shutdown.borrow() {
+                                    break;
+                                }
+                            }
+                            read_res = control.read(&mut buf) => match read_res {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    ctrl_counter.fetch_add(n as u64, Ordering::SeqCst);
+                                }
+                            }
+                        }
+                    }
+                });
+
+                // Stream tagged keyframes until killed
+                let mut frame_idx = 0u64;
+                loop {
+                    frame_idx += 1;
+                    let payload = format!("KF:{serial_owned}:{frame_idx}");
+                    let frame = build_fake_scrcpy_frame(
+                        PACKET_FLAG_KEY_FRAME,
+                        frame_idx,
+                        payload.as_bytes(),
+                    );
+                    tokio::select! {
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        write_res = video.write_all(&frame) => {
+                            if write_res.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    tokio::select! {
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = sleep(Duration::from_millis(25)) => {}
+                    }
+                }
+            });
+
+            Ok(Box::new(MockScrcpyProcess {
+                killed,
+                shutdown_tx,
+            }))
+        }
+
+        fn remove_forward_sync(&self, _serial: &str, _local_port: u16) {}
+    }
+
+    /// Deterministic 10-concurrent-Android harness (pure Rust, zero physical devices, Ubuntu/macOS/Windows):
+    /// - Starts 10 Android serials simultaneously
+    /// - Proves 10 collision-free distinct `(scid, local_port)` pairs & abstract sockets
+    /// - Proves each stream delivers only its own serial's H.264 packets
+    /// - Tears down serial #3 and proves ONLY serial #3's forward is removed and child killed,
+    ///   while the other 9 concurrent Android streams continue streaming and accepting touch input!
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ten_concurrent_android_streams_unique_scid_port_and_isolated_teardown() {
+        let serials: Vec<String> = (1..=10).map(|i| format!("ANDROID-SER-{i:02}")).collect();
+        let runner = Arc::new(MockAdbRunner::new(serials.clone()));
+        let backend = Arc::new(AndroidBackend::with_adb_runner(
+            "node-10android",
+            Arc::clone(&runner) as Arc<dyn AdbRunner>,
+            Some(PathBuf::from("/fake/scrcpy-server")),
+        ));
+
+        // Discover all 10 Android devices
+        let discovered = backend.discover().await;
+        assert_eq!(discovered.len(), 10);
+        assert!(discovered.iter().all(|d| d.capabilities.video_stream));
+
+        // Start all 10 Android streams CONCURRENTLY
+        let start_futs = serials.iter().map(|s| {
+            let b = Arc::clone(&backend);
+            let dev_id = format!("android:{s}");
+            async move {
+                let handle = b.start_stream(&dev_id).await.expect("start_stream ok");
+                (dev_id, handle)
+            }
+        });
+        let mut handles: Vec<(String, StreamHandle)> = futures_util::future::join_all(start_futs)
+            .await
+            .into_iter()
+            .collect();
+        assert_eq!(handles.len(), 10);
+
+        // Verify 10 distinct non-zero 31-bit SCIDs & 10 distinct local TCP ports
+        let allocs = backend.active_stream_allocations().await;
+        assert_eq!(allocs.len(), 10);
+        assert_eq!(backend.allocator.active_counts(), (10, 10));
+
+        let mut seen_scids = HashSet::new();
+        let mut seen_ports = HashSet::new();
+        for s in &serials {
+            let &(scid, port) = allocs.get(s).expect("serial allocation present");
+            assert_ne!(scid, 0, "SCID for {s} must be non-zero");
+            assert!(scid <= 0x7fff_ffff, "SCID for {s} must be 31-bit");
+            assert_ne!(port, 0, "port for {s} must be non-zero");
+            assert!(seen_scids.insert(scid), "duplicate SCID {scid:08x} for {s}");
+            assert!(seen_ports.insert(port), "duplicate port {port} for {s}");
+        }
+
+        // Verify `adb -s <S_k> forward tcp:<port_k> localabstract:scrcpy_<scid_k>` used 10 distinct abstract sockets
+        let forwards = runner.forwards.lock().await.clone();
+        assert_eq!(forwards.len(), 10);
+        let abstract_sockets: HashSet<String> =
+            forwards.iter().map(|f| f.abstract_socket.clone()).collect();
+        assert_eq!(abstract_sockets.len(), 10);
+        for f in &forwards {
+            let &(scid, port) = allocs.get(&f.serial).unwrap();
+            assert_eq!(f.local_port, port);
+            assert_eq!(
+                f.abstract_socket,
+                format!("localabstract:scrcpy_{scid:08x}")
+            );
+        }
+
+        // Verify every stream delivers its own serial's config & keyframes (zero cross-talk)
+        for (dev_id, handle) in &mut handles {
+            let serial = AndroidBackend::parse_serial(dev_id);
+            let cfg = handle.initial_config.as_ref().expect("initial config");
+            let cfg_str = String::from_utf8_lossy(&cfg.payload);
+            assert!(
+                cfg_str.starts_with(&format!("CFG:{serial}:")),
+                "expected config for {serial}, got {cfg_str}"
+            );
+            let kf = timeout(Duration::from_secs(2), handle.rx.recv())
+                .await
+                .expect("keyframe timeout")
+                .expect("keyframe ok");
+            let kf_str = String::from_utf8_lossy(&kf.payload);
+            assert!(
+                kf_str.starts_with(&format!("KF:{serial}:")),
+                "expected keyframe for {serial}, got {kf_str}"
+            );
+        }
+
+        // Tear down ONLY serial #3 (`ANDROID-SER-03`)
+        let target_serial = &serials[2];
+        let target_dev_id = format!("android:{target_serial}");
+        let (_, target_port) = allocs[target_serial];
+        backend.stop_stream(&target_dev_id).await.unwrap();
+
+        // Assert ONLY serial #3's `adb -s ANDROID-SER-03 forward --remove tcp:<port_3>` was executed!
+        let removals = runner.removals.lock().await.clone();
+        assert_eq!(
+            removals.len(),
+            1,
+            "expected exactly 1 forward removal, got {removals:?}"
+        );
+        assert_eq!(
+            removals[0],
+            vec![
+                "-s".to_string(),
+                target_serial.clone(),
+                "forward".to_string(),
+                "--remove".to_string(),
+                format!("tcp:{target_port}"),
+            ]
+        );
+
+        // Assert ONLY serial #3's child process was killed; the other 9 remain alive!
+        let spawns = runner.spawns.lock().await;
+        for s in &serials {
+            let rec = &spawns[s];
+            assert_eq!(rec.serial, *s);
+            assert_eq!(rec.scid, allocs[s].0);
+            assert_eq!(rec.local_port, allocs[s].1);
+            if s == target_serial {
+                assert!(
+                    rec.killed.load(Ordering::SeqCst),
+                    "serial #3 child process MUST be killed"
+                );
+            } else {
+                assert!(
+                    !rec.killed.load(Ordering::SeqCst),
+                    "other serial {s} child process MUST remain alive"
+                );
+            }
+        }
+        drop(spawns);
+
+        // Assert active allocations retain the exact other 9 serials and released serial #3
+        let remaining_allocs = backend.active_stream_allocations().await;
+        assert_eq!(remaining_allocs.len(), 9);
+        assert!(!remaining_allocs.contains_key(target_serial));
+        assert_eq!(backend.allocator.active_counts(), (9, 9));
+
+        // Prove the other 9 concurrent Android streams continue delivering frames & accepting touch input!
+        for (dev_id, handle) in &mut handles {
+            let serial = AndroidBackend::parse_serial(dev_id);
+            if serial == target_serial {
+                continue;
+            }
+            // Drain any buffered frame and wait for a fresh live frame after #3's teardown
+            let mut live_ok = false;
+            for _ in 0..5 {
+                match timeout(Duration::from_secs(2), handle.rx.recv()).await {
+                    Ok(Ok(pkt)) => {
+                        let s = String::from_utf8_lossy(&pkt.payload);
+                        assert!(s.starts_with(&format!("KF:{serial}:")));
+                        live_ok = true;
+                        break;
+                    }
+                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                    other => panic!("stream {serial} unexpectedly failed: {other:?}"),
+                }
+            }
+            assert!(
+                live_ok,
+                "stream {serial} must remain live after #3 teardown"
+            );
+
+            // Control channel still operational on all 9 surviving phones
+            backend
+                .execute_action(dev_id, &Action::Tap { x: 100, y: 200 }, false)
+                .await
+                .expect("tap on surviving Android stream");
+        }
+
+        // Verify control packets actually reached all 9 surviving mock scrcpy servers
+        sleep(Duration::from_millis(50)).await;
+        let spawns = runner.spawns.lock().await;
+        for s in &serials {
+            if s != target_serial {
+                assert!(
+                    spawns[s].control_bytes_received.load(Ordering::SeqCst) >= 64,
+                    "expected DOWN+UP touch packets (64B) on surviving phone {s}"
+                );
+            }
+        }
+        drop(spawns);
+
+        // Clean up the remaining 9 streams and confirm zero leaked SCIDs, ports, or forwards
+        for s in &serials {
+            if s != target_serial {
+                backend.stop_stream(&format!("android:{s}")).await.unwrap();
+            }
+        }
+        assert!(backend.active_stream_allocations().await.is_empty());
+        assert_eq!(backend.allocator.active_counts(), (0, 0));
+        assert_eq!(runner.removals.lock().await.len(), 10);
     }
 }

@@ -12,10 +12,12 @@ use mgo_core::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{Mutex, broadcast, watch};
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame as WsCloseFrame;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -23,6 +25,43 @@ pub const PEER_ACTION_AAD: &[u8] = b"mgo-peer-action-v2";
 pub const PEER_ACTION_RESP_AAD: &[u8] = b"mgo-peer-action-resp-v2";
 pub const PEER_OBSERVE_AAD: &[u8] = b"mgo-peer-observe-v2";
 pub const PEER_AUDIT_AAD: &[u8] = b"mgo-peer-audit-v2";
+
+const RECONNECT_BACKOFF_MS: &[u64] = &[500, 1_000, 2_000, 4_000];
+const MAX_CONSECUTIVE_RECONNECT_ATTEMPTS: usize = 5;
+const RECEIVER_POLL_INTERVAL_MS: u64 = 50;
+const ACTIVE_STREAM_RECEIVER_CHECK_MS: u64 = 250;
+const WS_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const WS_INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+type RemoteMirrorWsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type ActiveStreamMap = Arc<Mutex<HashMap<String, (u64, watch::Sender<bool>)>>>;
+
+struct ConnectedRemoteMirror {
+    ws_stream: RemoteMirrorWsStream,
+    init: RemoteMirrorInit,
+    shared_key: [u8; 32],
+}
+
+enum MirrorConnectError {
+    /// Auth / revocation / AEAD / downgrade rejection: terminate immediately with ZERO retries.
+    Fatal(BackendError),
+    /// Network / timeout / server restart error: eligible for bounded exponential-backoff retry.
+    Transient(BackendError),
+}
+
+impl MirrorConnectError {
+    fn into_backend_error(self) -> BackendError {
+        match self {
+            Self::Fatal(e) | Self::Transient(e) => e,
+        }
+    }
+}
+
+pub(crate) fn reconnect_backoff_delay(attempt_index: usize) -> std::time::Duration {
+    let idx = attempt_index.min(RECONNECT_BACKOFF_MS.len() - 1);
+    std::time::Duration::from_millis(RECONNECT_BACKOFF_MS[idx])
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct RemoteDevicesResponse {
@@ -71,7 +110,8 @@ pub struct RemotePeerBackend {
     local_node_id: String,
     peers: Arc<PeerRegistry>,
     http: reqwest::Client,
-    active_streams: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    active_streams: ActiveStreamMap,
+    next_stream_id: AtomicU64,
 }
 
 impl RemotePeerBackend {
@@ -87,6 +127,7 @@ impl RemotePeerBackend {
             peers,
             http,
             active_streams: Arc::new(Mutex::new(HashMap::new())),
+            next_stream_id: AtomicU64::new(1),
         }
     }
 
@@ -312,6 +353,304 @@ impl RemotePeerBackend {
             payload: Bytes::copy_from_slice(payload),
         })
     }
+
+    fn is_fatal_ws_close(frame: Option<&WsCloseFrame>) -> bool {
+        let Some(cf) = frame else {
+            return false;
+        };
+        let code: u16 = cf.code.into();
+        let reason = cf.reason.as_str();
+        code == 4001
+            || code == 4003
+            || reason.contains("PEER_REVOKED")
+            || reason.contains("PairedUnauth")
+            || reason.contains("PEER_NOT_AUTHORIZED")
+    }
+
+    fn is_fatal_peer_error_code(code: ErrorCode) -> bool {
+        matches!(
+            code,
+            ErrorCode::PeerRevoked | ErrorCode::PeerNotAuthorized | ErrorCode::PeerNotPaired
+        )
+    }
+
+    /// Performs a fresh HMAC-SHA256 authenticated WS connect + mandatory AEAD `init` handshake
+    /// (`encrypted: true`). Every attempt generates a fresh timestamp and replay-protected nonce.
+    async fn connect_remote_mirror_ws(
+        local_node_id: &str,
+        peer: &PeerRecord,
+        remote_device_id: &str,
+    ) -> Result<ConnectedRemoteMirror, MirrorConnectError> {
+        if peer.state == PeerTrustState::Revoked {
+            return Err(MirrorConnectError::Fatal(BackendError::Peer(
+                ErrorCode::PeerRevoked,
+                format!("peer {} is locally revoked", peer.peer_id),
+            )));
+        }
+        let path = format!("/ws/v2/peer/remote/mirror/{remote_device_id}");
+        let ws_url = Self::http_to_ws_url(&peer.base_url, &path);
+
+        let ts = now_ms();
+        let nonce = Uuid::new_v4().simple().to_string();
+        let sig = sign_peer_request(&peer.shared_key, ts, &nonce, "GET", &path, b"");
+
+        let mut req = ws_url.into_client_request().map_err(|e| {
+            MirrorConnectError::Fatal(BackendError::Internal(format!(
+                "invalid remote ws url: {e}"
+            )))
+        })?;
+        let headers = req.headers_mut();
+        headers.insert(
+            "x-mgo-peer-id",
+            HeaderValue::from_str(local_node_id)
+                .map_err(|e| MirrorConnectError::Fatal(BackendError::Internal(e.to_string())))?,
+        );
+        headers.insert(
+            "x-mgo-timestamp",
+            HeaderValue::from_str(&ts.to_string())
+                .map_err(|e| MirrorConnectError::Fatal(BackendError::Internal(e.to_string())))?,
+        );
+        headers.insert(
+            "x-mgo-nonce",
+            HeaderValue::from_str(&nonce)
+                .map_err(|e| MirrorConnectError::Fatal(BackendError::Internal(e.to_string())))?,
+        );
+        headers.insert(
+            "x-mgo-signature",
+            HeaderValue::from_str(&sig)
+                .map_err(|e| MirrorConnectError::Fatal(BackendError::Internal(e.to_string())))?,
+        );
+
+        let (mut ws_stream, _) =
+            tokio::time::timeout(WS_CONNECT_TIMEOUT, tokio_tungstenite::connect_async(req))
+                .await
+                .map_err(|_| {
+                    MirrorConnectError::Transient(BackendError::Unavailable(
+                        "remote mirror WS connect timed out".into(),
+                    ))
+                })?
+                .map_err(|e| match e {
+                    tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                        let status = resp.status();
+                        let status_u16 = status.as_u16();
+                        if let Some(body) = resp.body() {
+                            if let Ok(parsed) = serde_json::from_slice::<RemoteErrorBody>(body)
+                                && let Some(code) = parsed.code
+                            {
+                                let err = BackendError::Peer(
+                                    code,
+                                    parsed.error.unwrap_or_else(|| {
+                                        format!("remote mirror rejected ({status})")
+                                    }),
+                                );
+                                return if Self::is_fatal_peer_error_code(code)
+                                    || status_u16 == 401
+                                    || status_u16 == 403
+                                {
+                                    MirrorConnectError::Fatal(err)
+                                } else {
+                                    MirrorConnectError::Transient(err)
+                                };
+                            }
+                            let body_text = String::from_utf8_lossy(body);
+                            if body_text.contains("PEER_REVOKED") {
+                                return MirrorConnectError::Fatal(BackendError::Peer(
+                                    ErrorCode::PeerRevoked,
+                                    format!("remote mirror rejected with PEER_REVOKED ({status})"),
+                                ));
+                            }
+                            if body_text.contains("PairedUnauth")
+                                || body_text.contains("PEER_NOT_AUTHORIZED")
+                            {
+                                return MirrorConnectError::Fatal(BackendError::Peer(
+                                    ErrorCode::PeerNotAuthorized,
+                                    format!("remote mirror rejected ({status})"),
+                                ));
+                            }
+                        }
+                        if status_u16 == 401 || status_u16 == 403 {
+                            MirrorConnectError::Fatal(BackendError::Peer(
+                                ErrorCode::PeerNotAuthorized,
+                                format!("remote mirror rejected with HTTP {status}"),
+                            ))
+                        } else {
+                            MirrorConnectError::Transient(BackendError::Unavailable(format!(
+                                "remote mirror handshake HTTP {status}"
+                            )))
+                        }
+                    }
+                    other => MirrorConnectError::Transient(BackendError::Unavailable(format!(
+                        "remote mirror WS connect failed: {other}"
+                    ))),
+                })?;
+
+        // First message must be the JSON init descriptor with `encrypted: true` (no MITM downgrade!).
+        let init_msg = tokio::time::timeout(WS_INIT_TIMEOUT, ws_stream.next())
+            .await
+            .map_err(|_| {
+                MirrorConnectError::Transient(BackendError::Unavailable(
+                    "remote mirror init timed out".into(),
+                ))
+            })?
+            .ok_or_else(|| {
+                MirrorConnectError::Transient(BackendError::Unavailable(
+                    "remote mirror closed before init".into(),
+                ))
+            })?
+            .map_err(|e| {
+                MirrorConnectError::Transient(BackendError::Unavailable(format!(
+                    "remote mirror init error: {e}"
+                )))
+            })?;
+
+        let init: RemoteMirrorInit = match init_msg {
+            WsMsg::Text(txt) => serde_json::from_str(&txt).map_err(|e| {
+                MirrorConnectError::Fatal(BackendError::Internal(format!(
+                    "bad remote mirror init JSON: {e}"
+                )))
+            })?,
+            WsMsg::Close(cf) => {
+                if Self::is_fatal_ws_close(cf.as_ref()) {
+                    let is_revoked = cf
+                        .as_ref()
+                        .is_some_and(|f| f.reason.as_str().contains("PEER_REVOKED"));
+                    return Err(MirrorConnectError::Fatal(BackendError::Peer(
+                        if is_revoked {
+                            ErrorCode::PeerRevoked
+                        } else {
+                            ErrorCode::PeerNotAuthorized
+                        },
+                        "remote mirror closed with auth/revocation before init".into(),
+                    )));
+                }
+                return Err(MirrorConnectError::Transient(BackendError::Unavailable(
+                    "remote mirror closed before init".into(),
+                )));
+            }
+            other => {
+                return Err(MirrorConnectError::Fatal(BackendError::Internal(format!(
+                    "expected text init from remote mirror, got {other:?}"
+                ))));
+            }
+        };
+        if init.msg_type != "init" {
+            return Err(MirrorConnectError::Fatal(BackendError::Internal(format!(
+                "unexpected remote mirror init type: {}",
+                init.msg_type
+            ))));
+        }
+        if !init.encrypted {
+            return Err(MirrorConnectError::Fatal(BackendError::Peer(
+                ErrorCode::PeerNotAuthorized,
+                "remote mirror refused unencrypted stream (AEAD required)".into(),
+            )));
+        }
+
+        Ok(ConnectedRemoteMirror {
+            ws_stream,
+            init,
+            shared_key: peer.shared_key,
+        })
+    }
+
+    /// Cancel-safe backoff sleep: wakes immediately on shutdown signal, channel drop,
+    /// local peer revocation, or receiver drop (with zero 0ms busy-spinning).
+    async fn wait_backoff(
+        delay: std::time::Duration,
+        cancel_rx: &mut watch::Receiver<bool>,
+        rev_rx: &mut broadcast::Receiver<String>,
+        peers: &PeerRegistry,
+        peer_id: &str,
+        tx: &broadcast::Sender<FramePacket>,
+    ) -> bool {
+        if *cancel_rx.borrow() || peers.is_revoked(peer_id) || tx.receiver_count() == 0 {
+            return false;
+        }
+        let sleep = tokio::time::sleep(delay);
+        tokio::pin!(sleep);
+        let mut rx_check =
+            tokio::time::interval(std::time::Duration::from_millis(RECEIVER_POLL_INTERVAL_MS));
+        rx_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        rx_check.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                res = cancel_rx.changed() => {
+                    if res.is_err() || *cancel_rx.borrow() {
+                        return false;
+                    }
+                }
+                rev = rev_rx.recv() => {
+                    match rev {
+                        Ok(id) if id == peer_id => return false,
+                        Err(broadcast::error::RecvError::Lagged(_)) if peers.is_revoked(peer_id) => {
+                            return false;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return false,
+                        _ => {}
+                    }
+                }
+                _ = &mut sleep => {
+                    return !*cancel_rx.borrow()
+                        && !peers.is_revoked(peer_id)
+                        && tx.receiver_count() > 0;
+                }
+                _ = rx_check.tick() => {
+                    if tx.receiver_count() == 0 || peers.is_revoked(peer_id) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_remote_mirror_cancellable(
+        local_node_id: &str,
+        peer: &PeerRecord,
+        remote_device_id: &str,
+        cancel_rx: &mut watch::Receiver<bool>,
+        rev_rx: &mut broadcast::Receiver<String>,
+        peers: &PeerRegistry,
+        peer_id: &str,
+        tx: &broadcast::Sender<FramePacket>,
+    ) -> Option<Result<ConnectedRemoteMirror, MirrorConnectError>> {
+        if *cancel_rx.borrow() || peers.is_revoked(peer_id) || tx.receiver_count() == 0 {
+            return None;
+        }
+        let connect_fut = Self::connect_remote_mirror_ws(local_node_id, peer, remote_device_id);
+        tokio::pin!(connect_fut);
+        let mut rx_check =
+            tokio::time::interval(std::time::Duration::from_millis(RECEIVER_POLL_INTERVAL_MS));
+        rx_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        rx_check.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                res = cancel_rx.changed() => {
+                    if res.is_err() || *cancel_rx.borrow() {
+                        return None;
+                    }
+                }
+                rev = rev_rx.recv() => {
+                    match rev {
+                        Ok(id) if id == peer_id => return None,
+                        Err(broadcast::error::RecvError::Lagged(_)) if peers.is_revoked(peer_id) => {
+                            return None;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                        _ => {}
+                    }
+                }
+                _ = rx_check.tick() => {
+                    if tx.receiver_count() == 0 || peers.is_revoked(peer_id) {
+                        return None;
+                    }
+                }
+                res = &mut connect_fut => return Some(res),
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -354,191 +693,265 @@ impl ControlBackend for RemotePeerBackend {
 
     async fn start_stream(&self, device_id: &str) -> Result<StreamHandle, BackendError> {
         let (peer, remote_device_id) = self.resolve_peer(device_id)?;
-        let path = format!("/ws/v2/peer/remote/mirror/{remote_device_id}");
-        let ws_url = Self::http_to_ws_url(&peer.base_url, &path);
-
-        let ts = now_ms();
-        let nonce = Uuid::new_v4().simple().to_string();
-        let sig = sign_peer_request(&peer.shared_key, ts, &nonce, "GET", &path, b"");
-
-        let mut req = ws_url
-            .into_client_request()
-            .map_err(|e| BackendError::Internal(format!("invalid remote ws url: {e}")))?;
-        let headers = req.headers_mut();
-        headers.insert(
-            "x-mgo-peer-id",
-            HeaderValue::from_str(&self.local_node_id)
-                .map_err(|e| BackendError::Internal(e.to_string()))?,
-        );
-        headers.insert(
-            "x-mgo-timestamp",
-            HeaderValue::from_str(&ts.to_string())
-                .map_err(|e| BackendError::Internal(e.to_string()))?,
-        );
-        headers.insert(
-            "x-mgo-nonce",
-            HeaderValue::from_str(&nonce).map_err(|e| BackendError::Internal(e.to_string()))?,
-        );
-        headers.insert(
-            "x-mgo-signature",
-            HeaderValue::from_str(&sig).map_err(|e| BackendError::Internal(e.to_string()))?,
-        );
-
-        let (ws_stream, _) = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            tokio_tungstenite::connect_async(req),
-        )
-        .await
-        .map_err(|_| BackendError::Unavailable("remote mirror WS connect timed out".into()))?
-        .map_err(|e| match e {
-            tokio_tungstenite::tungstenite::Error::Http(resp) => {
-                let status = resp.status();
-                if let Some(body) = resp.body()
-                    && let Ok(parsed) = serde_json::from_slice::<RemoteErrorBody>(body)
-                    && let Some(code) = parsed.code
-                {
-                    return BackendError::Peer(
-                        code,
-                        parsed
-                            .error
-                            .unwrap_or_else(|| format!("remote mirror rejected ({status})")),
-                    );
-                }
-                if status == reqwest::StatusCode::FORBIDDEN {
-                    BackendError::Peer(
-                        ErrorCode::PeerNotAuthorized,
-                        format!("remote mirror rejected with HTTP {status}"),
-                    )
-                } else {
-                    BackendError::Unavailable(format!("remote mirror handshake HTTP {status}"))
-                }
-            }
-            other => BackendError::Unavailable(format!("remote mirror WS connect failed: {other}")),
-        })?;
-
-        let (_, mut ws_rx) = ws_stream.split();
-
-        // First message must be the JSON init descriptor with `encrypted: true` (no MITM downgrade!).
-        let init_msg = tokio::time::timeout(std::time::Duration::from_secs(5), ws_rx.next())
+        let ConnectedRemoteMirror {
+            mut ws_stream,
+            init,
+            shared_key,
+        } = Self::connect_remote_mirror_ws(&self.local_node_id, &peer, &remote_device_id)
             .await
-            .map_err(|_| BackendError::Unavailable("remote mirror init timed out".into()))?
-            .ok_or_else(|| BackendError::Unavailable("remote mirror closed before init".into()))?
-            .map_err(|e| BackendError::Unavailable(format!("remote mirror init error: {e}")))?;
-
-        let init: RemoteMirrorInit = match init_msg {
-            WsMsg::Text(txt) => serde_json::from_str(&txt)
-                .map_err(|e| BackendError::Internal(format!("bad remote mirror init JSON: {e}")))?,
-            other => {
-                return Err(BackendError::Internal(format!(
-                    "expected text init from remote mirror, got {other:?}"
-                )));
-            }
-        };
-        if init.msg_type != "init" {
-            return Err(BackendError::Internal(format!(
-                "unexpected remote mirror init type: {}",
-                init.msg_type
-            )));
-        }
-        if !init.encrypted {
-            return Err(BackendError::Peer(
-                ErrorCode::PeerNotAuthorized,
-                "remote mirror refused unencrypted stream (AEAD required)".into(),
-            ));
-        }
+            .map_err(MirrorConnectError::into_backend_error)?;
 
         let aad = Self::mirror_frame_aad(&self.local_node_id, &remote_device_id).into_bytes();
-        let shared_key = peer.shared_key;
         let width = init.width;
         let height = init.height;
         let codec = init.codec;
 
         // Read the first binary packet (if immediately delivered); fail closed on AEAD error!
-        let initial_config =
-            match tokio::time::timeout(std::time::Duration::from_millis(500), ws_rx.next()).await {
-                Ok(Some(Ok(WsMsg::Binary(bin)))) => {
-                    let pkt =
-                        Self::decode_encrypted_remote_frame(&bin, &shared_key, &aad, width, height)
-                            .map_err(|e| {
-                                BackendError::Peer(
-                                    ErrorCode::PeerNotAuthorized,
-                                    format!(
-                                        "remote mirror initial frame failed AEAD verification: {e}"
-                                    ),
-                                )
-                            })?;
-                    Some(pkt)
-                }
-                Ok(Some(Ok(WsMsg::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => {
-                    return Err(BackendError::Unavailable(
-                        "remote mirror closed before delivering first encrypted frame".into(),
+        let initial_config = match tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            ws_stream.next(),
+        )
+        .await
+        {
+            Ok(Some(Ok(WsMsg::Binary(bin)))) => {
+                let pkt =
+                    Self::decode_encrypted_remote_frame(&bin, &shared_key, &aad, width, height)
+                        .map_err(|e| {
+                            BackendError::Peer(
+                                ErrorCode::PeerNotAuthorized,
+                                format!(
+                                    "remote mirror initial frame failed AEAD verification: {e}"
+                                ),
+                            )
+                        })?;
+                Some(pkt)
+            }
+            Ok(Some(Ok(WsMsg::Close(cf)))) => {
+                if Self::is_fatal_ws_close(cf.as_ref()) {
+                    return Err(BackendError::Peer(
+                        ErrorCode::PeerRevoked,
+                        "remote mirror closed with revocation before delivering first encrypted frame"
+                            .into(),
                     ));
                 }
-                _ => None,
-            };
+                return Err(BackendError::Unavailable(
+                    "remote mirror closed before delivering first encrypted frame".into(),
+                ));
+            }
+            Ok(Some(Err(_))) | Ok(None) => {
+                return Err(BackendError::Unavailable(
+                    "remote mirror closed before delivering first encrypted frame".into(),
+                ));
+            }
+            _ => None,
+        };
 
         let (tx, rx) = broadcast::channel(32);
+        let stream_id = self.next_stream_id.fetch_add(1, Ordering::SeqCst);
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         {
             let mut guard = self.active_streams.lock().await;
-            if let Some(prev) = guard.insert(device_id.to_string(), cancel_tx) {
+            if let Some((_, prev)) = guard.insert(device_id.to_string(), (stream_id, cancel_tx)) {
                 let _ = prev.send(true);
             }
         }
 
+        let local_node_id = self.local_node_id.clone();
         let peer_id_owned = peer.peer_id.clone();
         let device_key = device_id.to_string();
         let active_streams = Arc::clone(&self.active_streams);
-        let mut rev_rx = self.peers.subscribe_revocations();
-        let is_already_revoked = self.peers.is_revoked(&peer_id_owned);
+        let peers = Arc::clone(&self.peers);
+        let mut rev_rx = peers.subscribe_revocations();
+        let is_already_revoked = peers.is_revoked(&peer_id_owned);
 
         tokio::spawn(async move {
-            if is_already_revoked {
-                let _ = active_streams.lock().await.remove(&device_key);
-                return;
-            }
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel_rx.changed() => {
-                        if *cancel_rx.borrow() {
-                            break;
-                        }
-                    }
-                    rev = rev_rx.recv() => {
-                        match rev {
-                            Ok(revoked_id) if revoked_id == peer_id_owned => {
-                                debug!(peer_id = %peer_id_owned, "terminating remote mirror stream on local peer revocation");
-                                break;
+            let mut ws_stream = ws_stream;
+            let mut shared_key = shared_key;
+            let mut cur_width = width;
+            let mut cur_height = height;
+            let mut consecutive_failures: usize = 0;
+
+            if !is_already_revoked {
+                'stream: loop {
+                    let mut rx_idle_check = tokio::time::interval(
+                        std::time::Duration::from_millis(ACTIVE_STREAM_RECEIVER_CHECK_MS),
+                    );
+                    rx_idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    rx_idle_check.tick().await;
+
+                    let should_reconnect = loop {
+                        tokio::select! {
+                            biased;
+                            res = cancel_rx.changed() => {
+                                if res.is_err() || *cancel_rx.borrow() {
+                                    break 'stream;
+                                }
                             }
-                            Err(broadcast::error::RecvError::Closed) => break,
-                            _ => {}
-                        }
-                    }
-                    msg = ws_rx.next() => match msg {
-                        Some(Ok(WsMsg::Binary(bin))) => {
-                            match Self::decode_encrypted_remote_frame(&bin, &shared_key, &aad, width, height) {
-                                Ok(pkt) => {
-                                    if tx.send(pkt).is_err() {
-                                        break;
+                            rev = rev_rx.recv() => {
+                                match rev {
+                                    Ok(revoked_id) if revoked_id == peer_id_owned => {
+                                        debug!(peer_id = %peer_id_owned, "terminating remote mirror stream on local peer revocation");
+                                        break 'stream;
+                                    }
+                                    Err(broadcast::error::RecvError::Lagged(_)) if peers.is_revoked(&peer_id_owned) => {
+                                        debug!(peer_id = %peer_id_owned, "terminating remote mirror stream after lagged revocation check");
+                                        break 'stream;
+                                    }
+                                    Err(broadcast::error::RecvError::Closed) => break 'stream,
+                                    _ => {}
+                                }
+                            }
+                            _ = rx_idle_check.tick() => {
+                                if tx.receiver_count() == 0 || peers.is_revoked(&peer_id_owned) {
+                                    break 'stream;
+                                }
+                            }
+                            msg = ws_stream.next() => match msg {
+                                Some(Ok(WsMsg::Binary(bin))) => {
+                                    match Self::decode_encrypted_remote_frame(&bin, &shared_key, &aad, cur_width, cur_height) {
+                                        Ok(pkt) => {
+                                            consecutive_failures = 0;
+                                            if tx.send(pkt).is_err() {
+                                                break 'stream;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            // Fail closed immediately on any AEAD verification failure (ZERO retries).
+                                            warn!(device = %device_key, error = %err, "closing remote mirror stream after AEAD frame verification failure");
+                                            break 'stream;
+                                        }
                                     }
                                 }
-                                Err(err) => {
-                                    // Fail closed immediately on any AEAD verification failure (no downgrade/forged frames).
-                                    warn!(device = %device_key, error = %err, "closing remote mirror stream after AEAD frame verification failure");
-                                    break;
+                                Some(Ok(WsMsg::Close(cf))) => {
+                                    if Self::is_fatal_ws_close(cf.as_ref()) {
+                                        warn!(device = %device_key, close = ?cf, "remote mirror closed with fatal revocation/auth code; stopping with zero retries");
+                                        break 'stream;
+                                    }
+                                    debug!(device = %device_key, close = ?cf, "remote mirror WS closed transiently; attempting AEAD reconnect");
+                                    break true;
                                 }
+                                Some(Err(err)) => {
+                                    debug!(device = %device_key, error = %err, "remote mirror WS dropped transiently; attempting AEAD reconnect");
+                                    break true;
+                                }
+                                None => {
+                                    debug!(device = %device_key, "remote mirror WS EOF; attempting AEAD reconnect");
+                                    break true;
+                                }
+                                _ => {}
                             }
                         }
-                        Some(Ok(WsMsg::Close(_))) | Some(Err(_)) | None => {
-                            debug!(device = %device_key, "remote mirror WS closed");
-                            break;
+                    };
+
+                    if !should_reconnect {
+                        break 'stream;
+                    }
+
+                    // Bounded exponential-backoff reconnect loop (500ms -> 1s -> 2s -> 4s, max 5 attempts).
+                    loop {
+                        if *cancel_rx.borrow()
+                            || peers.is_revoked(&peer_id_owned)
+                            || tx.receiver_count() == 0
+                        {
+                            break 'stream;
                         }
-                        _ => {}
+                        if consecutive_failures >= MAX_CONSECUTIVE_RECONNECT_ATTEMPTS {
+                            warn!(
+                                device = %device_key,
+                                attempts = consecutive_failures,
+                                "remote mirror exhausted max consecutive reconnect attempts; closing stream"
+                            );
+                            break 'stream;
+                        }
+                        let delay = reconnect_backoff_delay(consecutive_failures);
+                        consecutive_failures += 1;
+                        debug!(
+                            device = %device_key,
+                            attempt = consecutive_failures,
+                            max_attempts = MAX_CONSECUTIVE_RECONNECT_ATTEMPTS,
+                            delay_ms = delay.as_millis() as u64,
+                            "backing off before remote mirror AEAD reconnect"
+                        );
+                        if !Self::wait_backoff(
+                            delay,
+                            &mut cancel_rx,
+                            &mut rev_rx,
+                            &peers,
+                            &peer_id_owned,
+                            &tx,
+                        )
+                        .await
+                        {
+                            break 'stream;
+                        }
+
+                        let Some(peer_rec) = peers.get_record(&peer_id_owned) else {
+                            warn!(device = %device_key, peer_id = %peer_id_owned, "peer no longer paired; closing stream");
+                            break 'stream;
+                        };
+                        if peer_rec.state == PeerTrustState::Revoked {
+                            warn!(device = %device_key, peer_id = %peer_id_owned, "peer revoked before reconnect; closing stream");
+                            break 'stream;
+                        }
+
+                        let Some(connect_res) = Self::connect_remote_mirror_cancellable(
+                            &local_node_id,
+                            &peer_rec,
+                            &remote_device_id,
+                            &mut cancel_rx,
+                            &mut rev_rx,
+                            &peers,
+                            &peer_id_owned,
+                            &tx,
+                        )
+                        .await
+                        else {
+                            break 'stream;
+                        };
+
+                        match connect_res {
+                            Ok(connected) => {
+                                debug!(
+                                    device = %device_key,
+                                    attempt = consecutive_failures,
+                                    width = connected.init.width,
+                                    height = connected.init.height,
+                                    "remote mirror AEAD stream reconnected"
+                                );
+                                ws_stream = connected.ws_stream;
+                                shared_key = connected.shared_key;
+                                cur_width = connected.init.width;
+                                cur_height = connected.init.height;
+                                break;
+                            }
+                            Err(MirrorConnectError::Fatal(err)) => {
+                                warn!(
+                                    device = %device_key,
+                                    error = %err,
+                                    "fatal auth/revocation/AEAD error during reconnect; stopping with zero further retries"
+                                );
+                                break 'stream;
+                            }
+                            Err(MirrorConnectError::Transient(err)) => {
+                                debug!(
+                                    device = %device_key,
+                                    attempt = consecutive_failures,
+                                    error = %err,
+                                    "transient remote mirror reconnect failure"
+                                );
+                            }
+                        }
                     }
                 }
             }
-            let _ = active_streams.lock().await.remove(&device_key);
+
+            let mut guard = active_streams.lock().await;
+            if guard
+                .get(&device_key)
+                .is_some_and(|(id, _)| *id == stream_id)
+            {
+                guard.remove(&device_key);
+            }
         });
 
         Ok(StreamHandle {
@@ -552,7 +965,7 @@ impl ControlBackend for RemotePeerBackend {
     }
 
     async fn stop_stream(&self, device_id: &str) -> Result<(), BackendError> {
-        if let Some(cancel_tx) = self.active_streams.lock().await.remove(device_id) {
+        if let Some((_, cancel_tx)) = self.active_streams.lock().await.remove(device_id) {
             let _ = cancel_tx.send(true);
         }
         Ok(())
@@ -786,6 +1199,379 @@ mod tests {
             .await
             .expect_err("must reject unencrypted plaintext observe response");
         assert_eq!(err.error_code(), ErrorCode::PeerNotAuthorized);
+        server.abort();
+    }
+
+    fn seal_test_frame(seq: u32, payload: &'static [u8]) -> Vec<u8> {
+        let shared_key = [9u8; 32];
+        let aad = RemotePeerBackend::mirror_frame_aad("node-local", "dev-1").into_bytes();
+        let pkt = FramePacket {
+            seq,
+            timestamp_ms: now_ms(),
+            codec: VideoCodecKind::Png,
+            is_config: false,
+            is_keyframe: true,
+            width: 32,
+            height: 32,
+            payload: Bytes::from_static(payload),
+        };
+        let seed = random_bytes_32();
+        let mut nonce12 = [0u8; 12];
+        nonce12.copy_from_slice(&seed[..12]);
+        let ct = seal_peer_envelope(&shared_key, &nonce12, &aad, &pkt.to_ws_binary()).unwrap();
+        let mut framed = Vec::with_capacity(12 + ct.len());
+        framed.extend_from_slice(&nonce12);
+        framed.extend_from_slice(&ct);
+        framed
+    }
+
+    #[test]
+    fn reconnect_backoff_schedule_is_bounded_exponential() {
+        assert_eq!(
+            reconnect_backoff_delay(0),
+            std::time::Duration::from_millis(500)
+        );
+        assert_eq!(
+            reconnect_backoff_delay(1),
+            std::time::Duration::from_millis(1_000)
+        );
+        assert_eq!(
+            reconnect_backoff_delay(2),
+            std::time::Duration::from_millis(2_000)
+        );
+        assert_eq!(
+            reconnect_backoff_delay(3),
+            std::time::Duration::from_millis(4_000)
+        );
+        assert_eq!(
+            reconnect_backoff_delay(4),
+            std::time::Duration::from_millis(4_000)
+        );
+        assert_eq!(
+            reconnect_backoff_delay(99),
+            std::time::Duration::from_millis(4_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_mirror_reconnects_with_fresh_nonce_after_transient_drop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_nonces = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_nonces_srv = Arc::clone(&seen_nonces);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+
+        let server = tokio::spawn(async move {
+            let init = serde_json::json!({
+                "type": "init",
+                "device_id": "dev-1",
+                "codec": "png",
+                "width": 32,
+                "height": 32,
+                "encrypted": true
+            })
+            .to_string();
+
+            // Connection 1: send init + frame 1 + frame 2, then abruptly drop TCP
+            // Connection 2: send init + frame 3 + frame 4, then hold open
+            for conn_idx in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                attempts_srv.fetch_add(1, Ordering::SeqCst);
+                let nonces_ref = Arc::clone(&seen_nonces_srv);
+                let mut ws = tokio_tungstenite::accept_hdr_async(
+                    stream,
+                    move |req: &Request, resp: Response| {
+                        let nonce = req
+                            .headers()
+                            .get("x-mgo-nonce")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string();
+                        let ts: u64 = req
+                            .headers()
+                            .get("x-mgo-timestamp")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("0")
+                            .parse()
+                            .unwrap_or(0);
+                        let sig = req
+                            .headers()
+                            .get("x-mgo-signature")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string();
+                        let expected = sign_peer_request(
+                            &[9u8; 32],
+                            ts,
+                            &nonce,
+                            "GET",
+                            "/ws/v2/peer/remote/mirror/dev-1",
+                            b"",
+                        );
+                        assert_eq!(sig, expected, "reconnect must carry valid HMAC signature");
+                        nonces_ref.lock().unwrap().push(nonce);
+                        Ok(resp)
+                    },
+                )
+                .await
+                .unwrap();
+
+                ws.send(WsMsg::Text(init.clone().into())).await.unwrap();
+                if conn_idx == 0 {
+                    ws.send(WsMsg::Binary(seal_test_frame(1, b"\x89PNG-frame-1").into()))
+                        .await
+                        .unwrap();
+                    ws.send(WsMsg::Binary(seal_test_frame(2, b"\x89PNG-frame-2").into()))
+                        .await
+                        .unwrap();
+                    // Abrupt TCP drop without CloseFrame
+                    drop(ws);
+                } else {
+                    ws.send(WsMsg::Binary(seal_test_frame(3, b"\x89PNG-frame-3").into()))
+                        .await
+                        .unwrap();
+                    ws.send(WsMsg::Binary(seal_test_frame(4, b"\x89PNG-frame-4").into()))
+                        .await
+                        .unwrap();
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+            }
+        });
+
+        let (backend, dev_id) = test_peer_backend(format!("http://{addr}"));
+        let mut handle = backend.start_stream(&dev_id).await.unwrap();
+        assert_eq!(handle.initial_config.as_ref().unwrap().seq, 1);
+
+        let f2 = tokio::time::timeout(std::time::Duration::from_secs(2), handle.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f2.seq, 2);
+
+        // Next frame arrives transparently after the ~500ms AEAD reconnect on the SAME StreamHandle!
+        let f3 = tokio::time::timeout(std::time::Duration::from_secs(3), handle.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f3.seq, 3);
+        assert_eq!(f3.payload.as_ref(), b"\x89PNG-frame-3");
+
+        let f4 = tokio::time::timeout(std::time::Duration::from_secs(2), handle.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f4.seq, 4);
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        {
+            let nonces = seen_nonces.lock().unwrap();
+            assert_eq!(nonces.len(), 2);
+            assert_ne!(
+                nonces[0], nonces[1],
+                "each reconnect MUST generate a fresh X-Mgo-Nonce"
+            );
+        }
+
+        backend.stop_stream(&dev_id).await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_mirror_stops_with_zero_retries_on_401_and_downgrade_on_reconnect() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Case A: Reconnect receives HTTP 401 Unauthorized -> MUST stop immediately with 0 further retries
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        let server = tokio::spawn(async move {
+            let init = serde_json::json!({
+                "type": "init", "device_id": "dev-1", "codec": "png",
+                "width": 32, "height": 32, "encrypted": true
+            })
+            .to_string();
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = attempts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    let _ = ws.send(WsMsg::Text(init.clone().into())).await;
+                    let _ = ws
+                        .send(WsMsg::Binary(seal_test_frame(1, b"\x89PNG-init").into()))
+                        .await;
+                    // Abrupt drop to trigger reconnect
+                    drop(ws);
+                } else {
+                    // Reject reconnect with HTTP 401
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = r#"{"code":"PEER_NOT_AUTHORIZED","error":"PairedUnauth"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let (backend, dev_id) = test_peer_backend(format!("http://{addr}"));
+        let mut handle = backend.start_stream(&dev_id).await.unwrap();
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(2), handle.rx.recv())
+            .await
+            .expect("stream must close after HTTP 401");
+        assert!(matches!(closed, Err(broadcast::error::RecvError::Closed)));
+        // Wait past the 1s second backoff window to prove ZERO further retries occurred
+        tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "HTTP 401 must terminate immediately without further retries"
+        );
+        server.abort();
+
+        // Case B: Reconnect receives MITM `encrypted: false` downgrade -> MUST stop immediately with 0 further retries
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let attempts2 = Arc::new(AtomicUsize::new(0));
+        let attempts2_srv = Arc::clone(&attempts2);
+        let server2 = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener2.accept().await else {
+                    break;
+                };
+                let n = attempts2_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let init = serde_json::json!({
+                    "type": "init", "device_id": "dev-1", "codec": "png",
+                    "width": 32, "height": 32, "encrypted": n == 1
+                })
+                .to_string();
+                let _ = ws.send(WsMsg::Text(init.into())).await;
+                if n == 1 {
+                    let _ = ws
+                        .send(WsMsg::Binary(seal_test_frame(1, b"\x89PNG-init").into()))
+                        .await;
+                    drop(ws);
+                }
+            }
+        });
+
+        let (backend2, dev_id2) = test_peer_backend(format!("http://{addr2}"));
+        let mut handle2 = backend2.start_stream(&dev_id2).await.unwrap();
+        let closed2 = tokio::time::timeout(std::time::Duration::from_secs(2), handle2.rx.recv())
+            .await
+            .expect("stream must close on encrypted:false downgrade");
+        assert!(matches!(closed2, Err(broadcast::error::RecvError::Closed)));
+        tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+        assert_eq!(
+            attempts2.load(Ordering::SeqCst),
+            2,
+            "encrypted:false MITM downgrade must terminate immediately with zero further retries"
+        );
+        server2.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_mirror_cancels_backoff_immediately_on_receiver_drop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        let server = tokio::spawn(async move {
+            let init = serde_json::json!({
+                "type": "init", "device_id": "dev-1", "codec": "png",
+                "width": 32, "height": 32, "encrypted": true
+            })
+            .to_string();
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                attempts_srv.fetch_add(1, Ordering::SeqCst);
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = ws.send(WsMsg::Text(init.clone().into())).await;
+                let _ = ws
+                    .send(WsMsg::Binary(seal_test_frame(1, b"\x89PNG-init").into()))
+                    .await;
+                // Drop immediately so client enters the 500ms backoff sleep
+                drop(ws);
+            }
+        });
+
+        let (backend, dev_id) = test_peer_backend(format!("http://{addr}"));
+        let handle = backend.start_stream(&dev_id).await.unwrap();
+        // Drop receiver right as client enters 500ms backoff sleep
+        drop(handle);
+
+        // Wait past the 500ms backoff window; task should have cancelled itself cleanly with 0 reconnects
+        tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "dropping StreamHandle during backoff must cancel reconnect without extra attempts"
+        );
+        assert!(
+            backend.active_streams.lock().await.is_empty(),
+            "background reconnect task must clean up active_streams entry without leaking"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_mirror_stops_with_zero_retries_on_midstream_aead_tamper() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        let server = tokio::spawn(async move {
+            let init = serde_json::json!({
+                "type": "init", "device_id": "dev-1", "codec": "png",
+                "width": 32, "height": 32, "encrypted": true
+            })
+            .to_string();
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                attempts_srv.fetch_add(1, Ordering::SeqCst);
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = ws.send(WsMsg::Text(init.clone().into())).await;
+                let _ = ws
+                    .send(WsMsg::Binary(seal_test_frame(1, b"\x89PNG-init").into()))
+                    .await;
+                // Corrupt ciphertext byte on frame 2 -> AEAD authentication failure
+                let mut tampered = seal_test_frame(2, b"\x89PNG-tampered");
+                let last = tampered.len() - 1;
+                tampered[last] ^= 0xff;
+                let _ = ws.send(WsMsg::Binary(tampered.into())).await;
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+
+        let (backend, dev_id) = test_peer_backend(format!("http://{addr}"));
+        let mut handle = backend.start_stream(&dev_id).await.unwrap();
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(1), handle.rx.recv())
+            .await
+            .expect("tampered AEAD frame must close stream immediately");
+        assert!(matches!(closed, Err(broadcast::error::RecvError::Closed)));
+        tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "AEAD auth failure must terminate immediately with ZERO retries"
+        );
         server.abort();
     }
 }
