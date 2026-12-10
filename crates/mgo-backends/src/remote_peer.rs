@@ -6,8 +6,8 @@ use mgo_core::{
     Action, ActionExecResult, ActionOutcome, AuditReport, BackendError, ControlBackend,
     DeviceDescriptor, ErrorCode, FramePacket, HumanInputEvent, LatencyStats, ObserveSnapshot,
     PeerRecord, PeerRegistry, PeerTrustState, RgbaFrame, StreamHandle, TargetKind, UiNode,
-    VideoCodecKind, decode_png_to_rgba, hex_encode, now_ms, open_peer_envelope, random_bytes_32,
-    seal_peer_envelope, sign_peer_request,
+    VideoCodecKind, decode_png_to_rgba, hex_decode, hex_encode, now_ms, open_peer_envelope,
+    random_bytes_32, seal_peer_envelope, sign_peer_request,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -20,6 +20,9 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 pub const PEER_ACTION_AAD: &[u8] = b"mgo-peer-action-v2";
+pub const PEER_ACTION_RESP_AAD: &[u8] = b"mgo-peer-action-resp-v2";
+pub const PEER_OBSERVE_AAD: &[u8] = b"mgo-peer-observe-v2";
+pub const PEER_AUDIT_AAD: &[u8] = b"mgo-peer-audit-v2";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct RemoteDevicesResponse {
@@ -51,15 +54,19 @@ struct RemoteMirrorInit {
     codec: VideoCodecKind,
     width: u32,
     height: u32,
-    #[serde(default)]
     encrypted: bool,
+}
+
+enum PostEncryptedError {
+    Seal(String),
+    Transport(reqwest::Error),
 }
 
 /// Direction D & all 36 cross-device pairs:
 /// Connects to any paired remote `mgo-daemon` over the HMAC-SHA256 authenticated &
-/// ChaCha20-Poly1305 AEAD encrypted peer channel, proxying live mirror video streams,
-/// observe snapshots, UI trees, actions, and remote audit queries under `ControlBackend`.
-/// Remote human preemption and peer revocation take effect immediately (0ms).
+/// unconditionally ChaCha20-Poly1305 AEAD encrypted peer channel, proxying live mirror
+/// video streams, observe snapshots, UI trees, actions, and remote audit queries under
+/// `ControlBackend`. Remote human preemption and peer revocation take effect immediately (0ms).
 pub struct RemotePeerBackend {
     local_node_id: String,
     peers: Arc<PeerRegistry>,
@@ -133,6 +140,7 @@ impl RemotePeerBackend {
         let url = format!("{}{}", peer.base_url.trim_end_matches('/'), path);
         self.http
             .get(url)
+            .header("X-Mgo-Require-Encrypted", "chacha20poly1305")
             .header("X-Mgo-Peer-Id", &self.local_node_id)
             .header("X-Mgo-Timestamp", ts.to_string())
             .header("X-Mgo-Nonce", nonce)
@@ -147,13 +155,14 @@ impl RemotePeerBackend {
         peer: &PeerRecord,
         path: &str,
         plaintext: &[u8],
-    ) -> Result<reqwest::Response, reqwest::Error> {
+    ) -> Result<reqwest::Response, PostEncryptedError> {
         let nonce_seed = random_bytes_32();
         let mut aead_nonce = [0u8; 12];
         aead_nonce.copy_from_slice(&nonce_seed[..12]);
+        // Fail closed: NEVER fall back to plaintext if AEAD sealing fails.
         let ciphertext =
             seal_peer_envelope(&peer.shared_key, &aead_nonce, PEER_ACTION_AAD, plaintext)
-                .unwrap_or_else(|_| plaintext.to_vec());
+                .map_err(PostEncryptedError::Seal)?;
         let ts = now_ms();
         let req_nonce = Uuid::new_v4().simple().to_string();
         let sig = sign_peer_request(&peer.shared_key, ts, &req_nonce, "POST", path, &ciphertext);
@@ -170,9 +179,63 @@ impl RemotePeerBackend {
             .body(ciphertext)
             .send()
             .await
+            .map_err(PostEncryptedError::Transport)
     }
 
-    /// Queries the redacted audit log of a paired remote peer over the authenticated peer channel.
+    /// Unconditionally decrypts a ChaCha20-Poly1305 AEAD peer HTTP response body.
+    /// Rejects any plaintext or tampered response fail-closed.
+    async fn open_encrypted_response(
+        resp: reqwest::Response,
+        shared_key: &[u8; 32],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, BackendError> {
+        let enc = resp
+            .headers()
+            .get("X-Mgo-Encrypted")
+            .and_then(|v| v.to_str().ok());
+        if enc != Some("chacha20poly1305") {
+            return Err(BackendError::Peer(
+                ErrorCode::PeerNotAuthorized,
+                "remote peer returned unencrypted response (ChaCha20-Poly1305 AEAD required)"
+                    .into(),
+            ));
+        }
+        let nonce_hex = resp
+            .headers()
+            .get("X-Mgo-Aead-Nonce")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                BackendError::Peer(
+                    ErrorCode::PeerNotAuthorized,
+                    "remote peer AEAD response missing X-Mgo-Aead-Nonce".into(),
+                )
+            })?
+            .to_string();
+        let nonce_vec = hex_decode(&nonce_hex).map_err(|_| {
+            BackendError::Peer(
+                ErrorCode::PeerNotAuthorized,
+                "invalid remote peer X-Mgo-Aead-Nonce hex".into(),
+            )
+        })?;
+        let nonce12: [u8; 12] = nonce_vec.try_into().map_err(|_| {
+            BackendError::Peer(
+                ErrorCode::PeerNotAuthorized,
+                "remote peer X-Mgo-Aead-Nonce must be 12 bytes".into(),
+            )
+        })?;
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| BackendError::Unavailable(format!("remote peer read body failed: {e}")))?;
+        open_peer_envelope(shared_key, &nonce12, aad, &body).map_err(|_| {
+            BackendError::Peer(
+                ErrorCode::PeerNotAuthorized,
+                "remote peer AEAD response authentication failed".into(),
+            )
+        })
+    }
+
+    /// Queries the redacted audit log of a paired remote peer over the authenticated & AEAD-encrypted peer channel.
     pub async fn fetch_remote_audit(
         &self,
         peer_id: &str,
@@ -195,8 +258,8 @@ impl RemotePeerBackend {
         if !resp.status().is_success() {
             return Err(Self::map_error(resp).await);
         }
-        resp.json::<AuditReport>()
-            .await
+        let plain = Self::open_encrypted_response(resp, &rec.shared_key, PEER_AUDIT_AAD).await?;
+        serde_json::from_slice::<AuditReport>(&plain)
             .map_err(|e| BackendError::Internal(format!("decode remote audit failed: {e}")))
     }
 
@@ -214,27 +277,22 @@ impl RemotePeerBackend {
         BackendError::Unavailable(format!("remote peer returned HTTP {status}"))
     }
 
-    fn decode_remote_frame(
+    /// Unconditionally decrypts a ChaCha20-Poly1305 AEAD encrypted remote mirror frame.
+    /// Plaintext or tampered binary frames are always rejected fail-closed.
+    fn decode_encrypted_remote_frame(
         raw: &[u8],
-        encrypted: bool,
         shared_key: &[u8; 32],
         aad: &[u8],
         width: u32,
         height: u32,
     ) -> Result<FramePacket, String> {
-        let plain_owned: Vec<u8>;
-        let frame_wire: &[u8] = if encrypted {
-            if raw.len() < 12 + 16 + 13 {
-                return Err("encrypted remote frame shorter than AEAD+header minimum".into());
-            }
-            let mut nonce12 = [0u8; 12];
-            nonce12.copy_from_slice(&raw[..12]);
-            plain_owned = open_peer_envelope(shared_key, &nonce12, aad, &raw[12..])?;
-            &plain_owned
-        } else {
-            raw
-        };
-        let (kind, seq, timestamp_ms, payload) = FramePacket::parse_ws_binary(frame_wire)?;
+        if raw.len() < 12 + 16 + 13 {
+            return Err("encrypted remote frame shorter than AEAD+header minimum".into());
+        }
+        let mut nonce12 = [0u8; 12];
+        nonce12.copy_from_slice(&raw[..12]);
+        let plaintext = open_peer_envelope(shared_key, &nonce12, aad, &raw[12..])?;
+        let (kind, seq, timestamp_ms, payload) = FramePacket::parse_ws_binary(&plaintext)?;
         let (codec, is_config, is_keyframe) = match kind {
             1 => (VideoCodecKind::H264, true, false),
             2 => (VideoCodecKind::H264, false, true),
@@ -279,7 +337,7 @@ impl ControlBackend for RemotePeerBackend {
             };
             for mut dev in parsed.devices {
                 // Prevent recursive re-export loops
-                if dev.target_kind == TargetKind::PairedRemote {
+                if dev.target_kind == TargetKind::PairedRemote || dev.id.starts_with("remote:") {
                     continue;
                 }
                 dev.id = Self::format_remote_id(&peer.peer_id, &dev.id);
@@ -307,21 +365,21 @@ impl ControlBackend for RemotePeerBackend {
             .map_err(|e| BackendError::Internal(format!("invalid remote ws url: {e}")))?;
         let headers = req.headers_mut();
         headers.insert(
-            "X-Mgo-Peer-Id",
+            "x-mgo-peer-id",
             HeaderValue::from_str(&self.local_node_id)
                 .map_err(|e| BackendError::Internal(e.to_string()))?,
         );
         headers.insert(
-            "X-Mgo-Timestamp",
+            "x-mgo-timestamp",
             HeaderValue::from_str(&ts.to_string())
                 .map_err(|e| BackendError::Internal(e.to_string()))?,
         );
         headers.insert(
-            "X-Mgo-Nonce",
+            "x-mgo-nonce",
             HeaderValue::from_str(&nonce).map_err(|e| BackendError::Internal(e.to_string()))?,
         );
         headers.insert(
-            "X-Mgo-Signature",
+            "x-mgo-signature",
             HeaderValue::from_str(&sig).map_err(|e| BackendError::Internal(e.to_string()))?,
         );
 
@@ -359,7 +417,7 @@ impl ControlBackend for RemotePeerBackend {
 
         let (_, mut ws_rx) = ws_stream.split();
 
-        // First message must be the JSON init descriptor.
+        // First message must be the JSON init descriptor with `encrypted: true` (no MITM downgrade!).
         let init_msg = tokio::time::timeout(std::time::Duration::from_secs(5), ws_rx.next())
             .await
             .map_err(|_| BackendError::Unavailable("remote mirror init timed out".into()))?
@@ -381,20 +439,39 @@ impl ControlBackend for RemotePeerBackend {
                 init.msg_type
             )));
         }
+        if !init.encrypted {
+            return Err(BackendError::Peer(
+                ErrorCode::PeerNotAuthorized,
+                "remote mirror refused unencrypted stream (AEAD required)".into(),
+            ));
+        }
 
         let aad = Self::mirror_frame_aad(&self.local_node_id, &remote_device_id).into_bytes();
         let shared_key = peer.shared_key;
         let width = init.width;
         let height = init.height;
         let codec = init.codec;
-        let encrypted = init.encrypted;
 
-        // Read the first binary packet (if immediately delivered) so callers get `initial_config`.
+        // Read the first binary packet (if immediately delivered); fail closed on AEAD error!
         let initial_config =
             match tokio::time::timeout(std::time::Duration::from_millis(500), ws_rx.next()).await {
                 Ok(Some(Ok(WsMsg::Binary(bin)))) => {
-                    Self::decode_remote_frame(&bin, encrypted, &shared_key, &aad, width, height)
-                        .ok()
+                    let pkt =
+                        Self::decode_encrypted_remote_frame(&bin, &shared_key, &aad, width, height)
+                            .map_err(|e| {
+                                BackendError::Peer(
+                                    ErrorCode::PeerNotAuthorized,
+                                    format!(
+                                        "remote mirror initial frame failed AEAD verification: {e}"
+                                    ),
+                                )
+                            })?;
+                    Some(pkt)
+                }
+                Ok(Some(Ok(WsMsg::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => {
+                    return Err(BackendError::Unavailable(
+                        "remote mirror closed before delivering first encrypted frame".into(),
+                    ));
                 }
                 _ => None,
             };
@@ -439,14 +516,16 @@ impl ControlBackend for RemotePeerBackend {
                     }
                     msg = ws_rx.next() => match msg {
                         Some(Ok(WsMsg::Binary(bin))) => {
-                            match Self::decode_remote_frame(&bin, encrypted, &shared_key, &aad, width, height) {
+                            match Self::decode_encrypted_remote_frame(&bin, &shared_key, &aad, width, height) {
                                 Ok(pkt) => {
                                     if tx.send(pkt).is_err() {
                                         break;
                                     }
                                 }
                                 Err(err) => {
-                                    warn!(device = %device_key, error = %err, "failed to decode/decrypt remote mirror frame");
+                                    // Fail closed immediately on any AEAD verification failure (no downgrade/forged frames).
+                                    warn!(device = %device_key, error = %err, "closing remote mirror stream after AEAD frame verification failure");
+                                    break;
                                 }
                             }
                         }
@@ -484,9 +563,8 @@ impl ControlBackend for RemotePeerBackend {
         if !resp.status().is_success() {
             return Err(Self::map_error(resp).await);
         }
-        let snap: ObserveSnapshot = resp
-            .json()
-            .await
+        let plain = Self::open_encrypted_response(resp, &peer.shared_key, PEER_OBSERVE_AAD).await?;
+        let snap: ObserveSnapshot = serde_json::from_slice(&plain)
             .map_err(|e| BackendError::Internal(format!("decode remote observe failed: {e}")))?;
         let b64 = snap
             .png_base64
@@ -504,10 +582,9 @@ impl ControlBackend for RemotePeerBackend {
         if !resp.status().is_success() {
             return Err(Self::map_error(resp).await);
         }
-        let snap: ObserveSnapshot = resp
-            .json()
-            .await
-            .map_err(|e| BackendError::Internal(e.to_string()))?;
+        let plain = Self::open_encrypted_response(resp, &peer.shared_key, PEER_OBSERVE_AAD).await?;
+        let snap: ObserveSnapshot =
+            serde_json::from_slice(&plain).map_err(|e| BackendError::Internal(e.to_string()))?;
         Ok(snap.ui_nodes)
     }
 
@@ -545,12 +622,17 @@ impl ControlBackend for RemotePeerBackend {
             .await
         {
             Ok(r) => r,
-            Err(e) if e.is_connect() => {
+            Err(PostEncryptedError::Seal(e)) => {
+                return Err(BackendError::Internal(format!(
+                    "remote peer AEAD seal failed before send: {e}"
+                )));
+            }
+            Err(PostEncryptedError::Transport(e)) if e.is_connect() => {
                 return Err(BackendError::Unavailable(format!(
                     "remote peer unreachable before send: {e}"
                 )));
             }
-            Err(e) => {
+            Err(PostEncryptedError::Transport(e)) => {
                 // Post-send timeout / broken transport MUST be sealed as OutcomeUnknown (never auto-retried)
                 return Ok(ActionExecResult::unknown(format!(
                     "remote peer transport error after dispatch (sealed unknown): {e}"
@@ -560,7 +642,9 @@ impl ControlBackend for RemotePeerBackend {
         if !resp.status().is_success() {
             return Err(Self::map_error(resp).await);
         }
-        let parsed: RemoteActionResponse = match resp.json().await {
+        let plain =
+            Self::open_encrypted_response(resp, &peer.shared_key, PEER_ACTION_RESP_AAD).await?;
+        let parsed: RemoteActionResponse = match serde_json::from_slice(&plain) {
             Ok(p) => p,
             Err(e) => {
                 return Ok(ActionExecResult::unknown(format!(
@@ -577,5 +661,129 @@ impl ControlBackend for RemotePeerBackend {
 
     async fn latency_stats(&self, _device_id: &str) -> LatencyStats {
         LatencyStats::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::SinkExt;
+    use mgo_core::Platform;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn test_peer_backend(base_url: String) -> (RemotePeerBackend, String) {
+        let peers = Arc::new(PeerRegistry::new());
+        let key_hex = hex_encode(&[9u8; 32]);
+        peers
+            .register_confirmed_peer(
+                "peer-test",
+                "Test Peer",
+                base_url,
+                Platform::Linux,
+                &key_hex,
+                true,
+            )
+            .unwrap();
+        let backend = RemotePeerBackend::new("node-local", peers);
+        (
+            backend,
+            RemotePeerBackend::format_remote_id("peer-test", "dev-1"),
+        )
+    }
+
+    #[tokio::test]
+    async fn ws_mirror_rejects_unencrypted_init_downgrade() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let downgrade_init = serde_json::json!({
+                "type": "init",
+                "device_id": "dev-1",
+                "codec": "png",
+                "width": 32,
+                "height": 32,
+                "encrypted": false
+            });
+            let _ = ws
+                .send(WsMsg::Text(downgrade_init.to_string().into()))
+                .await;
+        });
+
+        let (backend, dev_id) = test_peer_backend(format!("http://{addr}"));
+        let err = backend
+            .start_stream(&dev_id)
+            .await
+            .err()
+            .expect("must reject encrypted:false init");
+        assert_eq!(err.error_code(), ErrorCode::PeerNotAuthorized);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_mirror_rejects_plaintext_binary_frame_even_after_encrypted_init() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let init = serde_json::json!({
+                "type": "init",
+                "device_id": "dev-1",
+                "codec": "png",
+                "width": 32,
+                "height": 32,
+                "encrypted": true
+            });
+            let _ = ws.send(WsMsg::Text(init.to_string().into())).await;
+            // Send an unencrypted raw FramePacket instead of AEAD ciphertext
+            let raw_pkt = FramePacket {
+                seq: 1,
+                timestamp_ms: now_ms(),
+                codec: VideoCodecKind::Png,
+                is_config: false,
+                is_keyframe: true,
+                width: 32,
+                height: 32,
+                payload: Bytes::from_static(b"\x89PNG012345678901234567890123456789"),
+            };
+            let _ = ws.send(WsMsg::Binary(raw_pkt.to_ws_binary().into())).await;
+        });
+
+        let (backend, dev_id) = test_peer_backend(format!("http://{addr}"));
+        let err = backend
+            .start_stream(&dev_id)
+            .await
+            .err()
+            .expect("must reject plaintext binary frame");
+        assert_eq!(err.error_code(), ErrorCode::PeerNotAuthorized);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn observe_rejects_unencrypted_plaintext_http_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let body = r#"{"device_id":"dev-1","captured_at_ms":1,"width":1,"height":1,"png_base64":null,"ui_nodes":[],"is_mock":true}"#;
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(raw.as_bytes()).await;
+        });
+
+        let (backend, dev_id) = test_peer_backend(format!("http://{addr}"));
+        let err = backend
+            .latest_rgba(&dev_id)
+            .await
+            .expect_err("must reject unencrypted plaintext observe response");
+        assert_eq!(err.error_code(), ErrorCode::PeerNotAuthorized);
+        server.abort();
     }
 }

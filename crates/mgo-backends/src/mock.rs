@@ -300,6 +300,7 @@ impl ControlBackend for MockBackend {
             let state_bg = Arc::clone(&state);
             tokio::spawn(async move {
                 let mut ticker = interval(Duration::from_millis(60));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     ticker.tick().await;
                     let mut guard = state_bg.lock().await;

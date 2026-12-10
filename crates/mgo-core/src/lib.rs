@@ -21,8 +21,8 @@ pub use domain::{
 pub use peer::{
     BEACON_MAX_CLOCK_SKEW_MS, DEFAULT_DISCOVERY_STALE_TTL_MS, DiscoveredPeer,
     LAN_DISCOVERY_MULTICAST_ADDR, LAN_DISCOVERY_PORT, NodeBeacon, PAIRING_TTL_MS,
-    PEER_PROTOCOL_VERSION, PairConfirmOptions, PeerChallenge, PeerPublicView, PeerRecord,
-    PeerRegistry, PeerTrustState, derive_x25519_shared_key, generate_x25519_keypair,
+    PEER_PROTOCOL_VERSION, PairConfirmOptions, PeerAccessScope, PeerChallenge, PeerPublicView,
+    PeerRecord, PeerRegistry, PeerTrustState, derive_x25519_shared_key, generate_x25519_keypair,
     open_peer_envelope, random_bytes_32, seal_peer_envelope, sign_peer_request,
 };
 pub use session::{ControlOwner, SessionError, SessionManager, SessionView};

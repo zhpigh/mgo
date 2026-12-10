@@ -68,15 +68,23 @@ All commands exited `0`:
 
 1. `cargo fmt --all -- --check` — **PASS**
 2. `cargo clippy --workspace --all-targets -- -D warnings` — **PASS** (`0` warnings)
-3. `cargo test --workspace` — **PASS** (**`59 passed; 0 failed`**):
-   - `mgo-backends`: `22 passed` (includes 4 `mobile_self` tests)
+3. `cargo test --workspace` — **PASS** (**`65 passed; 0 failed`**):
+   - `mgo-backends`: `26 passed` (includes 5 `mobile_self` tests including URL userinfo injection rejection, and 3 `remote_peer` AEAD downgrade/plaintext rejection tests)
    - `mgo-cli`: `7 passed` (includes `direction_c_mobile_self_exposed_via_daemon_and_mcp_with_preemption_and_audit`)
-   - `mgo-core`: `18 passed` (includes `x25519_mutual_key_agreement_derives_identical_shared_secret`, `signed_lan_beacon_verifies_and_rejects_tampering`)
-   - `mgo-daemon`: `2 passed` unit + `1 passed` integration (`peer_mesh_e2e`)
+   - `mgo-core`: `18 passed` (includes `x25519_mutual_key_agreement_derives_identical_shared_secret`, `signed_lan_beacon_verifies_and_rejects_tampering`, and strict `PeerAccessScope` observe/control scope enforcement)
+   - `mgo-daemon`: `3 passed` unit (including `wildcard_peer_bind_advertises_non_loopback_lan_ip_never_127_0_0_1`) + `2 passed` integration (`peer_mesh_e2e`: dual-daemon E2E + plaintext/transitive `remote:*` rejection regression)
    - `mgo-desktop`: `9 passed` (includes `skips_redraw_when_minimized_zero_size`, `shutdown_cancels_stalled_connect_within_budget_and_deletes_sessions`)
-4. `cargo run -p mgo-cli -- verify --mock --json` — **PASS** (`passed: true`, `is_mock: true`, 8/8 checks passed, `ws_active_p95_ms: 0`, `audit_coverage_complete: true`, `duration_ms: 436`)
-5. `cargo run -p mgo-desktop -- --smoke-mock` — **PASS** (`passed: true`, `is_mock: true`, `devices_rendered: 2`, `frames_decoded: 10`, `decode_latency_p95_ms: 15`, `preemption_verified: true`, `isolation_verified: true`, `sessions_cleaned_up: 2`, `duration_ms: 199`)
+4. `cargo run -p mgo-cli -- verify --mock --json` — **PASS** (`passed: true`, `is_mock: true`, 8/8 checks passed, `ws_active_p95_ms: 2`, `audit_coverage_complete: true`, `duration_ms: 1533`)
+5. `cargo run -p mgo-desktop -- --smoke-mock` — **PASS** (`passed: true`, `is_mock: true`, `devices_rendered: 2`, `frames_decoded: 8`, `decode_latency_p95_ms: 15`, `preemption_verified: true`, `isolation_verified: true`, `sessions_cleaned_up: 2`, `duration_ms: 758`)
 6. `just check` — **PASS**
+
+### Security & Protocol Hardening Regressions Verified (PR #37 Review Fixes)
+- Unconditional ChaCha20-Poly1305 AEAD enforcement on remote peer WS mirror (`encrypted: false` init and plaintext binary frames rejected fail-closed; zero MITM downgrade).
+- Eliminated fail-open plaintext fallback on AEAD seal and daemon peer handlers (`peer_remote_action`, `peer_remote_observe`, `peer_remote_audit`, and `ws_peer_remote_mirror` all require and emit AEAD-encrypted payloads fail-closed).
+- Proper `reqwest::Url::parse` loopback validation in `mobile_self.rs` rejecting userinfo injection (`http://127.0.0.1:8187@evil`, `http://user@localhost:8187`) and non-loopback hosts.
+- Transitive cross-peer proxy bypass blocked fail-closed (`403 PEER_NOT_AUTHORIZED`) on `remote:*` / `TargetKind::PairedRemote` targets across observe, action, and live mirror WS routes.
+- Strict `pairing != authorization` enforcement via `PeerAccessScope`: `PairedUnauth` has empty scopes and is rejected (`403 PEER_NOT_AUTHORIZED`) on observe, UI tree, live mirror stream, audit, and control until explicitly authorized with matching scopes.
+- Non-loopback LAN IPv4 auto-detection for `--peer-bind 0.0.0.0:<port>` beacons (`resolve_advertised_peer_url` + zero-packet UDP route lookup `detect_lan_ipv4`), never advertising unreachable `127.0.0.1`.
 
 ## 5. Honest Limitations & Scope Boundaries
 

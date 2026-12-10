@@ -1,9 +1,10 @@
 use futures_util::StreamExt;
-use mgo_backends::RemotePeerBackend;
+use mgo_backends::{PEER_ACTION_AAD, RemotePeerBackend};
 use mgo_core::{
     Action, ActionOutcome, ControlBackend, ControlOwner, DiscoveredPeer, EffectVerdict, ErrorCode,
     FramePacket, PAIRING_TTL_MS, PeerChallenge, PeerPublicView, PeerTrustState, Platform,
-    SessionView, TargetKind, derive_x25519_shared_key, generate_x25519_keypair, hex_encode,
+    SessionView, TargetKind, derive_x25519_shared_key, generate_x25519_keypair, hex_encode, now_ms,
+    random_bytes_32, seal_peer_envelope, sign_peer_request,
 };
 use mgo_daemon::{
     AiActionResponse, DaemonConfig, DevicesResponse, LanDiscoveryConfig, start_daemon,
@@ -28,7 +29,7 @@ fn reserve_loopback_udp_port() -> SocketAddr {
 /// 5. AEAD-encrypted live mirror WS streaming + AEAD-encrypted remote AI action (`EffectVerdict::Confirmed`) + remote audit
 /// 6. Remote local human takeover -> 0ms `HUMAN_CONTROL_ACTIVE`
 /// 7. Peer revocation (`POST /api/v2/peer/revoke`) -> IMMEDIATELY terminates BOTH live video stream AND remote control (`PEER_REVOKED`)
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dual_daemon_lan_discovery_x25519_pairing_encrypted_stream_preemption_and_revocation() {
     let http = reqwest::Client::builder()
         .no_proxy()
@@ -219,7 +220,31 @@ async fn dual_daemon_lan_discovery_x25519_pairing_encrypted_stream_preemption_an
         other => panic!("expected Ai owner, got {other:?}"),
     };
 
-    // 3. `PairedUnauth` MUST block remote control AND remote live mirror streaming!
+    // 3. `PairedUnauth` MUST block observe, UI tree, audit, live mirror stream, AND remote control!
+    let remote_peer_client =
+        RemotePeerBackend::new("node-peer-ctrl", Arc::clone(&node_a.state.peers));
+    let unauth_obs_err = node_a
+        .state
+        .backend
+        .latest_rgba(&remote_dev.id)
+        .await
+        .expect_err("PairedUnauth must block observe screenshot");
+    assert_eq!(unauth_obs_err.error_code(), ErrorCode::PeerNotAuthorized);
+
+    let unauth_tree_err = node_a
+        .state
+        .backend
+        .ui_tree(&remote_dev.id)
+        .await
+        .expect_err("PairedUnauth must block ui_tree");
+    assert_eq!(unauth_tree_err.error_code(), ErrorCode::PeerNotAuthorized);
+
+    let unauth_audit_err = remote_peer_client
+        .fetch_remote_audit("node-peer-target", Some(10))
+        .await
+        .expect_err("PairedUnauth must block remote audit");
+    assert_eq!(unauth_audit_err.error_code(), ErrorCode::PeerNotAuthorized);
+
     let unauth_resp: AiActionResponse = http
         .post(format!(
             "{a_admin}/api/v2/sessions/{}/ai/action",
@@ -251,12 +276,62 @@ async fn dual_daemon_lan_discovery_x25519_pairing_encrypted_stream_preemption_an
 
     // Attempting live mirror stream while `PairedUnauth` must fail closed!
     let unauth_stream = node_a.state.backend.start_stream(&remote_dev.id).await;
-    assert!(
-        unauth_stream.is_err(),
-        "PairedUnauth must NOT be allowed to open live mirror stream"
+    assert_eq!(
+        unauth_stream
+            .err()
+            .expect("PairedUnauth must NOT be allowed to open live mirror stream")
+            .error_code(),
+        ErrorCode::PeerNotAuthorized
     );
 
-    // 4. Local human on Node B explicitly authorizes Node A (`observe` + `control`)
+    // 4a. Observe-only authorization unlocks observe/audit/stream while STILL blocking control!
+    let obs_only: PeerPublicView = http
+        .post(format!("{b_admin}/api/v2/peer/authorize"))
+        .json(&json!({
+            "peer_id": "node-peer-ctrl",
+            "scopes": ["observe"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(obs_only.state, PeerTrustState::Authorized);
+    assert!(
+        node_a
+            .state
+            .backend
+            .latest_rgba(&remote_dev.id)
+            .await
+            .is_ok()
+    );
+    let still_no_ctrl: AiActionResponse = http
+        .post(format!(
+            "{a_admin}/api/v2/sessions/{}/ai/action",
+            rs.session_id
+        ))
+        .json(&json!({
+            "lease_id": lease_id,
+            "expected_fence_epoch": ra.fence_epoch,
+            "operation_id": Uuid::new_v4(),
+            "action": Action::Tap { x: 110, y: 210 }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(
+        still_no_ctrl.outcome,
+        ActionOutcome::NotSent {
+            code: ErrorCode::PeerNotAuthorized,
+            ..
+        }
+    ));
+
+    // 4b. Local human on Node B explicitly authorizes Node A (`observe` + `control`)
     let auth_view: PeerPublicView = http
         .post(format!("{b_admin}/api/v2/peer/authorize"))
         .json(&json!({
@@ -339,8 +414,6 @@ async fn dual_daemon_lan_discovery_x25519_pairing_encrypted_stream_preemption_an
     );
 
     // 5c. Remote audit forwarding reports redacted remote_action + remote_mirror_open entries
-    let remote_peer_client =
-        RemotePeerBackend::new("node-peer-ctrl", Arc::clone(&node_a.state.peers));
     let remote_audit = remote_peer_client
         .fetch_remote_audit("node-peer-target", Some(20))
         .await
@@ -482,5 +555,171 @@ async fn dual_daemon_lan_discovery_x25519_pairing_encrypted_stream_preemption_an
     );
 
     node_a.shutdown().await;
+    node_b.shutdown().await;
+}
+
+/// Security regression test covering:
+/// - Unencrypted plaintext `POST /api/v2/peer/remote/action` rejected fail-closed (403 PEER_NOT_AUTHORIZED)
+/// - Transitive `remote:*` device rejected fail-closed (403 PEER_NOT_AUTHORIZED) on observe, action, AND mirror WS
+#[tokio::test]
+async fn daemon_rejects_plaintext_peer_actions_and_transitive_remote_proxying() {
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let node_b = start_daemon(DaemonConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        mock: true,
+        mock_devices: 1,
+        node_id: Some("node-sec-b".into()),
+        node_name: "Node B".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let b_url = node_b.base_url();
+
+    // Register an authorized peer `node-sec-a` on Node B with a known shared key.
+    let shared_key = [42u8; 32];
+    let shared_key_hex = hex_encode(&shared_key);
+    node_b
+        .state
+        .peers
+        .register_confirmed_peer(
+            "node-sec-a",
+            "Node A",
+            "http://127.0.0.1:1",
+            Platform::Macos,
+            &shared_key_hex,
+            true,
+        )
+        .unwrap();
+
+    // 1. Plaintext POST /api/v2/peer/remote/action (valid HMAC, NO AEAD) MUST fail closed with 403 PEER_NOT_AUTHORIZED!
+    let plain_body = serde_json::to_vec(&json!({
+        "device_id": "mock-android-01",
+        "action": Action::Tap { x: 10, y: 10 },
+        "simulate_unknown": false
+    }))
+    .unwrap();
+    let ts = now_ms();
+    let nonce = Uuid::new_v4().simple().to_string();
+    let sig = sign_peer_request(
+        &shared_key,
+        ts,
+        &nonce,
+        "POST",
+        "/api/v2/peer/remote/action",
+        &plain_body,
+    );
+    let plain_resp = http
+        .post(format!("{b_url}/api/v2/peer/remote/action"))
+        .header("Content-Type", "application/json")
+        .header("X-Mgo-Peer-Id", "node-sec-a")
+        .header("X-Mgo-Timestamp", ts.to_string())
+        .header("X-Mgo-Nonce", &nonce)
+        .header("X-Mgo-Signature", &sig)
+        .body(plain_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plain_resp.status(), reqwest::StatusCode::FORBIDDEN);
+    let plain_err: serde_json::Value = plain_resp.json().await.unwrap();
+    assert_eq!(plain_err["code"], "PEER_NOT_AUTHORIZED");
+
+    // 2. Transitive `remote:peer-c:dev-1` on observe -> 403 PEER_NOT_AUTHORIZED
+    let obs_path = "/api/v2/peer/remote/observe/remote:peer-c:dev-1";
+    let ts2 = now_ms();
+    let nonce2 = Uuid::new_v4().simple().to_string();
+    let sig2 = sign_peer_request(&shared_key, ts2, &nonce2, "GET", obs_path, b"");
+    let obs_resp = http
+        .get(format!("{b_url}{obs_path}"))
+        .header("X-Mgo-Peer-Id", "node-sec-a")
+        .header("X-Mgo-Timestamp", ts2.to_string())
+        .header("X-Mgo-Nonce", &nonce2)
+        .header("X-Mgo-Signature", &sig2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(obs_resp.status(), reqwest::StatusCode::FORBIDDEN);
+    let obs_err: serde_json::Value = obs_resp.json().await.unwrap();
+    assert_eq!(obs_err["code"], "PEER_NOT_AUTHORIZED");
+
+    // 3. Transitive `remote:peer-c:dev-1` on AEAD-encrypted action -> 403 PEER_NOT_AUTHORIZED
+    let trans_plain = serde_json::to_vec(&json!({
+        "device_id": "remote:peer-c:dev-1",
+        "action": Action::Tap { x: 10, y: 10 },
+        "simulate_unknown": false
+    }))
+    .unwrap();
+    let seed = random_bytes_32();
+    let mut aead_nonce = [0u8; 12];
+    aead_nonce.copy_from_slice(&seed[..12]);
+    let trans_ct =
+        seal_peer_envelope(&shared_key, &aead_nonce, PEER_ACTION_AAD, &trans_plain).unwrap();
+    let ts3 = now_ms();
+    let nonce3 = Uuid::new_v4().simple().to_string();
+    let sig3 = sign_peer_request(
+        &shared_key,
+        ts3,
+        &nonce3,
+        "POST",
+        "/api/v2/peer/remote/action",
+        &trans_ct,
+    );
+    let trans_resp = http
+        .post(format!("{b_url}/api/v2/peer/remote/action"))
+        .header("Content-Type", "application/octet-stream")
+        .header("X-Mgo-Encrypted", "chacha20poly1305")
+        .header("X-Mgo-Aead-Nonce", hex_encode(&aead_nonce))
+        .header("X-Mgo-Peer-Id", "node-sec-a")
+        .header("X-Mgo-Timestamp", ts3.to_string())
+        .header("X-Mgo-Nonce", &nonce3)
+        .header("X-Mgo-Signature", &sig3)
+        .body(trans_ct)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trans_resp.status(), reqwest::StatusCode::FORBIDDEN);
+    let trans_err: serde_json::Value = trans_resp.json().await.unwrap();
+    assert_eq!(trans_err["code"], "PEER_NOT_AUTHORIZED");
+
+    // 4. Transitive `remote:peer-c:dev-1` on real mirror WS upgrade -> HTTP 403 PEER_NOT_AUTHORIZED
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+    let ws_path = "/ws/v2/peer/remote/mirror/remote:peer-c:dev-1";
+    let ws_url = format!("ws://{}{ws_path}", node_b.addr);
+    let ts4 = now_ms();
+    let nonce4 = Uuid::new_v4().simple().to_string();
+    let sig4 = sign_peer_request(&shared_key, ts4, &nonce4, "GET", ws_path, b"");
+    let mut ws_req = ws_url.into_client_request().unwrap();
+    ws_req
+        .headers_mut()
+        .insert("x-mgo-peer-id", HeaderValue::from_static("node-sec-a"));
+    ws_req.headers_mut().insert(
+        "x-mgo-timestamp",
+        HeaderValue::from_str(&ts4.to_string()).unwrap(),
+    );
+    ws_req
+        .headers_mut()
+        .insert("x-mgo-nonce", HeaderValue::from_str(&nonce4).unwrap());
+    ws_req
+        .headers_mut()
+        .insert("x-mgo-signature", HeaderValue::from_str(&sig4).unwrap());
+    let ws_err = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect_err("transitive remote:* mirror WS must fail closed");
+    match ws_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+            let body = resp.body().as_ref().expect("403 JSON error body");
+            let parsed: serde_json::Value = serde_json::from_slice(body).unwrap();
+            assert_eq!(parsed["code"], "PEER_NOT_AUTHORIZED");
+        }
+        other => panic!("expected HTTP 403 error on transitive WS, got {other:?}"),
+    }
+
     node_b.shutdown().await;
 }

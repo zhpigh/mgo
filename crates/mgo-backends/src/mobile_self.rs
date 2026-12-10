@@ -109,25 +109,33 @@ fn validate_loopback_addr(addr: SocketAddr) -> Result<(), BackendError> {
 }
 
 fn validate_loopback_http_url(raw: &str) -> Result<String, BackendError> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    let rest = trimmed.strip_prefix("http://").ok_or_else(|| {
-        BackendError::InvalidInput(format!(
-            "mobile-self iOS bridge URL must use loopback http:// (got {trimmed})"
-        ))
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| {
+        BackendError::InvalidInput(format!("invalid mobile-self iOS bridge URL {trimmed}: {e}"))
     })?;
-    let host_port = rest.split('/').next().unwrap_or("");
-    let is_loopback = host_port == "127.0.0.1"
-        || host_port.starts_with("127.0.0.1:")
-        || host_port == "localhost"
-        || host_port.starts_with("localhost:")
-        || host_port == "[::1]"
-        || host_port.starts_with("[::1]:");
-    if !is_loopback {
+    if !matches!(parsed.scheme(), "http" | "https") {
         return Err(BackendError::InvalidInput(format!(
-            "refusing non-loopback iOS self bridge URL {trimmed}"
+            "mobile-self iOS bridge URL must use http:// or https:// (got scheme {})",
+            parsed.scheme()
         )));
     }
-    Ok(trimmed.to_string())
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(BackendError::InvalidInput(
+            "refusing mobile-self iOS bridge URL containing userinfo credentials".into(),
+        ));
+    }
+    let host = parsed.host_str().ok_or_else(|| {
+        BackendError::InvalidInput("mobile-self iOS bridge URL missing host".into())
+    })?;
+    let is_loopback =
+        host == "127.0.0.1" || host == "[::1]" || host.eq_ignore_ascii_case("localhost");
+    if !is_loopback {
+        return Err(BackendError::InvalidInput(format!(
+            "refusing non-loopback iOS self bridge host {host}"
+        )));
+    }
+    let port_suffix = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Ok(format!("{}://{host}{port_suffix}", parsed.scheme()))
 }
 
 async fn send_json_line_request(
@@ -1491,6 +1499,39 @@ mod tests {
         assert_eq!(d.target_kind, TargetKind::LocalMobile);
         assert_eq!(d.state, ConnectionState::Unavailable);
         assert!(!d.capabilities.touch);
+    }
+
+    #[test]
+    fn loopback_url_validator_rejects_userinfo_bypass_and_evil_hosts() {
+        // Valid loopback URLs accepted
+        assert_eq!(
+            validate_loopback_http_url("http://127.0.0.1:8187").unwrap(),
+            "http://127.0.0.1:8187"
+        );
+        assert_eq!(
+            validate_loopback_http_url("http://[::1]:8187/").unwrap(),
+            "http://[::1]:8187"
+        );
+        assert_eq!(
+            validate_loopback_http_url("https://localhost:8187").unwrap(),
+            "https://localhost:8187"
+        );
+
+        // Userinfo injection & non-loopback hosts MUST fail closed
+        for bad in [
+            "http://127.0.0.1:8187@evil",
+            "http://127.0.0.1@evil.example:8187",
+            "http://user:pass@127.0.0.1:8187",
+            "http://user@localhost:8187",
+            "http://127.0.0.1.evil.example:8187",
+            "http://localhost.evil.example:8187",
+            "http://192.168.1.10:8187",
+            "ftp://127.0.0.1:8187",
+        ] {
+            let err = validate_loopback_http_url(bad)
+                .expect_err(&format!("must reject malicious/non-loopback URL {bad}"));
+            assert_eq!(err.error_code(), ErrorCode::InvalidInput);
+        }
     }
 
     #[tokio::test]

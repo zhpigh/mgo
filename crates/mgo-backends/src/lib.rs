@@ -22,7 +22,9 @@ pub use mobile_self::{
     MAX_MOBILE_BRIDGE_LINE_BYTES, MobileBridgeRequest, MobileBridgeResponse, MobileSelfBackend,
 };
 pub use mock::MockBackend;
-pub use remote_peer::{PEER_ACTION_AAD, RemotePeerBackend};
+pub use remote_peer::{
+    PEER_ACTION_AAD, PEER_ACTION_RESP_AAD, PEER_AUDIT_AAD, PEER_OBSERVE_AAD, RemotePeerBackend,
+};
 pub use windows::WindowsDesktopBackend;
 
 use mgo_core::{CompositeBackend, ControlBackend, PeerRegistry};

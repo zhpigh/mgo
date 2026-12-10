@@ -34,8 +34,9 @@ pub const BEACON_MAX_CLOCK_SKEW_MS: u64 = 30_000;
 pub const DEFAULT_DISCOVERY_STALE_TTL_MS: u64 = 15_000;
 
 /// Explicit trust separation: `pairing != authorization`.
-/// A newly paired peer enters `PairedUnauth` (discovery only; ZERO control)
-/// and MUST receive explicit authorization before remote control or live mirror streaming is allowed.
+/// A newly paired peer enters `PairedUnauth` (ZERO observe/stream/audit/control permissions)
+/// and MUST receive explicit authorization with matching scopes before observe, live mirror,
+/// audit, or remote control is allowed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PeerTrustState {
@@ -43,6 +44,19 @@ pub enum PeerTrustState {
     PairedUnauth,
     Authorized,
     Revoked,
+}
+
+/// Required authorization scope for incoming peer mesh requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerAccessScope {
+    /// Device descriptor discovery metadata only (no screenshots, UI tree, audit, or control).
+    Discovery,
+    /// Read-only observation, screenshots, UI tree, live mirror video stream, and audit logs.
+    /// Requires `PeerTrustState::Authorized` AND explicit `"observe"` scope.
+    Observe,
+    /// Active remote device control.
+    /// Requires `PeerTrustState::Authorized` AND explicit `"control"` scope.
+    Control,
 }
 
 /// Minimal Ed25519-signed UDP LAN discovery beacon broadcast by an `mgo` node.
@@ -539,7 +553,7 @@ impl PeerRegistry {
             state: PeerTrustState::PairedUnauth,
             shared_key,
             identity_pubkey_hex: opts.remote_identity_pubkey_hex,
-            scopes: vec!["observe".to_string()],
+            scopes: Vec::new(),
             paired_at_ms: now_ms(),
             authorized_at_ms: None,
             revoked_at_ms: None,
@@ -586,7 +600,7 @@ impl PeerRegistry {
             scopes: if authorized {
                 vec!["observe".to_string(), "control".to_string()]
             } else {
-                vec!["observe".to_string()]
+                Vec::new()
             },
             paired_at_ms: now,
             authorized_at_ms: authorized.then_some(now),
@@ -668,9 +682,10 @@ impl PeerRegistry {
             .collect()
     }
 
-    /// Verifies an incoming HMAC-SHA256 authenticated peer request and checks required scope.
+    /// Verifies an incoming HMAC-SHA256 authenticated peer request and enforces
+    /// `pairing != authorization` for the requested `PeerAccessScope`.
     #[allow(clippy::too_many_arguments)]
-    pub fn verify_authenticated_request(
+    pub fn verify_authenticated_request_for_scope(
         &self,
         peer_id: &str,
         timestamp_ms: u64,
@@ -679,7 +694,7 @@ impl PeerRegistry {
         path: &str,
         body: &[u8],
         signature_hex: &str,
-        require_control: bool,
+        required_scope: PeerAccessScope,
     ) -> Result<PeerPublicView, (ErrorCode, String)> {
         let rec = self
             .get_record(peer_id)
@@ -695,22 +710,39 @@ impl PeerRegistry {
                     "peer pairing not confirmed".to_string(),
                 ));
             }
-            PeerTrustState::PairedUnauth if require_control => {
-                return Err((
-                    ErrorCode::PeerNotAuthorized,
-                    "peer is paired but NOT authorized for control (pairing != authorization)"
-                        .to_string(),
-                ));
-            }
-            PeerTrustState::Authorized
-                if require_control && !rec.scopes.iter().any(|s| s == "control") =>
-            {
-                return Err((
-                    ErrorCode::PeerNotAuthorized,
-                    "peer lacks control scope".to_string(),
-                ));
-            }
-            _ => {}
+            PeerTrustState::PairedUnauth => match required_scope {
+                PeerAccessScope::Discovery => {}
+                PeerAccessScope::Observe => {
+                    return Err((
+                        ErrorCode::PeerNotAuthorized,
+                        "peer is paired but NOT authorized for observe/stream/audit (pairing != authorization)"
+                            .to_string(),
+                    ));
+                }
+                PeerAccessScope::Control => {
+                    return Err((
+                        ErrorCode::PeerNotAuthorized,
+                        "peer is paired but NOT authorized for control (pairing != authorization)"
+                            .to_string(),
+                    ));
+                }
+            },
+            PeerTrustState::Authorized => match required_scope {
+                PeerAccessScope::Discovery => {}
+                PeerAccessScope::Observe if !rec.scopes.iter().any(|s| s == "observe") => {
+                    return Err((
+                        ErrorCode::PeerNotAuthorized,
+                        "peer lacks observe scope".to_string(),
+                    ));
+                }
+                PeerAccessScope::Control if !rec.scopes.iter().any(|s| s == "control") => {
+                    return Err((
+                        ErrorCode::PeerNotAuthorized,
+                        "peer lacks control scope".to_string(),
+                    ));
+                }
+                _ => {}
+            },
         }
 
         // Replay window check (60 seconds).
@@ -747,6 +779,37 @@ impl PeerRegistry {
         }
 
         Ok(PeerPublicView::from(&rec))
+    }
+
+    /// Verifies an incoming HMAC-SHA256 authenticated peer request (`require_control = false`
+    /// requires `PeerAccessScope::Observe`; `require_control = true` requires `PeerAccessScope::Control`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_authenticated_request(
+        &self,
+        peer_id: &str,
+        timestamp_ms: u64,
+        nonce: &str,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        signature_hex: &str,
+        require_control: bool,
+    ) -> Result<PeerPublicView, (ErrorCode, String)> {
+        let scope = if require_control {
+            PeerAccessScope::Control
+        } else {
+            PeerAccessScope::Observe
+        };
+        self.verify_authenticated_request_for_scope(
+            peer_id,
+            timestamp_ms,
+            nonce,
+            method,
+            path,
+            body,
+            signature_hex,
+            scope,
+        )
     }
 }
 
@@ -825,11 +888,12 @@ mod tests {
         assert_eq!(ch.pairing_code.len(), 6);
         assert!(ch.verify_signature().is_ok());
 
-        // Confirm enters PairedUnauth
+        // Confirm enters PairedUnauth with ZERO scopes
         let view = reg
             .confirm_pairing(ch.pairing_id, &ch.pairing_code)
             .unwrap();
         assert_eq!(view.state, PeerTrustState::PairedUnauth);
+        assert!(view.scopes.is_empty());
 
         let rec = reg.get_record(&ch.peer_id).unwrap();
         let ts = now_ms();
@@ -842,8 +906,8 @@ mod tests {
             b"{}",
         );
 
-        // Observe allowed, control rejected before explicit authorization
-        assert!(
+        // Both observe AND control MUST be rejected before explicit authorization (pairing != authorization)
+        assert_eq!(
             reg.verify_authenticated_request(
                 &ch.peer_id,
                 ts,
@@ -852,6 +916,50 @@ mod tests {
                 "/api/v2/peer/remote/action",
                 b"{}",
                 &sig,
+                false
+            )
+            .unwrap_err()
+            .0,
+            ErrorCode::PeerNotAuthorized
+        );
+        assert_eq!(
+            reg.verify_authenticated_request(
+                &ch.peer_id,
+                ts,
+                "n1",
+                "POST",
+                "/api/v2/peer/remote/action",
+                b"{}",
+                &sig,
+                true
+            )
+            .unwrap_err()
+            .0,
+            ErrorCode::PeerNotAuthorized
+        );
+
+        // Observe-only authorization allows observe but still blocks control
+        let obs_auth = reg
+            .authorize_peer(&ch.peer_id, vec!["observe".into()])
+            .unwrap();
+        assert_eq!(obs_auth.state, PeerTrustState::Authorized);
+        let sig_obs = sign_peer_request(
+            &rec.shared_key,
+            ts,
+            "n1-obs",
+            "GET",
+            "/api/v2/peer/remote/observe/dev-1",
+            b"",
+        );
+        assert!(
+            reg.verify_authenticated_request(
+                &ch.peer_id,
+                ts,
+                "n1-obs",
+                "GET",
+                "/api/v2/peer/remote/observe/dev-1",
+                b"",
+                &sig_obs,
                 false
             )
             .is_ok()
