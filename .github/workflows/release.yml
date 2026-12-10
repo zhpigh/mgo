@@ -191,6 +191,40 @@ jobs:
           Remove-Item -LiteralPath $stageDir -Recurse -Force
           Get-Item $archivePath | Format-Table Name, Length
 
+      - name: Package Windows desktop bundle (.zip)
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:VERSION -match '[\x00-\x1F\x7F]' -or $env:VERSION -cnotmatch '^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}\z') {
+            throw "Invalid version label: $env:VERSION"
+          }
+          & .\scripts\package-windows-desktop.ps1 `
+            -BinDir "target\$env:TARGET\release" `
+            -OutDir "dist" `
+            -Version $env:VERSION `
+            -Arch "x86_64"
+          $desktopZip = "dist\mgo-$env:VERSION-windows-x86_64-desktop.zip"
+          if (-not (Test-Path -LiteralPath $desktopZip -PathType Leaf)) {
+            throw "Expected Windows desktop bundle not found: $desktopZip"
+          }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $desktopZip).Path)
+          try {
+            $entries = @($zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
+            foreach ($need in @('mgo.exe', 'mgo-desktop.exe', 'mgo.ico', 'install-desktop.ps1', 'uninstall-desktop.ps1')) {
+              if (-not ($entries | Where-Object { $_.EndsWith("/$need") })) {
+                throw "Windows desktop zip missing expected entry: $need"
+              }
+            }
+          } finally {
+            $zip.Dispose()
+          }
+          Get-Item -LiteralPath $desktopZip | Format-Table Name, Length
+
       - name: Upload target archive artifact
         uses: actions/upload-artifact@v4
         with:
@@ -224,14 +258,15 @@ jobs:
           cd dist
           shopt -s nullglob
           ARCHIVES=(mgo-*.tar.gz mgo-*.zip)
-          if [[ ${#ARCHIVES[@]} -ne 5 ]]; then
-            echo "Expected 5 release archives (3 platform archives + macOS mgo.app.zip + Linux XDG desktop.tar.gz), found ${#ARCHIVES[@]}" >&2
+          if [[ ${#ARCHIVES[@]} -ne 6 ]]; then
+            echo "Expected 6 release archives (3 platform archives + macOS mgo.app.zip + Linux XDG desktop.tar.gz + Windows desktop.zip), found ${#ARCHIVES[@]}" >&2
             ls -la
             exit 1
           fi
           MAC_APP=(mgo-*-macos-arm64-app.zip)
           LINUX_DESKTOP=(mgo-*-linux-x86_64-desktop.tar.gz)
-          if [[ ${#MAC_APP[@]} -ne 1 || ${#LINUX_DESKTOP[@]} -ne 1 ]]; then
+          WIN_DESKTOP=(mgo-*-windows-x86_64-desktop.zip)
+          if [[ ${#MAC_APP[@]} -ne 1 || ${#LINUX_DESKTOP[@]} -ne 1 || ${#WIN_DESKTOP[@]} -ne 1 ]]; then
             echo "Missing expected native desktop bundle artifacts" >&2
             ls -la
             exit 1

@@ -56,7 +56,7 @@ try {
   if (init.result.serverInfo.name !== "mgo-mcp") throw new Error("bad serverInfo");
 
   const list = await rpc("tools/list");
-  if (list.result.tools.length !== 12) throw new Error(`expected 12 tools, got ${list.result.tools.length}`);
+  if (list.result.tools.length !== 14) throw new Error(`expected 14 tools, got ${list.result.tools.length}`);
 
   const sess = await callTool("mgo_open_session", { device_id: deviceId });
   const sid = sess.session_id;
@@ -73,7 +73,7 @@ try {
   const status = await callTool("mgo_session_status", { session_id: sid });
   if (status.owner.kind !== "ai") throw new Error("expected ai owner");
 
-  console.log(`OK: mcp-smoke.mjs drove ${deviceId} via 12-tool mgo mcp (effect=${act.outcome.verified_effect})`);
+  console.log(`OK: mcp-smoke.mjs drove ${deviceId} via 14-tool mgo mcp (effect=${act.outcome.verified_effect})`);
 } finally {
   child.stdin.end();
   rl.close();

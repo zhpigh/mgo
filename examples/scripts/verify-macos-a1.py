@@ -5,7 +5,7 @@ Starts a real non-mock `mgo daemon` on an ephemeral loopback port and an isolate
 floating Cocoa scratch window (`macos-scratch-window.swift`), then drives ONLY the
 scratch window through all three AI harness surfaces:
   1. CLI (`mgo doctor --json`, `mgo sessions`, `mgo observe`, `mgo action --json`, `mgo takeover/release`, `mgo audit`)
-  2. MCP stdio JSON-RPC 2.0 (`mgo mcp` 12-tool interface)
+  2. MCP stdio JSON-RPC 2.0 (`mgo mcp` 14-tool interface)
   3. Direct REST cross-session 0ms human preemption (S1 human/input preempts S2 AI)
 
 Never touches any user application and cleanly closes both scratch window and daemon on exit.
@@ -232,7 +232,7 @@ def main() -> int:
             init = mcp_rpc(1, "initialize", {})
             assert init["result"]["serverInfo"]["name"] == "mgo-mcp"
             tools = mcp_rpc(2, "tools/list", {})["result"]["tools"]
-            assert len(tools) == 12
+            assert len(tools) == 14
 
             mcp_devs = mcp_tool(3, "mgo_devices", {})["devices"]
             assert any(d["id"] == DEVICE_ID and not d["is_mock"] for d in mcp_devs)

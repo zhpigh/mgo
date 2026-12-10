@@ -28,8 +28,8 @@ Use **`mgo`** (strictly lowercase product name across all platforms) to observe 
 
 ## 4 First-Class AI Harness Surfaces
 
-1. **MCP Server (`mgo mcp`, 12 stdio JSON-RPC 2.0 tools — preferred for AI harnesses)**:
-   - Tools (12): `mgo_devices`, `mgo_open_session`, `mgo_session_status`, `mgo_observe`, `mgo_ai_acquire`, `mgo_action`, `mgo_launch_app`, `mgo_human_takeover`, `mgo_human_release`, `mgo_peer_list`, `mgo_peer_pair`, `mgo_audit`.
+1. **MCP Server (`mgo mcp`, 14 stdio JSON-RPC 2.0 tools — preferred for AI harnesses)**:
+   - Tools (14): `mgo_devices`, `mgo_open_session`, `mgo_session_status`, `mgo_observe`, `mgo_ai_acquire`, `mgo_action`, `mgo_launch_app`, `mgo_human_takeover`, `mgo_human_release`, `mgo_peer_list`, `mgo_peer_pair`, `mgo_audit`, `mgo_metrics`, `mgo_doctor`.
    - Client config snippet:
      ```json
      {
@@ -45,7 +45,7 @@ Use **`mgo`** (strictly lowercase product name across all platforms) to observe 
    - Portable operational runbook and safety contract (companion pre-flight helper in repo: `skills/mgo-control/scripts/preflight.sh`).
 3. **Scriptable CLI (`mgo ... --json`)**:
    - Every subcommand supports `--json` and predictable exit codes (`0` on success, non-zero on error or rejected control):
-     `doctor` (`--strict`), `devices`, `sessions` (`list`/`open`/`status`/`close`), `observe`, `action` (`tap`/`swipe`/`key`/`text`/`launch-app`/`home`/`back`), `approve`, `takeover`, `release`, `audit`, `peer` (`discover`/`init`/`confirm`/`authorize`/`list`/`revoke`; alias `pair`), `ui` (alias `desktop`), `daemon`, `verify`, `mcp`.
+     `doctor` (`--strict`), `stats`, `devices`, `sessions` (`list`/`open`/`status`/`close`), `observe`, `action` (`tap`/`swipe`/`key`/`text`/`launch-app`/`home`/`back`), `approve`, `takeover`, `release`, `audit`, `peer` (`discover`/`init`/`confirm`/`authorize`/`list`/`revoke`; alias `pair`), `ui` (alias `desktop`), `daemon`, `verify`, `mcp`.
 4. **Custom Scripts & Loopback HTTP/WS API (`examples/scripts/`)**:
    - Loopback REST v2 (`/api/v2/*`) and live mirror WebSocket (`/ws/v2/sessions/{id}/mirror`), with ready-to-run references:
      - `examples/scripts/drive-target.sh` (Shell + CLI `--json`)
@@ -62,6 +62,7 @@ Always run read-only diagnostics and discovery before opening sessions or mutati
    ```sh
    mgo doctor --json
    ```
+   - Or MCP `mgo_doctor` (bounded read-only diagnostics).
    - Inspect `host`, `android`, `ios`, `harmonyos`, `runtime`, and `checks[]` (`{ component, status: "ok"|"warn"|"missing", summary, fix_hint }`).
    - Default `mgo doctor --json` exits `0` even on headless hosts without attached phones; pass `--strict` only when missing dependencies should fail fast with exit code `1`.
    - If `runtime.daemon_reachable` is `false`, start `mgo daemon` (add `--peer-bind 0.0.0.0:17321` for LAN peer discovery, or `--mock` for synthetic testing).
@@ -82,8 +83,9 @@ Always run read-only diagnostics and discovery before opening sessions or mutati
    - MCP `mgo_action(session_id, lease_id, expected_fence_epoch, operation_id, action)` / `mgo_launch_app(session_id, app_id)` or `mgo action --session <session_id> --operation-id <uuid> <kind> --json`.
    - Generate one UUID `operation_id` per logical intent. Reuse the exact same `operation_id` only to query a cached result.
    - Inspect `outcome.status` (`sent`, `not_sent`, `outcome_unknown`) and `outcome.verified_effect` (`confirmed`, `unchanged`, `ambiguous`, `skipped`).
-7. **Verify redacted audit coverage**:
+7. **Verify redacted audit coverage & live telemetry**:
    - MCP `mgo_audit(session_id)` or `mgo audit --session <session_id> --json`.
+   - MCP `mgo_metrics` or `mgo stats --json` for real-time redacted daemon telemetry (uptime, active sessions, frames sent/dropped, WS p50/p95 ms, pending approvals, audit bytes; zero secrets/tokens).
 
 ## Mandatory Security Invariants (Fail-Closed)
 

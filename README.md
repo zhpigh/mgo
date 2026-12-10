@@ -22,7 +22,7 @@
 ```text
   ┌──────────────────────────┐        ┌─────────────────────────────────────────┐
   │   人类操作 (Human UX)     │        │      AI Harness (全方向一等公民)         │
-  │  • mgo-desktop (Rust GPU)│        │  • MCP Server (`mgo mcp`, 12 tools)     │
+  │  • mgo-desktop (Rust GPU)│        │  • MCP Server (`mgo mcp`, 14 tools)     │
   │  • 移动/2in1 超薄原生壳   │        │  • Agent Skill (`skills/mgo-control`)   │
   │  • Mirror UI (Web 回退)  │        │  • Scriptable CLI (`mgo ... --json`)    │
   └────────────┬─────────────┘        │  • 自定义脚本 (Loopback HTTP / WS API)   │
@@ -52,7 +52,7 @@
 |---|---|---|
 | **4 大桌面 OS** | **macOS** | `MacosDesktopBackend`（只读 TCC + CoreGraphics + `screencapture`）+ `mgo-desktop`（Metal / VideoToolbox）+ 原生 `mgo.app` 打包器 |
 | | **Linux** | `LinuxDesktopBackend`（纯 Rust `x11rb` + `xtest` X11/Xvfb，以及 Wayland `xdg-desktop-portal` 路径隔离，无 portal 时显式 fail-closed）+ `mgo-desktop`（Vulkan / GLES）+ XDG 桌面打包器 |
-| | **Windows** | `WindowsDesktopBackend`（Win32 GDI + `SendInput`；安全桌面 fail-closed）+ `mgo-desktop`（DX12 / Vulkan） |
+| | **Windows** | `WindowsDesktopBackend`（Win32 GDI + `SendInput`；安全桌面 fail-closed）+ `mgo-desktop`（DX12 / Vulkan）+ 原生 Windows 桌面打包器 |
 | | **HarmonyOS Desktop (PC / `2in1`)** | [`mobile/harmonyos/`](mobile/harmonyos/README.md) 统一 Stage Model 包（`deviceTypes: ["phone", "tablet", "2in1"]`），宽屏多机 Grid + 鼠标/滚轮/物理键盘 0ms 抢占与弹窗按键隔离 |
 | **3 大移动 OS** | **iOS** | 挂载控制 `IosBackend`（CoreMediaIO + VideoToolbox USB 镜像恢复 + 5-iPhone 并发 UDID 隔离 + 零 AX `/health` + MIT `ios-runner` XCUITest）；本机端 [`mobile/ios/MgoApp/`](mobile/ios/MgoApp/README.md)（SwiftUI + `mgo-mobile-ffi`） |
 | | **Android** | 挂载控制 `AndroidBackend`（Apache-2.0 `scrcpy-server 5.0.1` 已验证原生二进制控制协议路由：中文/Unicode 剪贴板粘贴、滚轮、键码与 10-Android SCID/端口隔离 + `adb`）；本机端 [`mobile/android/`](mobile/android/app/README.md)（Kotlin + `MediaCodec` + `MgoSelfBridgeService`） |
@@ -73,8 +73,8 @@
 
 无论目标是本机桌面、USB 挂载手机、端侧移动运行环境还是已授权远端节点，AI Harness 均通过 **4 种统一原生表面** 驱动：
 
-1. **MCP Server（`mgo mcp`，12 个 stdio JSON-RPC 2.0 工具）**
-   - 完整 12 工具：`mgo_devices`、`mgo_open_session`、`mgo_session_status`、`mgo_observe`、`mgo_ai_acquire`、`mgo_action`、`mgo_launch_app`、`mgo_human_takeover`、`mgo_human_release`、`mgo_peer_list`、`mgo_peer_pair`、`mgo_audit`。
+1. **MCP Server（`mgo mcp`，14 个 stdio JSON-RPC 2.0 工具）**
+   - 完整 14 工具：`mgo_devices`、`mgo_open_session`、`mgo_session_status`、`mgo_observe`、`mgo_ai_acquire`、`mgo_action`、`mgo_launch_app`、`mgo_human_takeover`、`mgo_human_release`、`mgo_peer_list`、`mgo_peer_pair`、`mgo_audit`、`mgo_metrics`、`mgo_doctor`。
    - 适用于 Claude Code / Claude Desktop / Codex / Antigravity / Cursor 等 MCP 客户端的即贴配置：
      ```json
      {
@@ -158,7 +158,7 @@
 | [`crates/mgo-core`](crates/mgo-core/Cargo.toml) | 领域模型（DTO）、0ms 抢占会话状态机与 `fence_epoch`、`operation_id` 三态幂等与 `OutcomeUnknown` 封存、HMAC-SHA256 高风险审批策略、4 层 RGBA 效果验证器、脱敏 JSONL 审计日志、`PeerRegistry`（Ed25519 发现 + X25519 协商 + ChaCha20-Poly1305 AEAD）、统一 `ControlBackend` / `CompositeBackend` Trait。 |
 | [`crates/mgo-backends`](crates/mgo-backends/Cargo.toml) | 全平台后端实现：`macos`、`windows`、`linux`、`android`（`scrcpy-server 5.0.1` + `adb`）、`ios`（CoreMediaIO + `ios-runner` / Windows AMDS 探测）、`harmonyos`（`hdc` + `uitest`）、`mobile_self`（方向 C）、`remote_peer`（方向 D AEAD 代理）及显式 `--mock` 后端。 |
 | [`crates/mgo-daemon`](crates/mgo-daemon/Cargo.toml) | 本地回环（默认 `127.0.0.1:17320`）`tokio` + `axum` 守护进程：提供 REST v2、加密 Peer Mesh 路由、LAN UDP 发现广播、H.264/PNG 实时镜像 WebSocket、0ms 人类抢占及内嵌 Mirror UI。 |
-| [`crates/mgo-cli`](crates/mgo-cli/Cargo.toml) | 统一 `mgo` 命令行二进制：`daemon`、`ui`（别名 `desktop`）、`doctor`、`verify`、`devices`、`sessions`、`observe`、`action`、`approve`、`takeover`、`release`、`audit`、`peer`（别名 `pair`）与 `mcp`（12 工具 stdio MCP Server）。 |
+| [`crates/mgo-cli`](crates/mgo-cli/Cargo.toml) | 统一 `mgo` 命令行二进制：`daemon`、`ui`（别名 `desktop`）、`doctor`、`stats`、`verify`、`devices`、`sessions`、`observe`、`action`、`approve`、`takeover`、`release`、`audit`、`peer`（别名 `pair`）与 `mcp`（14 工具 stdio MCP Server）。 |
 | [`crates/mgo-desktop`](crates/mgo-desktop/Cargo.toml) | 纯原生 Rust + GPU（`winit` + `wgpu`）极简多设备桌面镜像客户端，内置 VideoToolbox 硬件解码 + `openh264` 软解与 `--smoke-mock` 无头回归验证。 |
 | [`crates/mgo-mobile-ffi`](crates/mgo-mobile-ffi/Cargo.toml) | 面向 iOS / Android / HarmonyOS（含 `2in1`）的共享 Rust 核心静态/动态库（C-ABI + UTF-16 JNI），内置本地 `mgo-daemon`、方向 C 端侧桥接与 AEAD Peer Mesh。 |
 
@@ -171,7 +171,7 @@
 | [`mobile/`](mobile/README.md) | 方向 C 端侧协议与三端超薄原生壳：[`mobile/ios/MgoApp/`](mobile/ios/MgoApp/README.md)、[`mobile/android/`](mobile/android/app/README.md)、[`mobile/harmonyos/`](mobile/harmonyos/README.md)（含 HarmonyOS Desktop `2in1`） |
 | [`skills/mgo-control/`](skills/mgo-control/SKILL.md) | 面向 AI Harness 的标准 Agent Skill 定义 |
 | `examples/scripts/` | CLI `--json`、MCP stdio 与真机验证脚本（[`drive-target.sh`](examples/scripts/drive-target.sh)、[`mcp-smoke.py`](examples/scripts/mcp-smoke.py)、[`mcp-smoke.mjs`](examples/scripts/mcp-smoke.mjs)、[`multi-phone-mcp-demo.py`](examples/scripts/multi-phone-mcp-demo.py)、[`verify-macos-a1.py`](examples/scripts/verify-macos-a1.py)、[`verify-ios-d2-to-mac.py`](examples/scripts/verify-ios-d2-to-mac.py)） |
-| `scripts/` | 跨平台安装、原生打包与合规门禁（[`install.sh`](scripts/install.sh)、[`install.ps1`](scripts/install.ps1)、[`package-macos-app.sh`](scripts/package-macos-app.sh)、[`package-linux-desktop.sh`](scripts/package-linux-desktop.sh)、[`check-licenses.py`](scripts/check-licenses.py)） |
+| `scripts/` | 跨平台安装、原生打包与合规门禁（[`install.sh`](scripts/install.sh)、[`install.ps1`](scripts/install.ps1)、[`package-macos-app.sh`](scripts/package-macos-app.sh)、[`package-linux-desktop.sh`](scripts/package-linux-desktop.sh)、[`package-windows-desktop.ps1`](scripts/package-windows-desktop.ps1)、[`check-licenses.py`](scripts/check-licenses.py)） |
 | `docs/` | 权威链路矩阵 [`docs/phase1-matrix.md`](docs/phase1-matrix.md) 与真机验收手册 [`docs/hardware-verification-runbook.md`](docs/hardware-verification-runbook.md) |
 | `evidence/` | 可复现的真机证据、二进制体积、并发烟测与代码/CI 审计记录（如 [`a1-macos-local`](evidence/a1-macos-local-2026-12-10.md)、[`b2-mac-iphone`](evidence/b2-mac-iphone-2026-12-10.md)、[`c2-iphone-self`](evidence/c2-iphone-self-2026-12-11.md)、[`d2-iphone-to-mac`](evidence/d2-iphone-to-mac-2026-12-11.md)） |
 | 开源治理文档 | [`LICENSE`](LICENSE)（Apache-2.0）、[`SECURITY.md`](SECURITY.md)、[`CONTRIBUTING.md`](CONTRIBUTING.md)、[`CHANGELOG.md`](CHANGELOG.md) |
@@ -213,7 +213,7 @@ mgo devices --json
 # 发现局域网内启用了 --peer-bind 的 MgoNode 节点
 mgo peer discover --json
 
-# 启动 12 工具 stdio JSON-RPC 2.0 MCP Server 供 AI Harness 连接
+# 启动 14 工具 stdio JSON-RPC 2.0 MCP Server 供 AI Harness 连接
 mgo mcp --daemon-url http://127.0.0.1:17320
 ```
 
@@ -240,11 +240,14 @@ cargo build --release -p mgo-cli -p mgo-desktop
 ./scripts/package-linux-desktop.sh --bin-dir target/release --out dist
 ```
 
-**Windows PowerShell（[`scripts/install.ps1`](scripts/install.ps1)）：**
+**Windows PowerShell（[`scripts/install.ps1`](scripts/install.ps1) / [`scripts/package-windows-desktop.ps1`](scripts/package-windows-desktop.ps1)）：**
 
 ```powershell
 cargo build --release -p mgo-cli -p mgo-desktop
 .\scripts\install.ps1 -FromLocal .\target\release -InstallSkill
+
+# 构建零外部依赖的 Windows 桌面应用包（含 mgo.ico 与开始菜单 install/uninstall-desktop.ps1）
+.\scripts\package-windows-desktop.ps1 -BinDir .\target\release -OutDir .\dist
 ```
 
 安装完成后，脚本会自动检查可选平台工具（`adb`、`scrcpy-server`、`xcdevice`、`hdc`、`ffmpeg`、`xdotool`），打印即贴 MCP JSON 配置，并立即执行 `mgo doctor --json`。
