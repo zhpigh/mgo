@@ -34,6 +34,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cfg.audit_path = Some(PathBuf::from(val));
                 }
             }
+            "--peer-bind" => {
+                if let Some(val) = args.next() {
+                    cfg.peer_bind_addr = Some(val.parse::<SocketAddr>()?);
+                }
+            }
+            "--no-lan-discovery" => cfg.disable_lan_discovery = true,
             other => {
                 return Err(format!("unknown argument: {other}").into());
             }

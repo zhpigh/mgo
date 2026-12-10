@@ -346,9 +346,14 @@ async fn poll_devices(
         .collect();
 
     for id in removed_ids {
-        if let Some(handle) = workers.remove(&id) {
+        if let Some(mut handle) = workers.remove(&id) {
             let _ = handle.cancel_tx.send(true);
-            let _ = tokio::time::timeout(Duration::from_millis(500), handle.join).await;
+            if tokio::time::timeout(Duration::from_millis(500), &mut handle.join)
+                .await
+                .is_err()
+            {
+                handle.join.abort();
+            }
         }
         let sid = {
             let mut guard = store.lock().expect("tile store lock");
@@ -444,8 +449,13 @@ async fn shutdown_all(
     for handle in workers.values() {
         let _ = handle.cancel_tx.send(true);
     }
-    for (_, handle) in workers.drain() {
-        let _ = tokio::time::timeout(Duration::from_millis(500), handle.join).await;
+    for (_, mut handle) in workers.drain() {
+        if tokio::time::timeout(Duration::from_millis(500), &mut handle.join)
+            .await
+            .is_err()
+        {
+            handle.join.abort();
+        }
     }
     let session_ids = store.lock().expect("tile store lock").all_session_ids();
     let count = session_ids.len();
@@ -497,40 +507,53 @@ async fn run_device_worker(
     let mut active_session: Option<Uuid> = None;
 
     while !*cancel_rx.borrow() {
-        // 1. Ensure an open daemon session for this device.
+        // 1. Ensure an open daemon session for this device (cancellable on shutdown).
         let session_id = match active_session {
             Some(sid) => sid,
-            None => match open_session(&http, &base_url, &device_id).await {
-                Ok(view) => {
-                    active_session = Some(view.session_id);
-                    if let Some(tile) = store
-                        .lock()
-                        .expect("tile store lock")
-                        .tiles
-                        .get_mut(&device_id)
-                    {
-                        tile.session_id = Some(view.session_id);
-                        tile.owner = view.owner;
-                        tile.fence_epoch = view.fence_epoch;
+            None => {
+                let open_res = tokio::select! {
+                    biased;
+                    _ = wait_for_cancel(&mut cancel_rx) => break,
+                    res = open_session(&http, &base_url, &device_id) => res,
+                };
+                match open_res {
+                    Ok(view) => {
+                        active_session = Some(view.session_id);
+                        if let Some(tile) = store
+                            .lock()
+                            .expect("tile store lock")
+                            .tiles
+                            .get_mut(&device_id)
+                        {
+                            tile.session_id = Some(view.session_id);
+                            tile.owner = view.owner;
+                            tile.fence_epoch = view.fence_epoch;
+                        }
+                        wake();
+                        view.session_id
                     }
-                    wake();
-                    view.session_id
-                }
-                Err(err) => {
-                    debug!(device = %device_id, error = %err, "session open failed; backing off");
-                    set_reconnecting(&store, &device_id, true, &wake);
-                    if sleep_or_cancel(RECONNECT_BACKOFF_MS[backoff_idx], &mut cancel_rx).await {
-                        break;
+                    Err(err) => {
+                        debug!(device = %device_id, error = %err, "session open failed; backing off");
+                        set_reconnecting(&store, &device_id, true, &wake);
+                        if sleep_or_cancel(RECONNECT_BACKOFF_MS[backoff_idx], &mut cancel_rx).await
+                        {
+                            break;
+                        }
+                        backoff_idx = (backoff_idx + 1).min(RECONNECT_BACKOFF_MS.len() - 1);
+                        continue;
                     }
-                    backoff_idx = (backoff_idx + 1).min(RECONNECT_BACKOFF_MS.len() - 1);
-                    continue;
                 }
-            },
+            }
         };
 
-        // 2. Connect live mirror WebSocket.
+        // 2. Connect live mirror WebSocket (cancellable on shutdown).
         let ws_url = http_to_ws_url(&base_url, session_id);
-        let ws_stream = match tokio_tungstenite::connect_async(&ws_url).await {
+        let ws_connect = tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel_rx) => break,
+            res = tokio_tungstenite::connect_async(&ws_url) => res,
+        };
+        let ws_stream = match ws_connect {
             Ok((stream, _)) => stream,
             Err(err) => {
                 debug!(device = %device_id, error = %err, "ws connect failed; reopening session");
@@ -678,9 +701,148 @@ fn set_reconnecting(
     wake();
 }
 
+async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    while cancel_rx.changed().await.is_ok() {
+        if *cancel_rx.borrow() {
+            return;
+        }
+    }
+}
+
 async fn sleep_or_cancel(ms: u64, cancel_rx: &mut watch::Receiver<bool>) -> bool {
     tokio::select! {
+        biased;
+        _ = wait_for_cancel(cancel_rx) => true,
         _ = sleep(Duration::from_millis(ms)) => *cancel_rx.borrow(),
-        _ = cancel_rx.changed() => *cancel_rx.borrow(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn shutdown_cancels_stalled_connect_within_budget_and_deletes_sessions() {
+        // Serve a synthetic daemon where `/api/v2/devices` returns 1 ready device,
+        // `POST /api/v2/sessions` returns a session ID, and WS upgrade stalls intentionally,
+        // while `DELETE /api/v2/sessions/{id}` succeeds and records cleanup.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deleted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let deleted_srv = Arc::clone(&deleted);
+        let sid = Uuid::new_v4();
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let deleted_srv = Arc::clone(&deleted_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    if first.starts_with("GET /ws/") {
+                        // Stall WS handshake intentionally to verify `cancel_rx` interrupts it immediately.
+                        sleep(Duration::from_secs(10)).await;
+                        return;
+                    }
+                    let (status, body) = if first.starts_with("GET /api/v2/devices") {
+                        let resp = serde_json::json!({
+                            "node": {
+                                "node_id": "node-stall",
+                                "node_name": "stall",
+                                "platform": "macos",
+                                "version": "2.0.0",
+                                "is_mock": true
+                            },
+                            "devices": [{
+                                "id": "mock-stall-01",
+                                "name": "Stall Mock",
+                                "platform": "android",
+                                "target_kind": "attached_phone",
+                                "state": "ready",
+                                "is_mock": true,
+                                "width": 360,
+                                "height": 640,
+                                "node_id": "node-stall",
+                                "capabilities": {
+                                    "video_stream": true,
+                                    "screenshot_rgba": true,
+                                    "ui_tree": true,
+                                    "touch": true,
+                                    "pointer": false,
+                                    "keyboard": true,
+                                    "text_input": true,
+                                    "launch_app": true,
+                                    "clipboard_readback": false,
+                                    "human_preemption": true
+                                }
+                            }]
+                        });
+                        ("200 OK", serde_json::to_string(&resp).unwrap())
+                    } else if first.starts_with("POST /api/v2/sessions") {
+                        let view = SessionView {
+                            session_id: sid,
+                            device_id: "mock-stall-01".to_string(),
+                            is_mock: true,
+                            owner: ControlOwner::Idle,
+                            fence_epoch: 1,
+                            created_at_ms: 1,
+                            last_activity_ms: 1,
+                        };
+                        ("201 Created", serde_json::to_string(&view).unwrap())
+                    } else if first.starts_with("DELETE /api/v2/sessions/") {
+                        deleted_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        ("200 OK", "{}".to_string())
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+                    let raw = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                });
+            }
+        });
+
+        let handle = DaemonClientHandle::spawn(
+            &tokio::runtime::Handle::current(),
+            format!("http://{addr}"),
+            Duration::from_millis(50),
+            Arc::new(|| {}),
+        );
+
+        // Wait until worker opens the session and enters the stalled `connect_async`.
+        let mut opened = false;
+        for _ in 0..40 {
+            if handle.snapshots().iter().any(|s| s.session_id == Some(sid)) {
+                opened = true;
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            opened,
+            "worker should have opened session before stalling on WS"
+        );
+
+        let t0 = std::time::Instant::now();
+        let cleaned = handle.shutdown_async().await;
+        let elapsed = t0.elapsed();
+        assert_eq!(cleaned, 1);
+        assert_eq!(deleted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "shutdown should cancel stalled connect_async well within budget (took {elapsed:?})"
+        );
+        server.abort();
     }
 }

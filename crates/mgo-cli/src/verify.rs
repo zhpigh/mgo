@@ -109,6 +109,7 @@ pub async fn run_verify(
         node_id: Some("node-verify-primary".into()),
         node_name: "verify-primary".into(),
         audit_path: None,
+        ..Default::default()
     })
     .await?;
     let base = daemon.base_url();
@@ -465,6 +466,7 @@ async fn run_real_macos_scratch_verify() -> Result<VerifyReport, String> {
         node_id: Some("node-verify-macos-a1".into()),
         node_name: "verify-macos-a1".into(),
         audit_path: None,
+        ..Default::default()
     })
     .await?;
 
@@ -970,6 +972,7 @@ async fn verify_desktop_and_remote_peer(
         node_id: Some("node-verify-remote".into()),
         node_name: "verify-remote".into(),
         audit_path: None,
+        ..Default::default()
     })
     .await?;
     let rbase = remote.base_url();
@@ -1118,6 +1121,7 @@ mod tests {
             node_id: Some("node-cross-sess".into()),
             node_name: "cross-sess".into(),
             audit_path: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1220,6 +1224,7 @@ mod tests {
                 node_id: Some(format!("node-conc-{count}")),
                 node_name: format!("conc-{count}"),
                 audit_path: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1356,6 +1361,7 @@ mod tests {
             node_id: Some("node-approval-test".into()),
             node_name: "approval-test".into(),
             audit_path: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1593,6 +1599,7 @@ mod tests {
             node_id: Some("node-hotplug-15".into()),
             node_name: "hotplug-15".into(),
             audit_path: None,
+            ..Default::default()
         })
         .await
         .unwrap();

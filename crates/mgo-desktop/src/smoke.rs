@@ -44,6 +44,7 @@ pub async fn run_smoke_mock(mock_devices: usize) -> Result<SmokeMetrics, String>
         node_id: Some("node-desktop-smoke".to_string()),
         node_name: "desktop-smoke".to_string(),
         audit_path: None,
+        ..Default::default()
     })
     .await?;
     let base = daemon.base_url();
