@@ -224,6 +224,7 @@ struct LiveMirrorView: View {
     let onClose: () -> Void
 
     @StateObject private var stream = MirrorStreamClient()
+    @StateObject private var approvals = PendingApprovalMonitor()
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -236,45 +237,83 @@ struct LiveMirrorView: View {
             )
             .ignoresSafeArea()
 
-            HStack(spacing: 10) {
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .semibold))
-                        .padding(8)
-                        .background(Color.black.opacity(0.65))
-                        .clipShape(Circle())
-                }
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(deviceName)
-                        .font(.caption.weight(.semibold))
-                    Text("\(stream.ownerKind) • fence \(stream.fenceEpoch)")
-                        .font(.caption2.monospaced())
-                        .foregroundColor(.secondary)
-                }
-
-                Spacer()
-
-                Button("Takeover") {
-                    engine.humanTakeover(sessionId: session.sessionId)
-                }
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color.red.opacity(0.85))
-                .foregroundColor(.white)
-                .cornerRadius(8)
-
-                if stream.ownerKind == "human" {
-                    Button("Release") {
-                        engine.releaseHumanControl(sessionId: session.sessionId)
+            VStack(spacing: 10) {
+                HStack(spacing: 10) {
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .semibold))
+                            .padding(8)
+                            .background(Color.black.opacity(0.65))
+                            .clipShape(Circle())
                     }
-                    .font(.caption.weight(.medium))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(statusDotColor)
+                                .frame(width: 7, height: 7)
+                            Text(deviceName)
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        Text(statusSubtitle)
+                            .font(.caption2.monospaced())
+                            .foregroundColor(stream.terminalReason != nil ? .red : .secondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer()
+
+                    Button("Takeover") {
+                        engine.humanTakeover(sessionId: session.sessionId)
+                    }
+                    .font(.caption.weight(.semibold))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(Color.white.opacity(0.16))
+                    .background(Color.red.opacity(0.85))
                     .foregroundColor(.white)
                     .cornerRadius(8)
+
+                    if stream.ownerKind == "human" {
+                        Button("Release") {
+                            engine.releaseHumanControl(sessionId: session.sessionId)
+                        }
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.16))
+                        .foregroundColor(.white)
+                        .cornerRadius(8)
+                    }
+                }
+
+                if let item = approvals.pending.first {
+                    PendingApprovalBannerView(
+                        item: item,
+                        remainingSeconds: item.remainingSeconds(nowMs: approvals.nowMs),
+                        queueCount: approvals.pending.count,
+                        isBusy: approvals.busyPendingId == item.pendingId,
+                        onApprove: { approvals.approve(item) },
+                        onDismiss: { approvals.dismiss(item) }
+                    )
+                } else if let notice = approvals.notice {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.shield.fill")
+                            .foregroundColor(.green)
+                        Text(notice)
+                            .font(.caption2.weight(.medium))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.75))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(Color.green.opacity(0.45), lineWidth: 1)
+                    )
+                    .cornerRadius(10)
                 }
             }
             .padding(.horizontal, 14)
@@ -282,9 +321,101 @@ struct LiveMirrorView: View {
         }
         .onAppear {
             stream.connect(baseUrl: engine.baseUrl, sessionId: session.sessionId)
+            approvals.start(engine: engine, sessionId: session.sessionId)
         }
         .onDisappear {
+            approvals.stop()
             stream.disconnect()
         }
+    }
+
+    private var statusDotColor: Color {
+        if stream.terminalReason != nil { return .red }
+        if stream.reconnecting { return .orange }
+        return stream.connected ? .green : .gray
+    }
+
+    private var statusSubtitle: String {
+        if let reason = stream.terminalReason {
+            return "stopped • \(reason)"
+        }
+        if stream.reconnecting {
+            return "reconnecting • \(stream.ownerKind) • fence \(stream.fenceEpoch)"
+        }
+        return "\(stream.ownerKind) • fence \(stream.fenceEpoch)"
+    }
+}
+
+struct PendingApprovalBannerView: View {
+    let item: PendingApprovalModel
+    let remainingSeconds: Int
+    let queueCount: Int
+    let isBusy: Bool
+    let onApprove: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.shield.fill")
+                    .foregroundColor(.orange)
+                    .font(.subheadline)
+                Text("High-Risk Approval")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.white)
+                Text(item.actionKind)
+                    .font(.caption2.monospaced().weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.orange.opacity(0.24))
+                    .foregroundColor(.orange)
+                    .cornerRadius(5)
+                if queueCount > 1 {
+                    Text("+\(queueCount - 1)")
+                        .font(.caption2.monospaced())
+                        .foregroundColor(.secondary)
+                }
+                Spacer()
+                Text("\(remainingSeconds)s")
+                    .font(.caption2.monospaced().weight(.semibold))
+                    .foregroundColor(remainingSeconds <= 10 ? .red : .orange)
+            }
+
+            Text(item.displayReason)
+                .font(.caption2)
+                .foregroundColor(Color.white.opacity(0.86))
+                .lineLimit(2)
+
+            HStack(spacing: 8) {
+                Button(action: onApprove) {
+                    Text(isBusy ? "Signing..." : "Approve")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .background(Color.green.opacity(isBusy ? 0.45 : 0.85))
+                        .foregroundColor(.white)
+                        .cornerRadius(8)
+                }
+                .disabled(isBusy || remainingSeconds <= 0)
+
+                Button(action: onDismiss) {
+                    Text("Dismiss")
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color.white.opacity(0.14))
+                        .foregroundColor(.white)
+                        .cornerRadius(8)
+                }
+                .disabled(isBusy)
+            }
+        }
+        .padding(12)
+        .background(Color.black.opacity(0.82))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(Color.orange.opacity(0.55), lineWidth: 1)
+        )
+        .cornerRadius(12)
     }
 }
