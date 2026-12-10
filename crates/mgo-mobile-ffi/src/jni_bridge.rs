@@ -1,10 +1,16 @@
 //! Zero-dependency Android JNI bridge wrapping the panic-safe `mgo_mobile_*` C-ABI
 //! functions for `dev.mgo.app.MgoNativeBridge`.
 //!
-//! Uses standard JNI function table offsets (JNI Specification §4):
-//! - `NewStringUTF` = slot 167
-//! - `GetStringUTFChars` = slot 169
-//! - `ReleaseStringUTFChars` = slot 170
+//! Uses JNI UTF-16 functions (`NewString`, `GetStringLength`, `GetStringChars`,
+//! `ReleaseStringChars`) rather than Java Modified UTF-8 (CESU-8) so supplementary
+//! Unicode characters (emoji, astral CJK) and arbitrary UTF-8 strings round-trip
+//! with 100% fidelity across the JNI boundary.
+//!
+//! Standard JNI `JNINativeInterface` vtable slots (JNI Specification §4):
+//! - `NewString` = slot 163
+//! - `GetStringLength` = slot 164
+//! - `GetStringChars` = slot 165
+//! - `ReleaseStringChars` = slot 166
 
 #![cfg(target_os = "android")]
 
@@ -13,7 +19,7 @@ use crate::{
     mgo_mobile_human_takeover_json, mgo_mobile_pair_confirm_json, mgo_mobile_send_action_json,
     mgo_mobile_start, mgo_mobile_stop, mgo_mobile_string_free,
 };
-use std::ffi::{c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
@@ -21,60 +27,80 @@ type JniEnvPtr = *mut *const *const c_void;
 type JClass = *mut c_void;
 type JString = *mut c_void;
 type JLong = i64;
+type JSize = i32;
 type JBoolean = u8;
 
-const JNI_NEW_STRING_UTF_INDEX: usize = 167;
-const JNI_GET_STRING_UTF_CHARS_INDEX: usize = 169;
-const JNI_RELEASE_STRING_UTF_CHARS_INDEX: usize = 170;
+const JNI_NEW_STRING_INDEX: usize = 163;
+const JNI_GET_STRING_LENGTH_INDEX: usize = 164;
+const JNI_GET_STRING_CHARS_INDEX: usize = 165;
+const JNI_RELEASE_STRING_CHARS_INDEX: usize = 166;
 
-type NewStringUtfFn = unsafe extern "C" fn(JniEnvPtr, *const c_char) -> JString;
-type GetStringUtfCharsFn = unsafe extern "C" fn(JniEnvPtr, JString, *mut JBoolean) -> *const c_char;
-type ReleaseStringUtfCharsFn = unsafe extern "C" fn(JniEnvPtr, JString, *const c_char);
+type NewStringFn = unsafe extern "C" fn(JniEnvPtr, *const u16, JSize) -> JString;
+type GetStringLengthFn = unsafe extern "C" fn(JniEnvPtr, JString) -> JSize;
+type GetStringCharsFn = unsafe extern "C" fn(JniEnvPtr, JString, *mut JBoolean) -> *const u16;
+type ReleaseStringCharsFn = unsafe extern "C" fn(JniEnvPtr, JString, *const u16);
 
-unsafe fn jni_new_string_utf(env: JniEnvPtr, utf: *const c_char) -> JString {
-    if env.is_null() || utf.is_null() {
+unsafe fn jni_new_string_from_utf8(env: JniEnvPtr, s: &str) -> JString {
+    if env.is_null() {
         return ptr::null_mut();
     }
     let table = unsafe { *env };
     if table.is_null() {
         return ptr::null_mut();
     }
-    let fn_ptr = unsafe { *table.add(JNI_NEW_STRING_UTF_INDEX) };
-    let func: NewStringUtfFn = unsafe { std::mem::transmute(fn_ptr) };
-    unsafe { func(env, utf) }
+    let utf16: Vec<u16> = s.encode_utf16().collect();
+    let Ok(len) = JSize::try_from(utf16.len()) else {
+        return ptr::null_mut();
+    };
+    let fn_ptr = unsafe { *table.add(JNI_NEW_STRING_INDEX) };
+    let func: NewStringFn = unsafe { std::mem::transmute(fn_ptr) };
+    unsafe { func(env, utf16.as_ptr(), len) }
 }
 
-unsafe fn jni_get_utf_chars(env: JniEnvPtr, jstr: JString) -> *const c_char {
-    if env.is_null() || jstr.is_null() {
-        return ptr::null();
+/// Converts a Java `jstring` (UTF-16) to a standard Rust `CString` (UTF-8),
+/// returning `Ok(None)` for null `jstring` and `Err(())` for invalid surrogates or NUL bytes.
+unsafe fn jni_jstring_to_cstring(env: JniEnvPtr, jstr: JString) -> Result<Option<CString>, ()> {
+    if jstr.is_null() {
+        return Ok(None);
+    }
+    if env.is_null() {
+        return Err(());
     }
     let table = unsafe { *env };
     if table.is_null() {
-        return ptr::null();
+        return Err(());
     }
-    let fn_ptr = unsafe { *table.add(JNI_GET_STRING_UTF_CHARS_INDEX) };
-    let func: GetStringUtfCharsFn = unsafe { std::mem::transmute(fn_ptr) };
-    unsafe { func(env, jstr, ptr::null_mut()) }
-}
+    let get_len: GetStringLengthFn =
+        unsafe { std::mem::transmute(*table.add(JNI_GET_STRING_LENGTH_INDEX)) };
+    let get_chars: GetStringCharsFn =
+        unsafe { std::mem::transmute(*table.add(JNI_GET_STRING_CHARS_INDEX)) };
+    let rel_chars: ReleaseStringCharsFn =
+        unsafe { std::mem::transmute(*table.add(JNI_RELEASE_STRING_CHARS_INDEX)) };
 
-unsafe fn jni_release_utf_chars(env: JniEnvPtr, jstr: JString, chars: *const c_char) {
-    if env.is_null() || jstr.is_null() || chars.is_null() {
-        return;
+    let len = unsafe { get_len(env, jstr) };
+    if len < 0 {
+        return Err(());
     }
-    let table = unsafe { *env };
-    if table.is_null() {
-        return;
+    let chars = unsafe { get_chars(env, jstr, ptr::null_mut()) };
+    if chars.is_null() {
+        return Err(());
     }
-    let fn_ptr = unsafe { *table.add(JNI_RELEASE_STRING_UTF_CHARS_INDEX) };
-    let func: ReleaseStringUtfCharsFn = unsafe { std::mem::transmute(fn_ptr) };
-    unsafe { func(env, jstr, chars) };
+    let slice = unsafe { std::slice::from_raw_parts(chars, len as usize) };
+    let decoded = String::from_utf16(slice);
+    unsafe { rel_chars(env, jstr, chars) };
+
+    let rust_str = decoded.map_err(|_| ())?;
+    CString::new(rust_str).map(Some).map_err(|_| ())
 }
 
 unsafe fn take_owned_c_string_to_jstring(env: JniEnvPtr, owned: *mut c_char) -> JString {
     if owned.is_null() {
         return ptr::null_mut();
     }
-    let out = unsafe { jni_new_string_utf(env, owned as *const c_char) };
+    let out = match unsafe { CStr::from_ptr(owned) }.to_str() {
+        Ok(utf8) => unsafe { jni_new_string_from_utf8(env, utf8) },
+        Err(_) => ptr::null_mut(),
+    };
     unsafe { mgo_mobile_string_free(owned) };
     out
 }
@@ -86,9 +112,12 @@ pub unsafe extern "C" fn Java_dev_mgo_app_MgoNativeBridge_nativeStart(
     config_json: JString,
 ) -> JLong {
     catch_unwind(AssertUnwindSafe(|| {
-        let cfg_chars = unsafe { jni_get_utf_chars(env, config_json) };
-        let handle = unsafe { mgo_mobile_start(cfg_chars) };
-        unsafe { jni_release_utf_chars(env, config_json, cfg_chars) };
+        let cfg = match unsafe { jni_jstring_to_cstring(env, config_json) } {
+            Ok(c) => c,
+            Err(()) => return 0,
+        };
+        let ptr = cfg.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+        let handle = unsafe { mgo_mobile_start(ptr) };
         handle as usize as JLong
     }))
     .unwrap_or(0)
@@ -143,17 +172,35 @@ pub unsafe extern "C" fn Java_dev_mgo_app_MgoNativeBridge_nativePairConfirmJson(
     code: JString,
 ) -> JString {
     catch_unwind(AssertUnwindSafe(|| {
-        let url_chars = unsafe { jni_get_utf_chars(env, peer_url) };
-        let code_chars = unsafe { jni_get_utf_chars(env, code) };
+        let url_c = match unsafe { jni_jstring_to_cstring(env, peer_url) } {
+            Ok(Some(c)) => c,
+            _ => {
+                return unsafe {
+                    jni_new_string_from_utf8(
+                        env,
+                        r#"{"ok":false,"code":"INVALID_INPUT","error":"invalid peer_url UTF-16 string"}"#,
+                    )
+                };
+            }
+        };
+        let code_c = match unsafe { jni_jstring_to_cstring(env, code) } {
+            Ok(Some(c)) => c,
+            _ => {
+                return unsafe {
+                    jni_new_string_from_utf8(
+                        env,
+                        r#"{"ok":false,"code":"INVALID_INPUT","error":"invalid code UTF-16 string"}"#,
+                    )
+                };
+            }
+        };
         let owned = unsafe {
             mgo_mobile_pair_confirm_json(
                 handle as usize as *const MgoMobileHandle,
-                url_chars,
-                code_chars,
+                url_c.as_ptr(),
+                code_c.as_ptr(),
             )
         };
-        unsafe { jni_release_utf_chars(env, peer_url, url_chars) };
-        unsafe { jni_release_utf_chars(env, code, code_chars) };
         unsafe { take_owned_c_string_to_jstring(env, owned) }
     }))
     .unwrap_or(ptr::null_mut())
@@ -168,17 +215,35 @@ pub unsafe extern "C" fn Java_dev_mgo_app_MgoNativeBridge_nativeSendActionJson(
     action_json: JString,
 ) -> JString {
     catch_unwind(AssertUnwindSafe(|| {
-        let sid_chars = unsafe { jni_get_utf_chars(env, session_id) };
-        let action_chars = unsafe { jni_get_utf_chars(env, action_json) };
+        let sid_c = match unsafe { jni_jstring_to_cstring(env, session_id) } {
+            Ok(Some(c)) => c,
+            _ => {
+                return unsafe {
+                    jni_new_string_from_utf8(
+                        env,
+                        r#"{"ok":false,"code":"INVALID_INPUT","error":"invalid session_id UTF-16 string"}"#,
+                    )
+                };
+            }
+        };
+        let action_c = match unsafe { jni_jstring_to_cstring(env, action_json) } {
+            Ok(Some(c)) => c,
+            _ => {
+                return unsafe {
+                    jni_new_string_from_utf8(
+                        env,
+                        r#"{"ok":false,"code":"INVALID_INPUT","error":"invalid action_json UTF-16 string"}"#,
+                    )
+                };
+            }
+        };
         let owned = unsafe {
             mgo_mobile_send_action_json(
                 handle as usize as *const MgoMobileHandle,
-                sid_chars,
-                action_chars,
+                sid_c.as_ptr(),
+                action_c.as_ptr(),
             )
         };
-        unsafe { jni_release_utf_chars(env, session_id, sid_chars) };
-        unsafe { jni_release_utf_chars(env, action_json, action_chars) };
         unsafe { take_owned_c_string_to_jstring(env, owned) }
     }))
     .unwrap_or(ptr::null_mut())
@@ -192,11 +257,23 @@ pub unsafe extern "C" fn Java_dev_mgo_app_MgoNativeBridge_nativeHumanTakeoverJso
     session_id: JString,
 ) -> JString {
     catch_unwind(AssertUnwindSafe(|| {
-        let sid_chars = unsafe { jni_get_utf_chars(env, session_id) };
-        let owned = unsafe {
-            mgo_mobile_human_takeover_json(handle as usize as *const MgoMobileHandle, sid_chars)
+        let sid_c = match unsafe { jni_jstring_to_cstring(env, session_id) } {
+            Ok(Some(c)) => c,
+            _ => {
+                return unsafe {
+                    jni_new_string_from_utf8(
+                        env,
+                        r#"{"ok":false,"code":"INVALID_INPUT","error":"invalid session_id UTF-16 string"}"#,
+                    )
+                };
+            }
         };
-        unsafe { jni_release_utf_chars(env, session_id, sid_chars) };
+        let owned = unsafe {
+            mgo_mobile_human_takeover_json(
+                handle as usize as *const MgoMobileHandle,
+                sid_c.as_ptr(),
+            )
+        };
         unsafe { take_owned_c_string_to_jstring(env, owned) }
     }))
     .unwrap_or(ptr::null_mut())

@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Ultra-thin Kotlin JNI bridge into crates/mgo-mobile-ffi (`libmgo_mobile_ffi.so`).
-// Matches exact JNI symbols exported by crates/mgo-mobile-ffi/src/jni_bridge.rs.
+// Matches exact JNI UTF-16 symbols exported by crates/mgo-mobile-ffi/src/jni_bridge.rs.
+// Synchronized with ReentrantReadWriteLock so close() never races in-flight JNI calls,
+// doubly backed by the Rust HANDLE_REGISTRY.
 
 package dev.mgo.app
 
 import java.io.Closeable
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 class MgoNativeBridge : Closeable {
 
@@ -48,53 +52,56 @@ class MgoNativeBridge : Closeable {
         ): String
     }
 
-    private val handleRef = AtomicLong(0L)
+    private val rwLock = ReentrantReadWriteLock()
+    private var handle: Long = 0L
 
-    fun start(configJson: String? = null): Boolean {
-        if (handleRef.get() != 0L) return true
+    fun start(configJson: String? = null): Boolean = rwLock.write {
+        if (handle != 0L) return@write true
         val ptr = nativeStart(configJson)
-        if (ptr == 0L) return false
-        if (!handleRef.compareAndSet(0L, ptr)) {
-            nativeStop(ptr)
-        }
-        return true
+        if (ptr == 0L) return@write false
+        handle = ptr
+        true
     }
 
-    fun isRunning(): Boolean = handleRef.get() != 0L
+    fun isRunning(): Boolean = rwLock.read { handle != 0L }
 
-    fun baseUrl(): String? {
-        val h = handleRef.get()
-        return if (h == 0L) null else nativeBaseUrl(h)
+    fun baseUrl(): String? = rwLock.read {
+        val h = handle
+        if (h == 0L) null else nativeBaseUrl(h)
     }
 
-    fun discoverPeersJson(): String {
-        val h = handleRef.get()
-        return if (h == 0L) """{"ok":false,"code":"DEVICE_UNAVAILABLE","error":"engine stopped"}"""
+    fun discoverPeersJson(): String = rwLock.read {
+        val h = handle
+        if (h == 0L) """{"ok":false,"code":"DEVICE_UNAVAILABLE","error":"engine stopped"}"""
         else nativeDiscoverPeersJson(h)
     }
 
-    fun pairConfirmJson(peerUrl: String, code: String): String {
-        val h = handleRef.get()
-        return if (h == 0L) """{"ok":false,"code":"DEVICE_UNAVAILABLE","error":"engine stopped"}"""
+    fun pairConfirmJson(peerUrl: String, code: String): String = rwLock.read {
+        val h = handle
+        if (h == 0L) """{"ok":false,"code":"DEVICE_UNAVAILABLE","error":"engine stopped"}"""
         else nativePairConfirmJson(h, peerUrl, code)
     }
 
-    fun sendActionJson(sessionId: String, actionJson: String): String {
-        val h = handleRef.get()
-        return if (h == 0L) """{"ok":false,"code":"DEVICE_UNAVAILABLE","error":"engine stopped"}"""
+    fun sendActionJson(sessionId: String, actionJson: String): String = rwLock.read {
+        val h = handle
+        if (h == 0L) """{"ok":false,"code":"DEVICE_UNAVAILABLE","error":"engine stopped"}"""
         else nativeSendActionJson(h, sessionId, actionJson)
     }
 
-    fun humanTakeoverJson(sessionId: String): String {
-        val h = handleRef.get()
-        return if (h == 0L) """{"ok":false,"code":"DEVICE_UNAVAILABLE","error":"engine stopped"}"""
+    fun humanTakeoverJson(sessionId: String): String = rwLock.read {
+        val h = handle
+        if (h == 0L) """{"ok":false,"code":"DEVICE_UNAVAILABLE","error":"engine stopped"}"""
         else nativeHumanTakeoverJson(h, sessionId)
     }
 
     override fun close() {
-        val h = handleRef.getAndSet(0L)
-        if (h != 0L) {
-            nativeStop(h)
+        val toStop = rwLock.write {
+            val h = handle
+            handle = 0L
+            h
+        }
+        if (toStop != 0L) {
+            nativeStop(toStop)
         }
     }
 }

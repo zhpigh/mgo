@@ -28,7 +28,8 @@ class MirrorSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
     private val codecLock = Any()
     private var codec: MediaCodec? = null
     private var surfaceReady: Surface? = null
-    private var lastConfigBytes: ByteArray? = null
+    private var cachedConfig: ByteArray? = null
+    private var configQueuedForCurrentCodec: Boolean = false
 
     init {
         holder.addCallback(this)
@@ -37,7 +38,14 @@ class MirrorSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
     override fun surfaceCreated(holder: SurfaceHolder) {
         synchronized(codecLock) {
             surfaceReady = holder.surface
-            lastConfigBytes?.let { ensureDecoderConfigured(targetWidth, targetHeight) }
+            val cfg = cachedConfig
+            if (cfg != null) {
+                ensureDecoderConfigured(targetWidth, targetHeight)
+                if (!configQueuedForCurrentCodec) {
+                    queueToDecoderLocked(cfg, 0L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
+                    configQueuedForCurrentCodec = true
+                }
+            }
         }
     }
 
@@ -50,6 +58,7 @@ class MirrorSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         synchronized(codecLock) {
             surfaceReady = null
+            // Keep cachedConfig intact so SPS/PPS replays cleanly on the next surfaceCreated.
             releaseDecoderLocked()
         }
     }
@@ -71,14 +80,22 @@ class MirrorSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         when (kind) {
             1 -> {
                 synchronized(codecLock) {
-                    lastConfigBytes = payload
+                    cachedConfig = payload.copyOf()
                     ensureDecoderConfigured(targetWidth, targetHeight)
-                    queueToDecoderLocked(payload, tsMs * 1000L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
+                    if (codec != null) {
+                        queueToDecoderLocked(payload, tsMs * 1000L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
+                        configQueuedForCurrentCodec = true
+                    }
                 }
             }
             2 -> {
                 synchronized(codecLock) {
                     ensureDecoderConfigured(targetWidth, targetHeight)
+                    val cfg = cachedConfig
+                    if (codec != null && cfg != null && !configQueuedForCurrentCodec) {
+                        queueToDecoderLocked(cfg, tsMs * 1000L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
+                        configQueuedForCurrentCodec = true
+                    }
                     queueToDecoderLocked(payload, tsMs * 1000L, MediaCodec.BUFFER_FLAG_KEY_FRAME)
                     drainDecoderLocked()
                 }
@@ -215,5 +232,6 @@ class MirrorSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
             codec?.release()
         }
         codec = null
+        configQueuedForCurrentCodec = false
     }
 }

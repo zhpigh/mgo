@@ -580,3 +580,62 @@ fn ffi_negative_null_pointers_invalid_utf8_and_non_loopback() {
 
     unsafe { mgo_mobile_stop(handle) };
 }
+
+#[test]
+fn ffi_concurrent_calls_and_double_stop_are_uaf_free() {
+    let cfg = cstr(r#"{"bind_addr":"127.0.0.1:0","mock":true,"mock_devices":1}"#);
+    let handle = unsafe { mgo_mobile_start(cfg.as_ptr()) };
+    assert!(!handle.is_null());
+    let raw_addr = handle as usize;
+
+    let mut threads = Vec::new();
+    for _ in 0..4 {
+        threads.push(std::thread::spawn(move || {
+            let h = raw_addr as *const mgo_mobile_ffi::MgoMobileHandle;
+            for _ in 0..10 {
+                let u = unsafe { mgo_mobile_base_url(h) };
+                if !u.is_null() {
+                    unsafe { mgo_mobile_string_free(u) };
+                }
+                let d = unsafe { take_json(mgo_mobile_discover_peers_json(h)) };
+                assert!(d.get("ok").is_some());
+            }
+        }));
+    }
+
+    // Stop while worker threads are actively calling FFI, then call stop a second time (double-stop).
+    std::thread::sleep(Duration::from_millis(5));
+    unsafe {
+        mgo_mobile_stop(handle);
+        mgo_mobile_stop(handle);
+    }
+
+    for t in threads {
+        t.join().expect("FFI worker thread must not panic or crash");
+    }
+
+    // Post-stop calls on stale handle fail closed cleanly instead of UAF.
+    assert!(unsafe { mgo_mobile_base_url(handle) }.is_null());
+    let stale_disc = unsafe { take_json(mgo_mobile_discover_peers_json(handle)) };
+    assert_eq!(stale_disc["ok"], false);
+    assert_eq!(stale_disc["code"], "DEVICE_UNAVAILABLE");
+}
+
+#[test]
+fn ffi_enable_lan_discovery_without_peer_bind_starts_peer_listener() {
+    let cfg = cstr(r#"{"bind_addr":"127.0.0.1:0","mock":true,"enable_lan_discovery":true}"#);
+    let handle = unsafe { mgo_mobile_start(cfg.as_ptr()) };
+    assert!(!handle.is_null());
+
+    let disc = unsafe { take_json(mgo_mobile_discover_peers_json(handle)) };
+    assert_eq!(disc["ok"], true);
+    let peer_url = disc["peer_base_url"]
+        .as_str()
+        .expect("peer_base_url should be active when enable_lan_discovery=true");
+    assert!(
+        peer_url.starts_with("http://0.0.0.0:"),
+        "expected ephemeral LAN peer listener, got {peer_url}"
+    );
+
+    unsafe { mgo_mobile_stop(handle) };
+}

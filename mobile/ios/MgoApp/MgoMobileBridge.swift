@@ -138,6 +138,41 @@ struct GenericFfiResponse: Codable {
 
 // MARK: - C-ABI Engine Wrapper
 
+/// Synchronized box owning the opaque Rust handle token so `deinit` can close the handle
+/// synchronously without capturing `self` in any async closure or racing background FFI calls.
+private final class MgoHandleBox {
+    private let lock = NSLock()
+    private var handle: OpaquePointer?
+
+    func current() -> OpaquePointer? {
+        lock.lock()
+        defer { lock.unlock() }
+        return handle
+    }
+
+    func setIfNil(_ newHandle: OpaquePointer) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if handle != nil { return false }
+        handle = newHandle
+        return true
+    }
+
+    func takeAndStop() {
+        lock.lock()
+        let h = handle
+        handle = nil
+        lock.unlock()
+        if let h {
+            mgo_mobile_stop(h)
+        }
+    }
+
+    deinit {
+        takeAndStop()
+    }
+}
+
 final class MgoMobileEngine: ObservableObject {
     @Published private(set) var isRunning: Bool = false
     @Published private(set) var baseUrl: String = ""
@@ -151,18 +186,28 @@ final class MgoMobileEngine: ObservableObject {
         }
     }
 
-    private let lock = NSLock()
-    private var handle: OpaquePointer?
+    private let handleBox = MgoHandleBox()
+    private let ffiQueue = DispatchQueue(label: "dev.mgo.mobile.ffi", qos: .userInitiated)
     private var pollTimer: Timer?
 
     deinit {
-        stop()
+        // NEVER capture `self` in any async block during deinit.
+        let timer = pollTimer
+        pollTimer = nil
+        if let timer {
+            if Thread.isMainThread {
+                timer.invalidate()
+            } else {
+                DispatchQueue.main.async {
+                    timer.invalidate()
+                }
+            }
+        }
+        handleBox.takeAndStop()
     }
 
     func start(nodeName: String = "iPhone", enableLanDiscovery: Bool = true) {
-        lock.lock()
-        defer { lock.unlock() }
-        if handle != nil { return }
+        if handleBox.current() != nil { return }
 
         var cfg: [String: Any] = [
             "bind_addr": "127.0.0.1:0",
@@ -181,16 +226,20 @@ final class MgoMobileEngine: ObservableObject {
 
         let ptr = cfgJson.withCString { mgo_mobile_start($0) }
         guard let validHandle = ptr else {
-            DispatchQueue.main.async {
-                self.isRunning = false
-                self.lastError = "Failed to start embedded mgo-mobile-ffi loopback engine."
+            DispatchQueue.main.async { [weak self] in
+                self?.isRunning = false
+                self?.lastError = "Failed to start embedded mgo-mobile-ffi loopback engine."
             }
             return
         }
-        handle = validHandle
+        if !handleBox.setIfNil(validHandle) {
+            mgo_mobile_stop(validHandle)
+            return
+        }
 
         let url = Self.takeCString(mgo_mobile_base_url(validHandle)) ?? ""
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
             self.baseUrl = url
             self.isRunning = true
             self.lastError = nil
@@ -203,20 +252,21 @@ final class MgoMobileEngine: ObservableObject {
     }
 
     func stop() {
-        DispatchQueue.main.async {
-            self.pollTimer?.invalidate()
-            self.pollTimer = nil
+        let timer = pollTimer
+        pollTimer = nil
+        if let timer {
+            if Thread.isMainThread {
+                timer.invalidate()
+            } else {
+                DispatchQueue.main.async {
+                    timer.invalidate()
+                }
+            }
         }
-        lock.lock()
-        let h = handle
-        handle = nil
-        lock.unlock()
-        if let h {
-            mgo_mobile_stop(h)
-        }
-        DispatchQueue.main.async {
-            self.isRunning = false
-            self.baseUrl = ""
+        handleBox.takeAndStop()
+        DispatchQueue.main.async { [weak self] in
+            self?.isRunning = false
+            self?.baseUrl = ""
         }
     }
 
@@ -226,12 +276,9 @@ final class MgoMobileEngine: ObservableObject {
     }
 
     func refreshDiscovery() {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            let h = self.handle
-            self.lock.unlock()
-            guard let h else { return }
+        let box = handleBox
+        ffiQueue.async { [weak self] in
+            guard let h = box.current() else { return }
 
             guard let raw = Self.takeCString(mgo_mobile_discover_peers_json(h)),
                   let data = raw.data(using: .utf8),
@@ -240,7 +287,8 @@ final class MgoMobileEngine: ObservableObject {
                 return
             }
 
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
                 if snap.ok {
                     self.discoveredPeers = snap.discoveredPeers ?? []
                     self.pairedPeers = snap.pairedPeers ?? []
@@ -256,13 +304,10 @@ final class MgoMobileEngine: ObservableObject {
         let trimmedId = pairingId.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedCode = sixDigitCode.trimmingCharacters(in: .whitespacesAndNewlines)
         let codePayload = trimmedId.isEmpty ? trimmedCode : "\(trimmedId):\(trimmedCode)"
+        let box = handleBox
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            let h = self.handle
-            self.lock.unlock()
-            guard let h else {
+        ffiQueue.async { [weak self] in
+            guard let h = box.current() else {
                 DispatchQueue.main.async {
                     completion(.failure(NSError(domain: "mgo", code: -1, userInfo: [NSLocalizedDescriptionKey: "Engine not running"])))
                 }
@@ -276,9 +321,9 @@ final class MgoMobileEngine: ObservableObject {
             } ?? "{\"ok\":false,\"error\":\"null FFI response\"}"
 
             let parsed = raw.data(using: .utf8).flatMap { try? JSONDecoder().decode(GenericFfiResponse.self, from: $0) }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 if parsed?.ok == true {
-                    self.refreshDiscovery()
+                    self?.refreshDiscovery()
                     completion(.success(raw))
                 } else {
                     let msg = parsed?.error ?? parsed?.code ?? "Pairing confirmation rejected"
@@ -289,12 +334,9 @@ final class MgoMobileEngine: ObservableObject {
     }
 
     func sendAction(sessionId: String, actionJson: String, completion: ((String) -> Void)? = nil) {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            let h = self.handle
-            self.lock.unlock()
-            guard let h else { return }
+        let box = handleBox
+        ffiQueue.async {
+            guard let h = box.current() else { return }
             let raw = sessionId.withCString { sPtr in
                 actionJson.withCString { aPtr in
                     Self.takeCString(mgo_mobile_send_action_json(h, sPtr, aPtr))
@@ -307,12 +349,9 @@ final class MgoMobileEngine: ObservableObject {
     }
 
     func humanTakeover(sessionId: String, completion: ((String) -> Void)? = nil) {
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            let h = self.handle
-            self.lock.unlock()
-            guard let h else { return }
+        let box = handleBox
+        ffiQueue.async {
+            guard let h = box.current() else { return }
             let raw = sessionId.withCString { sPtr in
                 Self.takeCString(mgo_mobile_human_takeover_json(h, sPtr))
             } ?? "{}"

@@ -37,11 +37,21 @@ android {
 
     sourceSets {
         getByName("main") {
-            // Wire the existing Direction C1 AccessibilityService directly without duplication.
-            java.srcDirs("src/main/java", "..")
+            // Disjoint source roots: primary app sources + single-file synced Direction C1 service
+            // (zero overlapping parent directories, zero duplicate class errors).
+            java.srcDirs("src/main/java", layout.buildDirectory.dir("generated/source/selfbridge"))
             jniLibs.srcDirs("src/main/jniLibs")
         }
     }
+}
+
+val syncSelfBridge by tasks.registering(Copy::class) {
+    from(rootProject.file("MgoSelfBridgeService.kt"))
+    into(layout.buildDirectory.dir("generated/source/selfbridge/dev/mgo/selfbridge"))
+}
+
+tasks.named("preBuild") {
+    dependsOn(syncSelfBridge)
 }
 
 // Zero Flutter / React Native / Jetpack Compose bloat: pure Android platform APIs only

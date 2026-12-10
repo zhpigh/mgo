@@ -63,9 +63,9 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        closeActiveMirror()
-        bridge.close()
+        closeActiveMirror(asyncDelete = false)
         io.shutdownNow()
+        bridge.close()
         super.onDestroy()
     }
 
@@ -310,7 +310,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun closeActiveMirror() {
+    private fun closeActiveMirror(asyncDelete: Boolean = true) {
         wsActive.set(false)
         activeWsOutput = null
         val sid = activeSessionId
@@ -318,7 +318,7 @@ class MainActivity : Activity() {
         mirrorSurface.releaseDecoder()
         runOnUiThread { mirrorOverlay.visibility = View.GONE }
         val baseUrl = bridge.baseUrl() ?: return
-        if (sid != null) {
+        if (sid != null && asyncDelete && !io.isShutdown) {
             io.execute {
                 runCatching {
                     val conn = URL("$baseUrl/api/v2/sessions/$sid").openConnection() as HttpURLConnection

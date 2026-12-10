@@ -1,5 +1,5 @@
 //! Shared Rust mobile core library (`mgo-mobile-ffi`) exposing a panic-safe C-ABI
-//! (and zero-dependency Android JNI bindings on `target_os = "android"`) that embeds:
+//! (and zero-dependency Android JNI UTF-16 bindings on `target_os = "android"`) that embeds:
 //! - Loopback-only `mgo-daemon` (`127.0.0.1:<port>`)
 //! - Direction C on-device mobile-self backends (`MobileSelfBackend`)
 //! - Ed25519-signed UDP LAN auto-discovery (`NodeBeacon`)
@@ -7,10 +7,12 @@
 //!
 //! Safety & memory invariants:
 //! - Every `extern "C"` entrypoint catches Rust unwinds via `std::panic::catch_unwind`.
+//! - `MgoMobileHandle` pointers are opaque integer handle IDs backed by a global
+//!   thread-safe `Arc` handle registry (`HANDLE_REGISTRY`), making use-after-free and
+//!   double-free impossible even when background Swift/Kotlin/ArkTS threads race with
+//!   `mgo_mobile_stop`.
 //! - Every non-null `char *` returned by this crate must be freed exactly once via
 //!   `mgo_mobile_string_free`.
-//! - Every non-null `*mut MgoMobileHandle` returned by `mgo_mobile_start` must be
-//!   stopped and freed exactly once via `mgo_mobile_stop`.
 
 #[cfg(target_os = "android")]
 pub mod jni_bridge;
@@ -26,20 +28,112 @@ use mgo_daemon::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use uuid::Uuid;
 
-/// Opaque handle owning the embedded Tokio runtime and loopback `mgo-daemon`.
+/// Opaque C-ABI handle token representing a registered mobile core instance.
+///
+/// The raw pointer value is a non-zero monotonic registry ID (never dereferenced directly),
+/// backed by `HANDLE_REGISTRY` so concurrent calls racing with `mgo_mobile_stop` or
+/// repeated stops can never cause use-after-free or double-free.
+#[repr(C)]
 pub struct MgoMobileHandle {
-    runtime: tokio::runtime::Runtime,
-    daemon: Option<RunningDaemon>,
+    _private: [u8; 0],
+}
+
+struct MobileInstance {
+    runtime: Option<tokio::runtime::Runtime>,
+    daemon: Mutex<Option<RunningDaemon>>,
+    state: AppState,
     base_url: String,
+    peer_base_url: Option<String>,
     http: reqwest::Client,
+    stopped: AtomicBool,
+}
+
+impl Drop for MobileInstance {
+    fn drop(&mut self) {
+        let daemon = self.daemon.lock().ok().and_then(|mut g| g.take());
+        let runtime = self.runtime.take();
+        if let Some(rt) = runtime {
+            let shutdown = move || {
+                if let Some(d) = daemon {
+                    rt.block_on(d.shutdown());
+                }
+                rt.shutdown_timeout(Duration::from_secs(2));
+            };
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let _ = std::thread::spawn(shutdown).join();
+            } else {
+                shutdown();
+            }
+        }
+    }
+}
+
+static NEXT_HANDLE_ID: AtomicUsize = AtomicUsize::new(1);
+static HANDLE_REGISTRY: OnceLock<RwLock<HashMap<usize, Arc<MobileInstance>>>> = OnceLock::new();
+
+fn registry() -> &'static RwLock<HashMap<usize, Arc<MobileInstance>>> {
+    HANDLE_REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn register_instance(instance: MobileInstance) -> *mut MgoMobileHandle {
+    let mut map = registry()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+    while id == 0 || map.contains_key(&id) {
+        id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+    }
+    map.insert(id, Arc::new(instance));
+    id as *mut MgoMobileHandle
+}
+
+fn lookup_instance(
+    handle: *const MgoMobileHandle,
+) -> Result<Arc<MobileInstance>, (ErrorCode, String)> {
+    if handle.is_null() {
+        return Err((
+            ErrorCode::InvalidInput,
+            "handle must not be null".to_string(),
+        ));
+    }
+    let id = handle as usize;
+    let map = registry()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let inst = map.get(&id).cloned().ok_or_else(|| {
+        (
+            ErrorCode::DeviceUnavailable,
+            "invalid or stopped mgo-mobile-ffi handle".to_string(),
+        )
+    })?;
+    if inst.stopped.load(Ordering::Acquire) {
+        return Err((
+            ErrorCode::DeviceUnavailable,
+            "embedded mgo-daemon is stopped".to_string(),
+        ));
+    }
+    Ok(inst)
+}
+
+fn remove_instance(handle: *mut MgoMobileHandle) -> Option<Arc<MobileInstance>> {
+    if handle.is_null() {
+        return None;
+    }
+    let id = handle as usize;
+    let mut map = registry()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.remove(&id)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -144,33 +238,29 @@ struct PairConfirmPayload {
     authorize_local: bool,
 }
 
-impl MgoMobileHandle {
-    /// Runs an async future on this handle's Tokio runtime safely even if the caller thread
+impl MobileInstance {
+    /// Runs an async future on this instance's Tokio runtime safely even if the caller thread
     /// is already inside another Tokio runtime (e.g., async host tests).
-    fn block_on<F, T>(&self, fut: F) -> T
+    fn block_on<F, T>(&self, fut: F) -> Result<T, (ErrorCode, String)>
     where
         F: std::future::Future<Output = T> + Send,
         T: Send,
     {
-        if tokio::runtime::Handle::try_current().is_ok() {
-            std::thread::scope(|scope| {
-                scope
-                    .spawn(|| self.runtime.block_on(fut))
-                    .join()
-                    .expect("mobile ffi runtime bridge thread")
-            })
-        } else {
-            self.runtime.block_on(fut)
-        }
-    }
-
-    fn daemon(&self) -> Result<&RunningDaemon, (ErrorCode, String)> {
-        self.daemon.as_ref().ok_or_else(|| {
+        let rt = self.runtime.as_ref().ok_or_else(|| {
             (
                 ErrorCode::DeviceUnavailable,
-                "embedded mgo-daemon is not running".to_string(),
+                "embedded Tokio runtime is not running".to_string(),
             )
-        })
+        })?;
+        Ok(run_on_runtime(rt, fut))
+    }
+
+    fn shutdown_daemon(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let daemon = self.daemon.lock().ok().and_then(|mut g| g.take());
+        if let (Some(rt), Some(d)) = (self.runtime.as_ref(), daemon) {
+            run_on_runtime(rt, d.shutdown());
+        }
     }
 }
 
@@ -184,7 +274,7 @@ where
             scope
                 .spawn(|| runtime.block_on(fut))
                 .join()
-                .expect("mobile ffi start bridge thread")
+                .expect("mobile ffi runtime bridge thread")
         })
     } else {
         runtime.block_on(fut)
@@ -288,13 +378,7 @@ fn parse_http_url(raw: &str, label: &str) -> Result<String, (ErrorCode, String)>
     Ok(trimmed.trim_end_matches('/').to_string())
 }
 
-fn start_inner(config_json: Option<&str>) -> Result<MgoMobileHandle, String> {
-    let cfg: MobileStartConfig = match config_json {
-        None => MobileStartConfig::default(),
-        Some(raw) if raw.trim().is_empty() => MobileStartConfig::default(),
-        Some(raw) => serde_json::from_str(raw).map_err(|e| format!("invalid config_json: {e}"))?,
-    };
-
+fn build_daemon_config(cfg: &MobileStartConfig) -> Result<DaemonConfig, String> {
     let bind_addr: SocketAddr = cfg
         .bind_addr
         .parse()
@@ -304,14 +388,6 @@ fn start_inner(config_json: Option<&str>) -> Result<MgoMobileHandle, String> {
             "refusing non-loopback bind_addr {bind_addr}; mgo-mobile-ffi daemon is loopback-only"
         ));
     }
-
-    let peer_bind_addr: Option<SocketAddr> = match &cfg.peer_bind_addr {
-        Some(raw) if !raw.trim().is_empty() => Some(
-            raw.parse()
-                .map_err(|e| format!("invalid peer_bind_addr: {e}"))?,
-        ),
-        _ => None,
-    };
 
     let lan_discovery = match (&cfg.lan_bind_addr, &cfg.lan_target_addr) {
         (Some(lb), Some(lt)) => {
@@ -337,12 +413,28 @@ fn start_inner(config_json: Option<&str>) -> Result<MgoMobileHandle, String> {
         }
     };
 
+    let mut peer_bind_addr: Option<SocketAddr> = match &cfg.peer_bind_addr {
+        Some(raw) if !raw.trim().is_empty() => Some(
+            raw.parse()
+                .map_err(|e| format!("invalid peer_bind_addr: {e}"))?,
+        ),
+        _ => None,
+    };
+
+    // When LAN discovery is explicitly enabled without an explicit peer_bind_addr or
+    // loopback UDP config, bind an ephemeral peer mesh listener on 0.0.0.0:0 so
+    // mgo-daemon actually starts the Ed25519 UDP multicast discovery listener & beacon.
+    if cfg.enable_lan_discovery == Some(true) && peer_bind_addr.is_none() && lan_discovery.is_none()
+    {
+        peer_bind_addr = Some(SocketAddr::from(([0, 0, 0, 0], 0)));
+    }
+
     let disable_lan_discovery = match cfg.enable_lan_discovery {
         Some(enabled) => !enabled,
         None => peer_bind_addr.is_none() && lan_discovery.is_none(),
     };
 
-    let daemon_cfg = DaemonConfig {
+    Ok(DaemonConfig {
         bind_addr,
         mock: cfg.mock,
         mock_devices: cfg.mock_devices,
@@ -352,7 +444,17 @@ fn start_inner(config_json: Option<&str>) -> Result<MgoMobileHandle, String> {
         peer_bind_addr,
         lan_discovery,
         disable_lan_discovery,
+    })
+}
+
+fn start_inner(config_json: Option<&str>) -> Result<MobileInstance, String> {
+    let cfg: MobileStartConfig = match config_json {
+        None => MobileStartConfig::default(),
+        Some(raw) if raw.trim().is_empty() => MobileStartConfig::default(),
+        Some(raw) => serde_json::from_str(raw).map_err(|e| format!("invalid config_json: {e}"))?,
     };
+
+    let daemon_cfg = build_daemon_config(&cfg)?;
 
     let has_explicit_mobile_self = cfg.android_self_addr.is_some()
         || cfg.ios_self_url.is_some()
@@ -417,37 +519,39 @@ fn start_inner(config_json: Option<&str>) -> Result<MgoMobileHandle, String> {
         .map_err(|e| format!("tokio runtime init failed: {e}"))?;
 
     let daemon = run_on_runtime(&runtime, start_daemon_with_state(daemon_cfg, state))?;
+    let state_clone = daemon.state.clone();
     let base_url = daemon.base_url();
+    let peer_base_url = daemon.peer_base_url();
     let http = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| format!("reqwest client init failed: {e}"))?;
 
-    Ok(MgoMobileHandle {
-        runtime,
-        daemon: Some(daemon),
+    Ok(MobileInstance {
+        runtime: Some(runtime),
+        daemon: Mutex::new(Some(daemon)),
+        state: state_clone,
         base_url,
+        peer_base_url,
         http,
+        stopped: AtomicBool::new(false),
     })
 }
 
-fn discover_peers_inner(handle: &MgoMobileHandle) -> Result<Value, (ErrorCode, String)> {
-    let daemon = handle.daemon()?;
-    let state = daemon.state.clone();
-    let base_url = daemon.base_url();
-    let peer_base_url = daemon.peer_base_url();
-    let (discovered, paired, devices) = handle.block_on(async move {
+fn discover_peers_inner(inst: &MobileInstance) -> Result<Value, (ErrorCode, String)> {
+    let state = inst.state.clone();
+    let (discovered, paired, devices) = inst.block_on(async move {
         let discovered = state.peers.list_discovered(DEFAULT_DISCOVERY_STALE_TTL_MS);
         let paired = state.peers.list_peers();
         let devices = state.backend.discover_all().await;
         (discovered, paired, devices)
-    });
+    })?;
     Ok(json!({
         "ok": true,
-        "base_url": base_url,
-        "peer_base_url": peer_base_url,
-        "node": daemon.state.node_info,
+        "base_url": inst.base_url,
+        "peer_base_url": inst.peer_base_url,
+        "node": inst.state.node_info,
         "discovered_peers": discovered,
         "paired_peers": paired,
         "devices": devices,
@@ -510,16 +614,18 @@ fn validate_six_digit_code(code: &str) -> Result<(), (ErrorCode, String)> {
 }
 
 fn pair_confirm_inner(
-    handle: &MgoMobileHandle,
+    inst: &MobileInstance,
     peer_url_raw: &str,
     code_raw: &str,
 ) -> Result<Value, (ErrorCode, String)> {
     let peer_url = parse_http_url(peer_url_raw, "peer_url")?;
     let payload = parse_pair_confirm_code(code_raw)?;
-    let daemon = handle.daemon()?;
-    let state = daemon.state.clone();
-    let local_base_url = daemon.peer_base_url().unwrap_or_else(|| daemon.base_url());
-    let http = handle.http.clone();
+    let state = inst.state.clone();
+    let local_base_url = inst
+        .peer_base_url
+        .clone()
+        .unwrap_or_else(|| inst.base_url.clone());
+    let http = inst.http.clone();
 
     let use_x25519 = payload.shared_key_hex.is_none();
     let (local_x25519_secret, local_x25519_pubkey_hex) = generate_x25519_keypair();
@@ -539,7 +645,7 @@ fn pair_confirm_inner(
     }
 
     let endpoint = format!("{peer_url}/api/v2/peer/pair/confirm");
-    let (status, resp_text) = handle.block_on(async move {
+    let (status, resp_text) = inst.block_on(async move {
         let resp = http
             .post(&endpoint)
             .json(&confirm_body)
@@ -559,7 +665,7 @@ fn pair_confirm_inner(
             )
         })?;
         Ok::<_, (ErrorCode, String)>((status, text))
-    })?;
+    })??;
 
     if !status.is_success() {
         let parsed_err = serde_json::from_str::<Value>(&resp_text).ok();
@@ -628,7 +734,7 @@ fn pair_confirm_inner(
 }
 
 fn send_action_inner(
-    handle: &MgoMobileHandle,
+    inst: &MobileInstance,
     session_id_raw: &str,
     action_json_raw: &str,
 ) -> Result<Value, (ErrorCode, String)> {
@@ -651,9 +757,8 @@ fn send_action_inner(
         )
     })?;
 
-    let daemon = handle.daemon()?;
-    let base_url = handle.base_url.clone();
-    let http = handle.http.clone();
+    let base_url = inst.base_url.clone();
+    let http = inst.http.clone();
 
     let (endpoint, body) = if obj.contains_key("type") {
         let event: HumanInputEvent = serde_json::from_value(parsed).map_err(|e| {
@@ -674,7 +779,7 @@ fn send_action_inner(
     } else if obj.contains_key("kind") {
         let action: Action = serde_json::from_value(parsed)
             .map_err(|e| (ErrorCode::InvalidInput, format!("invalid Action JSON: {e}")))?;
-        let view = daemon
+        let view = inst
             .state
             .sessions
             .get_session(sid)
@@ -711,7 +816,7 @@ fn send_action_inner(
         ));
     };
 
-    let (status, resp_text) = handle.block_on(async move {
+    let (status, resp_text) = inst.block_on(async move {
         let resp = http.post(&endpoint).json(&body).send().await.map_err(|e| {
             (
                 ErrorCode::DeviceUnavailable,
@@ -726,7 +831,7 @@ fn send_action_inner(
             )
         })?;
         Ok::<_, (ErrorCode, String)>((status, text))
-    })?;
+    })??;
 
     let resp_json: Value =
         serde_json::from_str(&resp_text).unwrap_or_else(|_| json!({ "raw": resp_text }));
@@ -759,7 +864,7 @@ fn send_action_inner(
 }
 
 fn human_takeover_inner(
-    handle: &MgoMobileHandle,
+    inst: &MobileInstance,
     session_id_raw: &str,
 ) -> Result<Value, (ErrorCode, String)> {
     let sid = Uuid::parse_str(session_id_raw.trim()).map_err(|_| {
@@ -768,11 +873,10 @@ fn human_takeover_inner(
             "session_id must be a valid UUID".to_string(),
         )
     })?;
-    let _ = handle.daemon()?;
-    let endpoint = format!("{}/api/v2/sessions/{sid}/human/takeover", handle.base_url);
-    let http = handle.http.clone();
+    let endpoint = format!("{}/api/v2/sessions/{sid}/human/takeover", inst.base_url);
+    let http = inst.http.clone();
 
-    let (status, resp_text) = handle.block_on(async move {
+    let (status, resp_text) = inst.block_on(async move {
         let resp = http
             .post(&endpoint)
             .json(&json!({ "reason": "mobile_ffi_human_takeover" }))
@@ -792,7 +896,7 @@ fn human_takeover_inner(
             )
         })?;
         Ok::<_, (ErrorCode, String)>((status, text))
-    })?;
+    })??;
 
     let resp_json: Value =
         serde_json::from_str(&resp_text).unwrap_or_else(|_| json!({ "raw": resp_text }));
@@ -821,7 +925,7 @@ fn human_takeover_inner(
     }
 }
 
-/// Starts the embedded loopback `mgo-daemon` and returns an opaque handle.
+/// Starts the embedded loopback `mgo-daemon` and returns an opaque handle ID.
 /// Returns NULL on invalid config, non-loopback bind address, or runtime failure.
 ///
 /// # Safety
@@ -837,7 +941,7 @@ pub unsafe extern "C" fn mgo_mobile_start(config_json: *const c_char) -> *mut Mg
             }
         };
         match start_inner(cfg_str) {
-            Ok(handle) => Box::into_raw(Box::new(handle)),
+            Ok(instance) => register_instance(instance),
             Err(err) => {
                 tracing::warn!(error = %err, "mgo_mobile_start failed");
                 ptr::null_mut()
@@ -849,49 +953,32 @@ pub unsafe extern "C" fn mgo_mobile_start(config_json: *const c_char) -> *mut Mg
     }
 }
 
-/// Gracefully stops the embedded daemon and Tokio runtime, freeing `handle`.
-/// Passing NULL is a safe no-op.
+/// Gracefully stops the embedded daemon and removes `handle` from the global registry.
+/// Passing NULL or an already-stopped handle is a safe no-op (zero UAF / double-free).
 ///
 /// # Safety
-/// `handle` must be either NULL or a pointer previously returned by `mgo_mobile_start`
-/// that has not yet been passed to `mgo_mobile_stop`.
+/// Safe for any pointer value because `MgoMobileHandle` is an opaque registry token
+/// that is never directly dereferenced.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mgo_mobile_stop(handle: *mut MgoMobileHandle) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() {
-            return;
-        }
-        let mut boxed = unsafe { Box::from_raw(handle) };
-        let daemon = boxed.daemon.take();
-        let runtime = boxed.runtime;
-        drop(boxed.http);
-        let shutdown = move || {
-            if let Some(d) = daemon {
-                runtime.block_on(d.shutdown());
-            }
-            runtime.shutdown_timeout(Duration::from_secs(2));
-        };
-        if tokio::runtime::Handle::try_current().is_ok() {
-            let _ = std::thread::spawn(shutdown).join();
-        } else {
-            shutdown();
+        if let Some(inst) = remove_instance(handle) {
+            inst.shutdown_daemon();
+            drop(inst);
         }
     }));
 }
 
 /// Returns the local loopback base URL (e.g. `http://127.0.0.1:54321`) as a newly
-/// allocated UTF-8 C string, or NULL if `handle` is NULL.
+/// allocated UTF-8 C string, or NULL if `handle` is NULL, invalid, or stopped.
 ///
 /// # Safety
-/// `handle` must be either NULL or a valid live handle returned by `mgo_mobile_start`.
+/// Safe for any pointer value because `MgoMobileHandle` is looked up in `HANDLE_REGISTRY`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mgo_mobile_base_url(handle: *const MgoMobileHandle) -> *mut c_char {
-    match catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() {
-            return ptr::null_mut();
-        }
-        let h = unsafe { &*handle };
-        into_c_string(h.base_url.clone())
+    match catch_unwind(AssertUnwindSafe(|| match lookup_instance(handle) {
+        Ok(inst) => into_c_string(inst.base_url.clone()),
+        Err(_) => ptr::null_mut(),
     })) {
         Ok(ptr) => ptr,
         Err(_) => ptr::null_mut(),
@@ -901,17 +988,17 @@ pub unsafe extern "C" fn mgo_mobile_base_url(handle: *const MgoMobileHandle) -> 
 /// Returns a JSON snapshot of discovered LAN peers, paired peers, and available devices.
 ///
 /// # Safety
-/// `handle` must be either NULL or a valid live handle returned by `mgo_mobile_start`.
+/// Safe for any `handle` value (looked up in `HANDLE_REGISTRY`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mgo_mobile_discover_peers_json(
     handle: *const MgoMobileHandle,
 ) -> *mut c_char {
     match catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() {
-            return error_json_c_string(ErrorCode::InvalidInput, "handle must not be null");
-        }
-        let h = unsafe { &*handle };
-        match discover_peers_inner(h) {
+        let inst = match lookup_instance(handle) {
+            Ok(i) => i,
+            Err((c, m)) => return error_json_c_string(c, m),
+        };
+        match discover_peers_inner(&inst) {
             Ok(val) => json_c_string(val),
             Err((code, msg)) => error_json_c_string(code, msg),
         }
@@ -924,8 +1011,7 @@ pub unsafe extern "C" fn mgo_mobile_discover_peers_json(
 /// Confirms a mutual-consent 6-digit pairing handshake against a remote peer URL.
 ///
 /// # Safety
-/// `handle` must be NULL or a live handle; `peer_url` and `code` must be NULL or valid
-/// NUL-terminated C strings.
+/// `peer_url` and `code` must be NULL or valid NUL-terminated C strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mgo_mobile_pair_confirm_json(
     handle: *const MgoMobileHandle,
@@ -933,9 +1019,10 @@ pub unsafe extern "C" fn mgo_mobile_pair_confirm_json(
     code: *const c_char,
 ) -> *mut c_char {
     match catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() {
-            return error_json_c_string(ErrorCode::InvalidInput, "handle must not be null");
-        }
+        let inst = match lookup_instance(handle) {
+            Ok(i) => i,
+            Err((c, m)) => return error_json_c_string(c, m),
+        };
         let peer_url_str = match unsafe { read_required_c_str(peer_url, "peer_url") } {
             Ok(s) => s,
             Err((c, m)) => return error_json_c_string(c, m),
@@ -944,8 +1031,7 @@ pub unsafe extern "C" fn mgo_mobile_pair_confirm_json(
             Ok(s) => s,
             Err((c, m)) => return error_json_c_string(c, m),
         };
-        let h = unsafe { &*handle };
-        match pair_confirm_inner(h, peer_url_str, code_str) {
+        match pair_confirm_inner(&inst, peer_url_str, code_str) {
             Ok(val) => json_c_string(val),
             Err((c, m)) => error_json_c_string(c, m),
         }
@@ -959,8 +1045,7 @@ pub unsafe extern "C" fn mgo_mobile_pair_confirm_json(
 /// fencing, idempotency, high-risk approval, and audit pipeline.
 ///
 /// # Safety
-/// `handle` must be NULL or a live handle; `session_id` and `action_json` must be NULL
-/// or valid NUL-terminated C strings.
+/// `session_id` and `action_json` must be NULL or valid NUL-terminated C strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mgo_mobile_send_action_json(
     handle: *const MgoMobileHandle,
@@ -968,9 +1053,10 @@ pub unsafe extern "C" fn mgo_mobile_send_action_json(
     action_json: *const c_char,
 ) -> *mut c_char {
     match catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() {
-            return error_json_c_string(ErrorCode::InvalidInput, "handle must not be null");
-        }
+        let inst = match lookup_instance(handle) {
+            Ok(i) => i,
+            Err((c, m)) => return error_json_c_string(c, m),
+        };
         let sid_str = match unsafe { read_required_c_str(session_id, "session_id") } {
             Ok(s) => s,
             Err((c, m)) => return error_json_c_string(c, m),
@@ -979,8 +1065,7 @@ pub unsafe extern "C" fn mgo_mobile_send_action_json(
             Ok(s) => s,
             Err((c, m)) => return error_json_c_string(c, m),
         };
-        let h = unsafe { &*handle };
-        match send_action_inner(h, sid_str, action_str) {
+        match send_action_inner(&inst, sid_str, action_str) {
             Ok(val) => json_c_string(val),
             Err((c, m)) => error_json_c_string(c, m),
         }
@@ -993,23 +1078,22 @@ pub unsafe extern "C" fn mgo_mobile_send_action_json(
 /// Immediately triggers 0ms human takeover on the given session.
 ///
 /// # Safety
-/// `handle` must be NULL or a live handle; `session_id` must be NULL or a valid
-/// NUL-terminated C string.
+/// `session_id` must be NULL or a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mgo_mobile_human_takeover_json(
     handle: *const MgoMobileHandle,
     session_id: *const c_char,
 ) -> *mut c_char {
     match catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() {
-            return error_json_c_string(ErrorCode::InvalidInput, "handle must not be null");
-        }
+        let inst = match lookup_instance(handle) {
+            Ok(i) => i,
+            Err((c, m)) => return error_json_c_string(c, m),
+        };
         let sid_str = match unsafe { read_required_c_str(session_id, "session_id") } {
             Ok(s) => s,
             Err((c, m)) => return error_json_c_string(c, m),
         };
-        let h = unsafe { &*handle };
-        match human_takeover_inner(h, sid_str) {
+        match human_takeover_inner(&inst, sid_str) {
             Ok(val) => json_c_string(val),
             Err((c, m)) => error_json_c_string(c, m),
         }
@@ -1085,5 +1169,29 @@ mod tests {
         let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
         unsafe { mgo_mobile_string_free(ptr) };
         assert_eq!(s, "helloworld");
+    }
+
+    #[test]
+    fn enable_lan_discovery_without_peer_bind_defaults_ephemeral_lan_peer_listener() {
+        let cfg = MobileStartConfig {
+            enable_lan_discovery: Some(true),
+            peer_bind_addr: None,
+            ..Default::default()
+        };
+        let dcfg = build_daemon_config(&cfg).unwrap();
+        assert_eq!(
+            dcfg.peer_bind_addr,
+            Some(SocketAddr::from(([0, 0, 0, 0], 0)))
+        );
+        assert!(!dcfg.disable_lan_discovery);
+
+        let disabled = MobileStartConfig {
+            enable_lan_discovery: Some(false),
+            peer_bind_addr: None,
+            ..Default::default()
+        };
+        let dcfg_off = build_daemon_config(&disabled).unwrap();
+        assert_eq!(dcfg_off.peer_bind_addr, None);
+        assert!(dcfg_off.disable_lan_discovery);
     }
 }
