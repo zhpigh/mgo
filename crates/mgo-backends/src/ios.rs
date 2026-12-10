@@ -7,10 +7,9 @@ use mgo_core::{
     UiNode,
 };
 #[cfg(target_os = "macos")]
-use mgo_core::{
-    FramePacket, LatencyTracker, VideoCodecKind, decode_png_to_rgba, now_ms, sha256_hex,
-    validate_app_id,
-};
+use mgo_core::{FramePacket, LatencyTracker, VideoCodecKind, sha256_hex};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use mgo_core::{decode_png_to_rgba, now_ms, validate_app_id};
 use serde::Deserialize;
 use std::collections::HashMap;
 #[cfg(target_os = "macos")]
@@ -20,30 +19,34 @@ use std::process::Stdio;
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-#[cfg(target_os = "macos")]
-use tokio::io::AsyncWriteExt;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
 #[cfg(target_os = "macos")]
 use tokio::net::UnixStream;
 #[cfg(target_os = "macos")]
 use tokio::process::{Child, ChildStdin, Command};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use tokio::sync::Mutex;
 use tokio::sync::RwLock;
 #[cfg(target_os = "macos")]
-use tokio::sync::{Mutex, broadcast, watch};
-#[cfg(target_os = "macos")]
-use tokio::time::{Duration, sleep, timeout};
+use tokio::sync::{broadcast, watch};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use tokio::time::sleep;
+use tokio::time::{Duration, timeout};
 #[cfg(target_os = "macos")]
 use tracing::{debug, warn};
 
 /// Maximum HTTP response size accepted from the iOS XCUITest runner (16 MiB).
 pub const MAX_RUNNER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Default TCP port inside the iPhone listened on by the MIT Apple XCUITest runner.
+pub const DEFAULT_IOS_RUNNER_PORT: u16 = 8187;
+/// Unix domain socket path for `usbmuxd` on macOS / Linux.
+pub const USBMUXD_SOCKET_PATH: &str = "/var/run/usbmuxd";
+/// Loopback TCP address for Apple Mobile Device Service (`usbmuxd`) on Windows.
+pub const USBMUXD_WINDOWS_TCP_ADDR: &str = "127.0.0.1:27015";
 
 #[cfg(target_os = "macos")]
 const CAPTURE_HELPER_SWIFT: &str = include_str!("../ios_capture/mgo_ios_capture.swift");
-#[cfg(target_os = "macos")]
-const DEFAULT_IOS_RUNNER_PORT: u16 = 8187;
-#[cfg(target_os = "macos")]
-const USBMUXD_SOCKET_PATH: &str = "/var/run/usbmuxd";
 
 #[derive(Debug, Deserialize)]
 struct XcDeviceEntry {
@@ -75,7 +78,7 @@ pub struct RunnerHealth {
     pub scale: Option<f64>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 #[derive(Debug, Deserialize)]
 struct RunnerTreeResponse {
     #[serde(default)]
@@ -105,11 +108,18 @@ pub fn parse_capture_header(buf: &[u8; 21]) -> CaptureFrameHeader {
     }
 }
 
-/// Parses an XML plist `ListDevices` payload from `/var/run/usbmuxd` and returns the USB `DeviceID`
-/// matching `udid` (case-insensitive, hyphen-tolerant).
-pub fn parse_usbmux_device_id(xml: &str, udid: &str) -> Option<u32> {
-    let target_norm = normalize_udid(udid);
-    // Split per `<key>Properties</key>` block because macOS usbmuxd repeats `<key>DeviceID</key>`
+/// A USB-attached iOS device reported by `usbmuxd` (`ListDevices`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsbmuxUsbDevice {
+    pub device_id: u32,
+    pub serial_number: String,
+}
+
+/// Parses an XML plist `ListDevices` payload from `usbmuxd` (Unix socket or Windows TCP)
+/// and returns all USB-attached devices.
+pub fn parse_usbmux_usb_devices(xml: &str) -> Vec<UsbmuxUsbDevice> {
+    let mut out = Vec::new();
+    // Split per `<key>Properties</key>` block because usbmuxd repeats `<key>DeviceID</key>`
     // both on the outer entry dict and inside `<key>Properties</key>` (between ConnectionType and SerialNumber).
     for section in xml.split("<key>Properties</key>").skip(1) {
         let block = section.split("</dict>").next().unwrap_or(section);
@@ -117,18 +127,149 @@ pub fn parse_usbmux_device_id(xml: &str, udid: &str) -> Option<u32> {
         if !conn.eq_ignore_ascii_case("USB") {
             continue;
         }
-        let dev_id =
-            extract_plist_key_integer(block, "DeviceID").and_then(|v| u32::try_from(v).ok());
-        let Some(dev_id) = dev_id else {
+        let Some(dev_id) =
+            extract_plist_key_integer(block, "DeviceID").and_then(|v| u32::try_from(v).ok())
+        else {
             continue;
         };
-        if let Some(serial) = extract_plist_key_string(block, "SerialNumber")
-            && normalize_udid(serial) == target_norm
-        {
-            return Some(dev_id);
+        if let Some(serial) = extract_plist_key_string(block, "SerialNumber") {
+            out.push(UsbmuxUsbDevice {
+                device_id: dev_id,
+                serial_number: serial.to_string(),
+            });
         }
     }
-    None
+    out
+}
+
+/// Parses an XML plist `ListDevices` payload from `usbmuxd` and returns the USB `DeviceID`
+/// matching `udid` (case-insensitive, hyphen-tolerant).
+pub fn parse_usbmux_device_id(xml: &str, udid: &str) -> Option<u32> {
+    let target_norm = normalize_udid(udid);
+    parse_usbmux_usb_devices(xml)
+        .into_iter()
+        .find(|d| normalize_udid(&d.serial_number) == target_norm)
+        .map(|d| d.device_id)
+}
+
+/// Returns the standard `usbmuxd` XML plist `ListDevices` request body.
+pub fn build_usbmux_list_devices_plist() -> &'static str {
+    concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+        "<plist version=\"1.0\"><dict>",
+        "<key>MessageType</key><string>ListDevices</string>",
+        "<key>ClientVersionString</key><string>mgo-v2</string>",
+        "<key>ProgName</key><string>mgo</string>",
+        "</dict></plist>"
+    )
+}
+
+/// Returns a `usbmuxd` XML plist `Connect` request body for `dev_id` and TCP `port`
+/// (network byte order encoded as a decimal integer per usbmuxd protocol).
+pub fn build_usbmux_connect_plist(dev_id: u32, port: u16) -> String {
+    let port_be = u16::from_ne_bytes(port.to_be_bytes());
+    format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+            "<plist version=\"1.0\"><dict>",
+            "<key>MessageType</key><string>Connect</string>",
+            "<key>DeviceID</key><integer>{}</integer>",
+            "<key>PortNumber</key><integer>{}</integer>",
+            "<key>ClientVersionString</key><string>mgo-v2</string>",
+            "<key>ProgName</key><string>mgo</string>",
+            "</dict></plist>"
+        ),
+        dev_id, port_be
+    )
+}
+
+/// Sends a single clean-room `usbmuxd` v1 plist RPC over any `AsyncRead + AsyncWrite` stream
+/// (macOS `/var/run/usbmuxd` Unix socket or Windows `127.0.0.1:27015` AMDS TCP socket).
+pub async fn usbmux_rpc<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    plist_body: &str,
+    tag: u32,
+) -> Result<String, BackendError> {
+    let body = plist_body.as_bytes();
+    let total_len = (16 + body.len()) as u32;
+    let mut req = Vec::with_capacity(total_len as usize);
+    req.extend_from_slice(&total_len.to_le_bytes());
+    req.extend_from_slice(&1u32.to_le_bytes()); // version 1 (plist)
+    req.extend_from_slice(&8u32.to_le_bytes()); // message = plist
+    req.extend_from_slice(&tag.to_le_bytes());
+    req.extend_from_slice(body);
+    stream
+        .write_all(&req)
+        .await
+        .map_err(|e| BackendError::Unavailable(format!("usbmuxd write failed: {e}")))?;
+
+    let mut hdr = [0u8; 16];
+    stream
+        .read_exact(&mut hdr)
+        .await
+        .map_err(|e| BackendError::Unavailable(format!("usbmuxd header read failed: {e}")))?;
+    let resp_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    if !(16..=2 * 1024 * 1024).contains(&resp_len) {
+        return Err(BackendError::Internal(format!(
+            "invalid usbmuxd response length: {resp_len}"
+        )));
+    }
+    let mut resp_body = vec![0u8; resp_len - 16];
+    stream
+        .read_exact(&mut resp_body)
+        .await
+        .map_err(|e| BackendError::Unavailable(format!("usbmuxd body read failed: {e}")))?;
+    Ok(String::from_utf8_lossy(&resp_body).into_owned())
+}
+
+/// Lists USB-attached iOS devices via a TCP `usbmuxd` socket (Windows AMDS `127.0.0.1:27015`).
+pub async fn usbmux_list_devices_tcp(addr: &str) -> Result<Vec<UsbmuxUsbDevice>, BackendError> {
+    let mut sock = timeout(Duration::from_millis(500), TcpStream::connect(addr))
+        .await
+        .map_err(|_| BackendError::Unavailable(format!("usbmuxd TCP connect to {addr} timed out")))?
+        .map_err(|e| {
+            BackendError::Unavailable(format!("usbmuxd TCP connect to {addr} failed: {e}"))
+        })?;
+    let xml = usbmux_rpc(&mut sock, build_usbmux_list_devices_plist(), 1).await?;
+    Ok(parse_usbmux_usb_devices(&xml))
+}
+
+/// Connects to an iOS device port through a TCP `usbmuxd` endpoint (Windows AMDS `127.0.0.1:27015`).
+pub async fn usbmux_connect_tcp(
+    addr: &str,
+    udid: &str,
+    port: u16,
+) -> Result<TcpStream, BackendError> {
+    let mut list_sock = timeout(Duration::from_millis(500), TcpStream::connect(addr))
+        .await
+        .map_err(|_| BackendError::Unavailable(format!("usbmuxd TCP connect to {addr} timed out")))?
+        .map_err(|e| {
+            BackendError::Unavailable(format!("usbmuxd TCP connect to {addr} failed: {e}"))
+        })?;
+    let list_xml = usbmux_rpc(&mut list_sock, build_usbmux_list_devices_plist(), 1).await?;
+    drop(list_sock);
+
+    let dev_id = parse_usbmux_device_id(&list_xml, udid).ok_or_else(|| {
+        BackendError::Unavailable(format!("iOS device {udid} not found on USB usbmuxd"))
+    })?;
+
+    let mut conn_sock = timeout(Duration::from_millis(500), TcpStream::connect(addr))
+        .await
+        .map_err(|_| BackendError::Unavailable(format!("usbmuxd TCP connect to {addr} timed out")))?
+        .map_err(|e| {
+            BackendError::Unavailable(format!("usbmuxd TCP connect to {addr} failed: {e}"))
+        })?;
+    let connect_plist = build_usbmux_connect_plist(dev_id, port);
+    let conn_xml = usbmux_rpc(&mut conn_sock, &connect_plist, 2).await?;
+    let code = parse_usbmux_result_code(&conn_xml).unwrap_or(-1);
+    if code != 0 {
+        return Err(BackendError::Unavailable(format!(
+            "iOS XCUITest runner on {udid}:{port} refused usbmuxd connect (code={code})"
+        )));
+    }
+    Ok(conn_sock)
 }
 
 /// Parses an XML plist `Result` payload from `/var/run/usbmuxd` and returns its `<key>Number</key>` code.
@@ -452,7 +593,7 @@ impl Drop for IosStreamState {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 #[derive(Debug, Clone, Copy)]
 struct PointerDragStart {
     x: i32,
@@ -460,12 +601,13 @@ struct PointerDragStart {
     started_at_ms: u64,
 }
 
-/// Honest, clean-room MIT/Apache-2.0 iOS backend (`B2: macOS -> iOS`):
+/// Honest, clean-room MIT/Apache-2.0 iOS backend (`B2: macOS -> iOS`, `B6: Windows -> iOS`):
 /// - macOS USB live mirror via CoreMediaIO (`kCMIOHardwarePropertyAllowScreenCaptureDevices = 1`)
 ///   + AVFoundation + VideoToolbox H.264 Annex-B helper (`mgo-ios-capture`).
 /// - Real device-level control via official Apple XCUITest runner (`ios-runner/`) connected over
-///   macOS `/var/run/usbmuxd` (or `MGO_IOS_RUNNER_URL`).
-/// - Dynamic fail-closed capabilities: never fakes control if the XCUITest runner is not attached.
+///   macOS `/var/run/usbmuxd` Unix socket or Windows AMDS `127.0.0.1:27015` TCP socket
+///   (or `MGO_IOS_RUNNER_URL`).
+/// - Dynamic fail-closed capabilities: never fakes control if iTunes/AMDS or the XCUITest runner is absent.
 pub struct IosBackend {
     node_id: String,
     #[cfg(target_os = "macos")]
@@ -474,9 +616,9 @@ pub struct IosBackend {
     next_stream_id: AtomicU64,
     #[cfg(target_os = "macos")]
     capture_bin: Mutex<Option<PathBuf>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pointer_starts: Mutex<HashMap<String, PointerDragStart>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     http_client: reqwest::Client,
 }
 
@@ -490,9 +632,9 @@ impl IosBackend {
             next_stream_id: AtomicU64::new(1),
             #[cfg(target_os = "macos")]
             capture_bin: Mutex::new(None),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             pointer_starts: Mutex::new(HashMap::new()),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             http_client: reqwest::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(6))
@@ -524,12 +666,12 @@ impl IosBackend {
             .collect()
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn parse_udid(device_id: &str) -> &str {
         device_id.strip_prefix("ios:").unwrap_or(device_id)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn runner_port() -> u16 {
         std::env::var("MGO_IOS_RUNNER_PORT")
             .ok()
@@ -537,12 +679,21 @@ impl IosBackend {
             .unwrap_or(DEFAULT_IOS_RUNNER_PORT)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn runner_url_override() -> Option<String> {
         std::env::var("MGO_IOS_RUNNER_URL")
             .ok()
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
+    }
+
+    #[cfg(target_os = "windows")]
+    fn windows_usbmuxd_addr() -> String {
+        std::env::var("MGO_USBMUXD_ADDR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| USBMUXD_WINDOWS_TCP_ADDR.to_string())
     }
 
     #[cfg(target_os = "macos")]
@@ -618,60 +769,13 @@ impl IosBackend {
     }
 
     #[cfg(target_os = "macos")]
-    async fn usbmux_rpc(
-        stream: &mut UnixStream,
-        plist_body: &str,
-        tag: u32,
-    ) -> Result<String, BackendError> {
-        let body = plist_body.as_bytes();
-        let total_len = (16 + body.len()) as u32;
-        let mut req = Vec::with_capacity(total_len as usize);
-        req.extend_from_slice(&total_len.to_le_bytes());
-        req.extend_from_slice(&1u32.to_le_bytes()); // version 1 (plist)
-        req.extend_from_slice(&8u32.to_le_bytes()); // message = plist
-        req.extend_from_slice(&tag.to_le_bytes());
-        req.extend_from_slice(body);
-        stream
-            .write_all(&req)
-            .await
-            .map_err(|e| BackendError::Unavailable(format!("usbmuxd write failed: {e}")))?;
-
-        let mut hdr = [0u8; 16];
-        stream
-            .read_exact(&mut hdr)
-            .await
-            .map_err(|e| BackendError::Unavailable(format!("usbmuxd header read failed: {e}")))?;
-        let resp_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-        if !(16..=2 * 1024 * 1024).contains(&resp_len) {
-            return Err(BackendError::Internal(format!(
-                "invalid usbmuxd response length: {resp_len}"
-            )));
-        }
-        let mut resp_body = vec![0u8; resp_len - 16];
-        stream
-            .read_exact(&mut resp_body)
-            .await
-            .map_err(|e| BackendError::Unavailable(format!("usbmuxd body read failed: {e}")))?;
-        Ok(String::from_utf8_lossy(&resp_body).into_owned())
-    }
-
-    #[cfg(target_os = "macos")]
     async fn usbmux_connect(udid: &str, port: u16) -> Result<UnixStream, BackendError> {
         let mut list_sock = UnixStream::connect(USBMUXD_SOCKET_PATH)
             .await
             .map_err(|e| {
                 BackendError::Unavailable(format!("connect /var/run/usbmuxd failed: {e}"))
             })?;
-        let list_plist = concat!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
-            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
-            "<plist version=\"1.0\"><dict>",
-            "<key>MessageType</key><string>ListDevices</string>",
-            "<key>ClientVersionString</key><string>mgo-v2</string>",
-            "<key>ProgName</key><string>mgo</string>",
-            "</dict></plist>"
-        );
-        let list_xml = Self::usbmux_rpc(&mut list_sock, list_plist, 1).await?;
+        let list_xml = usbmux_rpc(&mut list_sock, build_usbmux_list_devices_plist(), 1).await?;
         drop(list_sock);
 
         let dev_id = parse_usbmux_device_id(&list_xml, udid).ok_or_else(|| {
@@ -683,23 +787,8 @@ impl IosBackend {
             .map_err(|e| {
                 BackendError::Unavailable(format!("connect /var/run/usbmuxd failed: {e}"))
             })?;
-        // usbmuxd expects PortNumber in network byte order encoded as a decimal integer.
-        let port_be = u16::from_ne_bytes(port.to_be_bytes());
-        let connect_plist = format!(
-            concat!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
-                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
-                "<plist version=\"1.0\"><dict>",
-                "<key>MessageType</key><string>Connect</string>",
-                "<key>DeviceID</key><integer>{}</integer>",
-                "<key>PortNumber</key><integer>{}</integer>",
-                "<key>ClientVersionString</key><string>mgo-v2</string>",
-                "<key>ProgName</key><string>mgo</string>",
-                "</dict></plist>"
-            ),
-            dev_id, port_be
-        );
-        let conn_xml = Self::usbmux_rpc(&mut conn_sock, &connect_plist, 2).await?;
+        let connect_plist = build_usbmux_connect_plist(dev_id, port);
+        let conn_xml = usbmux_rpc(&mut conn_sock, &connect_plist, 2).await?;
         let code = parse_usbmux_result_code(&conn_xml).unwrap_or(-1);
         if code != 0 {
             return Err(BackendError::Unavailable(format!(
@@ -709,7 +798,28 @@ impl IosBackend {
         Ok(conn_sock)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    async fn runner_http_over_stream<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: &mut S,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<(u16, Vec<u8>), BackendError> {
+        let payload = body.unwrap_or(&[]);
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(payload);
+        stream
+            .write_all(&req)
+            .await
+            .map_err(|e| BackendError::Unavailable(format!("runner request write failed: {e}")))?;
+        read_bounded_http_response(stream, MAX_RUNNER_RESPONSE_BYTES).await
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     async fn runner_http_request(
         &self,
         udid: &str,
@@ -722,7 +832,7 @@ impl IosBackend {
             .await
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     async fn runner_http_request_with(
         http_client: &reqwest::Client,
         udid: &str,
@@ -784,18 +894,17 @@ impl IosBackend {
 
         let port = Self::runner_port();
         let fut = async {
-            let mut stream = Self::usbmux_connect(udid, port).await?;
-            let payload = body.unwrap_or(&[]);
-            let mut req = format!(
-                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                payload.len()
-            )
-            .into_bytes();
-            req.extend_from_slice(payload);
-            stream.write_all(&req).await.map_err(|e| {
-                BackendError::Unavailable(format!("runner request write failed: {e}"))
-            })?;
-            read_bounded_http_response(&mut stream, MAX_RUNNER_RESPONSE_BYTES).await
+            #[cfg(target_os = "macos")]
+            {
+                let mut stream = Self::usbmux_connect(udid, port).await?;
+                Self::runner_http_over_stream(&mut stream, method, path, body).await
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let addr = Self::windows_usbmuxd_addr();
+                let mut stream = usbmux_connect_tcp(&addr, udid, port).await?;
+                Self::runner_http_over_stream(&mut stream, method, path, body).await
+            }
         };
         timeout(req_timeout, fut).await.map_err(|_| {
             BackendError::Unavailable(format!(
@@ -804,7 +913,7 @@ impl IosBackend {
         })?
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     async fn probe_runner_health(
         &self,
         udid: &str,
@@ -821,8 +930,9 @@ impl IosBackend {
         health.ok.then_some(health)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     async fn frame_dimensions_for_input(&self, udid: &str) -> (u32, u32) {
+        #[cfg(target_os = "macos")]
         if let Some(state) = get_live_stream_or_prune(&self.streams, udid).await {
             let (w, h) = state.dimensions();
             if w > 0 && h > 0 {
@@ -875,7 +985,7 @@ impl IosBackend {
         decode_png_to_rgba(&out.stdout[21..end], hdr.timestamp_ms).map_err(BackendError::Internal)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     async fn runner_screenshot_png(
         http_client: &reqwest::Client,
         udid: &str,
@@ -902,7 +1012,7 @@ impl IosBackend {
         Ok((w, h, png_bytes, now_ms().saturating_sub(t0)))
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     async fn runner_screenshot_rgba(&self, udid: &str) -> Result<RgbaFrame, BackendError> {
         let (_, _, png_bytes, _) =
             Self::runner_screenshot_png(&self.http_client, udid, Duration::from_secs(5)).await?;
@@ -979,7 +1089,32 @@ impl ControlBackend for IosBackend {
             }
             results
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            let addr = Self::windows_usbmuxd_addr();
+            let Ok(devices) = usbmux_list_devices_tcp(&addr).await else {
+                // Apple Mobile Device Service (iTunes / usbmuxd TCP 127.0.0.1:27015) not running:
+                // strictly fail-closed with zero fabricated devices.
+                return Vec::new();
+            };
+            let mut results = Vec::new();
+            for dev in devices {
+                let runner_health = self
+                    .probe_runner_health(&dev.serial_number, Duration::from_millis(500))
+                    .await;
+                let desc = build_ios_device_descriptor(
+                    &dev.serial_number,
+                    &format!("iPhone ({})", dev.serial_number),
+                    &self.node_id,
+                    true,
+                    false,
+                    runner_health.as_ref(),
+                );
+                results.push(desc);
+            }
+            results
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = &self.node_id;
             Vec::new()
@@ -1350,17 +1485,28 @@ impl ControlBackend for IosBackend {
             // Priority 3: One-shot CoreMediaIO USB capture helper (--once-png)
             self.capture_once_png(udid).await
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            let udid = Self::parse_udid(device_id);
+            if min_timestamp_ms > 0 {
+                let now = now_ms();
+                if now < min_timestamp_ms {
+                    sleep(Duration::from_millis((min_timestamp_ms - now).min(500))).await;
+                }
+            }
+            self.runner_screenshot_rgba(udid).await
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = min_timestamp_ms;
             Err(BackendError::Unavailable(format!(
-                "iOS screenshot capture for {device_id} is only available on macOS hosts"
+                "iOS screenshot capture for {device_id} is unavailable on this host"
             )))
         }
     }
 
     async fn ui_tree(&self, device_id: &str) -> Result<Vec<UiNode>, BackendError> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             let udid = Self::parse_udid(device_id);
             let (status, body) = self
@@ -1375,10 +1521,10 @@ impl ControlBackend for IosBackend {
                 .map_err(|e| BackendError::Internal(format!("invalid /tree JSON: {e}")))?;
             Ok(resp.nodes)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             Err(BackendError::Unavailable(format!(
-                "iOS UI tree for {device_id} fails closed on non-macOS hosts"
+                "iOS UI tree for {device_id} fails closed on this host"
             )))
         }
     }
@@ -1388,7 +1534,7 @@ impl ControlBackend for IosBackend {
         device_id: &str,
         event: &HumanInputEvent,
     ) -> Result<(), BackendError> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             let udid = Self::parse_udid(device_id);
             match event {
@@ -1482,11 +1628,11 @@ impl ControlBackend for IosBackend {
                 }
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = event;
             Err(BackendError::Unavailable(format!(
-                "iOS input injection for {device_id} is fail-closed on non-macOS hosts"
+                "iOS input injection for {device_id} is fail-closed on this host"
             )))
         }
     }
@@ -1497,7 +1643,7 @@ impl ControlBackend for IosBackend {
         action: &Action,
         simulate_unknown: bool,
     ) -> Result<ActionExecResult, BackendError> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             let udid = Self::parse_udid(device_id);
             if self
@@ -1592,11 +1738,11 @@ impl ControlBackend for IosBackend {
             }
             Ok(ActionExecResult::ok(detail))
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = (action, simulate_unknown);
             Err(BackendError::Unavailable(format!(
-                "iOS control action for {device_id} is fail-closed on non-macOS hosts"
+                "iOS control action for {device_id} is fail-closed on this host"
             )))
         }
     }
@@ -1849,5 +1995,86 @@ mod tests {
         assert_eq!(parse_png_dimensions(&fake_png), Some((1170, 2532)));
         assert_eq!(parse_png_dimensions(&fake_png[..12]), None);
         assert_eq!(parse_png_dimensions(b"not a png file at all 123456"), None);
+    }
+
+    #[tokio::test]
+    async fn usbmux_tcp_transport_lists_and_connects_cleanly_over_loopback() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let server = tokio::spawn(async move {
+            // Serve 1: ListDevices (called by usbmux_list_devices_tcp)
+            // Serve 2: ListDevices + Connect (called by usbmux_connect_tcp)
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut hdr = [0u8; 16];
+                sock.read_exact(&mut hdr).await.unwrap();
+                let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+                let tag = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+                let mut req_body = vec![0u8; len - 16];
+                sock.read_exact(&mut req_body).await.unwrap();
+                let req_str = String::from_utf8_lossy(&req_body);
+
+                let (resp_xml, is_connect) = if req_str.contains("<string>ListDevices</string>") {
+                    (
+                        concat!(
+                            "<plist version=\"1.0\"><dict><key>DeviceList</key><array>",
+                            "<dict><key>DeviceID</key><integer>7</integer><key>Properties</key><dict>",
+                            "<key>ConnectionType</key><string>USB</string>",
+                            "<key>DeviceID</key><integer>7</integer>",
+                            "<key>SerialNumber</key><string>00008101-WIN-TEST</string>",
+                            "</dict></dict></array></dict></plist>"
+                        )
+                        .to_string(),
+                        false,
+                    )
+                } else {
+                    (
+                        "<plist><dict><key>MessageType</key><string>Result</string><key>Number</key><integer>0</integer></dict></plist>".to_string(),
+                        true,
+                    )
+                };
+
+                let resp_len = (16 + resp_xml.len()) as u32;
+                let mut out = Vec::with_capacity(resp_len as usize);
+                out.extend_from_slice(&resp_len.to_le_bytes());
+                out.extend_from_slice(&1u32.to_le_bytes());
+                out.extend_from_slice(&8u32.to_le_bytes());
+                out.extend_from_slice(&tag.to_le_bytes());
+                out.extend_from_slice(resp_xml.as_bytes());
+                sock.write_all(&out).await.unwrap();
+
+                if is_connect {
+                    // After Connect succeeds, stream tunnels directly to the iOS runner HTTP server.
+                    let mut req_buf = [0u8; 512];
+                    let n = sock.read(&mut req_buf).await.unwrap();
+                    assert!(String::from_utf8_lossy(&req_buf[..n]).starts_with("GET /health"));
+                    let http = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+                    sock.write_all(http).await.unwrap();
+                }
+            }
+        });
+
+        let devices = usbmux_list_devices_tcp(&addr).await.unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].device_id, 7);
+        assert_eq!(devices[0].serial_number, "00008101-WIN-TEST");
+
+        let mut tunneled = usbmux_connect_tcp(&addr, "00008101-WIN-TEST", DEFAULT_IOS_RUNNER_PORT)
+            .await
+            .unwrap();
+        tunneled
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let (status, body) = read_bounded_http_response(&mut tunneled, 1024)
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"{\"ok\":true}");
+
+        server.await.unwrap();
     }
 }

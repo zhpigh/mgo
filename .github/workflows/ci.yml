@@ -13,7 +13,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
+  linux:
+    name: check (ubuntu-latest + Xvfb)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -30,6 +31,14 @@ jobs:
         run: cargo test --workspace
       - name: End-to-end mock verification
         run: cargo run -p mgo-cli -- verify --mock --json
+      - name: Real Xvfb Linux X11 backend verification
+        run: |
+          if ! command -v xvfb-run >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends xvfb
+          fi
+          MGO_REQUIRE_XVFB=1 xvfb-run -a -s "-screen 0 1280x720x24" \
+            cargo test -p mgo-backends --test linux_x11_xvfb -- --nocapture
       - name: Native desktop headless smoke (WS + decode + 0ms preemption)
         run: cargo run -p mgo-desktop -- --smoke-mock
       - name: AI Harness script smoke (CLI --json + MCP stdio)
@@ -45,3 +54,41 @@ jobs:
           MGO_BIN=./target/debug/mgo ./examples/scripts/drive-target.sh mock-android-01 http://127.0.0.1:17329
           MGO_BIN=./target/debug/mgo python3 ./examples/scripts/mcp-smoke.py mock-android-01 http://127.0.0.1:17329
           MGO_BIN=./target/debug/mgo node ./examples/scripts/mcp-smoke.mjs mock-desktop-01 http://127.0.0.1:17329
+
+  windows:
+    name: check (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit & workspace tests
+        run: cargo test --workspace
+      - name: End-to-end mock verification
+        run: cargo run -p mgo-cli -- verify --mock --json
+      - name: Native desktop headless smoke (WS + decode + 0ms preemption)
+        run: cargo run -p mgo-desktop -- --smoke-mock
+
+  macos:
+    name: check (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit & workspace tests
+        run: cargo test --workspace
+      - name: End-to-end mock verification
+        run: cargo run -p mgo-cli -- verify --mock --json
+      - name: Native desktop headless smoke (WS + decode + 0ms preemption)
+        run: cargo run -p mgo-desktop -- --smoke-mock
