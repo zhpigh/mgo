@@ -1,0 +1,54 @@
+name: MgoIosRunner
+options:
+  bundleIdPrefix: com.mgo.iosrunner
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_STYLE: Automatic
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+targets:
+  MgoHostApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: MgoHostApp
+        excludes:
+          - Info.plist
+    info:
+      path: MgoHostApp/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(MGO_HOST_BUNDLE_ID)
+        MGO_HOST_BUNDLE_ID: com.mgo.iosrunner.host
+        GENERATE_INFOPLIST_FILE: NO
+  MgoRunnerUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: MgoRunnerUITests
+        excludes:
+          - Info.plist
+    info:
+      path: MgoRunnerUITests/Info.plist
+    dependencies:
+      - target: MgoHostApp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(MGO_RUNNER_BUNDLE_ID)
+        MGO_RUNNER_BUNDLE_ID: com.mgo.iosrunner.uitests
+        TEST_TARGET_NAME: MgoHostApp
+        GENERATE_INFOPLIST_FILE: NO
+schemes:
+  MgoRunnerUITests:
+    build:
+      targets:
+        MgoHostApp: all
+        MgoRunnerUITests: [test]
+    test:
+      targets:
+        - MgoRunnerUITests

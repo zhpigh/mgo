@@ -1,0 +1,20 @@
+// Clean-room MIT/Apache-2.0 minimal host application for mgo iOS XCUITest runner.
+import UIKit
+
+@main
+final class AppDelegate: UIResponder, UIApplicationDelegate {
+    var window: UIWindow?
+
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        let win = UIWindow(frame: UIScreen.main.bounds)
+        let vc = UIViewController()
+        vc.view.backgroundColor = .systemBackground
+        win.rootViewController = vc
+        win.makeKeyAndVisible()
+        self.window = win
+        return true
+    }
+}

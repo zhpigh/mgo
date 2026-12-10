@@ -1,8 +1,8 @@
 use mgo_backends::{
-    AndroidBackend, discover_adb_binary, discover_ffmpeg_binary, discover_hdc_binary,
+    AndroidBackend, IosBackend, discover_adb_binary, discover_ffmpeg_binary, discover_hdc_binary,
     discover_scrcpy_server_jar, macos_accessibility_trusted, macos_display_size,
 };
-use mgo_core::{ConnectionState, ControlBackend, Platform};
+use mgo_core::{ConnectionState, ControlBackend, DeviceDescriptor, Platform};
 use serde::Serialize;
 use std::time::Duration;
 
@@ -16,6 +16,10 @@ pub struct DoctorReport {
     pub android_devices_total: usize,
     pub android_devices_ready: usize,
     pub android_devices_unauthorized: usize,
+    pub ios_devices_total: usize,
+    pub ios_devices_ready: usize,
+    pub ios_devices_control_ready: usize,
+    pub ios_devices: Vec<DeviceDescriptor>,
     pub macos_accessibility_trusted: bool,
     pub macos_display_size: Option<[u32; 2]>,
     pub daemon_url: String,
@@ -37,6 +41,17 @@ pub async fn run_doctor(daemon_url: &str) -> DoctorReport {
     let unauth = android_devs
         .iter()
         .filter(|d| d.state == ConnectionState::Unauthorized)
+        .count();
+
+    let ios = IosBackend::new("doctor");
+    let ios_devs = ios.discover().await;
+    let ios_ready = ios_devs
+        .iter()
+        .filter(|d| d.state == ConnectionState::Ready)
+        .count();
+    let ios_control_ready = ios_devs
+        .iter()
+        .filter(|d| d.state == ConnectionState::Ready && d.capabilities.touch)
         .count();
 
     let client = reqwest::Client::builder()
@@ -64,6 +79,10 @@ pub async fn run_doctor(daemon_url: &str) -> DoctorReport {
         android_devices_total: android_devs.len(),
         android_devices_ready: ready,
         android_devices_unauthorized: unauth,
+        ios_devices_total: ios_devs.len(),
+        ios_devices_ready: ios_ready,
+        ios_devices_control_ready: ios_control_ready,
+        ios_devices: ios_devs,
         macos_accessibility_trusted: macos_accessibility_trusted(),
         macos_display_size: (mw > 0 && mh > 0).then_some([mw, mh]),
         daemon_url: daemon_url.to_string(),

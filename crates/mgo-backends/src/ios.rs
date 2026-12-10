@@ -1,12 +1,44 @@
 use async_trait::async_trait;
+#[cfg(target_os = "macos")]
+use bytes::Bytes;
 use mgo_core::{
     Action, ActionExecResult, BackendError, ConnectionState, ControlBackend, DeviceCapabilities,
     DeviceDescriptor, HumanInputEvent, LatencyStats, Platform, RgbaFrame, StreamHandle, TargetKind,
     UiNode,
 };
+#[cfg(target_os = "macos")]
+use mgo_core::{
+    FramePacket, LatencyTracker, VideoCodecKind, decode_png_to_rgba, now_ms, sha256_hex,
+    validate_app_id,
+};
 use serde::Deserialize;
 #[cfg(target_os = "macos")]
-use tokio::process::Command;
+use std::collections::HashMap;
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
+#[cfg(target_os = "macos")]
+use std::process::Stdio;
+#[cfg(target_os = "macos")]
+use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(target_os = "macos")]
+use tokio::net::UnixStream;
+#[cfg(target_os = "macos")]
+use tokio::process::{Child, ChildStdin, Command};
+#[cfg(target_os = "macos")]
+use tokio::sync::{Mutex, Notify, RwLock, broadcast};
+#[cfg(target_os = "macos")]
+use tokio::time::{Duration, sleep, timeout};
+#[cfg(target_os = "macos")]
+use tracing::{debug, warn};
+
+#[cfg(target_os = "macos")]
+const CAPTURE_HELPER_SWIFT: &str = include_str!("../ios_capture/mgo_ios_capture.swift");
+#[cfg(target_os = "macos")]
+const DEFAULT_IOS_RUNNER_PORT: u16 = 8187;
+#[cfg(target_os = "macos")]
+const USBMUXD_SOCKET_PATH: &str = "/var/run/usbmuxd";
 
 #[derive(Debug, Deserialize)]
 struct XcDeviceEntry {
@@ -15,23 +47,291 @@ struct XcDeviceEntry {
     platform: Option<String>,
     available: Option<bool>,
     simulator: Option<bool>,
+    interface: Option<String>,
 }
 
-/// Honest fail-closed iOS backend:
-/// - macOS: read-only `xcrun xcdevice list` discovery distinguishing physical iOS devices
-///   (iPhone Mirroring lane vs Developer/XCUITest/CoreDevice lane).
-/// - Never fakes control or claims unverified mutation support; fails closed with clear reason.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RunnerDimensions {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RunnerHealth {
+    pub ok: bool,
+    #[serde(default)]
+    pub runner: Option<String>,
+    #[serde(default)]
+    pub screen_points: Option<RunnerDimensions>,
+    #[serde(default)]
+    pub screen_pixels: Option<RunnerDimensions>,
+    #[serde(default)]
+    pub scale: Option<f64>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Deserialize)]
+struct RunnerTreeResponse {
+    #[serde(default)]
+    nodes: Vec<UiNode>,
+}
+
+/// Wire header emitted by `mgo-ios-capture` on stdout:
+/// `[kind: u8][width: u32 BE][height: u32 BE][timestamp_ms: u64 BE][payload_len: u32 BE]`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureFrameHeader {
+    pub kind: u8,
+    pub width: u32,
+    pub height: u32,
+    pub timestamp_ms: u64,
+    pub payload_len: u32,
+}
+
+pub fn parse_capture_header(buf: &[u8; 21]) -> CaptureFrameHeader {
+    CaptureFrameHeader {
+        kind: buf[0],
+        width: u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]),
+        height: u32::from_be_bytes([buf[5], buf[6], buf[7], buf[8]]),
+        timestamp_ms: u64::from_be_bytes([
+            buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15], buf[16],
+        ]),
+        payload_len: u32::from_be_bytes([buf[17], buf[18], buf[19], buf[20]]),
+    }
+}
+
+/// Parses an XML plist `ListDevices` payload from `/var/run/usbmuxd` and returns the USB `DeviceID`
+/// matching `udid` (case-insensitive, hyphen-tolerant).
+pub fn parse_usbmux_device_id(xml: &str, udid: &str) -> Option<u32> {
+    let target_norm = normalize_udid(udid);
+    // Split per `<key>Properties</key>` block because macOS usbmuxd repeats `<key>DeviceID</key>`
+    // both on the outer entry dict and inside `<key>Properties</key>` (between ConnectionType and SerialNumber).
+    for section in xml.split("<key>Properties</key>").skip(1) {
+        let block = section.split("</dict>").next().unwrap_or(section);
+        let conn = extract_plist_key_string(block, "ConnectionType").unwrap_or_default();
+        if !conn.eq_ignore_ascii_case("USB") {
+            continue;
+        }
+        let dev_id =
+            extract_plist_key_integer(block, "DeviceID").and_then(|v| u32::try_from(v).ok());
+        let Some(dev_id) = dev_id else {
+            continue;
+        };
+        if let Some(serial) = extract_plist_key_string(block, "SerialNumber")
+            && normalize_udid(serial) == target_norm
+        {
+            return Some(dev_id);
+        }
+    }
+    None
+}
+
+/// Parses an XML plist `Result` payload from `/var/run/usbmuxd` and returns its `<key>Number</key>` code.
+pub fn parse_usbmux_result_code(xml: &str) -> Option<i64> {
+    let after = xml.split("<key>Number</key>").nth(1)?;
+    extract_xml_tag_value(after, "integer")?
+        .trim()
+        .parse::<i64>()
+        .ok()
+}
+
+/// Parses a single HTTP/1.1 response into `(status_code, body_bytes)`.
+pub fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response: missing header terminator".to_string())?;
+    let header_str = std::str::from_utf8(&raw[..sep])
+        .map_err(|_| "malformed HTTP response: non-UTF8 headers".to_string())?;
+    let status_line = header_str
+        .lines()
+        .next()
+        .ok_or_else(|| "malformed HTTP response: empty status line".to_string())?;
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("malformed HTTP status line: {status_line}"))?;
+    Ok((status_code, raw[sep + 4..].to_vec()))
+}
+
+fn normalize_udid(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn extract_xml_tag_value<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(&xml[start..end])
+}
+
+fn extract_plist_key_string<'a>(xml: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("<key>{key}</key>");
+    let idx = xml.find(&needle)? + needle.len();
+    extract_xml_tag_value(&xml[idx..], "string")
+}
+
+fn extract_plist_key_integer(xml: &str, key: &str) -> Option<i64> {
+    let needle = format!("<key>{key}</key>");
+    let idx = xml.find(&needle)? + needle.len();
+    extract_xml_tag_value(&xml[idx..], "integer")?
+        .trim()
+        .parse::<i64>()
+        .ok()
+}
+
+/// Builds an honest `DeviceDescriptor` for a physical iOS device based on verified live readiness:
+/// - `video_ready == true`: CoreMediaIO USB video stream + screenshot observation are active.
+/// - `runner == Some(health)` with `health.ok`: XCUITest device-level control is connected.
+/// - Otherwise control capabilities remain `false` (fail-closed).
+pub fn build_ios_device_descriptor(
+    udid: &str,
+    name: &str,
+    node_id: &str,
+    available: bool,
+    video_ready: bool,
+    runner: Option<&RunnerHealth>,
+) -> DeviceDescriptor {
+    let control_ready = available && runner.is_some_and(|r| r.ok);
+    let live_video = available && video_ready;
+    let state = if !available {
+        ConnectionState::Offline
+    } else if live_video || control_ready {
+        ConnectionState::Ready
+    } else {
+        ConnectionState::Unavailable
+    };
+
+    let (width, height) = runner
+        .and_then(|r| r.screen_pixels.as_ref())
+        .map(|d| (d.width, d.height))
+        .unwrap_or((0, 0));
+
+    let detail = if !available {
+        "discovered via xcdevice (offline)".to_string()
+    } else if live_video && control_ready {
+        let pts = runner
+            .and_then(|r| r.screen_points.as_ref())
+            .map(|p| format!("{}x{}pt", p.width, p.height))
+            .unwrap_or_else(|| "unknown-pt".to_string());
+        let scale = runner.and_then(|r| r.scale).unwrap_or(1.0);
+        format!("USB CoreMediaIO live video + Apple XCUITest runner connected ({pts} @{scale:.0}x)")
+    } else if live_video {
+        "USB CoreMediaIO live video ready; Apple XCUITest control runner not connected (control fails closed)".to_string()
+    } else if control_ready {
+        "Apple XCUITest control runner connected; USB CoreMediaIO video helper unavailable"
+            .to_string()
+    } else {
+        "discovered via xcdevice (read-only); CoreMediaIO video & XCUITest runner unavailable (fail-closed)".to_string()
+    };
+
+    DeviceDescriptor {
+        id: format!("ios:{udid}"),
+        name: name.to_string(),
+        platform: Platform::Ios,
+        target_kind: TargetKind::AttachedPhone,
+        state,
+        is_mock: false,
+        width,
+        height,
+        node_id: node_id.to_string(),
+        remote_peer_id: None,
+        capabilities: DeviceCapabilities {
+            video_stream: live_video,
+            screenshot_rgba: live_video || control_ready,
+            ui_tree: control_ready,
+            touch: control_ready,
+            pointer: control_ready,
+            keyboard: control_ready,
+            text_input: control_ready,
+            launch_app: control_ready,
+            clipboard_readback: false,
+            human_preemption: true,
+        },
+        detail: Some(detail),
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct IosStreamState {
+    width: Arc<RwLock<u32>>,
+    height: Arc<RwLock<u32>>,
+    tx: broadcast::Sender<FramePacket>,
+    cached_config: Arc<RwLock<Option<FramePacket>>>,
+    latest_png: Arc<RwLock<Option<RgbaFrame>>>,
+    snap_notify: Arc<Notify>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    latency: Arc<Mutex<LatencyTracker>>,
+    child: Mutex<Child>,
+    reader_task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(target_os = "macos")]
+impl IosStreamState {
+    async fn shutdown(&self) {
+        self.reader_task.abort();
+        let _ = self.stdin.lock().await.write_all(b"QUIT\n").await;
+        let _ = self.child.lock().await.kill().await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for IosStreamState {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy)]
+struct PointerDragStart {
+    x: i32,
+    y: i32,
+    started_at_ms: u64,
+}
+
+/// Honest, clean-room MIT/Apache-2.0 iOS backend (`B2: macOS -> iOS`):
+/// - macOS USB live mirror via CoreMediaIO (`kCMIOHardwarePropertyAllowScreenCaptureDevices = 1`)
+///   + AVFoundation + VideoToolbox H.264 Annex-B helper (`mgo-ios-capture`).
+/// - Real device-level control via official Apple XCUITest runner (`ios-runner/`) connected over
+///   macOS `/var/run/usbmuxd` (or `MGO_IOS_RUNNER_URL`).
+/// - Dynamic fail-closed capabilities: never fakes control if the XCUITest runner is not attached.
 pub struct IosBackend {
     node_id: String,
+    #[cfg(target_os = "macos")]
+    streams: RwLock<HashMap<String, Arc<IosStreamState>>>,
+    #[cfg(target_os = "macos")]
+    capture_bin: Mutex<Option<PathBuf>>,
+    #[cfg(target_os = "macos")]
+    pointer_starts: Mutex<HashMap<String, PointerDragStart>>,
+    #[cfg(target_os = "macos")]
+    http_client: reqwest::Client,
 }
 
 impl IosBackend {
     pub fn new(node_id: impl Into<String>) -> Self {
         Self {
             node_id: node_id.into(),
+            #[cfg(target_os = "macos")]
+            streams: RwLock::new(HashMap::new()),
+            #[cfg(target_os = "macos")]
+            capture_bin: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            pointer_starts: Mutex::new(HashMap::new()),
+            #[cfg(target_os = "macos")]
+            http_client: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(6))
+                .build()
+                .expect("ios reqwest client"),
         }
     }
 
+    /// Parses raw `xcrun xcdevice list` JSON in read-only fail-closed mode (no live probe).
     pub fn parse_xcdevice_json(raw: &str, node_id: &str) -> Vec<DeviceDescriptor> {
         let Ok(entries) = serde_json::from_str::<Vec<XcDeviceEntry>>(raw) else {
             return Vec::new();
@@ -48,39 +348,347 @@ impl IosBackend {
             })
             .map(|e| {
                 let avail = e.available.unwrap_or(false);
-                DeviceDescriptor {
-                    id: format!("ios:{}", e.identifier),
-                    name: e.name.unwrap_or_else(|| e.identifier.clone()),
-                    platform: Platform::Ios,
-                    target_kind: TargetKind::AttachedPhone,
-                    state: if avail {
-                        ConnectionState::Unavailable
-                    } else {
-                        ConnectionState::Offline
-                    },
-                    is_mock: false,
-                    width: 0,
-                    height: 0,
-                    node_id: node_id.to_string(),
-                    remote_peer_id: None,
-                    capabilities: DeviceCapabilities {
-                        video_stream: false,
-                        screenshot_rgba: false,
-                        ui_tree: false,
-                        touch: false,
-                        pointer: false,
-                        keyboard: false,
-                        text_input: false,
-                        launch_app: false,
-                        clipboard_readback: false,
-                        human_preemption: true,
-                    },
-                    detail: Some(
-                        "discovered via xcdevice (read-only); Developer/XCUITest/CoreDevice & iPhone Mirroring lanes unverified (fail-closed)".to_string(),
-                    ),
-                }
+                let name = e.name.unwrap_or_else(|| e.identifier.clone());
+                build_ios_device_descriptor(&e.identifier, &name, node_id, avail, false, None)
             })
             .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn parse_udid(device_id: &str) -> &str {
+        device_id.strip_prefix("ios:").unwrap_or(device_id)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn runner_port() -> u16 {
+        std::env::var("MGO_IOS_RUNNER_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(DEFAULT_IOS_RUNNER_PORT)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn runner_url_override() -> Option<String> {
+        std::env::var("MGO_IOS_RUNNER_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn has_capture_toolchain() -> bool {
+        if let Ok(bin) = std::env::var("MGO_IOS_CAPTURE_BIN")
+            && PathBuf::from(bin).is_file()
+        {
+            return true;
+        }
+        PathBuf::from("/usr/bin/swiftc").is_file()
+            || std::env::var_os("PATH")
+                .is_some_and(|pv| std::env::split_paths(&pv).any(|d| d.join("swiftc").is_file()))
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn ensure_capture_binary(&self) -> Result<PathBuf, BackendError> {
+        if let Ok(custom) = std::env::var("MGO_IOS_CAPTURE_BIN") {
+            let p = PathBuf::from(custom);
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+        let mut guard = self.capture_bin.lock().await;
+        if let Some(ref existing) = *guard
+            && existing.is_file()
+        {
+            return Ok(existing.clone());
+        }
+
+        let digest = sha256_hex(CAPTURE_HELPER_SWIFT.as_bytes());
+        let short = &digest[..12];
+        let tmp_dir = std::env::temp_dir();
+        let bin_path = tmp_dir.join(format!("mgo-ios-capture-{short}"));
+        if bin_path.is_file() {
+            *guard = Some(bin_path.clone());
+            return Ok(bin_path);
+        }
+
+        let src_path = tmp_dir.join(format!("mgo-ios-capture-{short}.swift"));
+        let tmp_bin = tmp_dir.join(format!(
+            "mgo-ios-capture-{short}-{}.tmp",
+            std::process::id()
+        ));
+        tokio::fs::write(&src_path, CAPTURE_HELPER_SWIFT)
+            .await
+            .map_err(|e| {
+                BackendError::Internal(format!("write swift capture helper failed: {e}"))
+            })?;
+
+        let out = Command::new("swiftc")
+            .arg("-O")
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&tmp_bin)
+            .output()
+            .await
+            .map_err(|e| BackendError::Unavailable(format!("swiftc invocation failed: {e}")))?;
+
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let _ = tokio::fs::remove_file(&tmp_bin).await;
+            return Err(BackendError::Internal(format!(
+                "swiftc failed compiling mgo-ios-capture: {}",
+                stderr.trim()
+            )));
+        }
+
+        tokio::fs::rename(&tmp_bin, &bin_path)
+            .await
+            .map_err(|e| BackendError::Internal(format!("rename capture binary failed: {e}")))?;
+        *guard = Some(bin_path.clone());
+        Ok(bin_path)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn usbmux_rpc(
+        stream: &mut UnixStream,
+        plist_body: &str,
+        tag: u32,
+    ) -> Result<String, BackendError> {
+        let body = plist_body.as_bytes();
+        let total_len = (16 + body.len()) as u32;
+        let mut req = Vec::with_capacity(total_len as usize);
+        req.extend_from_slice(&total_len.to_le_bytes());
+        req.extend_from_slice(&1u32.to_le_bytes()); // version 1 (plist)
+        req.extend_from_slice(&8u32.to_le_bytes()); // message = plist
+        req.extend_from_slice(&tag.to_le_bytes());
+        req.extend_from_slice(body);
+        stream
+            .write_all(&req)
+            .await
+            .map_err(|e| BackendError::Unavailable(format!("usbmuxd write failed: {e}")))?;
+
+        let mut hdr = [0u8; 16];
+        stream
+            .read_exact(&mut hdr)
+            .await
+            .map_err(|e| BackendError::Unavailable(format!("usbmuxd header read failed: {e}")))?;
+        let resp_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        if !(16..=2 * 1024 * 1024).contains(&resp_len) {
+            return Err(BackendError::Internal(format!(
+                "invalid usbmuxd response length: {resp_len}"
+            )));
+        }
+        let mut resp_body = vec![0u8; resp_len - 16];
+        stream
+            .read_exact(&mut resp_body)
+            .await
+            .map_err(|e| BackendError::Unavailable(format!("usbmuxd body read failed: {e}")))?;
+        Ok(String::from_utf8_lossy(&resp_body).into_owned())
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn usbmux_connect(udid: &str, port: u16) -> Result<UnixStream, BackendError> {
+        let mut list_sock = UnixStream::connect(USBMUXD_SOCKET_PATH)
+            .await
+            .map_err(|e| {
+                BackendError::Unavailable(format!("connect /var/run/usbmuxd failed: {e}"))
+            })?;
+        let list_plist = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+            "<plist version=\"1.0\"><dict>",
+            "<key>MessageType</key><string>ListDevices</string>",
+            "<key>ClientVersionString</key><string>mgo-v2</string>",
+            "<key>ProgName</key><string>mgo</string>",
+            "</dict></plist>"
+        );
+        let list_xml = Self::usbmux_rpc(&mut list_sock, list_plist, 1).await?;
+        drop(list_sock);
+
+        let dev_id = parse_usbmux_device_id(&list_xml, udid).ok_or_else(|| {
+            BackendError::Unavailable(format!("iOS device {udid} not found on USB usbmuxd"))
+        })?;
+
+        let mut conn_sock = UnixStream::connect(USBMUXD_SOCKET_PATH)
+            .await
+            .map_err(|e| {
+                BackendError::Unavailable(format!("connect /var/run/usbmuxd failed: {e}"))
+            })?;
+        // usbmuxd expects PortNumber in network byte order encoded as a decimal integer.
+        let port_be = u16::from_ne_bytes(port.to_be_bytes());
+        let connect_plist = format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+                "<plist version=\"1.0\"><dict>",
+                "<key>MessageType</key><string>Connect</string>",
+                "<key>DeviceID</key><integer>{}</integer>",
+                "<key>PortNumber</key><integer>{}</integer>",
+                "<key>ClientVersionString</key><string>mgo-v2</string>",
+                "<key>ProgName</key><string>mgo</string>",
+                "</dict></plist>"
+            ),
+            dev_id, port_be
+        );
+        let conn_xml = Self::usbmux_rpc(&mut conn_sock, &connect_plist, 2).await?;
+        let code = parse_usbmux_result_code(&conn_xml).unwrap_or(-1);
+        if code != 0 {
+            return Err(BackendError::Unavailable(format!(
+                "iOS XCUITest runner on {udid}:{port} refused usbmuxd connect (code={code})"
+            )));
+        }
+        Ok(conn_sock)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn runner_http_request(
+        &self,
+        udid: &str,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        req_timeout: Duration,
+    ) -> Result<(u16, Vec<u8>), BackendError> {
+        if let Some(base) = Self::runner_url_override() {
+            let url = format!("{base}{path}");
+            let req = match method {
+                "GET" => self.http_client.get(&url),
+                "POST" => {
+                    let mut b = self
+                        .http_client
+                        .post(&url)
+                        .header("Content-Type", "application/json");
+                    if let Some(bytes) = body {
+                        b = b.body(bytes.to_vec());
+                    }
+                    b
+                }
+                other => {
+                    return Err(BackendError::Internal(format!(
+                        "unsupported HTTP method {other}"
+                    )));
+                }
+            };
+            let resp = timeout(req_timeout, req.send())
+                .await
+                .map_err(|_| BackendError::Unavailable(format!("iOS runner timeout on {path}")))?
+                .map_err(|e| BackendError::Unavailable(format!("iOS runner HTTP error: {e}")))?;
+            let status = resp.status().as_u16();
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| BackendError::Unavailable(format!("iOS runner read error: {e}")))?;
+            return Ok((status, bytes.to_vec()));
+        }
+
+        let port = Self::runner_port();
+        let fut = async {
+            let mut stream = Self::usbmux_connect(udid, port).await?;
+            let payload = body.unwrap_or(&[]);
+            let mut req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(payload);
+            stream.write_all(&req).await.map_err(|e| {
+                BackendError::Unavailable(format!("runner request write failed: {e}"))
+            })?;
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.map_err(|e| {
+                BackendError::Unavailable(format!("runner response read failed: {e}"))
+            })?;
+            parse_http_response(&raw).map_err(BackendError::Internal)
+        };
+        timeout(req_timeout, fut).await.map_err(|_| {
+            BackendError::Unavailable(format!(
+                "iOS XCUITest runner on {udid}:{port} timed out on {path}"
+            ))
+        })?
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn probe_runner_health(
+        &self,
+        udid: &str,
+        probe_timeout: Duration,
+    ) -> Option<RunnerHealth> {
+        let (status, body) = self
+            .runner_http_request(udid, "GET", "/health", None, probe_timeout)
+            .await
+            .ok()?;
+        if status != 200 {
+            return None;
+        }
+        let health: RunnerHealth = serde_json::from_slice(&body).ok()?;
+        health.ok.then_some(health)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn frame_dimensions_for_input(&self, udid: &str) -> (u32, u32) {
+        if let Some(state) = self.streams.read().await.get(udid).cloned() {
+            let w = *state.width.read().await;
+            let h = *state.height.read().await;
+            if w > 0 && h > 0 {
+                return (w, h);
+            }
+        }
+        if let Some(health) = self
+            .probe_runner_health(udid, Duration::from_millis(800))
+            .await
+            && let Some(px) = health.screen_pixels
+            && px.width > 0
+            && px.height > 0
+        {
+            return (px.width, px.height);
+        }
+        (0, 0)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn capture_once_png(&self, udid: &str) -> Result<RgbaFrame, BackendError> {
+        let bin = self.ensure_capture_binary().await?;
+        let out = timeout(
+            Duration::from_secs(10),
+            Command::new(&bin)
+                .args(["--udid", udid, "--once-png"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output(),
+        )
+        .await
+        .map_err(|_| BackendError::Unavailable("iOS USB frame capture timed out".into()))?
+        .map_err(|e| BackendError::Internal(format!("spawn mgo-ios-capture failed: {e}")))?;
+
+        if !out.status.success() || out.stdout.len() < 21 {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(BackendError::Unavailable(format!(
+                "iOS USB frame capture failed: {}",
+                err.trim()
+            )));
+        }
+        let mut hdr_buf = [0u8; 21];
+        hdr_buf.copy_from_slice(&out.stdout[..21]);
+        let hdr = parse_capture_header(&hdr_buf);
+        let end = 21 + hdr.payload_len as usize;
+        if hdr.kind != 4 || out.stdout.len() < end {
+            return Err(BackendError::Internal(
+                "unexpected capture frame from mgo-ios-capture --once-png".into(),
+            ));
+        }
+        decode_png_to_rgba(&out.stdout[21..end], hdr.timestamp_ms).map_err(BackendError::Internal)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn runner_screenshot_rgba(&self, udid: &str) -> Result<RgbaFrame, BackendError> {
+        let (status, png_bytes) = self
+            .runner_http_request(udid, "GET", "/screenshot", None, Duration::from_secs(5))
+            .await?;
+        if status != 200 || png_bytes.is_empty() {
+            return Err(BackendError::Unavailable(format!(
+                "iOS runner /screenshot failed (HTTP {status})"
+            )));
+        }
+        decode_png_to_rgba(&png_bytes, now_ms()).map_err(BackendError::Internal)
     }
 }
 
@@ -94,7 +702,7 @@ impl ControlBackend for IosBackend {
         #[cfg(target_os = "macos")]
         {
             let Ok(out) = Command::new("xcrun")
-                .args(["xcdevice", "list", "--timeout", "1"])
+                .args(["xcdevice", "list", "--timeout", "2"])
                 .output()
                 .await
             else {
@@ -103,7 +711,54 @@ impl ControlBackend for IosBackend {
             if !out.status.success() {
                 return Vec::new();
             }
-            Self::parse_xcdevice_json(&String::from_utf8_lossy(&out.stdout), &self.node_id)
+            let Ok(entries) = serde_json::from_slice::<Vec<XcDeviceEntry>>(&out.stdout) else {
+                return Vec::new();
+            };
+            let has_capture = Self::has_capture_toolchain();
+            let mut results = Vec::new();
+            for e in entries {
+                if e.simulator.unwrap_or(false) {
+                    continue;
+                }
+                if !e
+                    .platform
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("iphoneos")
+                {
+                    continue;
+                }
+                let avail = e.available.unwrap_or(false);
+                let is_usb = e
+                    .interface
+                    .as_deref()
+                    .map(|i| i.eq_ignore_ascii_case("usb"))
+                    .unwrap_or(true);
+                let name = e.name.unwrap_or_else(|| e.identifier.clone());
+                let runner_health = if avail {
+                    self.probe_runner_health(&e.identifier, Duration::from_millis(500))
+                        .await
+                } else {
+                    None
+                };
+                let mut desc = build_ios_device_descriptor(
+                    &e.identifier,
+                    &name,
+                    &self.node_id,
+                    avail,
+                    has_capture && is_usb,
+                    runner_health.as_ref(),
+                );
+                if desc.width == 0
+                    && let Some(st) = self.streams.read().await.get(&e.identifier)
+                {
+                    desc.width = *st.width.read().await;
+                    desc.height = *st.height.read().await;
+                }
+                results.push(desc);
+            }
+            results
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -113,49 +768,502 @@ impl ControlBackend for IosBackend {
     }
 
     async fn start_stream(&self, device_id: &str) -> Result<StreamHandle, BackendError> {
-        Err(BackendError::Unavailable(format!(
-            "iOS live video stream for {device_id} is unverified and fails closed (requires Developer/CoreDevice or verified macOS iPhone Mirroring lane)"
-        )))
+        #[cfg(target_os = "macos")]
+        {
+            let udid = Self::parse_udid(device_id).to_string();
+            if let Some(existing) = self.streams.read().await.get(&udid).cloned() {
+                return Ok(StreamHandle {
+                    rx: existing.tx.subscribe(),
+                    width: *existing.width.read().await,
+                    height: *existing.height.read().await,
+                    codec: VideoCodecKind::H264,
+                    initial_config: existing.cached_config.read().await.clone(),
+                });
+            }
+
+            let bin = self.ensure_capture_binary().await?;
+            let mut child = Command::new(&bin)
+                .args(["--udid", &udid, "--max-fps", "30"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| {
+                    BackendError::Unavailable(format!("failed to start mgo-ios-capture: {e}"))
+                })?;
+
+            let child_stdin = child.stdin.take().ok_or_else(|| {
+                BackendError::Internal("mgo-ios-capture stdin unavailable".into())
+            })?;
+            let mut child_stdout = child.stdout.take().ok_or_else(|| {
+                BackendError::Internal("mgo-ios-capture stdout unavailable".into())
+            })?;
+
+            let (tx, rx) = broadcast::channel::<FramePacket>(128);
+            let width = Arc::new(RwLock::new(0u32));
+            let height = Arc::new(RwLock::new(0u32));
+            let cached_config = Arc::new(RwLock::new(None::<FramePacket>));
+            let latest_png = Arc::new(RwLock::new(None::<RgbaFrame>));
+            let snap_notify = Arc::new(Notify::new());
+            let first_frame_notify = Arc::new(Notify::new());
+            let latency = Arc::new(Mutex::new(LatencyTracker::new(64)));
+
+            let tx_c = tx.clone();
+            let w_c = Arc::clone(&width);
+            let h_c = Arc::clone(&height);
+            let cfg_c = Arc::clone(&cached_config);
+            let png_c = Arc::clone(&latest_png);
+            let snap_c = Arc::clone(&snap_notify);
+            let first_c = Arc::clone(&first_frame_notify);
+            let lat_c = Arc::clone(&latency);
+            let udid_c = udid.clone();
+
+            let reader_task = tokio::spawn(async move {
+                let mut seq: u32 = 0;
+                let mut hdr_buf = [0u8; 21];
+                let mut notified_first = false;
+                loop {
+                    if child_stdout.read_exact(&mut hdr_buf).await.is_err() {
+                        debug!(udid = %udid_c, "mgo-ios-capture stdout closed");
+                        break;
+                    }
+                    let hdr = parse_capture_header(&hdr_buf);
+                    if hdr.payload_len == 0 || hdr.payload_len > 32 * 1024 * 1024 {
+                        warn!(udid = %udid_c, len = hdr.payload_len, "invalid capture payload length");
+                        break;
+                    }
+                    let mut payload = vec![0u8; hdr.payload_len as usize];
+                    if child_stdout.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    if hdr.width > 0 && hdr.height > 0 {
+                        *w_c.write().await = hdr.width;
+                        *h_c.write().await = hdr.height;
+                    }
+
+                    match hdr.kind {
+                        1..=3 => {
+                            let is_config = hdr.kind == 1;
+                            let is_keyframe = hdr.kind == 2;
+                            seq = seq.wrapping_add(1);
+                            let pkt = FramePacket {
+                                seq,
+                                timestamp_ms: hdr.timestamp_ms,
+                                codec: VideoCodecKind::H264,
+                                is_config,
+                                is_keyframe,
+                                width: hdr.width,
+                                height: hdr.height,
+                                payload: Bytes::from(payload),
+                            };
+                            if is_config {
+                                *cfg_c.write().await = Some(pkt.clone());
+                            } else {
+                                let delta = now_ms().saturating_sub(hdr.timestamp_ms);
+                                lat_c.lock().await.record(delta);
+                            }
+                            let _ = tx_c.send(pkt);
+                            if !notified_first && hdr.width > 0 && hdr.height > 0 {
+                                notified_first = true;
+                                first_c.notify_waiters();
+                            }
+                        }
+                        4 => {
+                            if let Ok(rgba) = decode_png_to_rgba(&payload, hdr.timestamp_ms) {
+                                *png_c.write().await = Some(rgba);
+                                snap_c.notify_waiters();
+                            }
+                        }
+                        other => {
+                            debug!(udid = %udid_c, kind = other, "ignoring unknown ios capture packet kind");
+                        }
+                    }
+                }
+            });
+
+            // Wait up to 6s for CoreMediaIO iOS USB handshake + first H.264 packet
+            let wait_res = timeout(Duration::from_secs(6), async {
+                loop {
+                    if *width.read().await > 0 && *height.read().await > 0 {
+                        break;
+                    }
+                    let notified = first_frame_notify.notified();
+                    if *width.read().await > 0 && *height.read().await > 0 {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await;
+
+            let w = *width.read().await;
+            let h = *height.read().await;
+            let init_cfg = cached_config.read().await.clone();
+
+            let state = Arc::new(IosStreamState {
+                width,
+                height,
+                tx,
+                cached_config,
+                latest_png,
+                snap_notify,
+                stdin: Arc::new(Mutex::new(child_stdin)),
+                latency,
+                child: Mutex::new(child),
+                reader_task,
+            });
+
+            if wait_res.is_err() || w == 0 || h == 0 {
+                state.shutdown().await;
+                return Err(BackendError::Unavailable(format!(
+                    "timed out waiting for live CoreMediaIO USB video frame from {device_id}"
+                )));
+            }
+
+            self.streams.write().await.insert(udid, state);
+            Ok(StreamHandle {
+                rx,
+                width: w,
+                height: h,
+                codec: VideoCodecKind::H264,
+                initial_config: init_cfg,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(BackendError::Unavailable(format!(
+                "iOS USB live video stream for {device_id} is only available on macOS hosts"
+            )))
+        }
     }
 
-    async fn stop_stream(&self, _device_id: &str) -> Result<(), BackendError> {
+    async fn stop_stream(&self, device_id: &str) -> Result<(), BackendError> {
+        #[cfg(target_os = "macos")]
+        {
+            let udid = Self::parse_udid(device_id);
+            if let Some(st) = self.streams.write().await.remove(udid) {
+                st.shutdown().await;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = device_id;
         Ok(())
     }
 
     async fn latest_rgba(&self, device_id: &str) -> Result<RgbaFrame, BackendError> {
-        Err(BackendError::Unavailable(format!(
-            "iOS screenshot capture for {device_id} fails closed until Developer/XCUITest lane is configured"
-        )))
+        self.fresh_rgba_after(device_id, 0).await
+    }
+
+    async fn fresh_rgba_after(
+        &self,
+        device_id: &str,
+        min_timestamp_ms: u64,
+    ) -> Result<RgbaFrame, BackendError> {
+        #[cfg(target_os = "macos")]
+        {
+            let udid = Self::parse_udid(device_id);
+            if min_timestamp_ms > 0 {
+                let now = now_ms();
+                if now < min_timestamp_ms {
+                    sleep(Duration::from_millis((min_timestamp_ms - now).min(500))).await;
+                }
+            }
+
+            // Priority 1: Live CoreMediaIO stream instant PNG snapshot via stdin "SNAP\n"
+            if let Some(state) = self.streams.read().await.get(udid).cloned() {
+                let target_ts = min_timestamp_ms.max(now_ms());
+                let notified = state.snap_notify.notified();
+                if state.stdin.lock().await.write_all(b"SNAP\n").await.is_ok() {
+                    let _ = timeout(Duration::from_secs(2), async {
+                        notified.await;
+                        loop {
+                            if let Some(ref f) = *state.latest_png.read().await
+                                && f.captured_at_ms >= target_ts.saturating_sub(50)
+                            {
+                                break;
+                            }
+                            state.snap_notify.notified().await;
+                        }
+                    })
+                    .await;
+                    if let Some(frame) = state.latest_png.read().await.clone()
+                        && (min_timestamp_ms == 0 || frame.captured_at_ms >= min_timestamp_ms)
+                    {
+                        return Ok(frame);
+                    }
+                }
+            }
+
+            // Priority 2: XCUITest runner /screenshot over usbmuxd (fast, ~250ms)
+            if let Ok(frame) = self.runner_screenshot_rgba(udid).await {
+                return Ok(frame);
+            }
+
+            // Priority 3: One-shot CoreMediaIO USB capture helper (--once-png)
+            self.capture_once_png(udid).await
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = min_timestamp_ms;
+            Err(BackendError::Unavailable(format!(
+                "iOS screenshot capture for {device_id} is only available on macOS hosts"
+            )))
+        }
     }
 
     async fn ui_tree(&self, device_id: &str) -> Result<Vec<UiNode>, BackendError> {
-        Err(BackendError::Unavailable(format!(
-            "iOS UI tree for {device_id} fails closed until XCUITest agent is attached"
-        )))
+        #[cfg(target_os = "macos")]
+        {
+            let udid = Self::parse_udid(device_id);
+            let (status, body) = self
+                .runner_http_request(udid, "GET", "/tree", None, Duration::from_secs(5))
+                .await?;
+            if status != 200 {
+                return Err(BackendError::Unavailable(format!(
+                    "iOS XCUITest runner /tree returned HTTP {status}"
+                )));
+            }
+            let resp: RunnerTreeResponse = serde_json::from_slice(&body)
+                .map_err(|e| BackendError::Internal(format!("invalid /tree JSON: {e}")))?;
+            Ok(resp.nodes)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(BackendError::Unavailable(format!(
+                "iOS UI tree for {device_id} fails closed on non-macOS hosts"
+            )))
+        }
     }
 
     async fn inject_human_input(
         &self,
         device_id: &str,
-        _event: &HumanInputEvent,
+        event: &HumanInputEvent,
     ) -> Result<(), BackendError> {
-        Err(BackendError::Unavailable(format!(
-            "iOS input injection for {device_id} is fail-closed (unverified)"
-        )))
+        #[cfg(target_os = "macos")]
+        {
+            let udid = Self::parse_udid(device_id);
+            match event {
+                HumanInputEvent::PointerDown { x, y } => {
+                    // Fail closed immediately if the XCUITest runner is not attached.
+                    if self
+                        .probe_runner_health(udid, Duration::from_millis(600))
+                        .await
+                        .is_none()
+                    {
+                        return Err(BackendError::Unavailable(format!(
+                            "iOS human input for {device_id} fails closed: XCUITest runner not connected"
+                        )));
+                    }
+                    self.pointer_starts.lock().await.insert(
+                        udid.to_string(),
+                        PointerDragStart {
+                            x: *x,
+                            y: *y,
+                            started_at_ms: now_ms(),
+                        },
+                    );
+                    Ok(())
+                }
+                HumanInputEvent::PointerMove { .. } => Ok(()),
+                HumanInputEvent::PointerUp { x, y } => {
+                    let start = self.pointer_starts.lock().await.remove(udid);
+                    let (fw, fh) = self.frame_dimensions_for_input(udid).await;
+                    let (path, payload) = match start {
+                        Some(st) if (st.x - *x).abs() + (st.y - *y).abs() >= 18 => {
+                            let dur = now_ms().saturating_sub(st.started_at_ms).clamp(80, 2000);
+                            (
+                                "/swipe",
+                                serde_json::json!({
+                                    "x1": st.x,
+                                    "y1": st.y,
+                                    "x2": *x,
+                                    "y2": *y,
+                                    "duration_ms": dur,
+                                    "frame_width": (fw > 0).then_some(fw),
+                                    "frame_height": (fh > 0).then_some(fh),
+                                }),
+                            )
+                        }
+                        _ => (
+                            "/tap",
+                            serde_json::json!({
+                                "x": *x,
+                                "y": *y,
+                                "frame_width": (fw > 0).then_some(fw),
+                                "frame_height": (fh > 0).then_some(fh),
+                            }),
+                        ),
+                    };
+                    let body = serde_json::to_vec(&payload)
+                        .map_err(|e| BackendError::Internal(e.to_string()))?;
+                    let (status, _) = self
+                        .runner_http_request(
+                            udid,
+                            "POST",
+                            path,
+                            Some(&body),
+                            Duration::from_secs(5),
+                        )
+                        .await?;
+                    if status != 200 {
+                        return Err(BackendError::Unavailable(format!(
+                            "iOS XCUITest runner {path} failed with HTTP {status}"
+                        )));
+                    }
+                    Ok(())
+                }
+                HumanInputEvent::KeyPress { key } => {
+                    let body = serde_json::to_vec(&serde_json::json!({ "key": key }))
+                        .map_err(|e| BackendError::Internal(e.to_string()))?;
+                    let (status, _) = self
+                        .runner_http_request(
+                            udid,
+                            "POST",
+                            "/key",
+                            Some(&body),
+                            Duration::from_secs(5),
+                        )
+                        .await?;
+                    if status != 200 {
+                        return Err(BackendError::Unavailable(format!(
+                            "iOS XCUITest runner /key failed with HTTP {status}"
+                        )));
+                    }
+                    Ok(())
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = event;
+            Err(BackendError::Unavailable(format!(
+                "iOS input injection for {device_id} is fail-closed on non-macOS hosts"
+            )))
+        }
     }
 
     async fn execute_action(
         &self,
         device_id: &str,
-        _action: &Action,
-        _simulate_unknown: bool,
+        action: &Action,
+        simulate_unknown: bool,
     ) -> Result<ActionExecResult, BackendError> {
-        Err(BackendError::Unavailable(format!(
-            "iOS control action for {device_id} is fail-closed (unverified)"
-        )))
+        #[cfg(target_os = "macos")]
+        {
+            let udid = Self::parse_udid(device_id);
+            if self
+                .probe_runner_health(udid, Duration::from_millis(800))
+                .await
+                .is_none()
+            {
+                return Err(BackendError::Unavailable(format!(
+                    "iOS control action for {device_id} fails closed: Apple XCUITest runner not connected"
+                )));
+            }
+            if simulate_unknown {
+                return Ok(ActionExecResult::unknown(
+                    "simulated_unknown_outcome_for_ios_runner",
+                ));
+            }
+
+            let (fw, fh) = self.frame_dimensions_for_input(udid).await;
+            let (path, payload, detail) = match action {
+                Action::Tap { x, y } => (
+                    "/tap",
+                    serde_json::json!({
+                        "x": x,
+                        "y": y,
+                        "frame_width": (fw > 0).then_some(fw),
+                        "frame_height": (fh > 0).then_some(fh),
+                    }),
+                    format!("xcuitest_tap({x},{y})"),
+                ),
+                Action::Swipe {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    duration_ms,
+                } => (
+                    "/swipe",
+                    serde_json::json!({
+                        "x1": x1,
+                        "y1": y1,
+                        "x2": x2,
+                        "y2": y2,
+                        "duration_ms": duration_ms,
+                        "frame_width": (fw > 0).then_some(fw),
+                        "frame_height": (fh > 0).then_some(fh),
+                    }),
+                    format!("xcuitest_swipe({x1},{y1}->{x2},{y2})"),
+                ),
+                Action::Home => (
+                    "/key",
+                    serde_json::json!({ "key": "home" }),
+                    "xcuitest_key(home)".to_string(),
+                ),
+                Action::Back => (
+                    "/key",
+                    serde_json::json!({ "key": "back" }),
+                    "xcuitest_key(back)".to_string(),
+                ),
+                Action::Key { key } => (
+                    "/key",
+                    serde_json::json!({ "key": key }),
+                    format!("xcuitest_key({key})"),
+                ),
+                Action::Text { text } => (
+                    "/text",
+                    serde_json::json!({ "text": text }),
+                    "xcuitest_text(redacted)".to_string(),
+                ),
+                Action::LaunchApp { app_id } => {
+                    if !validate_app_id(app_id) {
+                        return Err(BackendError::InvalidInput(format!(
+                            "invalid iOS bundle_id: {app_id}"
+                        )));
+                    }
+                    (
+                        "/launch",
+                        serde_json::json!({ "bundle_id": app_id }),
+                        format!("xcuitest_launch({app_id})"),
+                    )
+                }
+            };
+
+            let body =
+                serde_json::to_vec(&payload).map_err(|e| BackendError::Internal(e.to_string()))?;
+            let (status, _) = self
+                .runner_http_request(udid, "POST", path, Some(&body), Duration::from_secs(8))
+                .await?;
+            if status != 200 {
+                return Err(BackendError::Unavailable(format!(
+                    "iOS XCUITest runner rejected {path} with HTTP {status}"
+                )));
+            }
+            Ok(ActionExecResult::ok(detail))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (action, simulate_unknown);
+            Err(BackendError::Unavailable(format!(
+                "iOS control action for {device_id} is fail-closed on non-macOS hosts"
+            )))
+        }
     }
 
-    async fn latency_stats(&self, _device_id: &str) -> LatencyStats {
+    async fn latency_stats(&self, device_id: &str) -> LatencyStats {
+        #[cfg(target_os = "macos")]
+        {
+            let udid = Self::parse_udid(device_id);
+            if let Some(st) = self.streams.read().await.get(udid) {
+                return st.latency.lock().await.stats();
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = device_id;
         LatencyStats::default()
     }
 }
@@ -175,5 +1283,106 @@ mod tests {
         assert_eq!(devs[0].id, "ios:00008130-ABCD");
         assert_eq!(devs[0].state, ConnectionState::Unavailable);
         assert!(!devs[0].capabilities.touch);
+        assert!(!devs[0].capabilities.video_stream);
+    }
+
+    #[test]
+    fn descriptor_advertises_honest_dynamic_capabilities() {
+        // Video only (no XCUITest runner): live_video true, control fail-closed
+        let video_only =
+            build_ios_device_descriptor("UDID-1", "Test iPhone", "node-mac", true, true, None);
+        assert_eq!(video_only.state, ConnectionState::Ready);
+        assert!(video_only.capabilities.video_stream);
+        assert!(video_only.capabilities.screenshot_rgba);
+        assert!(!video_only.capabilities.touch);
+        assert!(!video_only.capabilities.launch_app);
+        assert!(!video_only.capabilities.ui_tree);
+
+        // Video + XCUITest runner connected: full capabilities + true pixel dimensions
+        let health = RunnerHealth {
+            ok: true,
+            runner: Some("mgo-ios-xcuitest".into()),
+            screen_points: Some(RunnerDimensions {
+                width: 390,
+                height: 844,
+            }),
+            screen_pixels: Some(RunnerDimensions {
+                width: 1170,
+                height: 2532,
+            }),
+            scale: Some(3.0),
+        };
+        let full = build_ios_device_descriptor(
+            "UDID-1",
+            "Test iPhone",
+            "node-mac",
+            true,
+            true,
+            Some(&health),
+        );
+        assert_eq!(full.state, ConnectionState::Ready);
+        assert_eq!(full.width, 1170);
+        assert_eq!(full.height, 2532);
+        assert!(full.capabilities.video_stream);
+        assert!(full.capabilities.touch);
+        assert!(full.capabilities.ui_tree);
+        assert!(full.capabilities.launch_app);
+    }
+
+    #[test]
+    fn usbmux_xml_parsers_extract_usb_device_id_and_result() {
+        let list_xml = r#"
+        <plist version="1.0"><dict><key>DeviceList</key><array>
+          <dict>
+            <key>DeviceID</key><integer>26</integer>
+            <key>Properties</key><dict>
+              <key>ConnectionType</key><string>Network</string>
+              <key>DeviceID</key><integer>26</integer>
+              <key>SerialNumber</key><string>00008101-000D0D9622B9003A</string>
+            </dict>
+          </dict>
+          <dict>
+            <key>DeviceID</key><integer>32</integer>
+            <key>Properties</key><dict>
+              <key>ConnectionSpeed</key><integer>480000000</integer>
+              <key>ConnectionType</key><string>USB</string>
+              <key>DeviceID</key><integer>32</integer>
+              <key>SerialNumber</key><string>00008101-000D0D9622B9003A</string>
+            </dict>
+          </dict>
+        </array></dict></plist>"#;
+        assert_eq!(
+            parse_usbmux_device_id(list_xml, "00008101-000D0D9622B9003A"),
+            Some(32)
+        );
+        assert_eq!(
+            parse_usbmux_device_id(list_xml, "00008101000d0d9622b9003a"),
+            Some(32)
+        );
+        assert_eq!(parse_usbmux_device_id(list_xml, "UNKNOWN"), None);
+
+        let res_xml = "<plist><dict><key>MessageType</key><string>Result</string><key>Number</key><integer>0</integer></dict></plist>";
+        assert_eq!(parse_usbmux_result_code(res_xml), Some(0));
+    }
+
+    #[test]
+    fn capture_header_and_http_response_parse_cleanly() {
+        let mut buf = [0u8; 21];
+        buf[0] = 2;
+        buf[1..5].copy_from_slice(&1170u32.to_be_bytes());
+        buf[5..9].copy_from_slice(&2532u32.to_be_bytes());
+        buf[9..17].copy_from_slice(&1_733_846_000_123u64.to_be_bytes());
+        buf[17..21].copy_from_slice(&4096u32.to_be_bytes());
+        let hdr = parse_capture_header(&buf);
+        assert_eq!(hdr.kind, 2);
+        assert_eq!(hdr.width, 1170);
+        assert_eq!(hdr.height, 2532);
+        assert_eq!(hdr.timestamp_ms, 1_733_846_000_123);
+        assert_eq!(hdr.payload_len, 4096);
+
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}";
+        let (code, body) = parse_http_response(raw).unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(body, b"{\"ok\":true}");
     }
 }
