@@ -62,6 +62,13 @@ struct TrackpadSwipeState {
 }
 
 impl TrackpadSwipeState {
+    fn reset(&mut self) {
+        self.acc_dx = 0.0;
+        self.acc_dy = 0.0;
+        self.fired_in_gesture = false;
+        self.last_event_at = None;
+    }
+
     /// Consumes a scroll delta event and returns `Some((dx, dy))` at most once per two-finger flick.
     fn on_scroll(
         &mut self,
@@ -104,7 +111,7 @@ impl TrackpadSwipeState {
                 }
                 None
             }
-            TouchPhase::Ended | TouchPhase::Cancelled => {
+            TouchPhase::Ended => {
                 let out = if !self.fired_in_gesture
                     && self.acc_dx.hypot(self.acc_dy) >= TRACKPAD_END_MIN_PT
                     && self
@@ -121,7 +128,107 @@ impl TrackpadSwipeState {
                 self.fired_in_gesture = false;
                 out
             }
+            TouchPhase::Cancelled => {
+                self.reset();
+                None
+            }
         }
+    }
+}
+
+/// Pure UI interaction state extracted so focus-loss, cursor-leave, and device-disconnect
+/// cleanup can be exhaustively verified in unit tests without a display server.
+struct InteractionState {
+    cursor_state: CursorState,
+    focused_device: Option<String>,
+    hovered_top_device: Option<String>,
+    pill_render_device: Option<String>,
+    pill_opacity: f32,
+    dragging_device: Option<String>,
+    last_sent_move: Option<(i32, i32)>,
+    trackpad: TrackpadSwipeState,
+    modifiers: Modifiers,
+}
+
+impl Default for InteractionState {
+    fn default() -> Self {
+        Self {
+            cursor_state: CursorState::Outside,
+            focused_device: None,
+            hovered_top_device: None,
+            pill_render_device: None,
+            pill_opacity: 0.0,
+            dragging_device: None,
+            last_sent_move: None,
+            trackpad: TrackpadSwipeState::default(),
+            modifiers: Modifiers::default(),
+        }
+    }
+}
+
+impl InteractionState {
+    /// Finalizes any active drag and clears transient hover/modifier/trackpad/cursor state on focus loss.
+    /// Returns `Some((device_id, PointerUp))` if an active drag should be finalized on a live tile.
+    fn on_focus_lost(
+        &mut self,
+        layouts: &[TileLayout],
+        cursor_phys: (f64, f64),
+        scale_factor: f64,
+    ) -> (Option<(String, HumanInputEvent)>, bool) {
+        let pointer_up = self.dragging_device.take().and_then(|dev_id| {
+            let tile = layouts.iter().find(|l| l.device_id == dev_id)?;
+            let (lx, ly) = physical_to_logical(cursor_phys.0, cursor_phys.1, scale_factor);
+            let (dx, dy) = map_logical_to_device(tile, lx, ly);
+            Some((dev_id, HumanInputEvent::PointerUp { x: dx, y: dy }))
+        });
+        self.last_sent_move = None;
+        let had_hover = self.hovered_top_device.take().is_some();
+        self.modifiers = Modifiers::default();
+        self.trackpad.reset();
+        self.cursor_state = CursorState::Outside;
+        (pointer_up, had_hover)
+    }
+
+    /// Prunes references to disconnected devices from focus, hover, pill, drag, and trackpad state.
+    /// Returns `true` if a removed device invalidated active drag/hover state and cursor should resync.
+    fn prune_disconnected(&mut self, live_ids: &[&str]) -> bool {
+        let mut invalidated = false;
+
+        if let Some(ref cur) = self.focused_device {
+            if !live_ids.contains(&cur.as_str()) {
+                self.focused_device = live_ids.first().map(|s| (*s).to_string());
+                self.trackpad.reset();
+                invalidated = true;
+            }
+        } else if let Some(first) = live_ids.first() {
+            self.focused_device = Some((*first).to_string());
+        }
+
+        if let Some(ref drag) = self.dragging_device
+            && !live_ids.contains(&drag.as_str())
+        {
+            self.dragging_device = None;
+            self.last_sent_move = None;
+            self.trackpad.reset();
+            invalidated = true;
+        }
+
+        if let Some(ref hov) = self.hovered_top_device
+            && !live_ids.contains(&hov.as_str())
+        {
+            self.hovered_top_device = None;
+            self.trackpad.reset();
+            invalidated = true;
+        }
+
+        if let Some(ref pr) = self.pill_render_device
+            && !live_ids.contains(&pr.as_str())
+        {
+            self.pill_render_device = None;
+            self.pill_opacity = 0.0;
+        }
+
+        invalidated
     }
 }
 
@@ -193,19 +300,11 @@ pub fn run_native_window(rt: tokio::runtime::Handle, cfg: DesktopAppConfig) -> R
         window: None,
         renderer: None,
         cursors: None,
-        cursor_state: CursorState::Outside,
         tiles: Vec::new(),
         layouts: Vec::new(),
-        focused_device: None,
-        hovered_top_device: None,
-        pill_render_device: None,
-        pill_opacity: 0.0,
+        input: InteractionState::default(),
         pill_last_tick: Instant::now(),
-        dragging_device: None,
-        last_sent_move: None,
-        trackpad: TrackpadSwipeState::default(),
         cursor_phys: (0.0, 0.0),
-        modifiers: Modifiers::default(),
         last_window_sig: Vec::new(),
         cleaned_up: false,
     };
@@ -225,19 +324,11 @@ struct MirrorApp {
     window: Option<Arc<Window>>,
     renderer: Option<GpuRenderer>,
     cursors: Option<MirrorCursors>,
-    cursor_state: CursorState,
     tiles: Vec<TileSnapshot>,
     layouts: Vec<TileLayout>,
-    focused_device: Option<String>,
-    hovered_top_device: Option<String>,
-    pill_render_device: Option<String>,
-    pill_opacity: f32,
+    input: InteractionState,
     pill_last_tick: Instant,
-    dragging_device: Option<String>,
-    last_sent_move: Option<(i32, i32)>,
-    trackpad: TrackpadSwipeState,
     cursor_phys: (f64, f64),
-    modifiers: Modifiers,
     last_window_sig: Vec<(String, u32, u32)>,
     cleaned_up: bool,
 }
@@ -253,10 +344,10 @@ impl MirrorApp {
     }
 
     fn apply_cursor_state(&mut self, next: CursorState) {
-        if next == self.cursor_state {
+        if next == self.input.cursor_state {
             return;
         }
-        self.cursor_state = next;
+        self.input.cursor_state = next;
         if let (Some(win), Some(cursors)) = (&self.window, &self.cursors) {
             win.set_cursor(cursors.cursor_for(next));
         }
@@ -265,8 +356,8 @@ impl MirrorApp {
     fn sync_cursor_at_logical(&mut self, lx: f32, ly: f32) {
         let next = resolve_cursor_state(
             &self.layouts,
-            self.hovered_top_device.as_deref(),
-            self.dragging_device.as_deref(),
+            self.input.hovered_top_device.as_deref(),
+            self.input.dragging_device.as_deref(),
             lx,
             ly,
         );
@@ -353,29 +444,17 @@ impl MirrorApp {
             }
         }
 
-        let (vw, vh, _) = self.logical_viewport();
+        let (vw, vh, sf) = self.logical_viewport();
         self.layouts = compute_grid_layout(vw, vh, &specs);
 
-        // Keep focused_device valid or default to first tile.
-        if let Some(ref cur) = self.focused_device {
-            if !self.tiles.iter().any(|t| t.descriptor.id == *cur) {
-                self.focused_device = self.tiles.first().map(|t| t.descriptor.id.clone());
-            }
-        } else if let Some(first) = self.tiles.first() {
-            self.focused_device = Some(first.descriptor.id.clone());
-        }
-
-        // Clear hover if hovered device disappeared.
-        if let Some(ref hov) = self.hovered_top_device
-            && !self.tiles.iter().any(|t| t.descriptor.id == *hov)
-        {
-            self.hovered_top_device = None;
-        }
-        if let Some(ref pr) = self.pill_render_device
-            && !self.tiles.iter().any(|t| t.descriptor.id == *pr)
-        {
-            self.pill_render_device = None;
-            self.pill_opacity = 0.0;
+        let live_ids: Vec<&str> = self
+            .tiles
+            .iter()
+            .map(|t| t.descriptor.id.as_str())
+            .collect();
+        if self.input.prune_disconnected(&live_ids) {
+            let (lx, ly) = physical_to_logical(self.cursor_phys.0, self.cursor_phys.1, sf);
+            self.sync_cursor_at_logical(lx, ly);
         }
     }
 
@@ -386,10 +465,10 @@ impl MirrorApp {
         match state {
             ElementState::Pressed => {
                 // 1. Top-28pt hover zone: pill buttons (Close / Control / Home) or drag floating window.
-                if let Some(hov_id) = self.hovered_top_device.clone()
+                if let Some(hov_id) = self.input.hovered_top_device.clone()
                     && let Some(tile_layout) = self.layouts.iter().find(|l| l.device_id == hov_id)
                 {
-                    self.focused_device = Some(hov_id.clone());
+                    self.input.focused_device = Some(hov_id.clone());
                     if let Some(action) = tile_layout.hit_test_pill(lx, ly) {
                         match action {
                             PillAction::Close => {
@@ -444,15 +523,15 @@ impl MirrorApp {
                 if let Some(hit) =
                     hit_test_physical(&self.layouts, self.cursor_phys.0, self.cursor_phys.1, sf)
                 {
-                    self.focused_device = Some(hit.device_id.clone());
+                    self.input.focused_device = Some(hit.device_id.clone());
                     let in_rounded_screen = self
                         .layouts
                         .iter()
                         .find(|l| l.device_id == hit.device_id)
                         .is_some_and(|l| l.contains_rounded_screen(lx, ly));
                     if hit.in_screen && in_rounded_screen {
-                        self.dragging_device = Some(hit.device_id.clone());
-                        self.last_sent_move = Some((hit.device_x, hit.device_y));
+                        self.input.dragging_device = Some(hit.device_id.clone());
+                        self.input.last_sent_move = Some((hit.device_x, hit.device_y));
                         self.apply_cursor_state(CursorState::TouchPressed);
                         let _ = self.client.send_input(
                             &hit.device_id,
@@ -471,8 +550,8 @@ impl MirrorApp {
                 }
             }
             ElementState::Released => {
-                self.last_sent_move = None;
-                if let Some(dev_id) = self.dragging_device.take()
+                self.input.last_sent_move = None;
+                if let Some(dev_id) = self.input.dragging_device.take()
                     && let Some(tile) = self.layouts.iter().find(|l| l.device_id == dev_id)
                 {
                     let (dx, dy) = map_logical_to_device(tile, lx, ly);
@@ -491,7 +570,7 @@ impl MirrorApp {
         let (lx, ly) = physical_to_logical(phys_x, phys_y, sf);
 
         // Update top-28pt hover state (pill smoothly fades in ONLY when hovering top zone).
-        let new_hover = if self.dragging_device.is_none() {
+        let new_hover = if self.input.dragging_device.is_none() {
             self.layouts
                 .iter()
                 .find(|l| l.hover_zone.contains(lx, ly) && l.contains_rounded_bezel(lx, ly))
@@ -499,26 +578,27 @@ impl MirrorApp {
         } else {
             None
         };
-        if new_hover != self.hovered_top_device {
+        if new_hover != self.input.hovered_top_device {
             if let Some(ref id) = new_hover {
-                self.pill_render_device = Some(id.clone());
+                self.input.pill_render_device = Some(id.clone());
             }
-            self.hovered_top_device = new_hover;
+            self.input.hovered_top_device = new_hover;
             self.pill_last_tick = Instant::now();
             self.request_redraw_if_visible();
         }
 
         self.sync_cursor_at_logical(lx, ly);
 
-        if let Some(dev_id) = &self.dragging_device
+        if let Some(dev_id) = &self.input.dragging_device
             && let Some(tile) = self.layouts.iter().find(|l| l.device_id == *dev_id)
         {
             let (dx, dy) = map_logical_to_device(tile, lx, ly);
             let moved_enough = self
+                .input
                 .last_sent_move
                 .is_none_or(|(px, py)| (px - dx).abs() + (py - dy).abs() >= 2);
             if moved_enough {
-                self.last_sent_move = Some((dx, dy));
+                self.input.last_sent_move = Some((dx, dy));
                 let _ = self
                     .client
                     .send_input(dev_id, HumanInputEvent::PointerMove { x: dx, y: dy });
@@ -527,7 +607,7 @@ impl MirrorApp {
     }
 
     fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta, phase: TouchPhase) {
-        if self.dragging_device.is_some() {
+        if self.input.dragging_device.is_some() {
             return;
         }
         let (_, _, sf) = self.logical_viewport();
@@ -537,7 +617,7 @@ impl MirrorApp {
             MouseScrollDelta::LineDelta(x, y) => (x * 24.0, y * 24.0),
         };
 
-        let Some((sx, sy)) = self.trackpad.on_scroll(dx, dy, phase, Instant::now()) else {
+        let Some((sx, sy)) = self.input.trackpad.on_scroll(dx, dy, phase, Instant::now()) else {
             return;
         };
 
@@ -547,7 +627,8 @@ impl MirrorApp {
             .iter()
             .find(|l| l.contains_rounded_bezel(lx, ly))
             .or_else(|| {
-                self.focused_device
+                self.input
+                    .focused_device
                     .as_deref()
                     .and_then(|id| self.layouts.iter().find(|l| l.device_id == id))
             });
@@ -555,7 +636,7 @@ impl MirrorApp {
             return;
         };
         let device_id = tile.device_id.clone();
-        self.focused_device = Some(device_id.clone());
+        self.input.focused_device = Some(device_id.clone());
         let (x1, y1, x2, y2) = compute_trackpad_swipe_points(tile, lx, ly, sx, sy);
         let _ = self
             .client
@@ -569,7 +650,7 @@ impl MirrorApp {
         if event.state != ElementState::Pressed {
             return;
         }
-        let mods = self.modifiers.state();
+        let mods = self.input.modifiers.state();
         let primary_mod = mods.super_key() || mods.control_key();
 
         if primary_mod
@@ -583,17 +664,18 @@ impl MirrorApp {
 
         if matches!(event.logical_key, Key::Named(NamedKey::Tab)) && !self.tiles.is_empty() {
             let idx = self
+                .input
                 .focused_device
                 .as_deref()
                 .and_then(|id| self.tiles.iter().position(|t| t.descriptor.id == id))
                 .map(|i| (i + 1) % self.tiles.len())
                 .unwrap_or(0);
-            self.focused_device = Some(self.tiles[idx].descriptor.id.clone());
+            self.input.focused_device = Some(self.tiles[idx].descriptor.id.clone());
             self.request_redraw_if_visible();
             return;
         }
 
-        let Some(target) = self.focused_device.clone() else {
+        let Some(target) = self.input.focused_device.clone() else {
             return;
         };
 
@@ -753,14 +835,31 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                 self.request_redraw_if_visible();
             }
             WindowEvent::ModifiersChanged(mods) => {
-                self.modifiers = mods;
+                self.input.modifiers = mods;
+            }
+            WindowEvent::Focused(false) => {
+                let (_, _, sf) = self.logical_viewport();
+                let (pointer_up, had_hover) =
+                    self.input
+                        .on_focus_lost(&self.layouts, self.cursor_phys, sf);
+                if let Some((dev_id, ev)) = pointer_up {
+                    let _ = self.client.send_input(&dev_id, ev);
+                }
+                if let (Some(win), Some(cursors)) = (&self.window, &self.cursors) {
+                    win.set_cursor(cursors.cursor_for(CursorState::Outside));
+                }
+                if had_hover {
+                    self.pill_last_tick = Instant::now();
+                    self.request_redraw_if_visible();
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.handle_pointer_move(position.x, position.y);
             }
             WindowEvent::CursorLeft { .. } => {
+                self.input.trackpad.reset();
                 self.apply_cursor_state(CursorState::Outside);
-                if self.hovered_top_device.take().is_some() {
+                if self.input.hovered_top_device.take().is_some() {
                     self.pill_last_tick = Instant::now();
                     self.request_redraw_if_visible();
                 }
@@ -791,19 +890,20 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                 let now = Instant::now();
                 let dt = now.duration_since(self.pill_last_tick).as_secs_f32();
                 self.pill_last_tick = now;
-                let target_visible = self.hovered_top_device.is_some();
-                self.pill_opacity = step_pill_opacity(self.pill_opacity, target_visible, dt);
-                if self.pill_opacity <= 0.001 && !target_visible {
-                    self.pill_render_device = None;
+                let target_visible = self.input.hovered_top_device.is_some();
+                self.input.pill_opacity =
+                    step_pill_opacity(self.input.pill_opacity, target_visible, dt);
+                if self.input.pill_opacity <= 0.001 && !target_visible {
+                    self.input.pill_render_device = None;
                 }
-                let pill_animating = (target_visible && self.pill_opacity < 0.999)
-                    || (!target_visible && self.pill_opacity > 0.001);
+                let pill_animating = (target_visible && self.input.pill_opacity < 0.999)
+                    || (!target_visible && self.input.pill_opacity > 0.001);
 
                 let (vw, vh, _) = self.logical_viewport();
                 let connected = self.client.daemon_connected();
-                let focused = self.focused_device.as_deref();
-                let hovered = self.pill_render_device.as_deref();
-                let pill_opacity = self.pill_opacity;
+                let focused = self.input.focused_device.as_deref();
+                let hovered = self.input.pill_render_device.as_deref();
+                let pill_opacity = self.input.pill_opacity;
                 if let Some(renderer) = &mut self.renderer {
                     match renderer.render(
                         vw,
@@ -847,9 +947,12 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        TrackpadSwipeState, compute_trackpad_swipe_points, should_skip_redraw, step_pill_opacity,
+        InteractionState, TrackpadSwipeState, compute_trackpad_swipe_points, should_skip_redraw,
+        step_pill_opacity,
     };
+    use crate::cursor::CursorState;
     use crate::layout::{TileSpec, compute_grid_layout};
+    use mgo_core::HumanInputEvent;
     use std::time::{Duration, Instant};
     use winit::event::TouchPhase;
 
@@ -937,5 +1040,110 @@ mod tests {
         let (vx1, vy1, vx2, vy2) = compute_trackpad_swipe_points(tile, cx, cy, 3.0, -40.0);
         assert_eq!(vx1, vx2);
         assert!(vy1 > vy2, "down scroll should drag bottom-to-top");
+    }
+
+    #[test]
+    fn trackpad_cancelled_gesture_resets_accumulators_and_never_fires_swipe() {
+        let mut tp = TrackpadSwipeState::default();
+        let t0 = Instant::now();
+
+        // Accumulate above TRACKPAD_END_MIN_PT (12pt) but below trigger threshold (26pt).
+        assert!(tp.on_scroll(-18.0, 0.0, TouchPhase::Started, t0).is_none());
+        // Cancelled must return None (NOT fire a swipe like Ended would) and clear accumulators.
+        assert!(
+            tp.on_scroll(
+                0.0,
+                0.0,
+                TouchPhase::Cancelled,
+                t0 + Duration::from_millis(10)
+            )
+            .is_none()
+        );
+        // Subsequent tiny Ended after cancellation must also not fire using stale deltas.
+        assert!(
+            tp.on_scroll(0.0, 0.0, TouchPhase::Ended, t0 + Duration::from_millis(20))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn focus_loss_finalizes_active_drag_and_clears_transient_input_state() {
+        let specs = vec![TileSpec {
+            device_id: "ios:1".to_string(),
+            device_width: 1170,
+            device_height: 2532,
+            is_desktop: false,
+        }];
+        let layouts = compute_grid_layout(346.0, 720.0, &specs);
+        let tile = &layouts[0];
+        let cx_phys = (tile.screen_rect.x + tile.screen_rect.w * 0.5) as f64 * 2.0;
+        let cy_phys = (tile.screen_rect.y + tile.screen_rect.h * 0.5) as f64 * 2.0;
+
+        let mut st = InteractionState {
+            cursor_state: CursorState::TouchPressed,
+            focused_device: Some("ios:1".to_string()),
+            hovered_top_device: Some("ios:1".to_string()),
+            pill_render_device: Some("ios:1".to_string()),
+            pill_opacity: 1.0,
+            dragging_device: Some("ios:1".to_string()),
+            last_sent_move: Some((500, 1200)),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        assert!(
+            st.trackpad
+                .on_scroll(-18.0, 0.0, TouchPhase::Started, t0)
+                .is_none()
+        );
+
+        let (pointer_up, had_hover) = st.on_focus_lost(&layouts, (cx_phys, cy_phys), 2.0);
+        assert!(had_hover);
+        let (dev_id, ev) = pointer_up.expect("active drag must emit PointerUp on focus loss");
+        assert_eq!(dev_id, "ios:1");
+        assert!(matches!(ev, HumanInputEvent::PointerUp { .. }));
+        assert!(st.dragging_device.is_none());
+        assert!(st.last_sent_move.is_none());
+        assert!(st.hovered_top_device.is_none());
+        assert_eq!(st.cursor_state, CursorState::Outside);
+        // Trackpad accumulators were reset so a follow-up Ended does not fire a stale swipe.
+        assert!(
+            st.trackpad
+                .on_scroll(0.0, 0.0, TouchPhase::Ended, t0 + Duration::from_millis(10))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn device_disconnect_clears_active_drag_hover_pill_and_trackpad_state() {
+        let mut st = InteractionState {
+            cursor_state: CursorState::TouchPressed,
+            focused_device: Some("ios:gone".to_string()),
+            hovered_top_device: Some("ios:gone".to_string()),
+            pill_render_device: Some("ios:gone".to_string()),
+            pill_opacity: 0.9,
+            dragging_device: Some("ios:gone".to_string()),
+            last_sent_move: Some((420, 900)),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        assert!(
+            st.trackpad
+                .on_scroll(-16.0, 0.0, TouchPhase::Started, t0)
+                .is_none()
+        );
+
+        let invalidated = st.prune_disconnected(&["ios:other"]);
+        assert!(invalidated);
+        assert_eq!(st.focused_device.as_deref(), Some("ios:other"));
+        assert!(st.dragging_device.is_none());
+        assert!(st.last_sent_move.is_none());
+        assert!(st.hovered_top_device.is_none());
+        assert!(st.pill_render_device.is_none());
+        assert_eq!(st.pill_opacity, 0.0);
+        assert!(
+            st.trackpad
+                .on_scroll(0.0, 0.0, TouchPhase::Ended, t0 + Duration::from_millis(10))
+                .is_none()
+        );
     }
 }

@@ -169,6 +169,49 @@ final class MgoRunnerServerTests: XCTestCase {
         beginNextRequest(conn: conn, buffer: Data(), isReused: false)
     }
 
+    /// Per-request read & timeout state confined strictly to the serial `netQueue`.
+    private final class RequestReadState {
+        var finished = false
+        var waitingIdleKeepAlive: Bool
+        var activeTimer: DispatchWorkItem?
+
+        init(waitingIdleKeepAlive: Bool) {
+            self.waitingIdleKeepAlive = waitingIdleKeepAlive
+        }
+
+        func cancelTimer() {
+            activeTimer?.cancel()
+            activeTimer = nil
+        }
+
+        func finish() {
+            finished = true
+            cancelTimer()
+        }
+    }
+
+    private func armTimeout(conn: NWConnection, state: RequestReadState, timeoutSec: TimeInterval, isIdle: Bool) {
+        state.cancelTimer()
+        let work = DispatchWorkItem { [weak self, weak state] in
+            guard let state = state, !state.finished else { return }
+            state.finish()
+            if isIdle {
+                conn.cancel()
+            } else {
+                self?.sendResponse(
+                    conn: conn,
+                    status: "408 Request Timeout",
+                    contentType: "application/json",
+                    body: Data("{\"ok\":false,\"error\":\"read_timeout\"}".utf8),
+                    keepAlive: false,
+                    leftover: Data()
+                )
+            }
+        }
+        state.activeTimer = work
+        netQueue.asyncAfter(deadline: .now() + timeoutSec, execute: work)
+    }
+
     private func beginNextRequest(conn: NWConnection, buffer: Data, isReused: Bool) {
         // If leftover bytes already contain a complete pipelined HTTP request, dispatch immediately.
         if !buffer.isEmpty {
@@ -201,56 +244,47 @@ final class MgoRunnerServerTests: XCTestCase {
             }
         }
 
-        var finished = false
-        let timeoutSec = isReused ? Self.keepAliveIdleTimeoutSec : Self.readTimeoutSec
-        let timeoutWork = DispatchWorkItem { [weak self] in
-            guard !finished else { return }
-            finished = true
-            if isReused {
-                conn.cancel()
-            } else {
-                self?.sendResponse(
-                    conn: conn,
-                    status: "408 Request Timeout",
-                    contentType: "application/json",
-                    body: Data("{\"ok\":false,\"error\":\"read_timeout\"}".utf8),
-                    keepAlive: false,
-                    leftover: Data()
-                )
-            }
-        }
-        netQueue.asyncAfter(deadline: .now() + timeoutSec, execute: timeoutWork)
-        receiveRequest(conn: conn, buffer: buffer, isReused: isReused, timeoutWork: timeoutWork) {
-            finished = true
-            timeoutWork.cancel()
-        }
+        // Only use the 60s idle keep-alive timer while 0 bytes of the next request have arrived.
+        // As soon as the first byte arrives (or if partial pipelined bytes already exist), enforce
+        // the strict 5s `readTimeoutSec` request timer.
+        let isIdleKeepAlive = isReused && buffer.isEmpty
+        let state = RequestReadState(waitingIdleKeepAlive: isIdleKeepAlive)
+        let timeoutSec = isIdleKeepAlive ? Self.keepAliveIdleTimeoutSec : Self.readTimeoutSec
+        armTimeout(conn: conn, state: state, timeoutSec: timeoutSec, isIdle: isIdleKeepAlive)
+        receiveRequest(conn: conn, buffer: buffer, state: state)
     }
 
     private func receiveRequest(
         conn: NWConnection,
         buffer: Data,
-        isReused: Bool,
-        timeoutWork: DispatchWorkItem,
-        markFinished: @escaping () -> Void
+        state: RequestReadState
     ) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             guard let self = self else {
-                markFinished()
+                state.finish()
                 conn.cancel()
                 return
             }
-            if timeoutWork.isCancelled {
+            // Checked strictly on serial `netQueue`: if the timeout timer already fired, ignore
+            // any already-enqueued `conn.receive` callback so we never dispatch twice.
+            guard !state.finished else {
                 return
             }
             if error != nil {
-                markFinished()
+                state.finish()
                 conn.cancel()
                 return
             }
             var acc = buffer
-            if let chunk = data {
+            if let chunk = data, !chunk.isEmpty {
+                if state.waitingIdleKeepAlive {
+                    // First byte of the next request arrived on a reused keep-alive connection:
+                    // cancel the 60s idle timer and switch to the 5s per-request read timeout.
+                    state.waitingIdleKeepAlive = false
+                    self.armTimeout(conn: conn, state: state, timeoutSec: Self.readTimeoutSec, isIdle: false)
+                }
                 if acc.count + chunk.count > Self.maxHeaderBytes + Self.maxBodyBytes + 4 {
-                    markFinished()
+                    state.finish()
                     self.sendResponse(
                         conn: conn,
                         status: "413 Payload Too Large",
@@ -266,18 +300,18 @@ final class MgoRunnerServerTests: XCTestCase {
 
             if acc.isEmpty && isComplete {
                 // Clean peer EOF between keep-alive requests.
-                markFinished()
+                state.finish()
                 conn.cancel()
                 return
             }
 
             switch Self.tryParseHttpRequest(acc) {
             case .parsed(let parsed, let leftover):
-                markFinished()
+                state.finish()
                 self.dispatchRequest(parsed, conn: conn, leftover: leftover)
                 return
             case .badRequest(let err):
-                markFinished()
+                state.finish()
                 self.sendResponse(
                     conn: conn,
                     status: "400 Bad Request",
@@ -288,7 +322,7 @@ final class MgoRunnerServerTests: XCTestCase {
                 )
                 return
             case .payloadTooLarge:
-                markFinished()
+                state.finish()
                 self.sendResponse(
                     conn: conn,
                     status: "413 Payload Too Large",
@@ -300,8 +334,8 @@ final class MgoRunnerServerTests: XCTestCase {
                 return
             case .incomplete:
                 if isComplete {
-                    markFinished()
-                    if isReused && acc.isEmpty {
+                    state.finish()
+                    if state.waitingIdleKeepAlive && acc.isEmpty {
                         conn.cancel()
                     } else {
                         self.sendResponse(
@@ -315,7 +349,7 @@ final class MgoRunnerServerTests: XCTestCase {
                     }
                     return
                 }
-                self.receiveRequest(conn: conn, buffer: acc, isReused: isReused, timeoutWork: timeoutWork, markFinished: markFinished)
+                self.receiveRequest(conn: conn, buffer: acc, state: state)
             }
         }
     }

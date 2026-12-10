@@ -826,20 +826,147 @@ struct PointerDragStart {
     started_at_ms: u64,
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const POOLED_CONN_MAX_IDLE: Duration = Duration::from_secs(45);
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+trait KeepAliveStream: AsyncRead + AsyncWrite + Unpin {
+    /// Non-blocking liveness probe before reusing an idle keep-alive socket.
+    /// Returns `true` if the socket is closed (`Ok(0)`), errored, or has unsolicited bytes (`Ok(1)`).
+    fn try_peek_stale(&self) -> bool;
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl KeepAliveStream for TcpStream {
+    fn try_peek_stale(&self) -> bool {
+        let mut byte = [0u8; 1];
+        !matches!(
+            self.try_read(&mut byte),
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+        )
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl KeepAliveStream for UnixStream {
+    fn try_peek_stale(&self) -> bool {
+        let mut byte = [0u8; 1];
+        !matches!(
+            self.try_read(&mut byte),
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+        )
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+struct PooledKeepAliveConn<S> {
+    port: u16,
+    stream: S,
+    leftover: Vec<u8>,
+    last_used_at: std::time::Instant,
+}
+
+/// Executes a single HTTP/1.1 keep-alive request using a cancel-safe pooled connection slot.
+///
+/// Safety guarantees:
+/// - Takes ownership of any pooled connection out of `slot` BEFORE any `.await` so timeout
+///   cancellation always drops a half-read socket instead of poisoning the next waiter.
+/// - Discards idle sockets older than `max_idle` or failing a non-blocking `try_read` probe
+///   before writing so closed/stale connections are replaced cleanly before sending a POST.
+/// - Never retries non-GET requests after `write_all` has been attempted, and never retries
+///   `BackendError::Internal` protocol/size errors.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+async fn execute_pooled_keepalive_request<S, F, Fut>(
+    slot: &tokio::sync::Mutex<Option<PooledKeepAliveConn<S>>>,
+    port: u16,
+    method: &str,
+    req: &[u8],
+    max_idle: Duration,
+    mut connect: F,
+) -> Result<(u16, Vec<u8>), BackendError>
+where
+    S: KeepAliveStream,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<S, BackendError>>,
+{
+    let allow_retry_on_reuse = method.eq_ignore_ascii_case("GET");
+    let mut guard = slot.lock().await;
+
+    for attempt in 0..2 {
+        // Move the pooled connection out of the slot BEFORE any async I/O (cancel-safe).
+        let mut candidate = guard.take();
+        if let Some(ref c) = candidate {
+            let expired = c.last_used_at.elapsed() >= max_idle;
+            let wrong_port = c.port != port;
+            let stale = c.leftover.is_empty() && c.stream.try_peek_stale();
+            if expired || wrong_port || stale {
+                candidate = None;
+            }
+        }
+
+        let (mut conn, reused) = match candidate {
+            Some(c) => (c, true),
+            None => (
+                PooledKeepAliveConn {
+                    port,
+                    stream: connect().await?,
+                    leftover: Vec::new(),
+                    last_used_at: std::time::Instant::now(),
+                },
+                false,
+            ),
+        };
+
+        if let Err(e) = conn.stream.write_all(req).await {
+            drop(conn);
+            if reused && attempt == 0 && allow_retry_on_reuse {
+                continue;
+            }
+            return Err(BackendError::Unavailable(format!(
+                "runner request write failed: {e}"
+            )));
+        }
+
+        match read_bounded_keepalive_http_response(
+            &mut conn.stream,
+            &mut conn.leftover,
+            MAX_RUNNER_RESPONSE_BYTES,
+        )
+        .await
+        {
+            Ok((status, resp_body, server_closed)) => {
+                if !server_closed {
+                    conn.last_used_at = std::time::Instant::now();
+                    *guard = Some(conn);
+                }
+                return Ok((status, resp_body));
+            }
+            Err(err) => {
+                drop(conn);
+                if reused
+                    && attempt == 0
+                    && allow_retry_on_reuse
+                    && matches!(err, BackendError::Unavailable(_))
+                {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    Err(BackendError::Unavailable(
+        "iOS runner keep-alive connection retry exhausted".into(),
+    ))
+}
+
 #[cfg(target_os = "macos")]
 type UsbmuxTransport = UnixStream;
 #[cfg(target_os = "windows")]
 type UsbmuxTransport = TcpStream;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-struct PooledUsbmuxConn {
-    port: u16,
-    stream: UsbmuxTransport,
-    leftover: Vec<u8>,
-}
-
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-type RunnerConnSlot = Arc<Mutex<Option<PooledUsbmuxConn>>>;
+type RunnerConnSlot = Arc<Mutex<Option<PooledKeepAliveConn<UsbmuxTransport>>>>;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[derive(Clone, Default)]
@@ -1190,56 +1317,14 @@ impl IosBackend {
         req.extend_from_slice(payload);
 
         let slot = pool.slot_for(udid).await;
-        let fut = async {
-            let mut guard = slot.lock().await;
-            // Try reusing an existing persistent usbmuxd keep-alive socket first, falling back
-            // to a fresh usbmuxd connect automatically if the peer closed an idle connection.
-            for attempt in 0..2 {
-                let reused = guard.as_ref().is_some_and(|c| c.port == port);
-                if !reused {
-                    let stream = Self::connect_usbmux_transport(udid, port).await?;
-                    *guard = Some(PooledUsbmuxConn {
-                        port,
-                        stream,
-                        leftover: Vec::new(),
-                    });
-                }
-                let conn = guard.as_mut().expect("pooled usbmuxd conn present");
-                if let Err(e) = conn.stream.write_all(&req).await {
-                    *guard = None;
-                    if reused && attempt == 0 {
-                        continue;
-                    }
-                    return Err(BackendError::Unavailable(format!(
-                        "runner request write failed: {e}"
-                    )));
-                }
-                match read_bounded_keepalive_http_response(
-                    &mut conn.stream,
-                    &mut conn.leftover,
-                    MAX_RUNNER_RESPONSE_BYTES,
-                )
-                .await
-                {
-                    Ok((status, resp_body, server_closed)) => {
-                        if server_closed {
-                            *guard = None;
-                        }
-                        return Ok((status, resp_body));
-                    }
-                    Err(err) => {
-                        *guard = None;
-                        if reused && attempt == 0 {
-                            continue;
-                        }
-                        return Err(err);
-                    }
-                }
-            }
-            Err(BackendError::Unavailable(
-                "iOS runner keep-alive connection retry exhausted".into(),
-            ))
-        };
+        let fut = execute_pooled_keepalive_request(
+            &slot,
+            port,
+            method,
+            &req,
+            POOLED_CONN_MAX_IDLE,
+            || Self::connect_usbmux_transport(udid, port),
+        );
         let res = timeout(req_timeout, fut).await.map_err(|_| {
             BackendError::Unavailable(format!(
                 "iOS XCUITest runner on {udid}:{port} timed out on {path}"
@@ -1255,10 +1340,8 @@ impl IosBackend {
                 Err(e)
             }
             Err(timeout_err) => {
-                // Drop any half-read connection left in the slot after timeout.
-                if let Ok(mut g) = slot.try_lock() {
-                    *g = None;
-                }
+                // `execute_pooled_keepalive_request` already took ownership out of `slot` before
+                // awaiting I/O, so cancellation dropped the stalled socket cleanly.
                 pool.invalidate_ready(udid).await;
                 Err(timeout_err)
             }
@@ -2573,5 +2656,354 @@ mod tests {
             "Connect timeout took too long: {:?}",
             t1.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn pooled_keepalive_discards_stale_closed_socket_before_post_without_double_exec() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let post_count_srv = Arc::clone(&post_count);
+
+        let server = tokio::spawn(async move {
+            // Conn 1: serve GET /health (keep-alive), then close server-side right away to make
+            // the client's pooled socket stale before the next POST.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s1.read(&mut buf).await.unwrap();
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\n{\"ok\":true}",
+            )
+            .await
+            .unwrap();
+            drop(s1);
+
+            // Conn 2: receives the POST exactly once.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let n = s2.read(&mut buf).await.unwrap();
+            assert!(
+                std::str::from_utf8(&buf[..n])
+                    .unwrap()
+                    .starts_with("POST /swipe")
+            );
+            post_count_srv.fetch_add(1, Ordering::SeqCst);
+            s2.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\n{\"ok\":true}",
+            )
+            .await
+            .unwrap();
+        });
+
+        let slot = tokio::sync::Mutex::new(None);
+        let get_req = b"GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+        let (code, body) = execute_pooled_keepalive_request(
+            &slot,
+            addr.port(),
+            "GET",
+            get_req,
+            Duration::from_secs(45),
+            || async {
+                TcpStream::connect(addr)
+                    .await
+                    .map_err(|e| BackendError::Unavailable(e.to_string()))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(body, b"{\"ok\":true}");
+
+        // Wait briefly for peer FIN to arrive so try_read detects stale EOF before POST write.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let post_req = b"POST /swipe HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{}";
+        let (code2, _) = execute_pooled_keepalive_request(
+            &slot,
+            addr.port(),
+            "POST",
+            post_req,
+            Duration::from_secs(45),
+            || async {
+                TcpStream::connect(addr)
+                    .await
+                    .map_err(|e| BackendError::Unavailable(e.to_string()))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(code2, 200);
+        assert_eq!(post_count.load(Ordering::SeqCst), 1);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pooled_keepalive_never_retries_post_after_write_when_peer_drops() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connects = Arc::new(AtomicUsize::new(0));
+        let post_received = Arc::new(AtomicUsize::new(0));
+        let post_received_srv = Arc::clone(&post_received);
+
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s1.read(&mut buf).await.unwrap();
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\n{\"ok\":true}",
+            )
+            .await
+            .unwrap();
+
+            // Receive POST on reused socket, then drop BEFORE responding.
+            let n = s1.read(&mut buf).await.unwrap();
+            if n > 0 {
+                post_received_srv.fetch_add(1, Ordering::SeqCst);
+            }
+            drop(s1);
+        });
+
+        let slot = tokio::sync::Mutex::new(None);
+        let get_req = b"GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+        let _ = execute_pooled_keepalive_request(
+            &slot,
+            addr.port(),
+            "GET",
+            get_req,
+            Duration::from_secs(45),
+            || {
+                let c = Arc::clone(&connects);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    TcpStream::connect(addr)
+                        .await
+                        .map_err(|e| BackendError::Unavailable(e.to_string()))
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+
+        let post_req = b"POST /tap HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{}";
+        let err = execute_pooled_keepalive_request(
+            &slot,
+            addr.port(),
+            "POST",
+            post_req,
+            Duration::from_secs(45),
+            || {
+                let c = Arc::clone(&connects);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    TcpStream::connect(addr)
+                        .await
+                        .map_err(|e| BackendError::Unavailable(e.to_string()))
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, BackendError::Unavailable(_)));
+        // Must NOT have opened a second connection or retried the POST.
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+        assert_eq!(post_received.load(Ordering::SeqCst), 1);
+        assert!(slot.lock().await.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pooled_keepalive_retries_get_once_on_unavailable_and_never_retries_internal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connects = Arc::new(AtomicUsize::new(0));
+
+        let server = tokio::spawn(async move {
+            // Conn 1: serve first GET, then drop on second GET after reading it -> GET should retry once.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s1.read(&mut buf).await.unwrap();
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+            )
+            .await
+            .unwrap();
+            let _ = s1.read(&mut buf).await.unwrap();
+            drop(s1);
+
+            // Conn 2: serve retried GET cleanly, then on third GET return invalid Content-Length (Internal).
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut buf).await.unwrap();
+            s2.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nretry",
+            )
+            .await
+            .unwrap();
+            let _ = s2.read(&mut buf).await.unwrap();
+            s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: -99\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let slot = tokio::sync::Mutex::new(None);
+        let get_req = b"GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+
+        let make_conn = || {
+            let c = Arc::clone(&connects);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                TcpStream::connect(addr)
+                    .await
+                    .map_err(|e| BackendError::Unavailable(e.to_string()))
+            }
+        };
+
+        let (_, b1) = execute_pooled_keepalive_request(
+            &slot,
+            addr.port(),
+            "GET",
+            get_req,
+            Duration::from_secs(45),
+            make_conn,
+        )
+        .await
+        .unwrap();
+        assert_eq!(b1, b"ok");
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+
+        // Second GET sees EOF after write on reused conn -> retries once on fresh conn 2.
+        let (_, b2) = execute_pooled_keepalive_request(
+            &slot,
+            addr.port(),
+            "GET",
+            get_req,
+            Duration::from_secs(45),
+            make_conn,
+        )
+        .await
+        .unwrap();
+        assert_eq!(b2, b"retry");
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
+
+        // Third GET receives malformed header (BackendError::Internal) -> must NOT retry.
+        let err = execute_pooled_keepalive_request(
+            &slot,
+            addr.port(),
+            "GET",
+            get_req,
+            Duration::from_secs(45),
+            make_conn,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, BackendError::Internal(_)));
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pooled_keepalive_timeout_cancellation_drops_stalled_conn_without_desync() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Conn 1: serve request 1, then send half a response on request 2 and stall.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s1.read(&mut buf).await.unwrap();
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nreq1",
+            )
+            .await
+            .unwrap();
+            let _ = s1.read(&mut buf).await.unwrap();
+            // Partial response body (declared 20 bytes, only 4 sent) then stall until cancelled.
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: keep-alive\r\n\r\npart",
+            )
+            .await
+            .unwrap();
+
+            // Conn 2: fresh connection after timeout must receive a clean request 3 without desync.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut buf).await.unwrap();
+            s2.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nfresh",
+            )
+            .await
+            .unwrap();
+            drop(s1);
+        });
+
+        let slot = tokio::sync::Mutex::new(None);
+        let get_req = b"GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+
+        let (_, b1) = execute_pooled_keepalive_request(
+            &slot,
+            addr.port(),
+            "GET",
+            get_req,
+            Duration::from_secs(45),
+            || async {
+                TcpStream::connect(addr)
+                    .await
+                    .map_err(|e| BackendError::Unavailable(e.to_string()))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(b1, b"req1");
+
+        // Request 2 stalls mid-body and is cancelled by timeout -> slot must be empty afterwards.
+        let timed_out = timeout(
+            Duration::from_millis(80),
+            execute_pooled_keepalive_request(
+                &slot,
+                addr.port(),
+                "GET",
+                get_req,
+                Duration::from_secs(45),
+                || async {
+                    TcpStream::connect(addr)
+                        .await
+                        .map_err(|e| BackendError::Unavailable(e.to_string()))
+                },
+            ),
+        )
+        .await;
+        assert!(timed_out.is_err(), "expected request 2 to time out");
+        assert!(
+            slot.lock().await.is_none(),
+            "cancelled stalled connection must never remain in slot"
+        );
+
+        // Request 3 opens a fresh connection cleanly without any framing desync.
+        let (code3, b3) = execute_pooled_keepalive_request(
+            &slot,
+            addr.port(),
+            "GET",
+            get_req,
+            Duration::from_secs(45),
+            || async {
+                TcpStream::connect(addr)
+                    .await
+                    .map_err(|e| BackendError::Unavailable(e.to_string()))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(code3, 200);
+        assert_eq!(b3, b"fresh");
+        server.await.unwrap();
     }
 }
