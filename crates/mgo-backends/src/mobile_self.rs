@@ -437,6 +437,21 @@ impl ControlBackend for AndroidSelfBackend {
         Ok(())
     }
 
+    async fn stop_all_streams(&self) -> usize {
+        let txs: Vec<_> = self
+            .streams
+            .lock()
+            .await
+            .drain()
+            .map(|(_, tx)| tx)
+            .collect();
+        let count = txs.len();
+        for tx in txs {
+            let _ = tx.send(true);
+        }
+        count
+    }
+
     async fn latest_rgba(&self, device_id: &str) -> Result<RgbaFrame, BackendError> {
         if device_id != Self::DEVICE_ID {
             return Err(BackendError::DeviceNotFound(device_id.to_string()));
@@ -734,6 +749,21 @@ impl ControlBackend for IosSelfBackend {
         Ok(())
     }
 
+    async fn stop_all_streams(&self) -> usize {
+        let txs: Vec<_> = self
+            .streams
+            .lock()
+            .await
+            .drain()
+            .map(|(_, tx)| tx)
+            .collect();
+        let count = txs.len();
+        for tx in txs {
+            let _ = tx.send(true);
+        }
+        count
+    }
+
     async fn latest_rgba(&self, device_id: &str) -> Result<RgbaFrame, BackendError> {
         if device_id != Self::DEVICE_ID {
             return Err(BackendError::DeviceNotFound(device_id.to_string()));
@@ -1007,6 +1037,21 @@ impl ControlBackend for HarmonySelfBackend {
         Ok(())
     }
 
+    async fn stop_all_streams(&self) -> usize {
+        let txs: Vec<_> = self
+            .streams
+            .lock()
+            .await
+            .drain()
+            .map(|(_, tx)| tx)
+            .collect();
+        let count = txs.len();
+        for tx in txs {
+            let _ = tx.send(true);
+        }
+        count
+    }
+
     async fn latest_rgba(&self, device_id: &str) -> Result<RgbaFrame, BackendError> {
         if device_id != Self::DEVICE_ID {
             return Err(BackendError::DeviceNotFound(device_id.to_string()));
@@ -1264,6 +1309,12 @@ impl ControlBackend for MobileSelfBackend {
 
     async fn stop_stream(&self, device_id: &str) -> Result<(), BackendError> {
         self.route(device_id)?.stop_stream(device_id).await
+    }
+
+    async fn stop_all_streams(&self) -> usize {
+        self.android.stop_all_streams().await
+            + self.ios.stop_all_streams().await
+            + self.harmony.stop_all_streams().await
     }
 
     async fn latest_rgba(&self, device_id: &str) -> Result<RgbaFrame, BackendError> {

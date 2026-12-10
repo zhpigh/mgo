@@ -2023,6 +2023,11 @@ impl ControlBackend for LinuxDesktopBackend {
         Ok(())
     }
 
+    async fn stop_all_streams(&self) -> usize {
+        let mut guard = self.stream.lock().await;
+        usize::from(guard.take().is_some())
+    }
+
     async fn latest_rgba(&self, device_id: &str) -> Result<RgbaFrame, BackendError> {
         if let Some((wayland_display, adapter, caps)) = self.wayland_session_and_adapter().await {
             Self::check_device_id(device_id)?;

@@ -3,7 +3,7 @@ use crate::domain::{
     UiNode, VideoCodecKind,
 };
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::{RwLock, broadcast};
@@ -88,6 +88,13 @@ pub trait ControlBackend: Send + Sync {
 
     async fn stop_stream(&self, device_id: &str) -> Result<(), BackendError>;
 
+    /// Stops every active stream owned by this backend during daemon shutdown.
+    /// Backends that maintain stream registries or child processes override this
+    /// so teardown never leaks tasks or subprocesses even without active sessions.
+    async fn stop_all_streams(&self) -> usize {
+        0
+    }
+
     async fn latest_rgba(&self, device_id: &str) -> Result<RgbaFrame, BackendError>;
 
     /// Returns an RGBA frame guaranteed to be captured at or after `min_timestamp_ms`
@@ -123,6 +130,7 @@ pub trait ControlBackend: Send + Sync {
 pub struct CompositeBackend {
     backends: Vec<Arc<dyn ControlBackend>>,
     device_index: RwLock<HashMap<String, usize>>,
+    active_stream_devices: RwLock<HashSet<String>>,
 }
 
 impl CompositeBackend {
@@ -130,7 +138,28 @@ impl CompositeBackend {
         Self {
             backends,
             device_index: RwLock::new(HashMap::new()),
+            active_stream_devices: RwLock::new(HashSet::new()),
         }
+    }
+
+    /// Stops every active stream tracked across all child backends during daemon shutdown.
+    pub async fn shutdown_all_streams(&self) -> usize {
+        let tracked: Vec<String> = {
+            let mut set = self.active_stream_devices.write().await;
+            set.drain().collect()
+        };
+        let mut stopped = 0usize;
+        for device_id in tracked {
+            if let Ok(backend) = self.resolve(&device_id).await
+                && backend.stop_stream(&device_id).await.is_ok()
+            {
+                stopped += 1;
+            }
+        }
+        for backend in &self.backends {
+            stopped += backend.stop_all_streams().await;
+        }
+        stopped
     }
 
     pub async fn discover_all(&self) -> Vec<DeviceDescriptor> {
@@ -192,11 +221,25 @@ impl ControlBackend for CompositeBackend {
     }
 
     async fn start_stream(&self, device_id: &str) -> Result<StreamHandle, BackendError> {
-        self.resolve(device_id).await?.start_stream(device_id).await
+        let handle = self
+            .resolve(device_id)
+            .await?
+            .start_stream(device_id)
+            .await?;
+        self.active_stream_devices
+            .write()
+            .await
+            .insert(device_id.to_string());
+        Ok(handle)
     }
 
     async fn stop_stream(&self, device_id: &str) -> Result<(), BackendError> {
+        self.active_stream_devices.write().await.remove(device_id);
         self.resolve(device_id).await?.stop_stream(device_id).await
+    }
+
+    async fn stop_all_streams(&self) -> usize {
+        self.shutdown_all_streams().await
     }
 
     async fn latest_rgba(&self, device_id: &str) -> Result<RgbaFrame, BackendError> {

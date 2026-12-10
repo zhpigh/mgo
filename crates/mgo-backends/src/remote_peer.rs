@@ -971,6 +971,22 @@ impl ControlBackend for RemotePeerBackend {
         Ok(())
     }
 
+    async fn stop_all_streams(&self) -> usize {
+        let streams: Vec<_> = {
+            self.active_streams
+                .lock()
+                .await
+                .drain()
+                .map(|(_, (_, cancel_tx))| cancel_tx)
+                .collect()
+        };
+        let count = streams.len();
+        for cancel_tx in streams {
+            let _ = cancel_tx.send(true);
+        }
+        count
+    }
+
     async fn latest_rgba(&self, device_id: &str) -> Result<RgbaFrame, BackendError> {
         let (peer, remote_device_id) = self.resolve_peer(device_id)?;
         let path = format!("/api/v2/peer/remote/observe/{remote_device_id}");

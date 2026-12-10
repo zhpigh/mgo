@@ -23,10 +23,11 @@ use mgo_core::{
 };
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
@@ -111,6 +112,17 @@ impl Default for DaemonConfig {
     }
 }
 
+/// Summary returned by [`AppState::shutdown`] and [`RunningDaemon::shutdown_with_report`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShutdownReport {
+    pub streams_stopped: usize,
+    pub sessions_closed: usize,
+    pub already_shut_down: bool,
+}
+
+/// Alias for [`AppState`] representing the full daemon runtime state.
+pub type DaemonState = AppState;
+
 #[derive(Clone)]
 pub struct AppState {
     pub node_info: MgoNodeInfo,
@@ -121,6 +133,8 @@ pub struct AppState {
     pub peers: Arc<PeerRegistry>,
     pub verify_cfg: EffectVerifyConfig,
     active_mirror_streams: Arc<AtomicUsize>,
+    shutdown_tx: Arc<watch::Sender<bool>>,
+    shutdown_completed: Arc<AtomicBool>,
 }
 
 struct ActiveStreamGuard {
@@ -137,6 +151,78 @@ impl AppState {
     /// Number of currently active WebSocket mirror stream connections.
     pub fn active_mirror_streams(&self) -> usize {
         self.active_mirror_streams.load(Ordering::SeqCst)
+    }
+
+    /// Subscribes to the daemon-wide graceful shutdown watch channel.
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    /// Returns `true` once graceful shutdown has been signaled.
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown_tx.borrow()
+    }
+
+    /// Signals all HTTP listeners, LAN discovery beacons, and active WebSocket streams
+    /// to begin graceful shutdown immediately.
+    pub fn signal_shutdown(&self) {
+        self.shutdown_tx.send_replace(true);
+    }
+
+    /// Cleanly stops every active backend stream across all sessions and child backends
+    /// (e.g. `mgo-ios-capture`, `scrcpy`, `remote_peer` AEAD relays, `harmonyos`, desktop, mock).
+    pub async fn shutdown_all_streams(&self) -> usize {
+        self.signal_shutdown();
+        let stopped = self.backend.shutdown_all_streams().await;
+        let session_devices: HashSet<String> = self
+            .sessions
+            .list_sessions()
+            .into_iter()
+            .map(|v| v.device_id)
+            .collect();
+        for device_id in session_devices {
+            let _ = self.backend.stop_stream(&device_id).await;
+        }
+        stopped
+    }
+
+    /// Performs idempotent graceful teardown of daemon state: signals shutdown to all
+    /// listeners/streams/beacons, stops every active backend stream, closes all active
+    /// sessions, records a redacted `daemon_shutdown` audit entry, and flushes the audit log.
+    pub async fn shutdown(&self) -> ShutdownReport {
+        self.signal_shutdown();
+        let streams_stopped = self.shutdown_all_streams().await;
+        let closed_sessions = self.sessions.close_all_sessions();
+        let sessions_closed = closed_sessions.len();
+        for v in closed_sessions {
+            self.audit_simple(
+                Some(v.session_id),
+                &v.device_id,
+                "system",
+                "session_close",
+                v.fence_epoch,
+                "daemon_shutdown",
+                v.is_mock,
+            );
+        }
+        let already_shut_down = self.shutdown_completed.swap(true, Ordering::SeqCst);
+        if !already_shut_down {
+            self.audit_simple(
+                None,
+                &self.node_info.node_id,
+                "system",
+                "daemon_shutdown",
+                0,
+                format!("streams_stopped={streams_stopped},sessions_closed={sessions_closed}"),
+                self.node_info.is_mock,
+            );
+        }
+        self.audit.flush();
+        ShutdownReport {
+            streams_stopped,
+            sessions_closed,
+            already_shut_down,
+        }
     }
 
     pub fn from_config(cfg: &DaemonConfig) -> Self {
@@ -163,6 +249,7 @@ impl AppState {
             Some(path) => AuditJournal::open_jsonl(path),
             None => AuditJournal::in_memory(),
         });
+        let (shutdown_tx, _) = watch::channel(false);
         Self {
             node_info: MgoNodeInfo {
                 node_id,
@@ -178,6 +265,8 @@ impl AppState {
             peers,
             verify_cfg: EffectVerifyConfig::default(),
             active_mirror_streams: Arc::new(AtomicUsize::new(0)),
+            shutdown_tx: Arc::new(shutdown_tx),
+            shutdown_completed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -225,11 +314,37 @@ impl AppState {
     }
 }
 
+/// Awaits an OS graceful shutdown signal: `Ctrl+C` (`SIGINT`) on all platforms
+/// plus `SIGTERM` on Unix systems.
+pub async fn wait_for_shutdown_signal() -> Result<&'static str, String> {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .map_err(|e| format!("failed to listen for Ctrl+C: {e}"))?;
+        Ok::<&'static str, String>("SIGINT")
+    };
+
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())
+            .map_err(|e| format!("failed to listen for SIGTERM: {e}"))?;
+        tokio::select! {
+            res = ctrl_c => res,
+            _ = terminate.recv() => Ok("SIGTERM"),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        ctrl_c.await
+    }
+}
+
 pub struct RunningDaemon {
     pub addr: SocketAddr,
     pub peer_addr: Option<SocketAddr>,
     pub state: AppState,
-    shutdown_tx: Option<watch::Sender<bool>>,
     joins: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -242,13 +357,18 @@ impl RunningDaemon {
         self.peer_addr.map(|a| format!("http://{a}"))
     }
 
-    pub async fn shutdown(mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(true);
-        }
+    /// Gracefully drains HTTP/peer listeners, stops LAN discovery beacons and active WS
+    /// mirror connections, stops all backend streams, closes all sessions, and flushes audit.
+    pub async fn shutdown_with_report(mut self) -> ShutdownReport {
+        self.state.signal_shutdown();
         for join in self.joins.drain(..) {
             let _ = join.await;
         }
+        self.state.shutdown().await
+    }
+
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_with_report().await;
     }
 }
 
@@ -271,7 +391,7 @@ pub async fn start_daemon_with_state(
         .await
         .map_err(|e| format!("bind failed: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let mut shutdown_rx = state.subscribe_shutdown();
     let mut joins = Vec::new();
 
     let router = build_router(state.clone());
@@ -292,7 +412,7 @@ pub async fn start_daemon_with_state(
             .await
             .map_err(|e| format!("peer bind {peer_bind} failed: {e}"))?;
         let actual_peer_addr = peer_listener.local_addr().map_err(|e| e.to_string())?;
-        let mut peer_shutdown = shutdown_tx.subscribe();
+        let mut peer_shutdown = state.subscribe_shutdown();
         let peer_router = build_peer_router(state.clone());
         joins.push(tokio::spawn(async move {
             if let Err(e) = axum::serve(peer_listener, peer_router)
@@ -323,7 +443,7 @@ pub async fn start_daemon_with_state(
     };
 
     if let Some(dcfg) = discovery_cfg {
-        match spawn_lan_discovery(dcfg, state.clone(), shutdown_tx.subscribe()) {
+        match spawn_lan_discovery(dcfg, state.clone(), state.subscribe_shutdown()) {
             Ok(handle) => joins.push(handle),
             Err(err) => {
                 warn!(error = %err, "LAN UDP auto-discovery could not bind; continuing without beacons");
@@ -336,7 +456,6 @@ pub async fn start_daemon_with_state(
         addr,
         peer_addr,
         state,
-        shutdown_tx: Some(shutdown_tx),
         joins,
     })
 }
@@ -1765,6 +1884,9 @@ async fn ws_peer_remote_mirror(
     Path(device_id): Path<String>,
     headers: HeaderMap,
 ) -> axum::response::Response {
+    if st.is_shutting_down() {
+        return err_resp(ErrorCode::DeviceUnavailable, "daemon shutting down");
+    }
     let path = format!("/ws/v2/peer/remote/mirror/{device_id}");
     let (peer, shared_key) =
         match verify_peer_headers(&st, &headers, "GET", &path, b"", PeerAccessScope::Observe) {
@@ -1812,15 +1934,20 @@ async fn handle_peer_remote_mirror_socket(
     device_id: String,
     shared_key: [u8; 32],
 ) {
-    // Subscribe BEFORE checking revocation state so no revocation race window exists.
+    // Subscribe BEFORE checking revocation/shutdown state so no race window exists.
     let mut rev_rx = st.peers.subscribe_revocations();
-    if st.peers.is_revoked(&peer_id) {
+    let mut shutdown_rx = st.subscribe_shutdown();
+    if st.peers.is_revoked(&peer_id) || *shutdown_rx.borrow() {
         return;
     }
 
     let Ok(stream) = st.backend.start_stream(&device_id).await else {
         return;
     };
+    if *shutdown_rx.borrow() {
+        let _ = st.backend.stop_stream(&device_id).await;
+        return;
+    }
     let (mut ws_tx, mut ws_rx) = socket.split();
     let init = serde_json::json!({
         "type": "init",
@@ -1858,8 +1985,26 @@ async fn handle_peer_remote_mirror_socket(
 
     let mut rx = stream.rx;
     loop {
+        if *shutdown_rx.borrow() {
+            let _ = ws_tx
+                .send(Message::Close(Some(CloseFrame {
+                    code: 1001,
+                    reason: "DAEMON_SHUTDOWN".into(),
+                })))
+                .await;
+            break;
+        }
         tokio::select! {
             biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    let _ = ws_tx.send(Message::Close(Some(CloseFrame {
+                        code: 1001,
+                        reason: "DAEMON_SHUTDOWN".into(),
+                    }))).await;
+                    break;
+                }
+            }
             rev = rev_rx.recv() => {
                 let revoked_now = match rev {
                     Ok(id) => id == peer_id,
@@ -1917,6 +2062,9 @@ async fn ws_mirror(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> axum::response::Response {
+    if st.is_shutting_down() {
+        return err_resp(ErrorCode::DeviceUnavailable, "daemon shutting down");
+    }
     match st.sessions.get_session(id) {
         Ok(v) => ws.on_upgrade(move |socket| handle_mirror_socket(socket, st, v)),
         Err(e) => err_resp(e.code, e.message),
@@ -1924,6 +2072,10 @@ async fn ws_mirror(
 }
 
 async fn handle_mirror_socket(socket: WebSocket, st: AppState, view: SessionView) {
+    let mut shutdown_rx = st.subscribe_shutdown();
+    if *shutdown_rx.borrow() {
+        return;
+    }
     st.active_mirror_streams.fetch_add(1, Ordering::SeqCst);
     let _stream_guard = ActiveStreamGuard {
         counter: Arc::clone(&st.active_mirror_streams),
@@ -1931,6 +2083,10 @@ async fn handle_mirror_socket(socket: WebSocket, st: AppState, view: SessionView
     let Ok(stream) = st.backend.start_stream(&view.device_id).await else {
         return;
     };
+    if *shutdown_rx.borrow() {
+        let _ = st.backend.stop_stream(&view.device_id).await;
+        return;
+    }
     let (mut ws_tx, mut ws_rx) = socket.split();
     let init = serde_json::json!({
         "type": "init", "session_id": view.session_id, "device_id": view.device_id,
@@ -1962,7 +2118,26 @@ async fn handle_mirror_socket(socket: WebSocket, st: AppState, view: SessionView
     }
     let mut rx = stream.rx;
     loop {
+        if *shutdown_rx.borrow() {
+            let _ = ws_tx
+                .send(Message::Close(Some(CloseFrame {
+                    code: 1001,
+                    reason: "DAEMON_SHUTDOWN".into(),
+                })))
+                .await;
+            break;
+        }
         tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    let _ = ws_tx.send(Message::Close(Some(CloseFrame {
+                        code: 1001,
+                        reason: "DAEMON_SHUTDOWN".into(),
+                    }))).await;
+                    break;
+                }
+            }
             frame = rx.recv() => match frame {
                 Ok(pkt) => if ws_tx.send(Message::Binary(pkt.to_ws_binary().into())).await.is_err() { break; },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,

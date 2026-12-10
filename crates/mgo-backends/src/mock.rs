@@ -375,6 +375,21 @@ impl ControlBackend for MockBackend {
         Ok(())
     }
 
+    async fn stop_all_streams(&self) -> usize {
+        let states: Vec<Arc<Mutex<MockDeviceState>>> =
+            self.devices.read().await.values().cloned().collect();
+        let mut stopped = 0usize;
+        for state in states {
+            let mut guard = state.lock().await;
+            if guard.stream_running {
+                guard.stream_running = false;
+                guard.stop_notify.notify_waiters();
+                stopped += 1;
+            }
+        }
+        stopped
+    }
+
     async fn latest_rgba(&self, device_id: &str) -> Result<RgbaFrame, BackendError> {
         let state = self.get_state(device_id).await?;
         let mut guard = state.lock().await;
