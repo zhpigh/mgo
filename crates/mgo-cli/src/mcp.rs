@@ -1,4 +1,4 @@
-use mgo_core::{Action, ControlOwner, SessionView};
+use mgo_core::{Action, ControlOwner, Platform, SessionView};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
@@ -36,104 +36,113 @@ pub async fn run_mcp_server(daemon_url: String) -> Result<(), String> {
 
     for line in stdin.lock().lines() {
         let raw = line.map_err(|e| e.to_string())?;
-        if raw.trim().is_empty() {
-            continue;
+        if let Some(reply) = handle_jsonrpc_line(&http, &base, &raw).await {
+            writeln!(stdout, "{reply}").map_err(|e| e.to_string())?;
+            stdout.flush().map_err(|e| e.to_string())?;
         }
-        let req: JsonRpcRequest = match serde_json::from_str(&raw) {
-            Ok(r) => r,
-            Err(e) => {
-                let resp = JsonRpcResponse {
-                    jsonrpc: "2.0",
-                    id: Value::Null,
-                    result: None,
-                    error: Some(json!({ "code": -32700, "message": format!("parse error: {e}") })),
-                };
-                writeln!(stdout, "{}", serde_json::to_string(&resp).unwrap())
-                    .map_err(|e| e.to_string())?;
-                stdout.flush().map_err(|e| e.to_string())?;
-                continue;
-            }
-        };
-
-        let Some(id) = req.id else {
-            // Notification (e.g. notifications/initialized) -> no response
-            continue;
-        };
-
-        let resp = match req.method.as_str() {
-            "initialize" => JsonRpcResponse {
-                jsonrpc: "2.0",
-                id,
-                result: Some(json!({
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "mgo-mcp", "version": env!("CARGO_PKG_VERSION") }
-                })),
-                error: None,
-            },
-            "tools/list" => JsonRpcResponse {
-                jsonrpc: "2.0",
-                id,
-                result: Some(json!({ "tools": tool_definitions() })),
-                error: None,
-            },
-            "tools/call" => {
-                let name = req
-                    .params
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let args = req
-                    .params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                match dispatch_tool(&http, &base, name, args).await {
-                    Ok(val) => JsonRpcResponse {
-                        jsonrpc: "2.0",
-                        id,
-                        result: Some(json!({
-                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }]
-                        })),
-                        error: None,
-                    },
-                    Err(msg) => JsonRpcResponse {
-                        jsonrpc: "2.0",
-                        id,
-                        result: Some(json!({
-                            "isError": true,
-                            "content": [{ "type": "text", "text": msg }]
-                        })),
-                        error: None,
-                    },
-                }
-            }
-            other => JsonRpcResponse {
-                jsonrpc: "2.0",
-                id,
-                result: None,
-                error: Some(
-                    json!({ "code": -32601, "message": format!("unknown method: {other}") }),
-                ),
-            },
-        };
-
-        writeln!(stdout, "{}", serde_json::to_string(&resp).unwrap()).map_err(|e| e.to_string())?;
-        stdout.flush().map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Processes one JSON-RPC 2.0 line and returns `Some(json_response)` (or `None` for notifications).
+pub async fn handle_jsonrpc_line(http: &reqwest::Client, base: &str, raw: &str) -> Option<String> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let req: JsonRpcRequest = match serde_json::from_str(raw) {
+        Ok(r) => r,
+        Err(e) => {
+            let resp = JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: Value::Null,
+                result: None,
+                error: Some(json!({ "code": -32700, "message": format!("parse error: {e}") })),
+            };
+            return Some(serde_json::to_string(&resp).unwrap());
+        }
+    };
+
+    let id = req.id?;
+
+    let resp = match req.method.as_str() {
+        "initialize" => JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: Some(json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "mgo-mcp", "version": env!("CARGO_PKG_VERSION") }
+            })),
+            error: None,
+        },
+        "tools/list" => JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: Some(json!({ "tools": tool_definitions() })),
+            error: None,
+        },
+        "tools/call" => {
+            let name = req
+                .params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let args = req
+                .params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match dispatch_tool(http, base, name, args).await {
+                Ok(val) => JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id,
+                    result: Some(json!({
+                        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }],
+                        "structuredContent": val
+                    })),
+                    error: None,
+                },
+                Err(msg) => JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id,
+                    result: Some(json!({
+                        "isError": true,
+                        "content": [{ "type": "text", "text": msg }]
+                    })),
+                    error: None,
+                },
+            }
+        }
+        other => JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(json!({ "code": -32601, "message": format!("unknown method: {other}") })),
+        },
+    };
+
+    Some(serde_json::to_string(&resp).unwrap())
 }
 
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "mgo_devices",
-            "description": "List discovered local, attached, and paired remote devices",
+            "description": "List all discovered targets across all 4 directions (local desktop, attached phone, local mobile, paired remote peer)",
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
-            "name": "mgo_observe",
-            "description": "Read-only screenshot + UI tree observation for a session",
+            "name": "mgo_open_session",
+            "description": "Open a fenced control/observation session for any discovered device_id",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "device_id": { "type": "string" } },
+                "required": ["device_id"]
+            }
+        }),
+        json!({
+            "name": "mgo_session_status",
+            "description": "Inspect current session owner (idle/ai/human) and monotonic fence_epoch",
             "inputSchema": {
                 "type": "object",
                 "properties": { "session_id": { "type": "string" } },
@@ -141,8 +150,29 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "mgo_observe",
+            "description": "Read-only screenshot (PNG base64) + UI tree snapshot; safe even while human holds control",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "session_id": { "type": "string" } },
+                "required": ["session_id"]
+            }
+        }),
+        json!({
+            "name": "mgo_ai_acquire",
+            "description": "Acquire an AI control lease; fails closed with HUMAN_CONTROL_ACTIVE if human holds control",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "actor": { "type": "string" }
+                },
+                "required": ["session_id"]
+            }
+        }),
+        json!({
             "name": "mgo_action",
-            "description": "Execute a fenced, idempotent AI action on a session",
+            "description": "Execute a fenced, idempotent AI action (tap/swipe/key/text/launch_app/home/back); returns Sent, NotSent, or permanently sealed OutcomeUnknown",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -152,26 +182,31 @@ pub fn tool_definitions() -> Vec<Value> {
                     "operation_id": { "type": "string" },
                     "action": { "type": "object" },
                     "app_id": { "type": "string" },
-                    "approval_token": { "type": "object" }
+                    "approval_token": { "type": "object" },
+                    "simulate_unknown_outcome": { "type": "boolean" }
                 },
                 "required": ["session_id", "action"]
             }
         }),
         json!({
             "name": "mgo_launch_app",
-            "description": "Launch an app by generic app_id/package/bundle identifier",
+            "description": "Launch an app by generic package/bundle app_id on any target device",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "string" },
-                    "app_id": { "type": "string" }
+                    "app_id": { "type": "string" },
+                    "lease_id": { "type": "string" },
+                    "expected_fence_epoch": { "type": "integer" },
+                    "operation_id": { "type": "string" },
+                    "approval_token": { "type": "object" }
                 },
                 "required": ["session_id", "app_id"]
             }
         }),
         json!({
-            "name": "mgo_takeover",
-            "description": "0ms immediate human takeover preempting AI control",
+            "name": "mgo_human_takeover",
+            "description": "0ms immediate human takeover preempting any AI lease and bumping fence_epoch",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -182,8 +217,8 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "mgo_release",
-            "description": "Release human control back to Idle",
+            "name": "mgo_human_release",
+            "description": "Release human control back to Idle (only when explicitly requested by the human)",
             "inputSchema": {
                 "type": "object",
                 "properties": { "session_id": { "type": "string" } },
@@ -191,8 +226,29 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "mgo_peer_list",
+            "description": "List paired and authorized remote MgoNode peers",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "mgo_peer_pair",
+            "description": "Manage remote MgoNode peer pairing lifecycle (init/confirm/authorize/revoke; pairing != authorization)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "operation": { "type": "string", "enum": ["init", "confirm", "authorize", "revoke"] },
+                    "peer_id": { "type": "string" },
+                    "peer_name": { "type": "string" },
+                    "base_url": { "type": "string" },
+                    "pairing_id": { "type": "string" },
+                    "code": { "type": "string" }
+                },
+                "required": ["operation"]
+            }
+        }),
+        json!({
             "name": "mgo_audit",
-            "description": "Query redacted audit trail and coverage/gap status",
+            "description": "Query redacted audit trail and gap/coverage accounting",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -201,12 +257,35 @@ pub fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
-        json!({
-            "name": "mgo_peers",
-            "description": "List paired and authorized remote peer nodes",
-            "inputSchema": { "type": "object", "properties": {} }
-        }),
     ]
+}
+
+async fn get_value(http: &reqwest::Client, url: &str) -> Result<Value, String> {
+    http.get(url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json::<Value>()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn post_value(
+    http: &reqwest::Client,
+    url: &str,
+    body: Option<&Value>,
+) -> Result<Value, String> {
+    let req = http.post(url);
+    let req = match body {
+        Some(b) => req.json(b),
+        None => req,
+    };
+    req.send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json::<Value>()
+        .await
+        .map_err(|e| e.to_string())
 }
 
 async fn dispatch_tool(
@@ -216,23 +295,36 @@ async fn dispatch_tool(
     args: Value,
 ) -> Result<Value, String> {
     match name {
-        "mgo_devices" => http
-            .get(format!("{base}/api/v2/devices"))
-            .send()
+        "mgo_devices" => get_value(http, &format!("{base}/api/v2/devices")).await,
+        "mgo_open_session" => {
+            let device_id = req_str(&args, "device_id")?;
+            post_value(
+                http,
+                &format!("{base}/api/v2/sessions"),
+                Some(&json!({ "device_id": device_id })),
+            )
             .await
-            .map_err(|e| e.to_string())?
-            .json::<Value>()
-            .await
-            .map_err(|e| e.to_string()),
+        }
+        "mgo_session_status" => {
+            let sid = req_str(&args, "session_id")?;
+            get_value(http, &format!("{base}/api/v2/sessions/{sid}")).await
+        }
         "mgo_observe" => {
             let sid = req_str(&args, "session_id")?;
-            http.get(format!("{base}/api/v2/sessions/{sid}/observe"))
-                .send()
-                .await
-                .map_err(|e| e.to_string())?
-                .json::<Value>()
-                .await
-                .map_err(|e| e.to_string())
+            get_value(http, &format!("{base}/api/v2/sessions/{sid}/observe")).await
+        }
+        "mgo_ai_acquire" => {
+            let sid = req_str(&args, "session_id")?;
+            let actor = args
+                .get("actor")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mgo-mcp");
+            post_value(
+                http,
+                &format!("{base}/api/v2/sessions/{sid}/ai/acquire"),
+                Some(&json!({ "actor": actor })),
+            )
+            .await
         }
         "mgo_action" => {
             let sid = req_str(&args, "session_id")?;
@@ -247,6 +339,7 @@ async fn dispatch_tool(
                 "expected_fence_epoch": fence,
                 "operation_id": op_id,
                 "action": args.get("action").cloned().unwrap_or(Value::Null),
+                "simulate_unknown_outcome": args.get("simulate_unknown_outcome").and_then(|v| v.as_bool()).unwrap_or(false),
             });
             if let Some(app_id) = args.get("app_id") {
                 body["app_id"] = app_id.clone();
@@ -254,59 +347,110 @@ async fn dispatch_tool(
             if let Some(tok) = args.get("approval_token") {
                 body["approval_token"] = tok.clone();
             }
-            http.post(format!("{base}/api/v2/sessions/{sid}/ai/action"))
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?
-                .json::<Value>()
-                .await
-                .map_err(|e| e.to_string())
+            post_value(
+                http,
+                &format!("{base}/api/v2/sessions/{sid}/ai/action"),
+                Some(&body),
+            )
+            .await
         }
         "mgo_launch_app" => {
             let sid = req_str(&args, "session_id")?;
             let app_id = req_str(&args, "app_id")?;
             let (lease_id, fence) = resolve_lease(http, base, sid, &args).await?;
-            let body = json!({
+            let op_id = args
+                .get("operation_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .unwrap_or_else(Uuid::new_v4);
+            let mut body = json!({
                 "lease_id": lease_id,
                 "expected_fence_epoch": fence,
-                "operation_id": Uuid::new_v4(),
+                "operation_id": op_id,
                 "action": Action::LaunchApp { app_id: app_id.to_string() },
                 "app_id": app_id,
             });
-            http.post(format!("{base}/api/v2/sessions/{sid}/ai/action"))
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?
-                .json::<Value>()
-                .await
-                .map_err(|e| e.to_string())
+            if let Some(tok) = args.get("approval_token") {
+                body["approval_token"] = tok.clone();
+            }
+            post_value(
+                http,
+                &format!("{base}/api/v2/sessions/{sid}/ai/action"),
+                Some(&body),
+            )
+            .await
         }
-        "mgo_takeover" => {
+        "mgo_human_takeover" => {
             let sid = req_str(&args, "session_id")?;
             let reason = args
                 .get("reason")
                 .and_then(|v| v.as_str())
                 .unwrap_or("mcp_takeover");
-            http.post(format!("{base}/api/v2/sessions/{sid}/human/takeover"))
-                .json(&json!({ "reason": reason }))
-                .send()
-                .await
-                .map_err(|e| e.to_string())?
-                .json::<Value>()
-                .await
-                .map_err(|e| e.to_string())
+            post_value(
+                http,
+                &format!("{base}/api/v2/sessions/{sid}/human/takeover"),
+                Some(&json!({ "reason": reason })),
+            )
+            .await
         }
-        "mgo_release" => {
+        "mgo_human_release" => {
             let sid = req_str(&args, "session_id")?;
-            http.post(format!("{base}/api/v2/sessions/{sid}/human/release"))
-                .send()
-                .await
-                .map_err(|e| e.to_string())?
-                .json::<Value>()
-                .await
-                .map_err(|e| e.to_string())
+            post_value(
+                http,
+                &format!("{base}/api/v2/sessions/{sid}/human/release"),
+                None,
+            )
+            .await
+        }
+        "mgo_peer_list" => get_value(http, &format!("{base}/api/v2/peer/peers")).await,
+        "mgo_peer_pair" => {
+            let op = req_str(&args, "operation")?;
+            match op {
+                "init" => {
+                    let peer_name = req_str(&args, "peer_name")?;
+                    let base_url = req_str(&args, "base_url")?;
+                    post_value(
+                        http,
+                        &format!("{base}/api/v2/peer/pair/init"),
+                        Some(&json!({
+                            "peer_id": args.get("peer_id").and_then(|v| v.as_str()),
+                            "peer_name": peer_name,
+                            "base_url": base_url,
+                            "platform": Platform::current_host(),
+                        })),
+                    )
+                    .await
+                }
+                "confirm" => {
+                    let pairing_id = req_str(&args, "pairing_id")?;
+                    let code = req_str(&args, "code")?;
+                    post_value(
+                        http,
+                        &format!("{base}/api/v2/peer/pair/confirm"),
+                        Some(&json!({ "pairing_id": pairing_id, "code": code })),
+                    )
+                    .await
+                }
+                "authorize" => {
+                    let peer_id = req_str(&args, "peer_id")?;
+                    post_value(
+                        http,
+                        &format!("{base}/api/v2/peer/authorize"),
+                        Some(&json!({ "peer_id": peer_id, "scopes": ["observe", "control"] })),
+                    )
+                    .await
+                }
+                "revoke" => {
+                    let peer_id = req_str(&args, "peer_id")?;
+                    post_value(
+                        http,
+                        &format!("{base}/api/v2/peer/revoke"),
+                        Some(&json!({ "peer_id": peer_id })),
+                    )
+                    .await
+                }
+                other => Err(format!("unsupported mgo_peer_pair operation: {other}")),
+            }
         }
         "mgo_audit" => {
             let mut url = format!("{base}/api/v2/audit");
@@ -321,22 +465,8 @@ async fn dispatch_tool(
                 url.push('?');
                 url.push_str(&qs.join("&"));
             }
-            http.get(url)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?
-                .json::<Value>()
-                .await
-                .map_err(|e| e.to_string())
+            get_value(http, &url).await
         }
-        "mgo_peers" => http
-            .get(format!("{base}/api/v2/peer/peers"))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json::<Value>()
-            .await
-            .map_err(|e| e.to_string()),
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -361,17 +491,17 @@ async fn resolve_lease(
     ) {
         return Ok((lease, fence));
     }
-    let acquired: SessionView = http
+    let resp = http
         .post(format!("{base}/api/v2/sessions/{sid}/ai/acquire"))
         .json(&json!({ "actor": "mgo-mcp" }))
         .send()
         .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| format!("ai/acquire rejected: {e}"))?
-        .json()
-        .await
         .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("ai/acquire rejected: {body}"));
+    }
+    let acquired: SessionView = resp.json().await.map_err(|e| e.to_string())?;
     match acquired.owner {
         ControlOwner::Ai { lease_id, .. } => Ok((lease_id, acquired.fence_epoch)),
         _ => Err("failed to obtain AI lease".to_string()),
@@ -381,9 +511,18 @@ async fn resolve_lease(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mgo_daemon::{DaemonConfig, start_daemon};
+    use std::net::SocketAddr;
+
+    async fn call_rpc(http: &reqwest::Client, base: &str, payload: Value) -> Value {
+        let out = handle_jsonrpc_line(http, base, &payload.to_string())
+            .await
+            .expect("json-rpc response");
+        serde_json::from_str(&out).expect("valid json")
+    }
 
     #[test]
-    fn exposes_all_expected_mcp_tools() {
+    fn exposes_all_12_unified_mcp_tools() {
         let tools = tool_definitions();
         let names: Vec<&str> = tools
             .iter()
@@ -391,15 +530,206 @@ mod tests {
             .collect();
         for expected in [
             "mgo_devices",
+            "mgo_open_session",
+            "mgo_session_status",
             "mgo_observe",
+            "mgo_ai_acquire",
             "mgo_action",
             "mgo_launch_app",
-            "mgo_takeover",
-            "mgo_release",
+            "mgo_human_takeover",
+            "mgo_human_release",
+            "mgo_peer_list",
+            "mgo_peer_pair",
             "mgo_audit",
-            "mgo_peers",
         ] {
             assert!(names.contains(&expected), "missing MCP tool {expected}");
         }
+        assert_eq!(names.len(), 12);
+    }
+
+    #[tokio::test]
+    async fn mcp_drives_phone_desktop_and_paired_remote_targets_end_to_end() {
+        let primary = start_daemon(DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            mock: true,
+            node_id: Some("node-mcp-primary".into()),
+            node_name: "mcp-primary".into(),
+            audit_path: None,
+        })
+        .await
+        .unwrap();
+        let remote = start_daemon(DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            mock: true,
+            node_id: Some("node-mcp-remote".into()),
+            node_name: "mcp-remote".into(),
+            audit_path: None,
+        })
+        .await
+        .unwrap();
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = primary.base_url();
+        let rbase = remote.base_url();
+
+        // 1. initialize + tools/list
+        let init = call_rpc(
+            &http,
+            &base,
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        )
+        .await;
+        assert_eq!(init["result"]["serverInfo"]["name"], "mgo-mcp");
+        let list = call_rpc(
+            &http,
+            &base,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        )
+        .await;
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
+
+        // 2. Pair + authorize remote node via mgo_peer_pair on remote & register on primary
+        let ch = call_rpc(&http, &rbase, json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"mgo_peer_pair","arguments":{"operation":"init","peer_id":"node-mcp-primary","peer_name":"mcp-primary","base_url":base}}
+        })).await;
+        let ch_data = &ch["result"]["structuredContent"];
+        let _ = call_rpc(&http, &rbase, json!({
+            "jsonrpc":"2.0","id":4,"method":"tools/call",
+            "params":{"name":"mgo_peer_pair","arguments":{"operation":"confirm","pairing_id":ch_data["pairing_id"],"code":ch_data["pairing_code"]}}
+        })).await;
+        let _ = call_rpc(&http, &rbase, json!({
+            "jsonrpc":"2.0","id":5,"method":"tools/call",
+            "params":{"name":"mgo_peer_pair","arguments":{"operation":"authorize","peer_id":"node-mcp-primary"}}
+        })).await;
+        let _ = http
+            .post(format!("{base}/api/v2/peer/register"))
+            .json(&json!({
+                "peer_id": "node-mcp-remote",
+                "peer_name": "mcp-remote",
+                "base_url": rbase,
+                "platform": Platform::current_host(),
+                "shared_key_hex": ch_data["shared_key_hex"],
+                "authorized": true
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        // 3. mgo_devices discovers phone, desktop, AND paired remote through the exact same tool!
+        let devs = call_rpc(&http, &base, json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mgo_devices","arguments":{}}})).await;
+        let dev_ids: Vec<&str> = devs["result"]["structuredContent"]["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["id"].as_str())
+            .collect();
+        for target in [
+            "mock-android-01",
+            "mock-desktop-01",
+            "remote:node-mcp-remote:mock-android-01",
+        ] {
+            assert!(dev_ids.contains(&target), "missing {target} in {dev_ids:?}");
+            let opened = call_rpc(
+                &http,
+                &base,
+                json!({
+                    "jsonrpc":"2.0","id":10,"method":"tools/call",
+                    "params":{"name":"mgo_open_session","arguments":{"device_id":target}}
+                }),
+            )
+            .await;
+            let sid = opened["result"]["structuredContent"]["session_id"]
+                .as_str()
+                .unwrap();
+
+            let obs = call_rpc(
+                &http,
+                &base,
+                json!({
+                    "jsonrpc":"2.0","id":11,"method":"tools/call",
+                    "params":{"name":"mgo_observe","arguments":{"session_id":sid}}
+                }),
+            )
+            .await;
+            assert!(obs["result"]["structuredContent"]["png_base64"].is_string());
+
+            let acq = call_rpc(&http, &base, json!({
+                "jsonrpc":"2.0","id":12,"method":"tools/call",
+                "params":{"name":"mgo_ai_acquire","arguments":{"session_id":sid,"actor":"mcp-test"}}
+            })).await;
+            let lease_id = acq["result"]["structuredContent"]["owner"]["lease_id"]
+                .as_str()
+                .unwrap();
+            let fence = acq["result"]["structuredContent"]["fence_epoch"]
+                .as_u64()
+                .unwrap();
+
+            let act = call_rpc(
+                &http,
+                &base,
+                json!({
+                    "jsonrpc":"2.0","id":13,"method":"tools/call",
+                    "params":{"name":"mgo_action","arguments":{
+                        "session_id":sid,"lease_id":lease_id,"expected_fence_epoch":fence,
+                        "action":{"kind":"tap","x":120,"y":160}
+                    }}
+                }),
+            )
+            .await;
+            assert_eq!(
+                act["result"]["structuredContent"]["outcome"]["status"],
+                "sent"
+            );
+            assert_eq!(
+                act["result"]["structuredContent"]["outcome"]["verified_effect"],
+                "confirmed"
+            );
+
+            // Human takeover -> AI blocked -> release -> audit verified
+            let _ = call_rpc(&http, &base, json!({
+                "jsonrpc":"2.0","id":14,"method":"tools/call",
+                "params":{"name":"mgo_human_takeover","arguments":{"session_id":sid,"reason":"test"}}
+            })).await;
+            let status = call_rpc(
+                &http,
+                &base,
+                json!({
+                    "jsonrpc":"2.0","id":15,"method":"tools/call",
+                    "params":{"name":"mgo_session_status","arguments":{"session_id":sid}}
+                }),
+            )
+            .await;
+            assert_eq!(
+                status["result"]["structuredContent"]["owner"]["kind"],
+                "human"
+            );
+            let _ = call_rpc(
+                &http,
+                &base,
+                json!({
+                    "jsonrpc":"2.0","id":16,"method":"tools/call",
+                    "params":{"name":"mgo_human_release","arguments":{"session_id":sid}}
+                }),
+            )
+            .await;
+        }
+
+        let peers = call_rpc(&http, &base, json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"mgo_peer_list","arguments":{}}})).await;
+        assert_eq!(
+            peers["result"]["structuredContent"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let audit = call_rpc(&http, &base, json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"mgo_audit","arguments":{"limit":20}}})).await;
+        assert_eq!(
+            audit["result"]["structuredContent"]["coverage_complete"],
+            true
+        );
+
+        remote.shutdown().await;
+        primary.shutdown().await;
     }
 }

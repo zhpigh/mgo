@@ -3,7 +3,7 @@ mod mcp;
 mod verify;
 
 use clap::{Parser, Subcommand};
-use mgo_core::{Action, ControlOwner, Platform, SessionView};
+use mgo_core::{Action, ApprovalToken, ControlOwner, Platform, SessionView, now_ms};
 use mgo_daemon::{DaemonConfig, start_daemon};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -20,6 +20,10 @@ use uuid::Uuid;
 struct Cli {
     #[arg(long, default_value = "http://127.0.0.1:17320", global = true)]
     daemon_url: String,
+
+    /// Emit machine-readable JSON on stdout (supported across all subcommands)
+    #[arg(long, global = true)]
+    json: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -39,21 +43,21 @@ enum Commands {
         audit_path: Option<PathBuf>,
     },
     /// Probe local environment capabilities (adb, scrcpy-server, ffmpeg, hdc, TCC, daemon)
-    Doctor {
-        #[arg(long)]
-        json: bool,
-    },
+    Doctor,
     /// Run self-contained end-to-end invariant verification over loopback HTTP + WebSocket
     Verify {
         #[arg(long)]
         mock: bool,
         #[arg(long)]
         serial: Option<String>,
-        #[arg(long)]
-        json: bool,
     },
-    /// List discovered local, attached, and paired remote devices
+    /// List discovered local, attached, mobile-self, and paired remote devices
     Devices,
+    /// Manage fenced control/observation sessions
+    Sessions {
+        #[command(subcommand)]
+        cmd: SessionCmd,
+    },
     /// Capture read-only observe snapshot (PNG + UI tree) for a session
     Observe {
         #[arg(long)]
@@ -63,6 +67,14 @@ enum Commands {
     Action {
         #[arg(long)]
         session: Uuid,
+        #[arg(long)]
+        operation_id: Option<Uuid>,
+        #[arg(long)]
+        app_id: Option<String>,
+        #[arg(long)]
+        approval_digest: Option<String>,
+        #[arg(long, default_value = "cli-owner")]
+        approver: String,
         #[command(subcommand)]
         kind: ActionCmd,
     },
@@ -92,6 +104,23 @@ enum Commands {
     },
     /// Start stdio JSON-RPC 2.0 MCP server backed by mgo-daemon
     Mcp,
+}
+
+#[derive(Subcommand)]
+enum SessionCmd {
+    List,
+    Open {
+        #[arg(long)]
+        device: String,
+    },
+    Status {
+        #[arg(long)]
+        session: Uuid,
+    },
+    Close {
+        #[arg(long)]
+        session: Uuid,
+    },
 }
 
 #[derive(Subcommand)]
@@ -156,14 +185,39 @@ async fn main() {
         .init();
 
     let cli = Cli::parse();
+    let as_json = cli.json;
     if let Err(err) = run(cli).await {
-        eprintln!("error: {err}");
+        if !as_json {
+            eprintln!("error: {err}");
+        }
         std::process::exit(1);
     }
 }
 
+async fn send_and_emit(req: reqwest::RequestBuilder, as_json: bool) -> Result<Value, String> {
+    let resp = req.send().await.map_err(|e| {
+        if as_json {
+            println!("{}", json!({ "error": e.to_string() }));
+        }
+        e.to_string()
+    })?;
+    let status = resp.status();
+    let val: Value = resp.json().await.map_err(|e| {
+        if as_json {
+            println!("{}", json!({ "error": e.to_string() }));
+        }
+        e.to_string()
+    })?;
+    println!("{}", serde_json::to_string_pretty(&val).unwrap());
+    if !status.is_success() {
+        return Err(format!("daemon returned HTTP {status}"));
+    }
+    Ok(val)
+}
+
 async fn run(cli: Cli) -> Result<(), String> {
     let base = cli.daemon_url.trim_end_matches('/').to_string();
+    let as_json = cli.json;
     let http = reqwest::Client::builder()
         .no_proxy()
         .timeout(std::time::Duration::from_secs(15))
@@ -193,7 +247,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             running.shutdown().await;
             Ok(())
         }
-        Commands::Doctor { json: as_json } => {
+        Commands::Doctor => {
             let report = doctor::run_doctor(&base).await;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -212,11 +266,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        Commands::Verify {
-            mock,
-            serial,
-            json: as_json,
-        } => {
+        Commands::Verify { mock, serial } => {
             let report = verify::run_verify(mock, serial).await?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -240,41 +290,69 @@ async fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Commands::Devices => {
-            let v: Value = http
-                .get(format!("{base}/api/v2/devices"))
-                .send()
-                .await
-                .map_err(|e| e.to_string())?
-                .json()
-                .await
-                .map_err(|e| e.to_string())?;
-            println!("{}", serde_json::to_string_pretty(&v).unwrap());
+            let _ = send_and_emit(http.get(format!("{base}/api/v2/devices")), as_json).await?;
+            Ok(())
+        }
+        Commands::Sessions { cmd } => {
+            match cmd {
+                SessionCmd::List => {
+                    let _ =
+                        send_and_emit(http.get(format!("{base}/api/v2/sessions")), as_json).await?;
+                }
+                SessionCmd::Open { device } => {
+                    let _ = send_and_emit(
+                        http.post(format!("{base}/api/v2/sessions"))
+                            .json(&json!({ "device_id": device })),
+                        as_json,
+                    )
+                    .await?;
+                }
+                SessionCmd::Status { session } => {
+                    let _ = send_and_emit(
+                        http.get(format!("{base}/api/v2/sessions/{session}")),
+                        as_json,
+                    )
+                    .await?;
+                }
+                SessionCmd::Close { session } => {
+                    let _ = send_and_emit(
+                        http.delete(format!("{base}/api/v2/sessions/{session}")),
+                        as_json,
+                    )
+                    .await?;
+                }
+            }
             Ok(())
         }
         Commands::Observe { session } => {
-            let v: Value = http
-                .get(format!("{base}/api/v2/sessions/{session}/observe"))
-                .send()
-                .await
-                .map_err(|e| e.to_string())?
-                .json()
-                .await
-                .map_err(|e| e.to_string())?;
-            println!("{}", serde_json::to_string_pretty(&v).unwrap());
+            let _ = send_and_emit(
+                http.get(format!("{base}/api/v2/sessions/{session}/observe")),
+                as_json,
+            )
+            .await?;
             Ok(())
         }
-        Commands::Action { session, kind } => {
-            let acquired: SessionView = http
+        Commands::Action {
+            session,
+            operation_id,
+            app_id,
+            approval_digest,
+            approver,
+            kind,
+        } => {
+            let acq_resp = http
                 .post(format!("{base}/api/v2/sessions/{session}/ai/acquire"))
                 .json(&json!({ "actor": "mgo-cli" }))
                 .send()
                 .await
-                .map_err(|e| e.to_string())?
-                .error_for_status()
-                .map_err(|e| e.to_string())?
-                .json()
-                .await
                 .map_err(|e| e.to_string())?;
+            if !acq_resp.status().is_success() {
+                let status = acq_resp.status();
+                let val: Value = acq_resp.json().await.unwrap_or_else(|_| json!({}));
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                return Err(format!("ai/acquire failed with HTTP {status}"));
+            }
+            let acquired: SessionView = acq_resp.json().await.map_err(|e| e.to_string())?;
             let lease_id = match acquired.owner {
                 ControlOwner::Ai { lease_id, .. } => lease_id,
                 _ => return Err("failed to acquire AI lease".to_string()),
@@ -300,46 +378,45 @@ async fn run(cli: Cli) -> Result<(), String> {
                 ActionCmd::Home => Action::Home,
                 ActionCmd::Back => Action::Back,
             };
-            let v: Value = http
-                .post(format!("{base}/api/v2/sessions/{session}/ai/action"))
-                .json(&json!({
-                    "lease_id": lease_id,
-                    "expected_fence_epoch": acquired.fence_epoch,
-                    "operation_id": Uuid::new_v4(),
-                    "action": action,
-                }))
-                .send()
-                .await
-                .map_err(|e| e.to_string())?
-                .json()
-                .await
-                .map_err(|e| e.to_string())?;
-            println!("{}", serde_json::to_string_pretty(&v).unwrap());
+            let mut body = json!({
+                "lease_id": lease_id,
+                "expected_fence_epoch": acquired.fence_epoch,
+                "operation_id": operation_id.unwrap_or_else(Uuid::new_v4),
+                "action": action,
+            });
+            if let Some(app) = app_id {
+                body["app_id"] = json!(app);
+            }
+            if let Some(digest) = approval_digest {
+                body["approval_token"] = json!(ApprovalToken {
+                    digest,
+                    approver,
+                    issued_at_ms: now_ms(),
+                });
+            }
+            let _ = send_and_emit(
+                http.post(format!("{base}/api/v2/sessions/{session}/ai/action"))
+                    .json(&body),
+                as_json,
+            )
+            .await?;
             Ok(())
         }
         Commands::Takeover { session, reason } => {
-            let v: Value = http
-                .post(format!("{base}/api/v2/sessions/{session}/human/takeover"))
-                .json(&json!({ "reason": reason }))
-                .send()
-                .await
-                .map_err(|e| e.to_string())?
-                .json()
-                .await
-                .map_err(|e| e.to_string())?;
-            println!("{}", serde_json::to_string_pretty(&v).unwrap());
+            let _ = send_and_emit(
+                http.post(format!("{base}/api/v2/sessions/{session}/human/takeover"))
+                    .json(&json!({ "reason": reason })),
+                as_json,
+            )
+            .await?;
             Ok(())
         }
         Commands::Release { session } => {
-            let v: Value = http
-                .post(format!("{base}/api/v2/sessions/{session}/human/release"))
-                .send()
-                .await
-                .map_err(|e| e.to_string())?
-                .json()
-                .await
-                .map_err(|e| e.to_string())?;
-            println!("{}", serde_json::to_string_pretty(&v).unwrap());
+            let _ = send_and_emit(
+                http.post(format!("{base}/api/v2/sessions/{session}/human/release")),
+                as_json,
+            )
+            .await?;
             Ok(())
         }
         Commands::Audit { session, limit } => {
@@ -355,19 +432,11 @@ async fn run(cli: Cli) -> Result<(), String> {
                 url.push('?');
                 url.push_str(&qs.join("&"));
             }
-            let v: Value = http
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?
-                .json()
-                .await
-                .map_err(|e| e.to_string())?;
-            println!("{}", serde_json::to_string_pretty(&v).unwrap());
+            let _ = send_and_emit(http.get(url), as_json).await?;
             Ok(())
         }
         Commands::Pair { cmd } => {
-            let v: Value = match cmd {
+            let req = match cmd {
                 PairCmd::Init {
                     peer_name,
                     base_url,
@@ -379,50 +448,19 @@ async fn run(cli: Cli) -> Result<(), String> {
                         "peer_name": peer_name,
                         "base_url": base_url,
                         "platform": Platform::current_host(),
-                    }))
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .json()
-                    .await
-                    .map_err(|e| e.to_string())?,
+                    })),
                 PairCmd::Confirm { pairing_id, code } => http
                     .post(format!("{base}/api/v2/peer/pair/confirm"))
-                    .json(&json!({ "pairing_id": pairing_id, "code": code }))
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .json()
-                    .await
-                    .map_err(|e| e.to_string())?,
+                    .json(&json!({ "pairing_id": pairing_id, "code": code })),
                 PairCmd::Authorize { peer_id } => http
                     .post(format!("{base}/api/v2/peer/authorize"))
-                    .json(&json!({ "peer_id": peer_id, "scopes": ["observe", "control"] }))
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .json()
-                    .await
-                    .map_err(|e| e.to_string())?,
-                PairCmd::List => http
-                    .get(format!("{base}/api/v2/peer/peers"))
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .json()
-                    .await
-                    .map_err(|e| e.to_string())?,
+                    .json(&json!({ "peer_id": peer_id, "scopes": ["observe", "control"] })),
+                PairCmd::List => http.get(format!("{base}/api/v2/peer/peers")),
                 PairCmd::Revoke { peer_id } => http
                     .post(format!("{base}/api/v2/peer/revoke"))
-                    .json(&json!({ "peer_id": peer_id }))
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .json()
-                    .await
-                    .map_err(|e| e.to_string())?,
+                    .json(&json!({ "peer_id": peer_id })),
             };
-            println!("{}", serde_json::to_string_pretty(&v).unwrap());
+            let _ = send_and_emit(req, as_json).await?;
             Ok(())
         }
         Commands::Mcp => mcp::run_mcp_server(base).await,
