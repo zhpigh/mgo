@@ -92,11 +92,13 @@ jobs:
           $pyFiles = @("scripts/check-licenses.py") + @(Get-ChildItem examples/scripts/*.py | ForEach-Object { $_.FullName })
           python -m py_compile @pyFiles
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $doctorJson = (.\target\debug\mgo.exe doctor --json) -join "`n"
+          $doctorFile = Join-Path $env:RUNNER_TEMP "mgo-doctor.json"
+          $mgoExe = (Resolve-Path .\target\debug\mgo.exe).Path
+          $proc = Start-Process -FilePath $mgoExe -ArgumentList "doctor","--json" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $doctorFile
+          if ($proc.ExitCode -ne 0) { exit $proc.ExitCode }
+          python -c "import json, pathlib, sys; r = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')); assert r['host']['os'] and isinstance(r['checks'], list) and len(r['checks']) > 0, r; print('doctor --json OK:', r['host']['os'], 'checks=', len(r['checks']))" $doctorFile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $doctorJson | python -c "import json, sys; r = json.load(sys.stdin); assert r['host']['os'] and isinstance(r['checks'], list) and len(r['checks']) > 0, r"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:MGO_BIN = (Resolve-Path .\target\debug\mgo.exe).Path
+          $env:MGO_BIN = $mgoExe
           python examples/scripts/multi-phone-mcp-demo.py --mock
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Native desktop headless smoke (WS + decode + 0ms preemption)
