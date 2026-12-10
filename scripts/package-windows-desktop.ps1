@@ -485,20 +485,18 @@ $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
 if ($Help) {
-    @'
-mgo Windows Desktop Installer
-
-Usage:
-  .\install-desktop.ps1 [OPTIONS]
-
-Options:
-  -InstallDir <DIR>     Install directory for mgo.exe, mgo-desktop.exe, and mgo.ico
-                        (default: %LOCALAPPDATA%\Programs\mgo\bin)
-  -StartMenuDir <DIR>   Start Menu Programs directory for mgo.lnk
-                        (default: current user Start Menu Programs folder)
-  -NoPathUpdate         Skip adding InstallDir to User PATH
-  -Help                 Show this help message and exit
-'@ | Write-Host
+    Write-Host "mgo Windows Desktop Installer"
+    Write-Host ""
+    Write-Host "Usage:"
+    Write-Host "  .\install-desktop.ps1 [OPTIONS]"
+    Write-Host ""
+    Write-Host "Options:"
+    Write-Host "  -InstallDir <DIR>     Install directory for mgo.exe, mgo-desktop.exe, and mgo.ico"
+    Write-Host "                        (default: %LOCALAPPDATA%\Programs\mgo\bin)"
+    Write-Host "  -StartMenuDir <DIR>   Start Menu Programs directory for mgo.lnk"
+    Write-Host "                        (default: current user Start Menu Programs folder)"
+    Write-Host "  -NoPathUpdate         Skip adding InstallDir to User PATH"
+    Write-Host "  -Help                 Show this help message and exit"
     exit 0
 }
 
@@ -610,20 +608,18 @@ $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
 if ($Help) {
-    @'
-mgo Windows Desktop Uninstaller
-
-Usage:
-  .\uninstall-desktop.ps1 [OPTIONS]
-
-Options:
-  -InstallDir <DIR>     Install directory containing mgo.exe, mgo-desktop.exe, and mgo.ico
-                        (default: %LOCALAPPDATA%\Programs\mgo\bin)
-  -StartMenuDir <DIR>   Start Menu Programs directory containing mgo.lnk
-                        (default: current user Start Menu Programs folder)
-  -NoPathUpdate         Skip removing InstallDir from User PATH
-  -Help                 Show this help message and exit
-'@ | Write-Host
+    Write-Host "mgo Windows Desktop Uninstaller"
+    Write-Host ""
+    Write-Host "Usage:"
+    Write-Host "  .\uninstall-desktop.ps1 [OPTIONS]"
+    Write-Host ""
+    Write-Host "Options:"
+    Write-Host "  -InstallDir <DIR>     Install directory containing mgo.exe, mgo-desktop.exe, and mgo.ico"
+    Write-Host "                        (default: %LOCALAPPDATA%\Programs\mgo\bin)"
+    Write-Host "  -StartMenuDir <DIR>   Start Menu Programs directory containing mgo.lnk"
+    Write-Host "                        (default: current user Start Menu Programs folder)"
+    Write-Host "  -NoPathUpdate         Skip removing InstallDir from User PATH"
+    Write-Host "  -Help                 Show this help message and exit"
     exit 0
 }
 
