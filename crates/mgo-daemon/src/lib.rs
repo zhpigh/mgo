@@ -13,13 +13,13 @@ use mgo_backends::{
 };
 use mgo_core::{
     Action, ActionOutcome, ApprovalToken, AuditJournal, AuditReport, CompositeBackend,
-    ConnectionState, ControlBackend, DEFAULT_DISCOVERY_STALE_TTL_MS, DeviceDescriptor,
-    DiscoveredPeer, EffectEvidence, EffectVerdict, EffectVerifyConfig, ErrorCode, HighRiskPolicy,
-    HumanInputEvent, LAN_DISCOVERY_MULTICAST_ADDR, LAN_DISCOVERY_PORT, MgoNodeInfo, NodeBeacon,
-    ObserveSnapshot, PairConfirmOptions, PeerAccessScope, PeerChallenge, PeerPublicView,
-    PeerRegistry, PendingApproval, Platform, SessionManager, SessionView, TargetKind,
-    encode_rgba_to_png, hex_decode, hex_encode, now_ms, open_peer_envelope, random_bytes_32,
-    seal_peer_envelope, verify_frame_effect,
+    ConnectionState, ControlBackend, DEFAULT_DISCOVERY_STALE_TTL_MS, DaemonMetrics,
+    DeviceDescriptor, DiscoveredPeer, EffectEvidence, EffectVerdict, EffectVerifyConfig, ErrorCode,
+    HighRiskPolicy, HumanInputEvent, LAN_DISCOVERY_MULTICAST_ADDR, LAN_DISCOVERY_PORT, MgoNodeInfo,
+    NodeBeacon, ObserveSnapshot, PairConfirmOptions, PeerAccessScope, PeerChallenge,
+    PeerPublicView, PeerRegistry, PendingApproval, Platform, SessionManager, SessionTelemetry,
+    SessionView, TargetKind, encode_rgba_to_png, hex_decode, hex_encode, now_ms,
+    open_peer_envelope, random_bytes_32, seal_peer_envelope, verify_frame_effect,
 };
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -28,6 +28,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
@@ -132,6 +133,7 @@ pub struct AppState {
     pub audit: Arc<AuditJournal>,
     pub peers: Arc<PeerRegistry>,
     pub verify_cfg: EffectVerifyConfig,
+    started_at: Instant,
     active_mirror_streams: Arc<AtomicUsize>,
     shutdown_tx: Arc<watch::Sender<bool>>,
     shutdown_completed: Arc<AtomicBool>,
@@ -151,6 +153,21 @@ impl AppState {
     /// Number of currently active WebSocket mirror stream connections.
     pub fn active_mirror_streams(&self) -> usize {
         self.active_mirror_streams.load(Ordering::SeqCst)
+    }
+
+    /// Collects a real-time, redacted observability snapshot of daemon uptime, audit stats,
+    /// pending approvals, WS mirror clients, and per-session telemetry.
+    pub fn metrics(&self) -> DaemonMetrics {
+        let sessions = self.sessions.list_session_metrics();
+        DaemonMetrics {
+            uptime_ms: self.started_at.elapsed().as_millis() as u64,
+            is_mock: self.node_info.is_mock,
+            active_sessions: sessions.len(),
+            total_ws_mirror_clients: self.active_mirror_streams(),
+            pending_approvals: self.policy.pending_count(),
+            audit: self.audit.metrics(),
+            sessions,
+        }
     }
 
     /// Subscribes to the daemon-wide graceful shutdown watch channel.
@@ -264,6 +281,7 @@ impl AppState {
             audit,
             peers,
             verify_cfg: EffectVerifyConfig::default(),
+            started_at: Instant::now(),
             active_mirror_streams: Arc::new(AtomicUsize::new(0)),
             shutdown_tx: Arc::new(shutdown_tx),
             shutdown_completed: Arc::new(AtomicBool::new(false)),
@@ -584,6 +602,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(|| async { Html(MIRROR_UI_HTML) }))
         .route("/api/v2/health", get(health))
+        .route("/api/v2/metrics", get(get_metrics))
         .route("/api/v2/devices", get(list_devices))
         .route("/api/v2/sessions", post(create_session).get(list_sessions))
         .route(
@@ -755,6 +774,10 @@ async fn health(State(st): State<AppState>) -> Json<serde_json::Value> {
         "paired_peers": st.peers.list_peers().len(),
         "timestamp_ms": now_ms(),
     }))
+}
+
+async fn get_metrics(State(st): State<AppState>) -> Json<DaemonMetrics> {
+    Json(st.metrics())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2065,13 +2088,20 @@ async fn ws_mirror(
     if st.is_shutting_down() {
         return err_resp(ErrorCode::DeviceUnavailable, "daemon shutting down");
     }
-    match st.sessions.get_session(id) {
-        Ok(v) => ws.on_upgrade(move |socket| handle_mirror_socket(socket, st, v)),
+    match st.sessions.get_session_with_telemetry(id) {
+        Ok((v, telemetry)) => {
+            ws.on_upgrade(move |socket| handle_mirror_socket(socket, st, v, telemetry))
+        }
         Err(e) => err_resp(e.code, e.message),
     }
 }
 
-async fn handle_mirror_socket(socket: WebSocket, st: AppState, view: SessionView) {
+async fn handle_mirror_socket(
+    socket: WebSocket,
+    st: AppState,
+    view: SessionView,
+    telemetry: Arc<SessionTelemetry>,
+) {
     let mut shutdown_rx = st.subscribe_shutdown();
     if *shutdown_rx.borrow() {
         return;
@@ -2100,21 +2130,31 @@ async fn handle_mirror_socket(socket: WebSocket, st: AppState, view: SessionView
     {
         return;
     }
-    if let Some(cfg_pkt) = stream.initial_config
-        && ws_tx
+    if let Some(cfg_pkt) = stream.initial_config {
+        let send_started = Instant::now();
+        if ws_tx
             .send(Message::Binary(cfg_pkt.to_ws_binary().into()))
             .await
             .is_err()
-    {
-        return;
+        {
+            telemetry.record_frames_dropped(1);
+            return;
+        }
+        let finished_ms = now_ms();
+        telemetry.record_frame_sent(send_started.elapsed().as_millis() as u64, finished_ms);
     }
-    if let Some(kf_pkt) = stream.initial_keyframe
-        && ws_tx
+    if let Some(kf_pkt) = stream.initial_keyframe {
+        let send_started = Instant::now();
+        if ws_tx
             .send(Message::Binary(kf_pkt.to_ws_binary().into()))
             .await
             .is_err()
-    {
-        return;
+        {
+            telemetry.record_frames_dropped(1);
+            return;
+        }
+        let finished_ms = now_ms();
+        telemetry.record_frame_sent(send_started.elapsed().as_millis() as u64, finished_ms);
     }
     let mut rx = stream.rx;
     loop {
@@ -2139,8 +2179,24 @@ async fn handle_mirror_socket(socket: WebSocket, st: AppState, view: SessionView
                 }
             }
             frame = rx.recv() => match frame {
-                Ok(pkt) => if ws_tx.send(Message::Binary(pkt.to_ws_binary().into())).await.is_err() { break; },
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Ok(pkt) => {
+                    let send_started = Instant::now();
+                    if ws_tx.send(Message::Binary(pkt.to_ws_binary().into())).await.is_err() {
+                        telemetry.record_frames_dropped(1);
+                        break;
+                    }
+                    let finished_ms = now_ms();
+                    let latency_ms = if !pkt.is_config && pkt.timestamp_ms > 0 {
+                        finished_ms.saturating_sub(pkt.timestamp_ms)
+                    } else {
+                        send_started.elapsed().as_millis() as u64
+                    };
+                    telemetry.record_frame_sent(latency_ms, finished_ms);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    telemetry.record_frames_dropped(skipped);
+                    continue;
+                }
                 Err(_) => break,
             },
             incoming = ws_rx.next() => match incoming {
@@ -2414,5 +2470,159 @@ mod tests {
         assert!(other_dev_pending.is_empty());
 
         daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_reports_realtime_telemetry_and_never_leaks_secrets() {
+        let dir = std::env::temp_dir().join(format!("mgo-metrics-test-{}", Uuid::new_v4()));
+        let audit_path = dir.join("audit.jsonl");
+        let daemon = start_daemon(DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            mock: true,
+            mock_devices: 2,
+            node_id: Some("node-metrics-unit".into()),
+            node_name: "metrics-unit".into(),
+            audit_path: Some(audit_path.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("start mock daemon");
+        let base = daemon.base_url();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Register a peer with a known shared secret to ensure /api/v2/metrics never leaks keys.
+        let secret_peer_key = "ab".repeat(32);
+        daemon
+            .state
+            .peers
+            .register_confirmed_peer(
+                "peer-secret-test",
+                "peer-secret",
+                "http://127.0.0.1:19999",
+                Platform::Linux,
+                &secret_peer_key,
+                true,
+            )
+            .expect("register peer");
+
+        // Open session, acquire AI lease, and trigger a pending high-risk approval with secret text.
+        let sess: SessionView = http
+            .post(format!("{base}/api/v2/sessions"))
+            .json(&serde_json::json!({ "device_id": "mock-android-01" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let acq: SessionView = http
+            .post(format!(
+                "{base}/api/v2/sessions/{}/ai/acquire",
+                sess.session_id
+            ))
+            .json(&serde_json::json!({ "actor": "metrics-ai" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let lease_id = match acq.owner {
+            mgo_core::ControlOwner::Ai { lease_id, .. } => lease_id,
+            other => panic!("expected AI owner, got {other:?}"),
+        };
+
+        let secret_payload = "confirm_payment ULTRA_SECRET_CLIPBOARD_TOKEN_98765";
+        let blocked_resp = http
+            .post(format!(
+                "{base}/api/v2/sessions/{}/ai/action",
+                sess.session_id
+            ))
+            .json(&serde_json::json!({
+                "lease_id": lease_id,
+                "expected_fence_epoch": acq.fence_epoch,
+                "operation_id": Uuid::new_v4(),
+                "action": Action::Text { text: secret_payload.into() },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Issue a signed approval token so we can verify its HMAC signature/nonce never appear in metrics.
+        let issued_tok: ApprovalToken = http
+            .post(format!(
+                "{base}/api/v2/sessions/{}/human/approve",
+                sess.session_id
+            ))
+            .json(&serde_json::json!({
+                "action": Action::Text { text: secret_payload.into() },
+                "approver": "unit-owner",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // Connect a WS mirror client and wait for a binary frame so frames_sent > 0.
+        let ws_url = format!(
+            "ws://{}/ws/v2/sessions/{}/mirror",
+            daemon.addr, sess.session_id
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("connect WS");
+        let mut saw_binary = false;
+        for _ in 0..8 {
+            if let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(_)))) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), ws.next()).await
+            {
+                saw_binary = true;
+                break;
+            }
+        }
+        assert!(saw_binary, "expected WS binary frame");
+
+        // Query GET /api/v2/metrics and verify both structured DTO and raw redaction invariants.
+        let raw_body = http
+            .get(format!("{base}/api/v2/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+
+        assert!(!raw_body.contains(secret_payload));
+        assert!(!raw_body.contains("ULTRA_SECRET_CLIPBOARD_TOKEN_98765"));
+        assert!(!raw_body.contains(&issued_tok.signature));
+        assert!(!raw_body.contains(&issued_tok.nonce));
+        assert!(!raw_body.contains(&secret_peer_key));
+        assert!(!raw_body.contains(&lease_id.to_string()));
+
+        let metrics: DaemonMetrics = serde_json::from_str(&raw_body).expect("parse DaemonMetrics");
+        assert!(metrics.is_mock);
+        assert_eq!(metrics.active_sessions, 1);
+        assert_eq!(metrics.total_ws_mirror_clients, 1);
+        assert_eq!(metrics.pending_approvals, 1);
+        assert!(metrics.audit.total_entries >= 4);
+        assert!(metrics.audit.current_file_bytes > 0);
+        assert_eq!(metrics.sessions.len(), 1);
+        let sm = &metrics.sessions[0];
+        assert_eq!(sm.session_id, sess.session_id);
+        assert_eq!(sm.device_id, "mock-android-01");
+        assert_eq!(sm.owner_kind, "ai");
+        assert_eq!(sm.fence_epoch, acq.fence_epoch);
+        assert!(sm.frames_sent >= 1);
+        assert!(sm.ws_latency_p50_ms <= sm.ws_latency_p95_ms);
+        assert!(sm.last_activity_ms > 0);
+
+        let _ = ws.close(None).await;
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

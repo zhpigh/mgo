@@ -2,6 +2,7 @@ pub mod approval;
 pub mod audit;
 pub mod backend;
 pub mod domain;
+pub mod metrics;
 pub mod peer;
 pub mod session;
 pub mod verifier;
@@ -21,6 +22,10 @@ pub use domain::{
     EffectVerdict, ErrorCode, FramePacket, HumanInputEvent, LatencyStats, LatencyTracker,
     MgoNodeInfo, ObserveSnapshot, Platform, RgbaFrame, TargetKind, UiNode, VideoCodecKind,
     hex_decode, hex_encode, now_ms, sha256_hex, validate_app_id,
+};
+pub use metrics::{
+    AuditMetrics, DaemonMetrics, SESSION_LATENCY_WINDOW, SessionMetrics, SessionTelemetry,
+    SessionTelemetrySnapshot,
 };
 pub use peer::{
     BEACON_MAX_CLOCK_SKEW_MS, DEFAULT_DISCOVERY_STALE_TTL_MS, DiscoveredPeer,

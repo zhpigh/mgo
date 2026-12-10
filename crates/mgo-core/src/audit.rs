@@ -1,10 +1,12 @@
 use crate::domain::now_ms;
+use crate::metrics::AuditMetrics;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
 
 /// Default maximum size of the active JSONL audit file before rotation (16 MiB).
@@ -178,6 +180,9 @@ struct AuditInner {
 #[derive(Debug)]
 pub struct AuditJournal {
     inner: Mutex<AuditInner>,
+    current_file_bytes: AtomicU64,
+    rotation_count: AtomicU64,
+    total_entries: AtomicU64,
 }
 
 impl AuditJournal {
@@ -190,6 +195,9 @@ impl AuditJournal {
                 file_path: None,
                 rotation: AuditRotationConfig::default(),
             }),
+            current_file_bytes: AtomicU64::new(0),
+            rotation_count: AtomicU64::new(0),
+            total_entries: AtomicU64::new(0),
         }
     }
 
@@ -281,8 +289,29 @@ impl AuditJournal {
             }
         }
 
+        let current_file_bytes = inner
+            .file_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let total_entries = inner.entries.len() as u64;
+
         Self {
             inner: Mutex::new(inner),
+            current_file_bytes: AtomicU64::new(current_file_bytes),
+            rotation_count: AtomicU64::new(0),
+            total_entries: AtomicU64::new(total_entries),
+        }
+    }
+
+    /// Returns a lock-free, read-only atomic snapshot of current audit file bytes,
+    /// rotation count, and total recorded audit entries without blocking writers.
+    pub fn metrics(&self) -> AuditMetrics {
+        AuditMetrics {
+            current_file_bytes: self.current_file_bytes.load(Ordering::Relaxed),
+            rotation_count: self.rotation_count.load(Ordering::Relaxed),
+            total_entries: self.total_entries.load(Ordering::Relaxed),
         }
     }
 
@@ -345,13 +374,20 @@ impl AuditJournal {
                     let rotation = guard.rotation;
                     if current_bytes > 0
                         && current_bytes.saturating_add(record_bytes) > rotation.max_bytes
-                        && let Err(e) = rotate_jsonl_files(&path, rotation.max_rotations)
                     {
-                        guard.gaps.push(AuditGap {
-                            from_ms: ts,
-                            to_ms: now_ms(),
-                            reason: format!("audit rotation failed: {e}"),
-                        });
+                        match rotate_jsonl_files(&path, rotation.max_rotations) {
+                            Ok(()) => {
+                                self.rotation_count.fetch_add(1, Ordering::Relaxed);
+                                self.current_file_bytes.store(0, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                guard.gaps.push(AuditGap {
+                                    from_ms: ts,
+                                    to_ms: now_ms(),
+                                    reason: format!("audit rotation failed: {e}"),
+                                });
+                            }
+                        }
                     }
 
                     match OpenOptions::new().create(true).append(true).open(&path) {
@@ -362,6 +398,11 @@ impl AuditJournal {
                                     to_ms: now_ms(),
                                     reason: format!("audit persistence write failed: {e}"),
                                 });
+                            } else if let Ok(meta) = f.metadata() {
+                                self.current_file_bytes.store(meta.len(), Ordering::Relaxed);
+                            } else {
+                                self.current_file_bytes
+                                    .fetch_add(record_bytes, Ordering::Relaxed);
                             }
                         }
                         Err(e) => {
@@ -384,6 +425,7 @@ impl AuditJournal {
         }
 
         guard.entries.push(entry.clone());
+        self.total_entries.fetch_add(1, Ordering::Relaxed);
         entry
     }
 
@@ -509,6 +551,16 @@ mod tests {
             assert_eq!(entry.seq, i + 1);
         }
         j.flush();
+
+        let m = j.metrics();
+        assert_eq!(m.total_entries, total_written);
+        assert!(
+            m.rotation_count >= 2,
+            "expected multiple rotations tracked atomically, got {}",
+            m.rotation_count
+        );
+        let active_len = std::fs::metadata(&path).expect("active file meta").len();
+        assert_eq!(m.current_file_bytes, active_len);
 
         // Must retain active file + at most `max_rotations` (`.1` and `.2`), NEVER `.3`.
         assert!(path.is_file(), "active audit.jsonl must exist");
