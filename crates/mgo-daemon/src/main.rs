@@ -1,4 +1,4 @@
-use mgo_daemon::{DaemonConfig, start_daemon};
+use mgo_daemon::{DaemonConfig, start_daemon, wait_for_shutdown_signal};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
@@ -48,7 +48,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let running = start_daemon(cfg).await?;
     println!("mgo-daemon listening on {}", running.base_url());
-    tokio::signal::ctrl_c().await?;
+    let signal = wait_for_shutdown_signal().await?;
+    tracing::info!(signal, "received shutdown signal; stopping mgo-daemon");
     running.shutdown().await;
     Ok(())
 }

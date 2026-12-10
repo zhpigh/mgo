@@ -1483,6 +1483,15 @@ impl ControlBackend for AndroidBackend {
         Ok(())
     }
 
+    async fn stop_all_streams(&self) -> usize {
+        let streams: Vec<_> = { self.streams.write().await.drain().map(|(_, s)| s).collect() };
+        let count = streams.len();
+        for stream in streams {
+            stream.shutdown().await;
+        }
+        count
+    }
+
     async fn latest_rgba(&self, device_id: &str) -> Result<RgbaFrame, BackendError> {
         self.capture_rgba_internal(device_id, None).await
     }

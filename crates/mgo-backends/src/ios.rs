@@ -2586,6 +2586,24 @@ impl ControlBackend for IosBackend {
         Ok(())
     }
 
+    async fn stop_all_streams(&self) -> usize {
+        #[cfg(target_os = "macos")]
+        {
+            let streams: Vec<_> = { self.streams.write().await.drain().collect() };
+            let count = streams.len();
+            for (udid, st) in streams {
+                self.runner_pool.invalidate_device(&udid);
+                self.clear_pointer_start(&udid);
+                st.shutdown().await;
+            }
+            count
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            0
+        }
+    }
+
     async fn latest_rgba(&self, device_id: &str) -> Result<RgbaFrame, BackendError> {
         self.fresh_rgba_after(device_id, 0).await
     }

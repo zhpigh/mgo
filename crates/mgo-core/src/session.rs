@@ -143,6 +143,12 @@ impl SessionManager {
             .ok_or_else(|| SessionError::new(ErrorCode::NotFound, "session not found"))
     }
 
+    /// Atomically drains and closes all active sessions, returning their views.
+    pub fn close_all_sessions(&self) -> Vec<SessionView> {
+        let mut map = self.sessions.write().expect("session lock");
+        map.drain().map(|(_, s)| s.view).collect()
+    }
+
     /// 0ms immediate human takeover. Preempts EVERY session matching the same `device_id`,
     /// bumps `fence_epoch`, and invalidates all active AI leases on that device immediately
     /// without affecting sessions on other devices.

@@ -5,7 +5,7 @@ mod verify;
 
 use clap::{Parser, Subcommand};
 use mgo_core::{Action, ApprovalToken, ControlOwner, Platform, SessionView};
-use mgo_daemon::{DaemonConfig, start_daemon};
+use mgo_daemon::{DaemonConfig, start_daemon, wait_for_shutdown_signal};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -309,8 +309,14 @@ async fn run(cli: Cli) -> Result<(), String> {
                 running.base_url(),
                 running.peer_base_url().as_deref().unwrap_or("disabled")
             );
-            tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;
-            running.shutdown().await;
+            let signal = wait_for_shutdown_signal().await?;
+            tracing::info!(signal, "received shutdown signal; draining mgo daemon");
+            let report = running.shutdown_with_report().await;
+            tracing::info!(
+                streams_stopped = report.streams_stopped,
+                sessions_closed = report.sessions_closed,
+                "mgo daemon shutdown complete"
+            );
             Ok(())
         }
         Commands::Doctor { strict } => {

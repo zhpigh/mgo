@@ -843,6 +843,18 @@ impl ControlBackend for WindowsDesktopBackend {
         Ok(())
     }
 
+    async fn stop_all_streams(&self) -> usize {
+        #[cfg(target_os = "windows")]
+        {
+            let mut guard = self.stream.lock().await;
+            usize::from(guard.take().is_some())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            0
+        }
+    }
+
     async fn latest_rgba(&self, device_id: &str) -> Result<RgbaFrame, BackendError> {
         #[cfg(target_os = "windows")]
         {

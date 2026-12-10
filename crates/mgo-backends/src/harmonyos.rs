@@ -1429,6 +1429,15 @@ impl ControlBackend for HarmonyOsBackend {
         Ok(())
     }
 
+    async fn stop_all_streams(&self) -> usize {
+        let streams: Vec<_> = { self.streams.write().await.drain().map(|(_, s)| s).collect() };
+        let count = streams.len();
+        for state in streams {
+            state.shutdown().await;
+        }
+        count
+    }
+
     async fn latest_rgba(&self, device_id: &str) -> Result<RgbaFrame, BackendError> {
         let hdc = self.hdc()?;
         let target = Self::parse_and_validate_target(device_id)?;

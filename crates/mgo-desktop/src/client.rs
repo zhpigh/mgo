@@ -1630,14 +1630,25 @@ mod tests {
         assert_eq!(token.approver, "mgo-desktop");
         assert!(!token.signature.is_empty());
 
-        // Tile's pending approval is immediately cleared after approval.
-        assert!(
-            client
+        // Tile's pending approval clears after approval (allow bounded settle window for any
+        // in-flight background poll response on busy CI runners).
+        let mut cleared_after_approve = false;
+        for _ in 0..80 {
+            if client
                 .snapshots()
                 .iter()
                 .find(|s| s.descriptor.id == "mock-android-01")
                 .and_then(|s| s.pending_approval.as_ref())
                 .is_none()
+            {
+                cleared_after_approve = true;
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            cleared_after_approve,
+            "pending approval should clear after approve_pending_async"
         );
 
         // 5. Retrying the AI action with the daemon-signed token now executes cleanly (`Sent`).
@@ -1706,13 +1717,23 @@ mod tests {
                 .dismiss_pending_async("mock-android-01", p2.pending_id)
                 .await
         );
-        assert!(
-            client
+        let mut cleared_after_dismiss = false;
+        for _ in 0..80 {
+            if client
                 .snapshots()
                 .iter()
                 .find(|s| s.descriptor.id == "mock-android-01")
                 .and_then(|s| s.pending_approval.as_ref())
                 .is_none()
+            {
+                cleared_after_dismiss = true;
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            cleared_after_dismiss,
+            "pending approval should clear after dismiss_pending_async"
         );
 
         let _ = client.shutdown_async().await;

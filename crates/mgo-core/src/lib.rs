@@ -10,7 +10,11 @@ pub use approval::{
     ApprovalToken, DEFAULT_APPROVAL_TTL_MS, HighRiskPolicy, MAX_APPROVAL_TTL_MS, PendingApproval,
     compute_approval_digest,
 };
-pub use audit::{AuditEntry, AuditGap, AuditJournal, AuditReport};
+pub use audit::{
+    AuditEntry, AuditGap, AuditJournal, AuditReport, AuditRotationConfig, DEFAULT_AUDIT_MAX_BYTES,
+    DEFAULT_AUDIT_MAX_ROTATIONS, ENV_AUDIT_MAX_BYTES, ENV_AUDIT_MAX_ROTATIONS, MAX_AUDIT_MAX_BYTES,
+    MAX_AUDIT_MAX_ROTATIONS, MIN_AUDIT_MAX_BYTES, MIN_AUDIT_MAX_ROTATIONS, rotated_audit_path,
+};
 pub use backend::{ActionExecResult, BackendError, CompositeBackend, ControlBackend, StreamHandle};
 pub use domain::{
     Action, ActionOutcome, ConnectionState, DeviceCapabilities, DeviceDescriptor, EffectEvidence,
