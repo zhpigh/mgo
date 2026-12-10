@@ -28,7 +28,14 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 #[cfg(target_os = "macos")]
 use winit::platform::macos::WindowAttributesExtMacOS;
+#[cfg(target_os = "windows")]
+use winit::platform::windows::WindowAttributesExtWindows;
+#[cfg(target_os = "linux")]
+use winit::platform::x11::WindowAttributesExtX11;
 use winit::window::{Window, WindowAttributes, WindowId};
+
+/// Canonical lowercase product & window display name across all platforms.
+pub const APP_DISPLAY_NAME: &str = "mgo";
 
 const PILL_FADE_IN_SECS: f32 = 0.14;
 const PILL_FADE_OUT_SECS: f32 = 0.16;
@@ -46,6 +53,15 @@ pub struct DesktopAppConfig {
     pub window_title: String,
     pub poll_interval_ms: u64,
     pub include_local_desktop: bool,
+}
+
+pub fn resolve_window_title(requested: &str) -> String {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        APP_DISPLAY_NAME.to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn should_skip_redraw(width: u32, height: u32) -> bool {
@@ -296,7 +312,7 @@ pub fn run_native_window(rt: tokio::runtime::Handle, cfg: DesktopAppConfig) -> R
     let mut app = MirrorApp {
         rt,
         client,
-        title: cfg.window_title,
+        title: resolve_window_title(&cfg.window_title),
         window: None,
         renderer: None,
         cursors: None,
@@ -740,7 +756,7 @@ impl MirrorApp {
         if !self.cleaned_up {
             self.cleaned_up = true;
             let closed = self.client.shutdown_blocking(&self.rt);
-            info!(closed_sessions = closed, "cleaned up mgo-desktop sessions");
+            info!(closed_sessions = closed, "cleaned up mgo sessions");
         }
     }
 }
@@ -779,6 +795,14 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
         {
             attrs = attrs.with_has_shadow(true);
         }
+        #[cfg(target_os = "linux")]
+        {
+            attrs = attrs.with_name(APP_DISPLAY_NAME, APP_DISPLAY_NAME);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            attrs = attrs.with_class_name(APP_DISPLAY_NAME);
+        }
 
         self.cursors = Some(MirrorCursors::build(event_loop));
 
@@ -787,7 +811,7 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                 let win = Arc::new(win);
                 match GpuRenderer::new(Arc::clone(&win)) {
                     Ok(renderer) => {
-                        info!(adapter = %renderer.adapter_name(), "mgo-desktop frameless transparent window ready");
+                        info!(adapter = %renderer.adapter_name(), "mgo frameless transparent window ready");
                         self.renderer = Some(renderer);
                         self.window = Some(win);
                         self.refresh_layout();
@@ -947,14 +971,22 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        InteractionState, TrackpadSwipeState, compute_trackpad_swipe_points, should_skip_redraw,
-        step_pill_opacity,
+        APP_DISPLAY_NAME, InteractionState, TrackpadSwipeState, compute_trackpad_swipe_points,
+        resolve_window_title, should_skip_redraw, step_pill_opacity,
     };
     use crate::cursor::CursorState;
     use crate::layout::{TileSpec, compute_grid_layout};
     use mgo_core::HumanInputEvent;
     use std::time::{Duration, Instant};
     use winit::event::TouchPhase;
+
+    #[test]
+    fn window_title_defaults_strictly_to_mgo() {
+        assert_eq!(APP_DISPLAY_NAME, "mgo");
+        assert_eq!(resolve_window_title(""), "mgo");
+        assert_eq!(resolve_window_title("   "), "mgo");
+        assert_eq!(resolve_window_title("mgo"), "mgo");
+    }
 
     #[test]
     fn skips_redraw_when_minimized_zero_size() {

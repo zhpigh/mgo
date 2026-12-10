@@ -3,7 +3,7 @@ name = "mgo-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pure-native Rust + GPU hardware-decoded minimalist multi-device desktop mirror for mgo v2"
+description = "Pure-native Rust + GPU hardware-decoded minimalist multi-device desktop mirror for mgo"
 
 [[bin]]
 name = "mgo-desktop"

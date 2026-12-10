@@ -144,7 +144,7 @@ class MainActivity : Activity() {
             setOnClickListener { closeActiveMirror() }
         }
         mirrorTitle = TextView(this).apply {
-            text = "Mirror"
+            text = "mgo"
             setTextColor(Color.WHITE)
             setPadding(20, 0, 20, 0)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)

@@ -2,6 +2,7 @@
 
 Ultra-thin native SwiftUI + `AVSampleBufferDisplayLayer` (VideoToolbox hardware H.264) shell linked directly against the shared Rust static library `libmgo_mobile_ffi.a` (`crates/mgo-mobile-ffi`).
 
+- **Unified display name**: `CFBundleDisplayName`, `CFBundleName`, and the SwiftUI navigation title are all strictly lowercase `mgo` (keeping the Xcode target/scheme `MgoApp` intact for build compatibility).
 - **Zero Flutter / React Native / third-party Swift package bloat**
 - **Hardware H.264 decode** via `AVSampleBufferDisplayLayer` (`CMVideoFormatDescriptionCreateFromH264ParameterSets`)
 - **0ms human preemption** on touch (`pointer_down` / `pointer_move` / `pointer_up`) and Takeover button

@@ -1,6 +1,6 @@
 use clap::Parser;
 use mgo_daemon::{DaemonConfig, start_daemon};
-use mgo_desktop::app::{DesktopAppConfig, run_native_window};
+use mgo_desktop::app::{APP_DISPLAY_NAME, DesktopAppConfig, run_native_window};
 use mgo_desktop::smoke::run_smoke_mock;
 use std::net::SocketAddr;
 use tracing_subscriber::EnvFilter;
@@ -9,7 +9,7 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "mgo-desktop",
     version,
-    about = "mgo v2 — Pure-Native Rust + GPU Minimalist Multi-Device Mirror"
+    about = "mgo — Pure-Native Rust + GPU Minimalist Multi-Device Mirror"
 )]
 struct Args {
     /// Base URL of a running mgo-daemon (ignored when --spawn-daemon or --mock is used)
@@ -33,7 +33,7 @@ struct Args {
     smoke_mock: bool,
 
     /// Window title for the native desktop mirror
-    #[arg(long, default_value = "mgo")]
+    #[arg(long, default_value = APP_DISPLAY_NAME)]
     title: String,
 
     /// Opt-in debugging flag to include the host's own LocalDesktop in the mirror window (disabled by default to prevent Hall-of-Mirrors)
@@ -110,5 +110,17 @@ fn main() {
     if let Err(err) = run_res {
         eprintln!("mgo-desktop error: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Args;
+    use clap::Parser;
+
+    #[test]
+    fn default_cli_window_title_is_strictly_mgo() {
+        let args = Args::parse_from(["mgo-desktop"]);
+        assert_eq!(args.title, "mgo");
     }
 }

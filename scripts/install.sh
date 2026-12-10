@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# mgo v2 cross-platform installer & auto-discovery helper (macOS & Linux).
+# mgo cross-platform installer & auto-discovery helper (macOS & Linux).
 # Installs `mgo` and `mgo-desktop` from a GitHub Release archive, a local
 # tarball, or a local Cargo release build (`target/release`), optionally
 # installs `skills/mgo-control/SKILL.md`, prints a ready-to-paste MCP JSON
@@ -39,7 +39,7 @@ trap cleanup EXIT
 
 usage() {
   cat <<EOF
-mgo v2 Installer & Auto-Discover Script (macOS / Linux)
+mgo Installer & Auto-Discover Script (macOS / Linux)
 
 Usage:
   scripts/install.sh [OPTIONS]
