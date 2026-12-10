@@ -2,14 +2,14 @@
 
 All 4 directions (A/B/C/D) and all 6 platforms (`macOS`, `Windows`, `Linux`, `Android`, `iOS`, `HarmonyOS`) are unified under a single `MgoNode` + `ControlBackend` architecture in 4 crates (`mgo-core`, `mgo-backends`, `mgo-daemon`, `mgo-cli`).
 
-> **Truthful Verification Summary: `1/42` real-device verified (P0: `0/4`, Local: `1/6`, Cross-Device: `0/36`).**
+> **Truthful Verification Summary: `2/42` real-device verified (P0: `1/4`, Local: `1/6`, Cross-Device: `1/36`).**
 > Synthetic `--mock` runs verify protocol invariants and multi-direction wiring over loopback HTTP + WebSocket, and ALWAYS report `is_mock: true`. No row below may be marked `verified` without recorded named-device hardware evidence.
 
 ## Direction Summary
 
 - **Direction A (Desktop → Self, 3 local links)**: `macOS`, `Windows`, `Linux` via `TargetKind::LocalDesktop`.
 - **Direction C (Phone → Self, 3 local links)**: `Android`, `iOS`, `HarmonyOS` via `TargetKind::LocalMobile`.
-- **Direction B (Desktop → Attached Phone, 9 cross-device links)**: USB/local attached phone backends (`scrcpy-server 5.0.1` / `adb`, `xcdevice` fail-closed, `hdc`) via `TargetKind::AttachedPhone`.
+- **Direction B (Desktop → Attached Phone, 9 cross-device links)**: USB/local attached phone backends (`scrcpy-server 5.0.1` / `adb`, macOS CoreMediaIO + MIT XCUITest runner over `/var/run/usbmuxd`, `hdc`) via `TargetKind::AttachedPhone`.
 - **Direction D & Cross-Device Mesh (27 remaining cross-device links + remote peer fallback for all 36 pairs)**: Authenticated `PeerRegistry` (`pairing != authorization`, HMAC-SHA256 + ChaCha20-Poly1305 AEAD) + `RemotePeerBackend` (`TargetKind::PairedRemote`), with 0ms remote human preemption enforced by the target `MgoNode`.
 
 ## Local Self-Control Links (6 / 42)
@@ -28,10 +28,10 @@ All 4 directions (A/B/C/D) and all 6 platforms (`macOS`, `Windows`, `Linux`, `An
 | # | Link ID | Direction | Controller → Target | Priority | Transport / Backend | Hardware Status |
 |---|---|---|---|---|---|---|
 | 7 | B1 | B (Desktop → Phone) | macOS → Android | **P0** | `AndroidBackend` (Apache-2.0 `scrcpy-server 5.0.1` + `adb`) | unverified |
-| 8 | B2 | B (Desktop → Phone) | macOS → iOS | **P0** | `IosBackend` (`xcdevice` discovery; Mirroring/CoreDevice fail-closed) | unverified |
+| 8 | B2 | B (Desktop → Phone) | macOS → iOS | **P0** | `IosBackend` (CoreMediaIO + VideoToolbox H.264 USB mirror + MIT Apple XCUITest runner over `/var/run/usbmuxd`) | verified ([evidence/b2-mac-iphone-2026-12-10.md](../evidence/b2-mac-iphone-2026-12-10.md)) |
 | 9 | B3 | B (Desktop → Phone) | macOS → HarmonyOS | P1 | `HarmonyOsBackend` (`hdc` + `uitest` / `snapshot_display`) | unverified |
-| 10 | B4 | B (Desktop → Phone) | Windows → Android | **P0** | `AndroidBackend` (`scrcpy-server 5.0.1` + `adb`) | unverified |
-| 11 | B5 | B (Desktop → Phone) | Linux → Android | **P0** | `AndroidBackend` (`scrcpy-server 5.0.1` + `adb`) | unverified |
+| 10 | B4 | B (Desktop → Phone) | Windows → Android | **P0** | `AndroidBackend` (Apache-2.0 `scrcpy-server 5.0.1` + `adb`) | unverified |
+| 11 | B5 | B (Desktop → Phone) | Linux → Android | **P0** | `AndroidBackend` (Apache-2.0 `scrcpy-server 5.0.1` + `adb`) | unverified |
 | 12 | B6 | B (Desktop → Phone) | Windows → iOS | P2 | `IosBackend` (fail-closed on non-macOS) / `RemotePeerBackend` | unverified |
 | 13 | B7 | B (Desktop → Phone) | Windows → HarmonyOS | P1 | `HarmonyOsBackend` (`hdc`) | unverified |
 | 14 | B8 | B (Desktop → Phone) | Linux → iOS | P2 | `IosBackend` (fail-closed on non-macOS) / `RemotePeerBackend` | unverified |
@@ -67,5 +67,5 @@ All 4 directions (A/B/C/D) and all 6 platforms (`macOS`, `Windows`, `Linux`, `An
 ## Totals
 
 - Local links: `1/6` hardware-verified (A1 verified; A2/A3/C1/C2/C3 unverified)
-- Cross-device links: `0/36` hardware-verified (P0 B1/B2/B4/B5: `0/4`)
-- **Grand total: `1/42` hardware-verified**
+- Cross-device links: `1/36` hardware-verified (P0 B1/B2/B4/B5: `1/4` — B2 verified; B1/B4/B5 unverified)
+- **Grand total: `2/42` hardware-verified**
