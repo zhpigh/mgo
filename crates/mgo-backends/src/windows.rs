@@ -396,6 +396,8 @@ mod native {
                 rect.y,
                 SRCCOPY | CAPTUREBLT,
             );
+            // Win32 GetDIBits contract: hbm MUST NOT be selected into any DC when GetDIBits is called.
+            drop(_select_guard);
             if blt_ok == 0 {
                 return Err(BackendError::Unavailable(
                     "Win32 BitBlt capture failed (secure desktop or inaccessible session)".into(),
@@ -434,8 +436,10 @@ mod native {
                 &mut bmi,
                 DIB_RGB_COLORS,
             );
-            if lines <= 0 {
-                return Err(BackendError::Unavailable("Win32 GetDIBits failed".into()));
+            if lines != h as i32 {
+                return Err(BackendError::Unavailable(format!(
+                    "Win32 GetDIBits incomplete scanlines: got {lines}, expected {h}"
+                )));
             }
             let captured_at_ms = now_ms();
             let rgba = bgra_to_rgba(&bgra).map_err(BackendError::Internal)?;
@@ -732,6 +736,7 @@ impl ControlBackend for WindowsDesktopBackend {
                         height: st.height,
                         codec: VideoCodecKind::Png,
                         initial_config: st.latest_packet.read().await.clone(),
+                        initial_keyframe: None,
                     });
                 }
             }
@@ -817,6 +822,7 @@ impl ControlBackend for WindowsDesktopBackend {
                 height,
                 codec: VideoCodecKind::Png,
                 initial_config: Some(initial_pkt),
+                initial_keyframe: None,
             })
         }
         #[cfg(not(target_os = "windows"))]
@@ -968,6 +974,11 @@ impl ControlBackend for WindowsDesktopBackend {
         {
             Self::check_device_id(device_id)?;
             if let Action::LaunchApp { app_id } = action {
+                if native::is_secure_desktop_active() {
+                    return Err(BackendError::Unauthorized(
+                        "Windows secure desktop active; LaunchApp failed closed".into(),
+                    ));
+                }
                 let target =
                     validate_windows_launch_target(app_id).map_err(BackendError::InvalidInput)?;
                 if simulate_unknown {

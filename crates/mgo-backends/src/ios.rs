@@ -185,12 +185,48 @@ pub fn build_usbmux_connect_plist(dev_id: u32, port: u16) -> String {
     )
 }
 
+/// Default bounded timeout for `usbmuxd` discovery / plist RPC operations.
+pub const USBMUXD_RPC_TIMEOUT: Duration = Duration::from_secs(3);
+/// Default bounded timeout for `usbmuxd` TCP connect + tunnel establishment.
+pub const USBMUXD_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Validates that a `usbmuxd` TCP address is strictly a loopback `SocketAddr`
+/// (`127.0.0.1:<port>` or `[::1]:<port>` with non-zero port). Rejects any non-loopback IP,
+/// wildcard address, or hostname fail-closed.
+pub fn parse_loopback_usbmuxd_addr(addr: &str) -> Result<std::net::SocketAddr, BackendError> {
+    let trimmed = addr.trim();
+    let sock_addr: std::net::SocketAddr = trimmed.parse().map_err(|_| {
+        BackendError::InvalidInput(format!(
+            "usbmuxd TCP address must be a literal loopback SocketAddr (127.0.0.1:<port> or [::1]:<port>): {trimmed}"
+        ))
+    })?;
+    if !sock_addr.ip().is_loopback() || sock_addr.port() == 0 {
+        return Err(BackendError::InvalidInput(format!(
+            "usbmuxd TCP address rejected (non-loopback or zero port): {sock_addr}"
+        )));
+    }
+    Ok(sock_addr)
+}
+
+/// Resolves `MGO_USBMUXD_ADDR` (or defaults to `127.0.0.1:27015`), enforcing loopback-only.
+pub fn resolve_windows_usbmuxd_addr(
+    override_env: Option<&str>,
+) -> Result<std::net::SocketAddr, BackendError> {
+    let candidate = override_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(USBMUXD_WINDOWS_TCP_ADDR);
+    parse_loopback_usbmuxd_addr(candidate)
+}
+
 /// Sends a single clean-room `usbmuxd` v1 plist RPC over any `AsyncRead + AsyncWrite` stream
-/// (macOS `/var/run/usbmuxd` Unix socket or Windows `127.0.0.1:27015` AMDS TCP socket).
-pub async fn usbmux_rpc<S: AsyncRead + AsyncWrite + Unpin>(
+/// (macOS `/var/run/usbmuxd` Unix socket or Windows `127.0.0.1:27015` AMDS TCP socket)
+/// bounded by `io_timeout`.
+pub async fn usbmux_rpc_with_timeout<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     plist_body: &str,
     tag: u32,
+    io_timeout: Duration,
 ) -> Result<String, BackendError> {
     let body = plist_body.as_bytes();
     let total_len = (16 + body.len()) as u32;
@@ -200,76 +236,135 @@ pub async fn usbmux_rpc<S: AsyncRead + AsyncWrite + Unpin>(
     req.extend_from_slice(&8u32.to_le_bytes()); // message = plist
     req.extend_from_slice(&tag.to_le_bytes());
     req.extend_from_slice(body);
-    stream
-        .write_all(&req)
-        .await
-        .map_err(|e| BackendError::Unavailable(format!("usbmuxd write failed: {e}")))?;
 
-    let mut hdr = [0u8; 16];
-    stream
-        .read_exact(&mut hdr)
-        .await
-        .map_err(|e| BackendError::Unavailable(format!("usbmuxd header read failed: {e}")))?;
-    let resp_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-    if !(16..=2 * 1024 * 1024).contains(&resp_len) {
-        return Err(BackendError::Internal(format!(
-            "invalid usbmuxd response length: {resp_len}"
-        )));
-    }
-    let mut resp_body = vec![0u8; resp_len - 16];
-    stream
-        .read_exact(&mut resp_body)
-        .await
-        .map_err(|e| BackendError::Unavailable(format!("usbmuxd body read failed: {e}")))?;
-    Ok(String::from_utf8_lossy(&resp_body).into_owned())
+    timeout(io_timeout, async {
+        stream
+            .write_all(&req)
+            .await
+            .map_err(|e| BackendError::Unavailable(format!("usbmuxd write failed: {e}")))?;
+
+        let mut hdr = [0u8; 16];
+        stream
+            .read_exact(&mut hdr)
+            .await
+            .map_err(|e| BackendError::Unavailable(format!("usbmuxd header read failed: {e}")))?;
+        let resp_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        if !(16..=2 * 1024 * 1024).contains(&resp_len) {
+            return Err(BackendError::Internal(format!(
+                "invalid usbmuxd response length: {resp_len}"
+            )));
+        }
+        let mut resp_body = vec![0u8; resp_len - 16];
+        stream
+            .read_exact(&mut resp_body)
+            .await
+            .map_err(|e| BackendError::Unavailable(format!("usbmuxd body read failed: {e}")))?;
+        Ok(String::from_utf8_lossy(&resp_body).into_owned())
+    })
+    .await
+    .map_err(|_| {
+        BackendError::Unavailable(format!(
+            "usbmuxd RPC timed out after {}ms",
+            io_timeout.as_millis()
+        ))
+    })?
 }
 
-/// Lists USB-attached iOS devices via a TCP `usbmuxd` socket (Windows AMDS `127.0.0.1:27015`).
-pub async fn usbmux_list_devices_tcp(addr: &str) -> Result<Vec<UsbmuxUsbDevice>, BackendError> {
-    let mut sock = timeout(Duration::from_millis(500), TcpStream::connect(addr))
-        .await
-        .map_err(|_| BackendError::Unavailable(format!("usbmuxd TCP connect to {addr} timed out")))?
-        .map_err(|e| {
-            BackendError::Unavailable(format!("usbmuxd TCP connect to {addr} failed: {e}"))
+/// Sends a single clean-room `usbmuxd` v1 plist RPC bounded by `USBMUXD_RPC_TIMEOUT`.
+pub async fn usbmux_rpc<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    plist_body: &str,
+    tag: u32,
+) -> Result<String, BackendError> {
+    usbmux_rpc_with_timeout(stream, plist_body, tag, USBMUXD_RPC_TIMEOUT).await
+}
+
+/// Lists USB-attached iOS devices via a loopback-only TCP `usbmuxd` socket
+/// (Windows AMDS `127.0.0.1:27015`), bounded end-to-end by `op_timeout`.
+pub async fn usbmux_list_devices_tcp_with_timeout(
+    addr: &str,
+    op_timeout: Duration,
+) -> Result<Vec<UsbmuxUsbDevice>, BackendError> {
+    let sock_addr = parse_loopback_usbmuxd_addr(addr)?;
+    timeout(op_timeout, async {
+        let mut sock = TcpStream::connect(sock_addr).await.map_err(|e| {
+            BackendError::Unavailable(format!("usbmuxd TCP connect to {sock_addr} failed: {e}"))
         })?;
-    let xml = usbmux_rpc(&mut sock, build_usbmux_list_devices_plist(), 1).await?;
-    Ok(parse_usbmux_usb_devices(&xml))
+        let xml =
+            usbmux_rpc_with_timeout(&mut sock, build_usbmux_list_devices_plist(), 1, op_timeout)
+                .await?;
+        Ok(parse_usbmux_usb_devices(&xml))
+    })
+    .await
+    .map_err(|_| {
+        BackendError::Unavailable(format!(
+            "usbmuxd TCP ListDevices on {sock_addr} timed out after {}ms",
+            op_timeout.as_millis()
+        ))
+    })?
 }
 
-/// Connects to an iOS device port through a TCP `usbmuxd` endpoint (Windows AMDS `127.0.0.1:27015`).
+/// Lists USB-attached iOS devices via a loopback-only TCP `usbmuxd` socket (Windows AMDS `127.0.0.1:27015`).
+pub async fn usbmux_list_devices_tcp(addr: &str) -> Result<Vec<UsbmuxUsbDevice>, BackendError> {
+    usbmux_list_devices_tcp_with_timeout(addr, USBMUXD_RPC_TIMEOUT).await
+}
+
+/// Connects to an iOS device port through a loopback-only TCP `usbmuxd` endpoint
+/// (Windows AMDS `127.0.0.1:27015`), bounded end-to-end by `op_timeout`.
+pub async fn usbmux_connect_tcp_with_timeout(
+    addr: &str,
+    udid: &str,
+    port: u16,
+    op_timeout: Duration,
+) -> Result<TcpStream, BackendError> {
+    let sock_addr = parse_loopback_usbmuxd_addr(addr)?;
+    timeout(op_timeout, async {
+        let mut list_sock = TcpStream::connect(sock_addr).await.map_err(|e| {
+            BackendError::Unavailable(format!("usbmuxd TCP connect to {sock_addr} failed: {e}"))
+        })?;
+        let list_xml = usbmux_rpc_with_timeout(
+            &mut list_sock,
+            build_usbmux_list_devices_plist(),
+            1,
+            op_timeout,
+        )
+        .await?;
+        drop(list_sock);
+
+        let dev_id = parse_usbmux_device_id(&list_xml, udid).ok_or_else(|| {
+            BackendError::Unavailable(format!("iOS device {udid} not found on USB usbmuxd"))
+        })?;
+
+        let mut conn_sock = TcpStream::connect(sock_addr).await.map_err(|e| {
+            BackendError::Unavailable(format!("usbmuxd TCP connect to {sock_addr} failed: {e}"))
+        })?;
+        let connect_plist = build_usbmux_connect_plist(dev_id, port);
+        let conn_xml =
+            usbmux_rpc_with_timeout(&mut conn_sock, &connect_plist, 2, op_timeout).await?;
+        let code = parse_usbmux_result_code(&conn_xml).unwrap_or(-1);
+        if code != 0 {
+            return Err(BackendError::Unavailable(format!(
+                "iOS XCUITest runner on {udid}:{port} refused usbmuxd connect (code={code})"
+            )));
+        }
+        Ok(conn_sock)
+    })
+    .await
+    .map_err(|_| {
+        BackendError::Unavailable(format!(
+            "usbmuxd TCP Connect on {sock_addr} timed out after {}ms",
+            op_timeout.as_millis()
+        ))
+    })?
+}
+
+/// Connects to an iOS device port through a loopback-only TCP `usbmuxd` endpoint (Windows AMDS `127.0.0.1:27015`).
 pub async fn usbmux_connect_tcp(
     addr: &str,
     udid: &str,
     port: u16,
 ) -> Result<TcpStream, BackendError> {
-    let mut list_sock = timeout(Duration::from_millis(500), TcpStream::connect(addr))
-        .await
-        .map_err(|_| BackendError::Unavailable(format!("usbmuxd TCP connect to {addr} timed out")))?
-        .map_err(|e| {
-            BackendError::Unavailable(format!("usbmuxd TCP connect to {addr} failed: {e}"))
-        })?;
-    let list_xml = usbmux_rpc(&mut list_sock, build_usbmux_list_devices_plist(), 1).await?;
-    drop(list_sock);
-
-    let dev_id = parse_usbmux_device_id(&list_xml, udid).ok_or_else(|| {
-        BackendError::Unavailable(format!("iOS device {udid} not found on USB usbmuxd"))
-    })?;
-
-    let mut conn_sock = timeout(Duration::from_millis(500), TcpStream::connect(addr))
-        .await
-        .map_err(|_| BackendError::Unavailable(format!("usbmuxd TCP connect to {addr} timed out")))?
-        .map_err(|e| {
-            BackendError::Unavailable(format!("usbmuxd TCP connect to {addr} failed: {e}"))
-        })?;
-    let connect_plist = build_usbmux_connect_plist(dev_id, port);
-    let conn_xml = usbmux_rpc(&mut conn_sock, &connect_plist, 2).await?;
-    let code = parse_usbmux_result_code(&conn_xml).unwrap_or(-1);
-    if code != 0 {
-        return Err(BackendError::Unavailable(format!(
-            "iOS XCUITest runner on {udid}:{port} refused usbmuxd connect (code={code})"
-        )));
-    }
-    Ok(conn_sock)
+    usbmux_connect_tcp_with_timeout(addr, udid, port, USBMUXD_CONNECT_TIMEOUT).await
 }
 
 /// Parses an XML plist `Result` payload from `/var/run/usbmuxd` and returns its `<key>Number</key>` code.
@@ -688,12 +783,9 @@ impl IosBackend {
     }
 
     #[cfg(target_os = "windows")]
-    fn windows_usbmuxd_addr() -> String {
-        std::env::var("MGO_USBMUXD_ADDR")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| USBMUXD_WINDOWS_TCP_ADDR.to_string())
+    fn windows_usbmuxd_addr() -> Result<String, BackendError> {
+        let env_val = std::env::var("MGO_USBMUXD_ADDR").ok();
+        resolve_windows_usbmuxd_addr(env_val.as_deref()).map(|s| s.to_string())
     }
 
     #[cfg(target_os = "macos")]
@@ -901,7 +993,7 @@ impl IosBackend {
             }
             #[cfg(target_os = "windows")]
             {
-                let addr = Self::windows_usbmuxd_addr();
+                let addr = Self::windows_usbmuxd_addr()?;
                 let mut stream = usbmux_connect_tcp(&addr, udid, port).await?;
                 Self::runner_http_over_stream(&mut stream, method, path, body).await
             }
@@ -1091,7 +1183,10 @@ impl ControlBackend for IosBackend {
         }
         #[cfg(target_os = "windows")]
         {
-            let addr = Self::windows_usbmuxd_addr();
+            let Ok(addr) = Self::windows_usbmuxd_addr() else {
+                // Non-loopback or invalid MGO_USBMUXD_ADDR fails closed.
+                return Vec::new();
+            };
             let Ok(devices) = usbmux_list_devices_tcp(&addr).await else {
                 // Apple Mobile Device Service (iTunes / usbmuxd TCP 127.0.0.1:27015) not running:
                 // strictly fail-closed with zero fabricated devices.
@@ -2076,5 +2171,105 @@ mod tests {
         assert_eq!(body, b"{\"ok\":true}");
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn usbmux_tcp_rejects_non_loopback_addresses_fail_closed() {
+        // Loopback IPv4 & IPv6 succeed
+        assert!(parse_loopback_usbmuxd_addr("127.0.0.1:27015").is_ok());
+        assert!(parse_loopback_usbmuxd_addr("[::1]:27015").is_ok());
+        assert!(resolve_windows_usbmuxd_addr(None).is_ok());
+        assert!(resolve_windows_usbmuxd_addr(Some("127.0.0.1:27015")).is_ok());
+        assert!(resolve_windows_usbmuxd_addr(Some("[::1]:27015")).is_ok());
+
+        // Remote IPs, wildcard binds, zero port, and hostnames MUST fail closed
+        for bad in [
+            "192.168.1.50:27015",
+            "10.0.0.1:27015",
+            "8.8.8.8:27015",
+            "0.0.0.0:27015",
+            "[::]:27015",
+            "[2001:db8::1]:27015",
+            "localhost:27015",
+            "evil.example.com:27015",
+            "127.0.0.1:0",
+            "not-an-addr",
+        ] {
+            assert!(
+                matches!(
+                    parse_loopback_usbmuxd_addr(bad),
+                    Err(BackendError::InvalidInput(_))
+                ),
+                "expected non-loopback/invalid address to fail closed: {bad}"
+            );
+            assert!(
+                matches!(
+                    resolve_windows_usbmuxd_addr(Some(bad)),
+                    Err(BackendError::InvalidInput(_))
+                ),
+                "expected MGO_USBMUXD_ADDR override to fail closed: {bad}"
+            );
+        }
+
+        // Async TCP helpers reject non-loopback immediately without connecting
+        assert!(matches!(
+            usbmux_list_devices_tcp("192.168.1.50:27015").await,
+            Err(BackendError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            usbmux_connect_tcp("192.168.1.50:27015", "UDID-1", DEFAULT_IOS_RUNNER_PORT).await,
+            Err(BackendError::InvalidInput(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn usbmux_tcp_times_out_promptly_on_stalled_local_listener() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        // Accept connections and hold sockets open without replying to simulate a stalled listener.
+        let _stall_server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        let t0 = std::time::Instant::now();
+        let list_err = usbmux_list_devices_tcp_with_timeout(&addr, Duration::from_millis(150))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(list_err, BackendError::Unavailable(_))
+                && list_err.to_string().contains("timed out"),
+            "expected timeout error from stalled ListDevices, got: {list_err}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "ListDevices timeout took too long: {:?}",
+            t0.elapsed()
+        );
+
+        let t1 = std::time::Instant::now();
+        let conn_err = usbmux_connect_tcp_with_timeout(
+            &addr,
+            "00008101-STALLED",
+            DEFAULT_IOS_RUNNER_PORT,
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(conn_err, BackendError::Unavailable(_))
+                && conn_err.to_string().contains("timed out"),
+            "expected timeout error from stalled Connect, got: {conn_err}"
+        );
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "Connect timeout took too long: {:?}",
+            t1.elapsed()
+        );
     }
 }
