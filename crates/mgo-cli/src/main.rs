@@ -1,4 +1,5 @@
 mod doctor;
+mod macos_scratch;
 mod mcp;
 mod verify;
 
@@ -52,6 +53,12 @@ enum Commands {
         mock: bool,
         #[arg(long)]
         serial: Option<String>,
+        /// Target real device ID (e.g. `macos-local` or `desktop:macos-local`)
+        #[arg(long)]
+        device: Option<String>,
+        /// Run zero-side-effect real-host macOS verification on an isolated Cocoa scratch window
+        #[arg(long)]
+        real_macos_scratch: bool,
     },
     /// List discovered local, attached, mobile-self, and paired remote devices
     Devices,
@@ -270,8 +277,13 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        Commands::Verify { mock, serial } => {
-            let report = verify::run_verify(mock, serial).await?;
+        Commands::Verify {
+            mock,
+            serial,
+            device,
+            real_macos_scratch,
+        } => {
+            let report = verify::run_verify(mock, serial, device, real_macos_scratch).await?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
             } else {
