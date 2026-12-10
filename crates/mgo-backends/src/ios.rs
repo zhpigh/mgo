@@ -47,6 +47,7 @@ struct XcDeviceEntry {
     platform: Option<String>,
     available: Option<bool>,
     simulator: Option<bool>,
+    #[cfg(target_os = "macos")]
     interface: Option<String>,
 }
 
