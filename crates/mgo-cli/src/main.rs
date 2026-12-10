@@ -125,6 +125,22 @@ enum Commands {
     },
     /// Start stdio JSON-RPC 2.0 MCP server backed by mgo-daemon
     Mcp,
+    /// Launch the pure-native Rust + GPU minimalist multi-device desktop mirror (`mgo-desktop`)
+    #[command(visible_alias = "desktop")]
+    Ui {
+        /// Automatically start an in-process loopback mgo-daemon
+        #[arg(long)]
+        spawn_daemon: bool,
+        /// Start with synthetic `--mock` devices (implies --spawn-daemon)
+        #[arg(long)]
+        mock: bool,
+        /// Number of synthetic mock devices
+        #[arg(long, default_value_t = 2)]
+        mock_devices: usize,
+        /// Run headless end-to-end WS + decode + 0ms preemption smoke test
+        #[arg(long, alias = "headless-smoke")]
+        smoke_mock: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -495,7 +511,59 @@ async fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Commands::Mcp => mcp::run_mcp_server(base).await,
+        Commands::Ui {
+            spawn_daemon,
+            mock,
+            mock_devices,
+            smoke_mock,
+        } => launch_desktop_ui(&base, spawn_daemon, mock, mock_devices, smoke_mock),
     }
+}
+
+fn launch_desktop_ui(
+    daemon_url: &str,
+    spawn_daemon: bool,
+    mock: bool,
+    mock_devices: usize,
+    smoke_mock: bool,
+) -> Result<(), String> {
+    let bin_name = if cfg!(windows) {
+        "mgo-desktop.exe"
+    } else {
+        "mgo-desktop"
+    };
+    let bin_path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|dir| dir.join(bin_name)))
+        .filter(|candidate| candidate.is_file())
+        .unwrap_or_else(|| PathBuf::from(bin_name));
+
+    let mut cmd = std::process::Command::new(&bin_path);
+    cmd.arg("--daemon-url").arg(daemon_url);
+    if spawn_daemon {
+        cmd.arg("--spawn-daemon");
+    }
+    if mock {
+        cmd.arg("--mock");
+        cmd.arg("--mock-devices").arg(mock_devices.to_string());
+    }
+    if smoke_mock {
+        cmd.arg("--smoke-mock");
+        if !mock {
+            cmd.arg("--mock-devices").arg(mock_devices.to_string());
+        }
+    }
+
+    let status = cmd.status().map_err(|e| {
+        format!(
+            "failed to launch `{}` ({e}); build it with `cargo build -p mgo-desktop`",
+            bin_path.display()
+        )
+    })?;
+    if !status.success() {
+        return Err(format!("mgo-desktop exited with status {status}"));
+    }
+    Ok(())
 }
 
 fn action_from_cmd(kind: ActionCmd) -> Action {
