@@ -17,9 +17,122 @@ use mgo_core::{FramePacket, LatencyStats, LatencyTracker, RgbaFrame, decode_png_
 use openh264::decoder::Decoder as OpenH264Decoder;
 use openh264::formats::YUVSource;
 use serde::{Deserialize, Serialize};
+use std::ops::Deref;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 #[cfg(target_os = "macos")]
 use tracing::warn;
+
+/// Maximum number of reusable frame buffers retained per device decoder pool.
+const MAX_POOLED_FRAME_BUFFERS: usize = 3;
+
+/// Bounded per-device pool for reusable decoded video pixel buffers (~9–12 MB each at 1080p+).
+///
+/// Eliminates ~280–700 MB/s of macOS `mmap`/`__bzero`/`madvise` allocator churn on 30–60fps
+/// hardware-decoded streams while strictly bounding memory per device to at most 3 buffers.
+#[derive(Debug, Default)]
+pub struct PixelBufferPool {
+    buffers: Mutex<Vec<Vec<u8>>>,
+}
+
+impl PixelBufferPool {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Acquires a cleared `Vec<u8>` with at least `min_capacity` bytes of capacity, reusing an
+    /// already-mapped buffer from the pool whenever available (zero `__bzero`, zero `madvise`).
+    pub fn acquire(&self, min_capacity: usize) -> Vec<u8> {
+        let mut guard = self.buffers.lock().expect("pixel buffer pool lock");
+        // Prefer a buffer that already meets `min_capacity` to avoid reallocations.
+        if let Some(idx) = guard.iter().position(|b| b.capacity() >= min_capacity) {
+            let mut buf = guard.swap_remove(idx);
+            buf.clear();
+            return buf;
+        }
+        if let Some(mut buf) = guard.pop() {
+            buf.clear();
+            buf.reserve(min_capacity);
+            return buf;
+        }
+        Vec::with_capacity(min_capacity)
+    }
+
+    /// Returns a buffer to the pool (up to `MAX_POOLED_FRAME_BUFFERS` retained).
+    pub fn recycle(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 {
+            return;
+        }
+        let mut guard = self.buffers.lock().expect("pixel buffer pool lock");
+        if guard.len() < MAX_POOLED_FRAME_BUFFERS {
+            buf.clear();
+            guard.push(buf);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.buffers.lock().expect("pixel buffer pool lock").len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Owned decoded pixel buffer that automatically recycles its backing allocation back into its
+/// [`PixelBufferPool`] when dropped (once the last `Arc<DecodedFrame>` reference releases it).
+#[derive(Debug)]
+pub struct FramePixels {
+    data: Vec<u8>,
+    pool: Option<Arc<PixelBufferPool>>,
+}
+
+impl FramePixels {
+    pub fn from_vec(data: Vec<u8>) -> Self {
+        Self { data, pool: None }
+    }
+
+    pub fn from_pooled(data: Vec<u8>, pool: Arc<PixelBufferPool>) -> Self {
+        Self {
+            data,
+            pool: Some(pool),
+        }
+    }
+}
+
+impl Deref for FramePixels {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl AsRef<[u8]> for FramePixels {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Clone for FramePixels {
+    fn clone(&self) -> Self {
+        Self {
+            data: self.data.clone(),
+            pool: None,
+        }
+    }
+}
+
+impl Drop for FramePixels {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            let buf = std::mem::take(&mut self.data);
+            pool.recycle(buf);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DecoderBackendKind {
@@ -41,43 +154,68 @@ impl DecoderBackendKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FramePixelFormat {
+    #[serde(rename = "rgba8")]
+    Rgba8,
+    #[serde(rename = "bgra8")]
+    Bgra8,
+}
+
 #[derive(Debug, Clone)]
 pub struct DecodedFrame {
     pub seq: u32,
     pub timestamp_ms: u64,
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    /// Tightly packed 4-byte-per-pixel buffer in [`FramePixelFormat`] channel order
+    /// (`RGBA` for `Rgba8`, `BGRA` for `Bgra8`), backed by a reusable [`PixelBufferPool`] on
+    /// hardware-decoded streams to avoid per-frame multi-megabyte allocator churn.
+    pub rgba: FramePixels,
+    pub pixel_format: FramePixelFormat,
     pub backend: DecoderBackendKind,
     pub decode_us: u64,
 }
 
-type DecodedPlane = (u32, u32, Vec<u8>, DecoderBackendKind);
+type DecodedPlane = (u32, u32, FramePixels, FramePixelFormat, DecoderBackendKind);
+
+/// Strips trailing zero-byte padding (H.264 Annex-B `trailing_zero_8bits`) from a NAL slice.
+fn trim_trailing_zeros(mut nal: &[u8]) -> &[u8] {
+    while nal.last() == Some(&0) {
+        nal = &nal[..nal.len() - 1];
+    }
+    nal
+}
 
 /// Splits an Annex-B byte stream into individual NAL payloads (without start codes).
+///
+/// Handles 3-byte (`00 00 01`), 4-byte (`00 00 00 01`), and extended zero-padded start codes
+/// (`00 00 00 00 01`) cleanly so trailing zero bytes never corrupt SPS/PPS or VCL boundaries.
 pub fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
     let mut starts: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i + 2 < data.len() {
         if data[i] == 0 && data[i + 1] == 0 {
-            if data[i + 2] == 1 {
-                starts.push((i, 3));
-                i += 3;
+            let mut z = i + 2;
+            while z < data.len() && data[z] == 0 {
+                z += 1;
+            }
+            if z < data.len() && data[z] == 1 {
+                starts.push((i, (z + 1) - i));
+                i = z + 1;
                 continue;
             }
-            if i + 3 < data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
-                starts.push((i, 4));
-                i += 4;
-                continue;
-            }
+            i = z;
+            continue;
         }
         i += 1;
     }
     if starts.is_empty() {
-        return if data.is_empty() {
+        let trimmed = trim_trailing_zeros(data);
+        return if trimmed.is_empty() {
             Vec::new()
         } else {
-            vec![data]
+            vec![trimmed]
         };
     }
 
@@ -91,7 +229,10 @@ pub fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
             data.len()
         };
         if payload_start < payload_end {
-            nals.push(&data[payload_start..payload_end]);
+            let slice = &data[payload_start..payload_end];
+            if !slice.is_empty() {
+                nals.push(slice);
+            }
         }
     }
     nals
@@ -100,6 +241,11 @@ pub fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
 /// Returns the H.264 NAL unit type (`nal[0] & 0x1F`).
 pub fn nal_type(nal: &[u8]) -> Option<u8> {
     nal.first().map(|b| b & 0x1F)
+}
+
+/// Returns `true` iff `nal` is an H.264 VCL slice unit (NAL types `1..=5`, where `5` is IDR).
+pub fn is_vcl_nal(nal: &[u8]) -> bool {
+    matches!(nal_type(nal), Some(1..=5))
 }
 
 /// Converts raw NAL units (without start codes) into 4-byte big-endian length-prefixed AVCC.
@@ -114,17 +260,23 @@ pub fn nals_to_avcc(nals: &[&[u8]]) -> Vec<u8> {
     out
 }
 
+#[cfg(target_os = "macos")]
+const MAX_CONSECUTIVE_VT_IDR_FAILURES: u32 = 3;
+
 pub struct FrameDecoder {
     sps_pps_annex_b: Option<Vec<u8>>,
-    sps: Option<Vec<u8>>,
-    pps: Option<Vec<u8>>,
+    sps_list: Vec<Vec<u8>>,
+    pps_list: Vec<Vec<u8>>,
     #[cfg(target_os = "macos")]
     vt: Option<VideoToolboxDecoder>,
     #[cfg(target_os = "macos")]
     vt_disabled: bool,
+    #[cfg(target_os = "macos")]
+    vt_consecutive_idr_failures: u32,
     sw: Option<OpenH264Decoder>,
     sw_primed: bool,
     h264_seen_keyframe: bool,
+    pixel_pool: Arc<PixelBufferPool>,
     latency_ms: LatencyTracker,
     last_backend: Option<DecoderBackendKind>,
     frames_decoded: u64,
@@ -141,15 +293,18 @@ impl FrameDecoder {
     pub fn new() -> Self {
         Self {
             sps_pps_annex_b: None,
-            sps: None,
-            pps: None,
+            sps_list: Vec::new(),
+            pps_list: Vec::new(),
             #[cfg(target_os = "macos")]
             vt: Some(VideoToolboxDecoder::new()),
             #[cfg(target_os = "macos")]
             vt_disabled: false,
+            #[cfg(target_os = "macos")]
+            vt_consecutive_idr_failures: 0,
             sw: None,
             sw_primed: false,
             h264_seen_keyframe: false,
+            pixel_pool: PixelBufferPool::new(),
             latency_ms: LatencyTracker::new(256),
             last_backend: None,
             frames_decoded: 0,
@@ -177,7 +332,7 @@ impl FrameDecoder {
     }
 
     pub fn has_parameter_sets(&self) -> bool {
-        self.sps.is_some() && self.pps.is_some()
+        !self.sps_list.is_empty() && !self.pps_list.is_empty()
     }
 
     pub fn latency_stats(&self) -> LatencyStats {
@@ -212,26 +367,46 @@ impl FrameDecoder {
 
     fn ingest_parameter_sets(&mut self, data: &[u8]) {
         let nals = split_annex_b_nals(data);
-        let mut updated = false;
+        let mut new_sps: Vec<Vec<u8>> = Vec::new();
+        let mut new_pps: Vec<Vec<u8>> = Vec::new();
         for nal in &nals {
-            match nal_type(nal) {
-                Some(7) if self.sps.as_deref() != Some(*nal) => {
-                    self.sps = Some(nal.to_vec());
-                    updated = true;
+            let clean = trim_trailing_zeros(nal);
+            if clean.is_empty() {
+                continue;
+            }
+            match nal_type(clean) {
+                Some(7) if !new_sps.iter().any(|existing| existing.as_slice() == clean) => {
+                    new_sps.push(clean.to_vec());
                 }
-                Some(8) if self.pps.as_deref() != Some(*nal) => {
-                    self.pps = Some(nal.to_vec());
-                    updated = true;
+                Some(8) if !new_pps.iter().any(|existing| existing.as_slice() == clean) => {
+                    new_pps.push(clean.to_vec());
                 }
                 _ => {}
             }
         }
-        if updated && let (Some(sps), Some(pps)) = (&self.sps, &self.pps) {
-            let mut annex_b = Vec::with_capacity(sps.len() + pps.len() + 8);
-            annex_b.extend_from_slice(&[0, 0, 0, 1]);
-            annex_b.extend_from_slice(sps);
-            annex_b.extend_from_slice(&[0, 0, 0, 1]);
-            annex_b.extend_from_slice(pps);
+
+        let mut updated = false;
+        if !new_sps.is_empty() && self.sps_list != new_sps {
+            self.sps_list = new_sps;
+            updated = true;
+        }
+        if !new_pps.is_empty() && self.pps_list != new_pps {
+            self.pps_list = new_pps;
+            updated = true;
+        }
+
+        if updated && self.has_parameter_sets() {
+            let total_len: usize = self
+                .sps_list
+                .iter()
+                .chain(self.pps_list.iter())
+                .map(|p| 4 + p.len())
+                .sum();
+            let mut annex_b = Vec::with_capacity(total_len);
+            for ps in self.sps_list.iter().chain(self.pps_list.iter()) {
+                annex_b.extend_from_slice(&[0, 0, 0, 1]);
+                annex_b.extend_from_slice(ps);
+            }
             self.sps_pps_annex_b = Some(annex_b);
             self.sw_primed = false;
             self.h264_seen_keyframe = false;
@@ -241,17 +416,38 @@ impl FrameDecoder {
             #[cfg(target_os = "macos")]
             if !self.vt_disabled
                 && let Some(vt) = self.vt.as_mut()
-                && let Err(err) = vt.configure(sps, pps)
             {
-                warn!(error = %err, "VideoToolbox session pre-warm failed; falling back to OpenH264");
-                self.vt_disabled = true;
-                self.vt = None;
+                let param_slices: Vec<&[u8]> = self
+                    .sps_list
+                    .iter()
+                    .chain(self.pps_list.iter())
+                    .map(Vec::as_slice)
+                    .collect();
+                if let Err(err) = vt.configure_parameter_sets(&param_slices) {
+                    warn!(error = %err, "VideoToolbox session pre-warm failed; falling back to OpenH264");
+                    self.vt_disabled = true;
+                    self.vt = None;
+                }
             }
         }
     }
 
     /// Decodes a raw `mgo-daemon` WebSocket binary frame (`[kind][seq][ts][payload]`).
     pub fn decode_ws_binary(&mut self, data: &[u8]) -> Result<Option<DecodedFrame>, String> {
+        self.decode_ws_binary_options(data, false)
+    }
+
+    /// Decodes a raw `mgo-daemon` WebSocket binary frame.
+    ///
+    /// When `skip_output` is `true` on H.264 frames, hardware VideoToolbox updates its internal
+    /// reference pictures without copying pixel bytes or returning a [`DecodedFrame`], allowing
+    /// the decode thread to catch up through a short burst of queued P-frames in sub-millisecond
+    /// time with zero 10MB memory churn.
+    pub fn decode_ws_binary_options(
+        &mut self,
+        data: &[u8],
+        skip_output: bool,
+    ) -> Result<Option<DecodedFrame>, String> {
         let (kind, seq, ts_ms, payload) = match FramePacket::parse_ws_binary(data) {
             Ok(parsed) => parsed,
             Err(err) => {
@@ -263,9 +459,25 @@ impl FrameDecoder {
 
         let decoded = match kind {
             1 => {
-                // H.264 Annex-B config (SPS/PPS)
+                // H.264 Annex-B config (SPS/PPS). Some encoders bundle config + IDR in one packet.
                 self.ingest_parameter_sets(payload);
-                return Ok(None);
+                let has_idr = split_annex_b_nals(payload)
+                    .iter()
+                    .any(|n| nal_type(n) == Some(5));
+                if !has_idr || !self.has_parameter_sets() {
+                    return Ok(None);
+                }
+                let frame = match self.decode_h264(payload, true, skip_output) {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        self.frames_dropped = self.frames_dropped.saturating_add(1);
+                        return Err(err);
+                    }
+                };
+                if frame.is_some() || skip_output {
+                    self.h264_seen_keyframe = true;
+                }
+                frame
             }
             2 => {
                 // H.264 Annex-B IDR keyframe
@@ -274,14 +486,14 @@ impl FrameDecoder {
                     self.frames_dropped = self.frames_dropped.saturating_add(1);
                     return Ok(None);
                 }
-                let frame = match self.decode_h264(payload, true) {
+                let frame = match self.decode_h264(payload, true, skip_output) {
                     Ok(frame) => frame,
                     Err(err) => {
                         self.frames_dropped = self.frames_dropped.saturating_add(1);
                         return Err(err);
                     }
                 };
-                if frame.is_some() {
+                if frame.is_some() || skip_output {
                     self.h264_seen_keyframe = true;
                 }
                 frame
@@ -289,21 +501,32 @@ impl FrameDecoder {
             3 => {
                 // H.264 Annex-B delta frame: never feed unreferenced P-frames before an IDR
                 // keyframe arrives, which would error out VideoToolbox hardware decode.
+                // Also recognize inline IDR slices (NAL type 5) even if the upstream packet flag
+                // omitted `is_keyframe`.
                 self.ingest_parameter_sets(payload);
-                if !self.has_parameter_sets() || !self.h264_seen_keyframe {
+                let nals = split_annex_b_nals(payload);
+                let contains_idr = nals.iter().any(|n| nal_type(n) == Some(5));
+                if !self.has_parameter_sets() || (!self.h264_seen_keyframe && !contains_idr) {
                     self.frames_dropped = self.frames_dropped.saturating_add(1);
                     return Ok(None);
                 }
-                match self.decode_h264(payload, false) {
+                let frame = match self.decode_h264(payload, contains_idr, skip_output) {
                     Ok(frame) => frame,
                     Err(err) => {
                         self.frames_dropped = self.frames_dropped.saturating_add(1);
                         return Err(err);
                     }
+                };
+                if contains_idr && (frame.is_some() || skip_output) {
+                    self.h264_seen_keyframe = true;
                 }
+                frame
             }
             4 => {
                 // PNG frame
+                if skip_output {
+                    return Ok(None);
+                }
                 let RgbaFrame {
                     width,
                     height,
@@ -316,7 +539,13 @@ impl FrameDecoder {
                         return Err(err);
                     }
                 };
-                Some((width, height, rgba, DecoderBackendKind::Png))
+                Some((
+                    width,
+                    height,
+                    FramePixels::from_vec(rgba),
+                    FramePixelFormat::Rgba8,
+                    DecoderBackendKind::Png,
+                ))
             }
             other => {
                 self.frames_dropped = self.frames_dropped.saturating_add(1);
@@ -324,7 +553,7 @@ impl FrameDecoder {
             }
         };
 
-        let Some((width, height, rgba, backend)) = decoded else {
+        let Some((width, height, rgba, pixel_format, backend)) = decoded else {
             return Ok(None);
         };
 
@@ -340,6 +569,7 @@ impl FrameDecoder {
             width,
             height,
             rgba,
+            pixel_format,
             backend,
             decode_us,
         }))
@@ -349,39 +579,99 @@ impl FrameDecoder {
         &mut self,
         payload: &[u8],
         is_keyframe: bool,
+        skip_output: bool,
     ) -> Result<Option<DecodedPlane>, String> {
         #[cfg(target_os = "macos")]
-        if !self.vt_disabled
-            && let (Some(sps), Some(pps)) = (self.sps.clone(), self.pps.clone())
-            && let Some(vt) = self.vt.as_mut()
-        {
-            match vt.configure(&sps, &pps) {
-                Ok(()) => {
-                    let vcl_nals: Vec<&[u8]> = split_annex_b_nals(payload)
-                        .into_iter()
-                        .filter(|n| !matches!(nal_type(n), Some(7) | Some(8)))
-                        .collect();
-                    if vcl_nals.is_empty() {
+        if !self.vt_disabled && self.has_parameter_sets() && self.vt.is_some() {
+            let vcl_nals: Vec<&[u8]> = split_annex_b_nals(payload)
+                .into_iter()
+                .filter(|n| is_vcl_nal(n))
+                .collect();
+            if vcl_nals.is_empty() {
+                // Ignore non-VCL-only packets (SEI / AUD / Filler) without feeding empty access
+                // units to VideoToolbox (which would error out with kVTVideoDecoderBadDataErr).
+                return Ok(None);
+            }
+
+            let param_slices: Vec<&[u8]> = self
+                .sps_list
+                .iter()
+                .chain(self.pps_list.iter())
+                .map(Vec::as_slice)
+                .collect();
+            let avcc = nals_to_avcc(&vcl_nals);
+
+            let vt = self.vt.as_mut().expect("vt checked is_some");
+            match vt.configure_parameter_sets(&param_slices) {
+                Ok(()) => match vt.decode_avcc_pooled(&avcc, &self.pixel_pool, skip_output) {
+                    Ok(Some((w, h, bgra))) => {
+                        self.vt_consecutive_idr_failures = 0;
+                        return Ok(Some((
+                            w,
+                            h,
+                            bgra,
+                            FramePixelFormat::Bgra8,
+                            DecoderBackendKind::VideoToolboxHardware,
+                        )));
+                    }
+                    Ok(None) => {
+                        self.vt_consecutive_idr_failures = 0;
                         return Ok(None);
                     }
-                    let avcc = nals_to_avcc(&vcl_nals);
-                    match vt.decode_avcc(&avcc) {
-                        Ok(Some((w, h, rgba))) => {
-                            return Ok(Some((
-                                w,
-                                h,
-                                rgba,
-                                DecoderBackendKind::VideoToolboxHardware,
-                            )));
+                    Err(err) => {
+                        if !is_keyframe {
+                            // Transient P-frame error (e.g. dropped reference after broadcast lag
+                            // or session reset on sleep/wake): NEVER permanently disable hardware
+                            // VideoToolbox! Rebuild session cleanly and wait for the next IDR.
+                            warn!(
+                                error = %err,
+                                "VideoToolbox delta frame decode error; resetting and waiting for next IDR keyframe"
+                            );
+                            vt.invalidate();
+                            self.h264_seen_keyframe = false;
+                            self.frames_dropped = self.frames_dropped.saturating_add(1);
+                            return Ok(None);
                         }
-                        Ok(None) => return Ok(None),
-                        Err(err) => {
-                            warn!(error = %err, "VideoToolbox H.264 decode failed; falling back to OpenH264");
+
+                        // IDR keyframe failed: rebuild VideoToolbox session once and retry before
+                        // falling back to OpenH264 so transient session invalidation (-12903)
+                        // never demotes a stream to software decoding.
+                        vt.invalidate();
+                        if vt.configure_parameter_sets(&param_slices).is_ok()
+                            && let Ok(retried) =
+                                vt.decode_avcc_pooled(&avcc, &self.pixel_pool, skip_output)
+                        {
+                            self.vt_consecutive_idr_failures = 0;
+                            return Ok(retried.map(|(w, h, bgra)| {
+                                (
+                                    w,
+                                    h,
+                                    bgra,
+                                    FramePixelFormat::Bgra8,
+                                    DecoderBackendKind::VideoToolboxHardware,
+                                )
+                            }));
+                        }
+
+                        self.vt_consecutive_idr_failures =
+                            self.vt_consecutive_idr_failures.saturating_add(1);
+                        if self.vt_consecutive_idr_failures >= MAX_CONSECUTIVE_VT_IDR_FAILURES {
+                            warn!(
+                                error = %err,
+                                failures = self.vt_consecutive_idr_failures,
+                                "VideoToolbox H.264 IDR decode failed repeatedly; falling back to OpenH264"
+                            );
                             self.vt_disabled = true;
                             self.vt = None;
+                        } else {
+                            warn!(
+                                error = %err,
+                                failures = self.vt_consecutive_idr_failures,
+                                "VideoToolbox H.264 IDR decode failed; decoding this frame via OpenH264 and keeping VideoToolbox active"
+                            );
                         }
                     }
-                }
+                },
                 Err(err) => {
                     warn!(error = %err, "VideoToolbox session init failed; falling back to OpenH264");
                     self.vt_disabled = true;
@@ -390,13 +680,14 @@ impl FrameDecoder {
             }
         }
 
-        self.decode_openh264(payload, is_keyframe)
+        self.decode_openh264(payload, is_keyframe, skip_output)
     }
 
     fn decode_openh264(
         &mut self,
         payload: &[u8],
         is_keyframe: bool,
+        skip_output: bool,
     ) -> Result<Option<DecodedPlane>, String> {
         if self.sw.is_none() {
             let dec = OpenH264Decoder::new().map_err(|e| format!("openh264 init: {e}"))?;
@@ -412,7 +703,7 @@ impl FrameDecoder {
         };
 
         let dec = self.sw.as_mut().expect("sw decoder initialized");
-        let mut last_rgba: Option<(u32, u32, Vec<u8>)> = None;
+        let mut last_rgba: Option<(u32, u32, FramePixels)> = None;
 
         // OpenH264 decodes Annex-B access units directly; feed NAL-by-NAL with start codes.
         for nal in split_annex_b_nals(&input) {
@@ -421,17 +712,37 @@ impl FrameDecoder {
             unit.extend_from_slice(nal);
             match dec.decode(&unit) {
                 Ok(Some(yuv)) => {
-                    let (w, h) = yuv.dimensions();
-                    let mut rgba = vec![0u8; w * h * 4];
-                    yuv.write_rgba8(&mut rgba);
-                    last_rgba = Some((w as u32, h as u32, rgba));
+                    if !skip_output {
+                        let (w, h) = yuv.dimensions();
+                        let total = w * h * 4;
+                        let mut rgba = self.pixel_pool.acquire(total);
+                        rgba.resize(total, 0);
+                        yuv.write_rgba8(&mut rgba);
+                        last_rgba = Some((
+                            w as u32,
+                            h as u32,
+                            FramePixels::from_pooled(rgba, Arc::clone(&self.pixel_pool)),
+                        ));
+                    }
                 }
                 Ok(None) => {}
                 Err(err) => return Err(format!("openh264 decode: {err}")),
             }
         }
 
-        Ok(last_rgba.map(|(w, h, rgba)| (w, h, rgba, DecoderBackendKind::OpenH264Software)))
+        if skip_output {
+            return Ok(None);
+        }
+
+        Ok(last_rgba.map(|(w, h, rgba)| {
+            (
+                w,
+                h,
+                rgba,
+                FramePixelFormat::Rgba8,
+                DecoderBackendKind::OpenH264Software,
+            )
+        }))
     }
 }
 
@@ -767,5 +1078,218 @@ mod tests {
         // 4. Malformed wire payload increments frames_dropped without panicking.
         assert!(dec.decode_ws_binary(&[0xFF]).is_err());
         assert_eq!(dec.frames_dropped(), 2);
+    }
+
+    #[test]
+    fn split_annex_b_handles_extended_zero_start_codes_and_trailing_padding() {
+        let stream = [
+            0, 0, 0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, // 5-zero start code + SPS
+            0, 0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80, // 4-zero start code + PPS
+            0, 0, 1, 0x65, 0x88, 0x84, // 3-byte start code + IDR
+        ];
+        let nals = split_annex_b_nals(&stream);
+        assert_eq!(nals.len(), 3);
+        assert_eq!(nals[0], &[0x67, 0x42, 0x00, 0x1e]);
+        assert_eq!(nals[1], &[0x68, 0xce, 0x38, 0x80]);
+        assert_eq!(nals[2], &[0x65, 0x88, 0x84]);
+        assert_eq!(nal_type(nals[0]), Some(7));
+        assert_eq!(nal_type(nals[1]), Some(8));
+        assert_eq!(nal_type(nals[2]), Some(5));
+        assert!(is_vcl_nal(nals[2]));
+        assert!(!is_vcl_nal(nals[0]));
+        assert!(!is_vcl_nal(nals[1]));
+    }
+
+    #[test]
+    fn videotoolbox_survives_sei_aud_and_corrupted_p_frame_and_recovers_on_next_idr() {
+        let (cfg_bytes, idr_bytes) = encode_synthetic_h264_annex_b(128, 128);
+        let cfg_wire = FramePacket {
+            seq: 1,
+            timestamp_ms: 100,
+            codec: VideoCodecKind::H264,
+            is_config: true,
+            is_keyframe: false,
+            width: 128,
+            height: 128,
+            payload: Bytes::from(cfg_bytes),
+        }
+        .to_ws_binary();
+        let idr_wire = FramePacket {
+            seq: 2,
+            timestamp_ms: 116,
+            codec: VideoCodecKind::H264,
+            is_config: false,
+            is_keyframe: true,
+            width: 128,
+            height: 128,
+            payload: Bytes::from(idr_bytes.clone()),
+        }
+        .to_ws_binary();
+
+        let mut dec = FrameDecoder::new();
+        assert!(dec.decode_ws_binary(&cfg_wire).unwrap().is_none());
+        let f1 = dec.decode_ws_binary(&idr_wire).unwrap().expect("first IDR");
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(f1.backend, DecoderBackendKind::VideoToolboxHardware);
+            assert_eq!(f1.pixel_format, FramePixelFormat::Bgra8);
+            // Verify opaque alpha on hardware 32BGRA output.
+            assert_eq!(f1.rgba[3], 255);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(f1.backend, DecoderBackendKind::OpenH264Software);
+            assert_eq!(f1.pixel_format, FramePixelFormat::Rgba8);
+        }
+
+        // SEI-only (type 6) + AUD-only (type 9) packet MUST be ignored without failing or
+        // disabling hardware VideoToolbox.
+        let sei_aud_wire = FramePacket {
+            seq: 3,
+            timestamp_ms: 132,
+            codec: VideoCodecKind::H264,
+            is_config: false,
+            is_keyframe: false,
+            width: 128,
+            height: 128,
+            payload: Bytes::from_static(&[
+                0, 0, 0, 1, 0x09, 0x10, // AUD
+                0, 0, 0, 1, 0x06, 0x05, 0x01, 0xaa, 0x80, // SEI
+            ]),
+        }
+        .to_ws_binary();
+        assert!(dec.decode_ws_binary(&sei_aud_wire).unwrap().is_none());
+
+        // Corrupted P-frame after simulated broadcast lag MUST NOT permanently disable
+        // VideoToolbox; decoder resets cleanly and waits for the next IDR keyframe.
+        let bad_p_wire = FramePacket {
+            seq: 4,
+            timestamp_ms: 148,
+            codec: VideoCodecKind::H264,
+            is_config: false,
+            is_keyframe: false,
+            width: 128,
+            height: 128,
+            payload: Bytes::from_static(&[0, 0, 0, 1, 0x41, 0xff, 0xfe, 0xfd, 0x00, 0x12]),
+        }
+        .to_ws_binary();
+        let _ = dec.decode_ws_binary(&bad_p_wire);
+
+        // Next IDR (even if upstream marked kind=3 without keyframe bit!) recovers on hardware VT.
+        let idr_as_delta_wire = FramePacket {
+            seq: 5,
+            timestamp_ms: 164,
+            codec: VideoCodecKind::H264,
+            is_config: false,
+            is_keyframe: false,
+            width: 128,
+            height: 128,
+            payload: Bytes::from(idr_bytes),
+        }
+        .to_ws_binary();
+        let f2 = dec
+            .decode_ws_binary(&idr_as_delta_wire)
+            .unwrap()
+            .expect("recovered IDR");
+        assert_eq!((f2.width, f2.height), (128, 128));
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            f2.backend,
+            DecoderBackendKind::VideoToolboxHardware,
+            "transient P-frame error must NEVER permanently demote macOS to OpenH264"
+        );
+
+        // Reference-only catch-up decode (`skip_output = true`) returns Ok(None) cleanly and
+        // preserves hardware decode for the subsequent visible frame.
+        assert!(
+            dec.decode_ws_binary_options(&idr_wire, true)
+                .unwrap()
+                .is_none()
+        );
+        let f3 = dec
+            .decode_ws_binary_options(&idr_wire, false)
+            .unwrap()
+            .expect("post-skip visible frame");
+        assert_eq!((f3.width, f3.height), (128, 128));
+        #[cfg(target_os = "macos")]
+        assert_eq!(f3.backend, DecoderBackendKind::VideoToolboxHardware);
+
+        // Verify channel order parity between VideoToolbox (BGRA) and OpenH264 (RGBA).
+        let mut sw = FrameDecoder::new_software_only();
+        assert!(sw.decode_ws_binary(&cfg_wire).unwrap().is_none());
+        let sw_frame = sw.decode_ws_binary(&idr_wire).unwrap().expect("sw frame");
+        assert_eq!(sw_frame.pixel_format, FramePixelFormat::Rgba8);
+        #[cfg(target_os = "macos")]
+        {
+            // Sample center pixel: VideoToolbox BGRA [B, G, R, 255] vs OpenH264 RGBA [R, G, B, 255].
+            let idx = (64 * 128 + 64) * 4;
+            let (vt_b, vt_g, vt_r, vt_a) = (
+                f3.rgba[idx] as i32,
+                f3.rgba[idx + 1] as i32,
+                f3.rgba[idx + 2] as i32,
+                f3.rgba[idx + 3],
+            );
+            let (sw_r, sw_g, sw_b, sw_a) = (
+                sw_frame.rgba[idx] as i32,
+                sw_frame.rgba[idx + 1] as i32,
+                sw_frame.rgba[idx + 2] as i32,
+                sw_frame.rgba[idx + 3],
+            );
+            assert_eq!(vt_a, 255);
+            assert_eq!(sw_a, 255);
+            assert!(
+                (vt_r - sw_r).abs() <= 20 && (vt_g - sw_g).abs() <= 20 && (vt_b - sw_b).abs() <= 20,
+                "VT BGRA ({vt_r},{vt_g},{vt_b}) must match OpenH264 RGBA ({sw_r},{sw_g},{sw_b})"
+            );
+        }
+    }
+
+    #[test]
+    fn pixel_buffer_pool_reuses_backing_allocation_across_consecutive_frames() {
+        let (cfg_bytes, idr_bytes) = encode_synthetic_h264_annex_b(128, 128);
+        let cfg_wire = FramePacket {
+            seq: 1,
+            timestamp_ms: 100,
+            codec: VideoCodecKind::H264,
+            is_config: true,
+            is_keyframe: false,
+            width: 128,
+            height: 128,
+            payload: Bytes::from(cfg_bytes),
+        }
+        .to_ws_binary();
+        let idr_wire = FramePacket {
+            seq: 2,
+            timestamp_ms: 116,
+            codec: VideoCodecKind::H264,
+            is_config: false,
+            is_keyframe: true,
+            width: 128,
+            height: 128,
+            payload: Bytes::from(idr_bytes),
+        }
+        .to_ws_binary();
+
+        let mut dec = FrameDecoder::new();
+        assert!(dec.decode_ws_binary(&cfg_wire).unwrap().is_none());
+
+        let f1 = dec.decode_ws_binary(&idr_wire).unwrap().expect("frame 1");
+        let ptr1 = f1.rgba.as_ptr() as usize;
+        assert_eq!(dec.pixel_pool.len(), 0);
+        drop(f1);
+        assert_eq!(
+            dec.pixel_pool.len(),
+            1,
+            "dropping DecodedFrame must recycle its buffer into the pool"
+        );
+
+        let f2 = dec.decode_ws_binary(&idr_wire).unwrap().expect("frame 2");
+        let ptr2 = f2.rgba.as_ptr() as usize;
+        assert_eq!(
+            ptr1, ptr2,
+            "consecutive frame decode MUST reuse the pooled backing allocation without realloc/bzero"
+        );
+        drop(f2);
+        assert_eq!(dec.pixel_pool.len(), 1);
     }
 }

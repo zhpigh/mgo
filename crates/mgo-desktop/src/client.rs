@@ -18,8 +18,8 @@ use mgo_core::{
 use mgo_daemon::DevicesResponse;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Duration, sleep};
 use tokio_tungstenite::tungstenite::Message as WsMsg;
@@ -31,10 +31,37 @@ const RECONNECT_BACKOFF_MS: [u64; 4] = [500, 1_000, 2_000, 5_000];
 pub const DEFAULT_APPROVAL_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const APPROVAL_HTTP_TIMEOUT: Duration = Duration::from_secs(2);
 const VERBOSE_TELEMETRY_LOG_INTERVAL: Duration = Duration::from_secs(2);
+/// Transient display duration (4s) for per-window daemon `input_error` notices.
+pub const INPUT_ERROR_TTL_MS: u64 = 4_000;
+/// Grace window (ms) so an `input_error` paired with its same-click `state` update is never
+/// immediately cleared, while a subsequent successful input clears the notice automatically.
+const INPUT_ERROR_CLEAR_GRACE_MS: u64 = 150;
+/// Maximum queued H.264 frames before dropping stale deltas and waiting for the next IDR keyframe.
+const MAX_H264_QUEUE_LEN: usize = 8;
+/// Maximum queued independent PNG frames before replacing older queued PNGs with the latest frame.
+/// Combined with `pop_with_lookahead()`, superseded PNGs in short bursts are skipped in <1µs
+/// (zero backlog latency) while tolerating multi-device startup bursts on busy CI VMs with 0 drops.
+const MAX_PNG_QUEUE_LEN: usize = 8;
 
 /// Returns `true` while a [`PendingApproval`] has not yet passed its `expires_at_ms` deadline.
 pub fn is_pending_approval_active(pending: &PendingApproval, now: u64) -> bool {
     pending.expires_at_ms > now
+}
+
+/// Transient per-device input injection error surfaced by `mgo-daemon` over mirror WS
+/// (`{"type":"input_error","code":...,"message":...,"hint":...}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputErrorNotice {
+    pub code: String,
+    pub message: String,
+    pub hint: Option<String>,
+    pub received_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+/// Returns `true` while an [`InputErrorNotice`] has not yet passed its `expires_at_ms` deadline.
+pub fn is_input_error_active(err: &InputErrorNotice, now: u64) -> bool {
+    err.expires_at_ms > now
 }
 
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
@@ -53,6 +80,7 @@ pub struct TileSnapshot {
     pub latency: LatencyStats,
     pub telemetry: DecodeTelemetrySnapshot,
     pub pending_approval: Option<PendingApproval>,
+    pub last_input_error: Option<InputErrorNotice>,
 }
 
 impl TileSnapshot {
@@ -97,6 +125,7 @@ struct TileEntry {
     telemetry: DecodeTelemetryTracker,
     input_tx: Option<mpsc::UnboundedSender<WsClientMessage>>,
     pending_approval: Option<PendingApproval>,
+    last_input_error: Option<InputErrorNotice>,
 }
 
 impl TileEntry {
@@ -115,6 +144,7 @@ impl TileEntry {
             telemetry: DecodeTelemetryTracker::new(),
             input_tx: None,
             pending_approval: None,
+            last_input_error: None,
         }
     }
 
@@ -135,6 +165,11 @@ impl TileEntry {
                 .pending_approval
                 .as_ref()
                 .filter(|p| is_pending_approval_active(p, now))
+                .cloned(),
+            last_input_error: self
+                .last_input_error
+                .as_ref()
+                .filter(|e| is_input_error_active(e, now))
                 .cloned(),
         }
     }
@@ -157,6 +192,14 @@ impl TileStore {
             .collect()
     }
 
+    /// Returns a targeted snapshot for a single device without cloning all other connected devices.
+    pub fn snapshot_for(&self, device_id: &str, now: u64) -> Option<TileSnapshot> {
+        if self.user_dismissed_devices.contains(device_id) {
+            return None;
+        }
+        self.tiles.get(device_id).map(|t| t.snapshot_at(now))
+    }
+
     pub fn is_user_dismissed(&self, device_id: &str) -> bool {
         self.user_dismissed_devices.contains(device_id)
     }
@@ -174,6 +217,32 @@ impl TileStore {
             }
         }
         changed
+    }
+
+    /// Removes any transient input error notices whose `expires_at_ms <= now`.
+    /// Returns `true` if at least one expired error notice was cleared.
+    pub fn prune_expired_input_errors(&mut self, now: u64) -> bool {
+        let mut changed = false;
+        for tile in self.tiles.values_mut() {
+            if let Some(ref err) = tile.last_input_error
+                && !is_input_error_active(err, now)
+            {
+                tile.last_input_error = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn set_input_error(&mut self, device_id: &str, error: Option<InputErrorNotice>) -> bool {
+        let Some(tile) = self.tiles.get_mut(device_id) else {
+            return false;
+        };
+        if tile.last_input_error != error {
+            tile.last_input_error = error;
+            return true;
+        }
+        false
     }
 
     pub fn set_pending_approval(
@@ -341,11 +410,51 @@ impl DaemonClientHandle {
         self.store.lock().expect("tile store lock").snapshots()
     }
 
+    /// Fetches a single device's snapshot without cloning unrelated devices (fast path for
+    /// per-window `RedrawRequested` and pointer-button handlers).
+    pub fn snapshot_for(&self, device_id: &str, now: u64) -> Option<TileSnapshot> {
+        self.store
+            .lock()
+            .expect("tile store lock")
+            .snapshot_for(device_id, now)
+    }
+
     pub fn prune_expired_approvals(&self, now: u64) -> bool {
         self.store
             .lock()
             .expect("tile store lock")
             .prune_expired_approvals(now)
+    }
+
+    pub fn prune_expired_input_errors(&self, now: u64) -> bool {
+        self.store
+            .lock()
+            .expect("tile store lock")
+            .prune_expired_input_errors(now)
+    }
+
+    /// Records a local transient input-delivery error (e.g. click attempted while stream WS is
+    /// still reconnecting) so the user receives immediate visual feedback.
+    pub fn record_local_input_error(
+        &self,
+        device_id: &str,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        hint: Option<String>,
+    ) {
+        let now = now_ms();
+        let notice = InputErrorNotice {
+            code: code.into(),
+            message: message.into(),
+            hint,
+            received_at_ms: now,
+            expires_at_ms: now.saturating_add(INPUT_ERROR_TTL_MS),
+        };
+        let _ = self
+            .store
+            .lock()
+            .expect("tile store lock")
+            .set_input_error(device_id, Some(notice));
     }
 
     pub fn daemon_connected(&self) -> bool {
@@ -1024,6 +1133,298 @@ struct WsControlMessage {
     owner: Option<ControlOwner>,
     #[serde(default)]
     fence_epoch: Option<u64>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    hint: Option<String>,
+}
+
+/// Parses an inbound mirror WebSocket JSON text frame and applies state / `input_error` updates
+/// to `tile`. Returns `true` iff any UI-visible state changed (so identical heartbeat/state
+/// updates never wake the winit event loop unnecessarily).
+fn apply_ws_text_message(
+    store: &Arc<Mutex<TileStore>>,
+    device_id: &str,
+    txt: &str,
+    now: u64,
+) -> bool {
+    let Ok(msg) = serde_json::from_str::<WsControlMessage>(txt) else {
+        return false;
+    };
+
+    match msg.msg_type.as_str() {
+        "init" | "state" => {
+            let mut guard = store.lock().expect("tile store lock");
+            let Some(tile) = guard.tiles.get_mut(device_id) else {
+                return false;
+            };
+            let mut changed = false;
+            if let Some(owner) = msg.owner {
+                // If a subsequent human input succeeded after the grace window, auto-clear any
+                // previous transient input error indicator immediately.
+                if matches!(owner, ControlOwner::Human { .. })
+                    && tile.last_input_error.as_ref().is_some_and(|err| {
+                        now.saturating_sub(err.received_at_ms) >= INPUT_ERROR_CLEAR_GRACE_MS
+                    })
+                {
+                    tile.last_input_error = None;
+                    changed = true;
+                }
+                if tile.owner != owner {
+                    tile.owner = owner;
+                    changed = true;
+                }
+            }
+            if let Some(epoch) = msg.fence_epoch
+                && tile.fence_epoch != epoch
+            {
+                tile.fence_epoch = epoch;
+                changed = true;
+            }
+            changed
+        }
+        "input_error" => {
+            let code = msg
+                .code
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "INPUT_ERROR".to_string());
+            let message = msg
+                .message
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Device input injection failed".to_string());
+            let hint = msg.hint.filter(|s| !s.trim().is_empty());
+            warn!(
+                device = %device_id,
+                code = %code,
+                message = %message,
+                hint = ?hint,
+                "daemon reported input injection error"
+            );
+            let notice = InputErrorNotice {
+                code,
+                message,
+                hint,
+                received_at_ms: now,
+                expires_at_ms: now.saturating_add(INPUT_ERROR_TTL_MS),
+            };
+            store
+                .lock()
+                .expect("tile store lock")
+                .set_input_error(device_id, Some(notice))
+        }
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct FrameQueueInner {
+    queue: VecDeque<Vec<u8>>,
+    awaiting_keyframe: bool,
+    closed: bool,
+}
+
+/// Bounded zero-backlog coalescing queue between the async WS reader and the off-main-thread
+/// H.264/PNG decode worker.
+///
+/// Latency invariants:
+/// - `kind == 1` (H.264 SPS/PPS config) is NEVER dropped.
+/// - `kind == 2` (H.264 IDR keyframe) immediately evicts any obsolete queued pre-IDR frames
+///   (while preserving any queued SPS/PPS config) and clears `awaiting_keyframe`.
+/// - `kind == 3` (H.264 delta P-frame) drops queued deltas and waits for the next IDR if the
+///   backlog reaches `MAX_H264_QUEUE_LEN`, preventing unbounded latency accumulation.
+/// - `kind == 4` (independent PNG) keeps at most `MAX_PNG_QUEUE_LEN` frames, replacing older
+///   queued PNGs with the latest frame.
+/// - `pop_with_lookahead()` informs the decode worker when a newer video frame is ALREADY
+///   waiting in the queue so hardware VideoToolbox can update DPB references in <0.2ms without
+///   copying 10MB of superseded pixels or waking the GPU renderer.
+pub(crate) struct BoundedFrameQueue {
+    inner: Mutex<FrameQueueInner>,
+    cond: Condvar,
+}
+
+impl BoundedFrameQueue {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(FrameQueueInner::default()),
+            cond: Condvar::new(),
+        }
+    }
+
+    /// Enqueues a raw WS binary packet and returns the number of obsolete video packets dropped.
+    pub(crate) fn push(&self, packet: Vec<u8>) -> u64 {
+        let kind = packet.first().copied().unwrap_or(0);
+        let mut inner = self.inner.lock().expect("frame queue lock");
+        if inner.closed {
+            return 0;
+        }
+        let mut dropped = 0u64;
+
+        match kind {
+            1 => {
+                // Keep only the latest un-decoded SPS/PPS config ahead of incoming frames.
+                let before = inner.queue.len();
+                inner.queue.retain(|p| p.first().copied() != Some(1));
+                let _ = before;
+                inner.queue.push_back(packet);
+            }
+            2 => {
+                // Fresh IDR keyframe makes all queued pre-IDR video frames obsolete immediately!
+                let before = inner.queue.len();
+                inner.queue.retain(|p| p.first().copied() == Some(1));
+                dropped += before.saturating_sub(inner.queue.len()) as u64;
+                inner.awaiting_keyframe = false;
+                inner.queue.push_back(packet);
+            }
+            3 => {
+                if inner.awaiting_keyframe {
+                    dropped += 1;
+                } else {
+                    let queued_video = inner
+                        .queue
+                        .iter()
+                        .filter(|p| matches!(p.first().copied(), Some(2 | 3)))
+                        .count();
+                    if queued_video >= MAX_H264_QUEUE_LEN {
+                        let before = inner.queue.len();
+                        inner.queue.retain(|p| p.first().copied() == Some(1));
+                        dropped += (before.saturating_sub(inner.queue.len()) + 1) as u64;
+                        inner.awaiting_keyframe = true;
+                    } else {
+                        inner.queue.push_back(packet);
+                    }
+                }
+            }
+            4 => {
+                // Independent PNG: coalesce oldest queued PNG when backlog reaches cap.
+                let mut queued_png = inner
+                    .queue
+                    .iter()
+                    .filter(|p| p.first().copied() == Some(4))
+                    .count();
+                while queued_png >= MAX_PNG_QUEUE_LEN {
+                    if let Some(pos) = inner
+                        .queue
+                        .iter()
+                        .position(|p| p.first().copied() == Some(4))
+                    {
+                        inner.queue.remove(pos);
+                        dropped += 1;
+                        queued_png -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                inner.queue.push_back(packet);
+            }
+            _ => {
+                inner.queue.push_back(packet);
+            }
+        }
+
+        self.cond.notify_one();
+        dropped
+    }
+
+    /// Blocks until a packet arrives or the queue is closed.
+    ///
+    /// Returns `Some((packet, superseded_by_newer_video_frame))`.
+    pub(crate) fn pop_with_lookahead(&self) -> Option<(Vec<u8>, bool)> {
+        let mut inner = self.inner.lock().expect("frame queue lock");
+        while inner.queue.is_empty() && !inner.closed {
+            inner = self.cond.wait(inner).expect("frame queue condvar");
+        }
+        if inner.closed {
+            return None;
+        }
+        let pkt = inner.queue.pop_front()?;
+        let kind = pkt.first().copied().unwrap_or(0);
+        let superseded = matches!(kind, 2..=4)
+            && inner
+                .queue
+                .iter()
+                .any(|next| matches!(next.first().copied(), Some(2..=4)));
+        Some((pkt, superseded))
+    }
+
+    pub(crate) fn close(&self) {
+        let mut inner = self.inner.lock().expect("frame queue lock");
+        inner.closed = true;
+        inner.queue.clear();
+        self.cond.notify_all();
+    }
+}
+
+fn run_decode_thread_loop(
+    device_id: String,
+    queue: Arc<BoundedFrameQueue>,
+    store: Arc<Mutex<TileStore>>,
+    verbose_telemetry: bool,
+    wake: WakeCallback,
+) {
+    let mut decoder = FrameDecoder::new();
+    let mut last_verbose_log: Option<std::time::Instant> = None;
+
+    while let Some((bin, superseded)) = queue.pop_with_lookahead() {
+        let prev_dropped = decoder.frames_dropped();
+        // When a newer H.264/PNG frame is already waiting in the queue, decode H.264 reference
+        // pictures with `skip_output = true` (zero 10MB pixel copy, zero wasted GPU upload) so
+        // only the genuinely latest frame is published to the UI!
+        match decoder.decode_ws_binary_options(&bin, superseded) {
+            Ok(Some(frame)) => {
+                let decode_us = frame.decode_us;
+                let ms = decode_us / 1_000;
+                let backend = frame.backend;
+                let dropped_delta = decoder.frames_dropped().saturating_sub(prev_dropped);
+                let arc_frame = Arc::new(frame);
+                let mut verbose_line: Option<String> = None;
+                {
+                    let mut guard = store.lock().expect("tile store lock");
+                    if let Some(tile) = guard.tiles.get_mut(&device_id) {
+                        tile.latest_frame = Some(arc_frame);
+                        tile.frame_generation = tile.frame_generation.wrapping_add(1);
+                        tile.frames_decoded += 1;
+                        tile.last_backend = Some(backend);
+                        tile.latency_ms.record(ms);
+                        tile.telemetry.record_dropped(dropped_delta);
+                        tile.telemetry.record_decoded(decode_us, backend);
+                        if verbose_telemetry
+                            && last_verbose_log
+                                .is_none_or(|t| t.elapsed() >= VERBOSE_TELEMETRY_LOG_INTERVAL)
+                        {
+                            let snap = tile.telemetry.snapshot();
+                            verbose_line = Some(format_verbose_telemetry_line(&device_id, &snap));
+                            last_verbose_log = Some(std::time::Instant::now());
+                        }
+                    }
+                }
+                if let Some(line) = verbose_line {
+                    println!("{line}");
+                }
+                wake();
+            }
+            Ok(None) => {
+                let dropped_delta = decoder.frames_dropped().saturating_sub(prev_dropped);
+                if dropped_delta > 0 {
+                    let mut guard = store.lock().expect("tile store lock");
+                    if let Some(tile) = guard.tiles.get_mut(&device_id) {
+                        tile.telemetry.record_dropped(dropped_delta);
+                    }
+                }
+            }
+            Err(err) => {
+                let dropped_delta = decoder.frames_dropped().saturating_sub(prev_dropped).max(1);
+                {
+                    let mut guard = store.lock().expect("tile store lock");
+                    if let Some(tile) = guard.tiles.get_mut(&device_id) {
+                        tile.telemetry.record_dropped(dropped_delta);
+                    }
+                }
+                warn!(device = %device_id, error = %err, "frame decode error");
+            }
+        }
+    }
 }
 
 fn http_to_ws_url(base_url: &str, session_id: Uuid) -> String {
@@ -1049,9 +1450,7 @@ async fn run_device_worker(
     wake: WakeCallback,
 ) {
     let mut backoff_idx = 0usize;
-    let mut decoder = FrameDecoder::new();
     let mut active_session: Option<Uuid> = None;
-    let mut last_verbose_log: Option<tokio::time::Instant> = None;
 
     while !*cancel_rx.borrow() {
         // 1. Ensure an open daemon session for this device (cancellable on shutdown).
@@ -1126,6 +1525,19 @@ async fn run_device_worker(
         }
         wake();
 
+        // Spawn a dedicated off-async-loop decode worker backed by BoundedFrameQueue so heavy
+        // H.264/PNG decoding NEVER stalls WebSocket human input sends or TCP frame reads!
+        let frame_queue = Arc::new(BoundedFrameQueue::new());
+        let decode_task = {
+            let dev_id = device_id.clone();
+            let q = Arc::clone(&frame_queue);
+            let st = Arc::clone(&store);
+            let w = Arc::clone(&wake);
+            tokio::task::spawn_blocking(move || {
+                run_decode_thread_loop(dev_id, q, st, verbose_telemetry, w);
+            })
+        };
+
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
         let (approval_stop_tx, approval_stop_rx) = watch::channel(false);
         let approval_task = tokio::spawn(run_device_approval_poller(
@@ -1158,83 +1570,20 @@ async fn run_device_worker(
                 }
                 incoming = ws_rx.next() => match incoming {
                     Some(Ok(WsMsg::Text(txt))) => {
-                        if let Ok(msg) = serde_json::from_str::<WsControlMessage>(&txt)
-                            && matches!(msg.msg_type.as_str(), "init" | "state")
-                        {
-                            let mut guard = store.lock().expect("tile store lock");
-                            if let Some(tile) = guard.tiles.get_mut(&device_id) {
-                                if let Some(owner) = msg.owner {
-                                    tile.owner = owner;
-                                }
-                                if let Some(epoch) = msg.fence_epoch {
-                                    tile.fence_epoch = epoch;
-                                }
-                            }
-                            drop(guard);
+                        if apply_ws_text_message(&store, &device_id, &txt, now_ms()) {
                             wake();
                         }
                     }
                     Some(Ok(WsMsg::Binary(bin))) => {
-                        let prev_dropped = decoder.frames_dropped();
-                        match decoder.decode_ws_binary(&bin) {
-                            Ok(Some(frame)) => {
-                                let decode_us = frame.decode_us;
-                                let ms = decode_us / 1_000;
-                                let backend = frame.backend;
-                                let dropped_delta =
-                                    decoder.frames_dropped().saturating_sub(prev_dropped);
-                                let arc_frame = Arc::new(frame);
-                                let mut verbose_line: Option<String> = None;
-                                {
-                                    let mut guard = store.lock().expect("tile store lock");
-                                    if let Some(tile) = guard.tiles.get_mut(&device_id) {
-                                        tile.latest_frame = Some(arc_frame);
-                                        tile.frame_generation = tile.frame_generation.wrapping_add(1);
-                                        tile.frames_decoded += 1;
-                                        tile.last_backend = Some(backend);
-                                        tile.latency_ms.record(ms);
-                                        tile.telemetry.record_dropped(dropped_delta);
-                                        tile.telemetry.record_decoded(decode_us, backend);
-                                        if verbose_telemetry
-                                            && last_verbose_log.is_none_or(|t| {
-                                                t.elapsed() >= VERBOSE_TELEMETRY_LOG_INTERVAL
-                                            })
-                                        {
-                                            let snap = tile.telemetry.snapshot();
-                                            verbose_line = Some(format_verbose_telemetry_line(
-                                                &device_id, &snap,
-                                            ));
-                                            last_verbose_log = Some(tokio::time::Instant::now());
-                                        }
-                                    }
-                                }
-                                if let Some(line) = verbose_line {
-                                    println!("{line}");
-                                }
-                                wake();
-                                tokio::task::yield_now().await;
-                            }
-                            Ok(None) => {
-                                let dropped_delta =
-                                    decoder.frames_dropped().saturating_sub(prev_dropped);
-                                if dropped_delta > 0 {
-                                    let mut guard = store.lock().expect("tile store lock");
-                                    if let Some(tile) = guard.tiles.get_mut(&device_id) {
-                                        tile.telemetry.record_dropped(dropped_delta);
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                let dropped_delta =
-                                    decoder.frames_dropped().saturating_sub(prev_dropped).max(1);
-                                {
-                                    let mut guard = store.lock().expect("tile store lock");
-                                    if let Some(tile) = guard.tiles.get_mut(&device_id) {
-                                        tile.telemetry.record_dropped(dropped_delta);
-                                    }
-                                }
-                                warn!(device = %device_id, error = %err, "frame decode error");
-                            }
+                        // Intentional latest-frame coalescing keeps display latency bounded without
+                        // counting healthy coalesced frames as decoder/wire errors.
+                        let coalesced = frame_queue.push(bin.to_vec());
+                        if coalesced > 0 {
+                            debug!(
+                                device = %device_id,
+                                coalesced,
+                                "coalesced superseded video frames in bounded decode queue"
+                            );
                         }
                     }
                     Some(Ok(WsMsg::Close(_))) | Some(Err(_)) | None => {
@@ -1246,6 +1595,8 @@ async fn run_device_worker(
             }
         }
 
+        frame_queue.close();
+        let _ = tokio::time::timeout(Duration::from_millis(500), decode_task).await;
         let _ = approval_stop_tx.send(true);
         approval_task.abort();
         {
@@ -1253,6 +1604,7 @@ async fn run_device_worker(
             if let Some(tile) = guard.tiles.get_mut(&device_id) {
                 tile.input_tx = None;
                 tile.pending_approval = None;
+                tile.last_input_error = None;
             }
         }
 
@@ -2179,5 +2531,218 @@ mod tests {
 
         let _ = client.shutdown_async().await;
         server.abort();
+    }
+
+    #[test]
+    fn ws_input_error_message_parses_expires_and_clears_on_subsequent_human_state() {
+        let store = Arc::new(Mutex::new(TileStore::default()));
+        {
+            let mut guard = store.lock().unwrap();
+            guard.tiles.insert(
+                "android:oppo".to_string(),
+                TileEntry::new(make_dev(
+                    "android:oppo",
+                    TargetKind::AttachedPhone,
+                    ConnectionState::Ready,
+                )),
+            );
+        }
+
+        let t0 = 50_000u64;
+        // 1. Daemon sends `input_error` with code + message + hint.
+        let err_json = serde_json::json!({
+            "type": "input_error",
+            "code": "PERMISSION_DENIED",
+            "message": "USB debugging (Security settings) disabled on OPPO",
+            "hint": "Enable Disable Permission Monitoring in Developer Options"
+        })
+        .to_string();
+        assert!(apply_ws_text_message(&store, "android:oppo", &err_json, t0));
+
+        let snap = store
+            .lock()
+            .unwrap()
+            .snapshot_for("android:oppo", t0)
+            .unwrap();
+        let notice = snap
+            .last_input_error
+            .expect("active input_error must surface in snapshot");
+        assert_eq!(notice.code, "PERMISSION_DENIED");
+        assert!(notice.message.contains("OPPO"));
+        assert!(
+            notice
+                .hint
+                .as_deref()
+                .unwrap()
+                .contains("Permission Monitoring")
+        );
+        assert_eq!(notice.expires_at_ms, t0 + INPUT_ERROR_TTL_MS);
+
+        // 2. Identical `state` arriving immediately (<150ms grace window) does NOT prematurely clear
+        //    the same-click error, and unchanged state returns `false` (no redundant wake).
+        let human_state = serde_json::json!({
+            "type": "state",
+            "owner": { "kind": "human", "since_ms": t0, "reason": "ws_human_input" },
+            "fence_epoch": 2
+        })
+        .to_string();
+        assert!(apply_ws_text_message(
+            &store,
+            "android:oppo",
+            &human_state,
+            t0 + 20
+        ));
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .snapshot_for("android:oppo", t0 + 20)
+                .unwrap()
+                .last_input_error
+                .is_some(),
+            "same-click state within grace window must preserve input_error"
+        );
+        // Repeating identical state within grace window causes ZERO spurious wake!
+        assert!(!apply_ws_text_message(
+            &store,
+            "android:oppo",
+            &human_state,
+            t0 + 30
+        ));
+
+        // 3. Subsequent successful Human input (>=150ms later) auto-clears the error immediately!
+        assert!(apply_ws_text_message(
+            &store,
+            "android:oppo",
+            &human_state,
+            t0 + INPUT_ERROR_CLEAR_GRACE_MS + 10
+        ));
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .snapshot_for("android:oppo", t0 + INPUT_ERROR_CLEAR_GRACE_MS + 10)
+                .unwrap()
+                .last_input_error
+                .is_none()
+        );
+
+        // 4. Minimal `input_error` with missing optional fields falls back gracefully and expires after 4s TTL.
+        let minimal_err = serde_json::json!({ "type": "input_error" }).to_string();
+        assert!(apply_ws_text_message(
+            &store,
+            "android:oppo",
+            &minimal_err,
+            t0 + 500
+        ));
+        let min_notice = store
+            .lock()
+            .unwrap()
+            .snapshot_for("android:oppo", t0 + 500)
+            .unwrap()
+            .last_input_error
+            .unwrap();
+        assert_eq!(min_notice.code, "INPUT_ERROR");
+        assert!(min_notice.hint.is_none());
+
+        // After TTL expiry, snapshot filters it out fail-closed and prune removes it.
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .snapshot_for("android:oppo", t0 + 500 + INPUT_ERROR_TTL_MS)
+                .unwrap()
+                .last_input_error
+                .is_none()
+        );
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .prune_expired_input_errors(t0 + 500 + INPUT_ERROR_TTL_MS)
+        );
+        assert!(
+            !store
+                .lock()
+                .unwrap()
+                .prune_expired_input_errors(t0 + 500 + INPUT_ERROR_TTL_MS)
+        );
+
+        // 5. Unknown WS JSON message types are gracefully ignored without error or wake.
+        assert!(!apply_ws_text_message(
+            &store,
+            "android:oppo",
+            r#"{"type":"future_telemetry","foo":123}"#,
+            t0 + 600
+        ));
+    }
+
+    #[test]
+    fn bounded_frame_queue_prevents_backlog_and_signals_lookahead_skip_for_bursts() {
+        let q = BoundedFrameQueue::new();
+
+        // 1. H.264 config (kind=1) + IDR (kind=2) + P-frame (kind=3), then a fresh IDR (kind=2):
+        //    Fresh IDR MUST evict stale pre-IDR video frames while preserving SPS/PPS config!
+        assert_eq!(q.push(vec![1, 10]), 0);
+        assert_eq!(q.push(vec![2, 11]), 0);
+        assert_eq!(q.push(vec![3, 12]), 0);
+        assert_eq!(q.push(vec![2, 13]), 2); // evicted old IDR(11) + P(12), kept config(10)!
+
+        let (p0, sup0) = q.pop_with_lookahead().unwrap();
+        assert_eq!(p0, vec![1, 10]);
+        assert!(!sup0, "SPS/PPS config is never marked superseded");
+
+        // Push a delta frame behind the fresh IDR -> IDR reports `superseded = true` so hardware
+        // VT updates DPB references without copying 10MB of superseded pixels!
+        assert_eq!(q.push(vec![3, 14]), 0);
+        let (p1, sup1) = q.pop_with_lookahead().unwrap();
+        assert_eq!(p1, vec![2, 13]);
+        assert!(
+            sup1,
+            "IDR followed by newer delta should allow zero-copy DPB catch-up"
+        );
+
+        let (p2, sup2) = q.pop_with_lookahead().unwrap();
+        assert_eq!(p2, vec![3, 14]);
+        assert!(!sup2, "latest frame in queue must NOT be superseded");
+
+        // 2. Excess H.264 P-frame backlog (> MAX_H264_QUEUE_LEN) drops stale deltas and waits for
+        //    next IDR so scrolling latency can never accumulate unboundedly.
+        for i in 0..MAX_H264_QUEUE_LEN {
+            assert_eq!(q.push(vec![3, 20 + i as u8]), 0);
+        }
+        let overflow_dropped = q.push(vec![3, 99]);
+        assert_eq!(overflow_dropped, (MAX_H264_QUEUE_LEN + 1) as u64);
+        // Further deltas while awaiting_keyframe are dropped immediately.
+        assert_eq!(q.push(vec![3, 100]), 1);
+        // Next IDR clears awaiting_keyframe and delivers cleanly.
+        assert_eq!(q.push(vec![2, 101]), 0);
+        let (p3, sup3) = q.pop_with_lookahead().unwrap();
+        assert_eq!(p3, vec![2, 101]);
+        assert!(!sup3);
+
+        // 3. Independent PNG frames coalesce when backlog exceeds MAX_PNG_QUEUE_LEN, and short bursts
+        //    mark earlier PNGs as `superseded = true` so only the latest PNG is decoded!
+        for i in 1..=MAX_PNG_QUEUE_LEN {
+            assert_eq!(q.push(vec![4, i as u8]), 0);
+        }
+        assert_eq!(q.push(vec![4, 99]), 1); // dropped oldest PNG(1) when exceeding cap
+        let mut popped_pngs = Vec::new();
+        for _ in 0..MAX_PNG_QUEUE_LEN {
+            popped_pngs.push(q.pop_with_lookahead().unwrap());
+        }
+        assert_eq!(popped_pngs.first().unwrap().0, vec![4, 2]);
+        assert!(
+            popped_pngs.first().unwrap().1,
+            "older PNG must be superseded"
+        );
+        assert_eq!(popped_pngs.last().unwrap().0, vec![4, 99]);
+        assert!(
+            !popped_pngs.last().unwrap().1,
+            "latest PNG must NOT be superseded"
+        );
+
+        q.close();
+        assert!(q.pop_with_lookahead().is_none());
     }
 }

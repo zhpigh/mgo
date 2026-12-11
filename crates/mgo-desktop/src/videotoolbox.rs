@@ -1,13 +1,16 @@
 //! Minimal Apple VideoToolbox hardware H.264 decoder (macOS only).
 //!
 //! Uses direct FFI to CoreFoundation, CoreVideo, CoreMedia, and VideoToolbox with
-//! zero third-party crate dependencies. Decodes AVCC/Annex-B H.264 frames synchronously
-//! into `kCVPixelFormatType_32BGRA` and converts to packed RGBA for GPU texture upload.
+//! zero third-party crate dependencies. Decodes AVCC H.264 frames synchronously
+//! into `kCVPixelFormatType_32BGRA` and hands packed BGRA directly to Metal/wgpu
+//! (`Bgra8UnormSrgb`) with zero CPU pixel swizzling and zero full-frame zero-fill.
 
 #![cfg(target_os = "macos")]
 
+use crate::decoder::{FramePixels, PixelBufferPool};
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::Arc;
 
 type OSStatus = i32;
 type CFTypeRef = *const c_void;
@@ -25,6 +28,9 @@ type CVPixelBufferRef = *mut c_void;
 const K_CF_NUMBER_SINT32_TYPE: isize = 3;
 const K_CV_PIXEL_FORMAT_TYPE_32BGRA: i32 = 0x4247_5241; // 'BGRA'
 const K_CV_PIXEL_BUFFER_LOCK_READ_ONLY: u64 = 1;
+/// `kVTDecodeFrame_DoNotOutputFrame` (`1 << 1` in macOS SDK `VTErrors.h`): decode reference frames
+/// into DPB without emitting pixels.
+const K_VT_DECODE_FRAME_DO_NOT_OUTPUT_FRAME: u32 = 1 << 1;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -51,6 +57,7 @@ struct VTDecompressionOutputCallbackRecord {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    static kCFBooleanTrue: CFTypeRef;
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
 
@@ -130,6 +137,15 @@ unsafe extern "C" {
 
 #[link(name = "VideoToolbox", kind = "framework")]
 unsafe extern "C" {
+    static kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: CFStringRef;
+    static kVTDecompressionPropertyKey_RealTime: CFStringRef;
+
+    fn VTSessionSetProperty(
+        session: CFTypeRef,
+        property_key: CFStringRef,
+        property_value: CFTypeRef,
+    ) -> OSStatus;
+
     fn VTDecompressionSessionCreate(
         allocator: CFAllocatorRef,
         video_format_description: CMFormatDescriptionRef,
@@ -154,10 +170,11 @@ unsafe extern "C" {
     fn VTDecompressionSessionInvalidate(session: VTDecompressionSessionRef);
 }
 
-#[derive(Default)]
 struct OutputSlot {
     status: OSStatus,
-    frame: Option<(u32, u32, Vec<u8>)>,
+    skip_copy: bool,
+    pool: Option<Arc<PixelBufferPool>>,
+    frame: Option<(u32, u32, FramePixels)>,
 }
 
 extern "C" fn decompression_callback(
@@ -173,10 +190,11 @@ extern "C" fn decompression_callback(
         return;
     }
     // SAFETY: `source_frame_ref_con` points to the stack-local `OutputSlot` created inside
-    // `decode_avcc`, which blocks synchronously until this callback finishes.
+    // `decode_avcc_pooled`, which invokes VideoToolbox synchronously (`decode_flags`
+    // omits `kVTDecodeFrame_EnableAsynchronousDecompression`).
     let slot = unsafe { &mut *(source_frame_ref_con as *mut OutputSlot) };
     slot.status = status;
-    if status != 0 || image_buffer.is_null() {
+    if status != 0 || image_buffer.is_null() || slot.skip_copy {
         return;
     }
     // SAFETY: CoreVideo guarantees `image_buffer` is a valid CVPixelBuffer for the callback duration.
@@ -188,33 +206,37 @@ extern "C" fn decompression_callback(
         let h = CVPixelBufferGetHeight(image_buffer);
         let stride = CVPixelBufferGetBytesPerRow(image_buffer);
         let base = CVPixelBufferGetBaseAddress(image_buffer) as *const u8;
-        if !base.is_null() && w > 0 && h > 0 && stride >= w * 4 {
-            let mut rgba = vec![0u8; w * h * 4];
-            for y in 0..h {
-                let src_row = std::slice::from_raw_parts(base.add(y * stride), w * 4);
-                let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
-                for (src_px, dst_px) in src_row
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(dst_row.as_chunks_mut::<4>().0)
-                {
-                    // BGRA -> RGBA (H.264 frames are opaque; force alpha = 255)
-                    dst_px[0] = src_px[2];
-                    dst_px[1] = src_px[1];
-                    dst_px[2] = src_px[0];
-                    dst_px[3] = 255;
+        let row_bytes = w.saturating_mul(4);
+        if !base.is_null() && w > 0 && h > 0 && stride >= row_bytes {
+            let total_bytes = row_bytes.saturating_mul(h);
+            // Acquire a pre-mapped buffer from the 3-slot pool (zero `__bzero`, zero `madvise`!)
+            // and copy packed 32BGRA directly via SIMD memcpy (zero CPU R/B swizzle; Metal samples
+            // `wgpu::TextureFormat::Bgra8UnormSrgb` natively in hardware!).
+            let mut bgra = match slot.pool.as_ref() {
+                Some(pool) => pool.acquire(total_bytes),
+                None => Vec::with_capacity(total_bytes),
+            };
+            if stride == row_bytes {
+                let src = std::slice::from_raw_parts(base, total_bytes);
+                bgra.extend_from_slice(src);
+            } else {
+                for y in 0..h {
+                    let src_row = std::slice::from_raw_parts(base.add(y * stride), row_bytes);
+                    bgra.extend_from_slice(src_row);
                 }
             }
-            slot.frame = Some((w as u32, h as u32, rgba));
+            let pixels = match slot.pool.as_ref() {
+                Some(pool) => FramePixels::from_pooled(bgra, Arc::clone(pool)),
+                None => FramePixels::from_vec(bgra),
+            };
+            slot.frame = Some((w as u32, h as u32, pixels));
         }
         CVPixelBufferUnlockBaseAddress(image_buffer, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY);
     }
 }
 
 pub struct VideoToolboxDecoder {
-    sps: Vec<u8>,
-    pps: Vec<u8>,
+    param_sets: Vec<Vec<u8>>,
     format_desc: CMFormatDescriptionRef,
     session: VTDecompressionSessionRef,
 }
@@ -232,28 +254,50 @@ impl Default for VideoToolboxDecoder {
 impl VideoToolboxDecoder {
     pub fn new() -> Self {
         Self {
-            sps: Vec::new(),
-            pps: Vec::new(),
+            param_sets: Vec::new(),
             format_desc: ptr::null(),
             session: ptr::null_mut(),
         }
     }
 
+    /// Invalidates any active VideoToolbox session so the next `configure` call rebuilds it cleanly.
+    pub fn invalidate(&mut self) {
+        self.teardown();
+        self.param_sets.clear();
+    }
+
+    /// Configures VideoToolbox with a single SPS and PPS pair.
     pub fn configure(&mut self, sps: &[u8], pps: &[u8]) -> Result<(), String> {
-        if self.sps == sps && self.pps == pps && !self.session.is_null() {
+        self.configure_parameter_sets(&[sps, pps])
+    }
+
+    /// Configures VideoToolbox with all active H.264 parameter sets (1+ SPS and 1+ PPS),
+    /// supporting multi-PPS Android OEM encoders (Qualcomm/MediaTek/OPPO/Samsung).
+    pub fn configure_parameter_sets(&mut self, param_sets: &[&[u8]]) -> Result<(), String> {
+        if param_sets.len() < 2 {
+            return Err("VideoToolbox requires at least SPS and PPS parameter sets".to_string());
+        }
+        if !self.session.is_null()
+            && self.param_sets.len() == param_sets.len()
+            && self
+                .param_sets
+                .iter()
+                .zip(param_sets.iter())
+                .all(|(a, b)| a.as_slice() == *b)
+        {
             return Ok(());
         }
         self.teardown();
 
-        let param_ptrs = [sps.as_ptr(), pps.as_ptr()];
-        let param_sizes = [sps.len(), pps.len()];
+        let param_ptrs: Vec<*const u8> = param_sets.iter().map(|p| p.as_ptr()).collect();
+        let param_sizes: Vec<usize> = param_sets.iter().map(|p| p.len()).collect();
         let mut format_desc: CMFormatDescriptionRef = ptr::null();
 
         // SAFETY: Valid parameter set pointers and lengths for H.264 format description.
         let st = unsafe {
             CMVideoFormatDescriptionCreateFromH264ParameterSets(
                 ptr::null(),
-                2,
+                param_sets.len(),
                 param_ptrs.as_ptr(),
                 param_sizes.as_ptr(),
                 4,
@@ -270,8 +314,21 @@ impl VideoToolboxDecoder {
             decompression_output_ref_con: ptr::null_mut(),
         };
 
-        // SAFETY: Create destination pixel buffer attributes specifying 32BGRA and create VT session.
+        // SAFETY: Request hardware-accelerated H.264 decoder + native 32BGRA destination buffers.
         let create_status = unsafe {
+            let spec_keys = [
+                kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder.cast::<c_void>(),
+            ];
+            let spec_vals = [kCFBooleanTrue];
+            let decoder_spec = CFDictionaryCreate(
+                ptr::null(),
+                spec_keys.as_ptr(),
+                spec_vals.as_ptr(),
+                1,
+                &raw const kCFTypeDictionaryKeyCallBacks,
+                &raw const kCFTypeDictionaryValueCallBacks,
+            );
+
             let fmt_val = K_CV_PIXEL_FORMAT_TYPE_32BGRA;
             let cf_num = CFNumberCreate(
                 ptr::null(),
@@ -291,11 +348,21 @@ impl VideoToolboxDecoder {
             let status = VTDecompressionSessionCreate(
                 ptr::null(),
                 format_desc,
-                ptr::null(),
+                decoder_spec,
                 attrs,
                 &cb,
                 &mut session,
             );
+            if status == 0 && !session.is_null() {
+                let _ = VTSessionSetProperty(
+                    session.cast::<c_void>(),
+                    kVTDecompressionPropertyKey_RealTime,
+                    kCFBooleanTrue,
+                );
+            }
+            if !decoder_spec.is_null() {
+                CFRelease(decoder_spec);
+            }
             if !attrs.is_null() {
                 CFRelease(attrs);
             }
@@ -313,15 +380,34 @@ impl VideoToolboxDecoder {
             ));
         }
 
-        self.sps = sps.to_vec();
-        self.pps = pps.to_vec();
+        self.param_sets = param_sets.iter().map(|p| p.to_vec()).collect();
         self.format_desc = format_desc;
         self.session = session;
         Ok(())
     }
 
-    /// Decodes an AVCC-formatted H.264 access unit (4-byte big-endian NAL lengths) into RGBA.
-    pub fn decode_avcc(&mut self, avcc: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+    /// Decodes an AVCC-formatted H.264 access unit (4-byte big-endian NAL lengths) into packed BGRA.
+    pub fn decode_avcc(&mut self, avcc: &[u8]) -> Result<Option<(u32, u32, FramePixels)>, String> {
+        self.decode_avcc_internal(avcc, None, false)
+    }
+
+    /// Decodes an AVCC-formatted H.264 access unit into a pooled packed BGRA buffer, or updates
+    /// H.264 reference frames without copying pixel bytes when `skip_output` is `true`.
+    pub fn decode_avcc_pooled(
+        &mut self,
+        avcc: &[u8],
+        pool: &Arc<PixelBufferPool>,
+        skip_output: bool,
+    ) -> Result<Option<(u32, u32, FramePixels)>, String> {
+        self.decode_avcc_internal(avcc, Some(Arc::clone(pool)), skip_output)
+    }
+
+    fn decode_avcc_internal(
+        &mut self,
+        avcc: &[u8],
+        pool: Option<Arc<PixelBufferPool>>,
+        skip_output: bool,
+    ) -> Result<Option<(u32, u32, FramePixels)>, String> {
         if self.session.is_null() || self.format_desc.is_null() {
             return Err("VideoToolbox session not configured with SPS/PPS".to_string());
         }
@@ -377,17 +463,26 @@ impl VideoToolboxDecoder {
             return Err(format!("CMSampleBufferCreateReady failed: {sb_st}"));
         }
 
-        let mut slot = OutputSlot::default();
+        let mut slot = OutputSlot {
+            status: 0,
+            skip_copy: skip_output,
+            pool,
+            frame: None,
+        };
         let mut info_flags: u32 = 0;
+        let decode_flags = if skip_output {
+            K_VT_DECODE_FRAME_DO_NOT_OUTPUT_FRAME
+        } else {
+            0 // synchronous decode: callback completes before DecodeFrame returns
+        };
         let dec_st = unsafe {
             let s = VTDecompressionSessionDecodeFrame(
                 self.session,
                 sample_buf,
-                0, // synchronous decode
+                decode_flags,
                 (&mut slot as *mut OutputSlot).cast::<c_void>(),
                 &mut info_flags,
             );
-            let _ = VTDecompressionSessionWaitForAsynchronousFrames(self.session);
             CFRelease(sample_buf);
             s
         };
@@ -409,6 +504,7 @@ impl VideoToolboxDecoder {
     fn teardown(&mut self) {
         unsafe {
             if !self.session.is_null() {
+                let _ = VTDecompressionSessionWaitForAsynchronousFrames(self.session);
                 VTDecompressionSessionInvalidate(self.session);
                 CFRelease(self.session);
                 self.session = ptr::null_mut();
@@ -424,5 +520,19 @@ impl VideoToolboxDecoder {
 impl Drop for VideoToolboxDecoder {
     fn drop(&mut self) {
         self.teardown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::K_VT_DECODE_FRAME_DO_NOT_OUTPUT_FRAME;
+
+    #[test]
+    fn do_not_output_frame_flag_matches_macos_sdk_bit() {
+        // macOS SDK VideoToolbox/VTErrors.h:
+        //   kVTDecodeFrame_EnableAsynchronousDecompression = 1 << 0
+        //   kVTDecodeFrame_DoNotOutputFrame                = 1 << 1
+        //   kVTDecodeFrame_1xRealTimePlayback              = 1 << 2
+        assert_eq!(K_VT_DECODE_FRAME_DO_NOT_OUTPUT_FRAME, 1 << 1);
     }
 }
