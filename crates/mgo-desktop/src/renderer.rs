@@ -53,9 +53,12 @@ const UNIFORM_STRIDE: usize = 256;
 pub const IDLE_TOP_TRIGGER_ALPHA: f32 = 0.004;
 /// Maximum obsidian fill opacity of the single hover-bloom frame at `hover_progress == 1.0`.
 pub const HOVER_FRAME_FILL_ALPHA: f32 = 0.94;
-/// Maximum outer 1.0pt hairline opacity of the single hover-bloom frame at `hover_progress == 1.0`.
-pub const HOVER_FRAME_BORDER_ALPHA: f32 = 0.14;
-/// Subtle outer hairline width in logical points on the single hover-bloom frame.
+/// Constant subtle translucent white glass hairline opacity (`rgba(255, 255, 255, 0.16)`) tracing
+/// the outer edge of the single unified bloom frame at ALL progress values `p in [0.0..=1.0]`:
+/// hugs `screen_rect` tightly at idle (`p == 0.0`) and expands seamlessly outward with the dark
+/// border as `p: 0.0 -> 1.0`.
+pub const HOVER_FRAME_BORDER_ALPHA: f32 = 0.16;
+/// Subtle outer hairline width in logical points on the single unified bloom frame.
 pub const HOVER_FRAME_BORDER_WIDTH: f32 = 1.0;
 
 const QUAD_WGSL: &str = r#"
@@ -166,8 +169,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         );
         let sheen = (1.0 - in.uv.y) * 0.004;
         let body_rgb = u.fill_color.rgb + vec3<f32>(sheen, sheen, sheen);
-        var rgb = mix(body_rgb, u.border_color.rgb, border_cov * u.border_color.a);
-        var alpha = max(u.fill_color.a, border_cov * u.border_color.a);
+        let fill_a = u.fill_color.a;
+        let border_a = border_cov * u.border_color.a;
+        var alpha = border_a + fill_a * (1.0 - border_a);
+        var rgb = select(
+            u.border_color.rgb,
+            (u.border_color.rgb * border_a + body_rgb * fill_a * (1.0 - border_a)) / max(alpha, 0.0001),
+            fill_a > 0.001
+        );
 
         // External macOS traffic lights fade in cleanly (`alpha = hover_progress`) strictly inside
         // the newly revealed top bar (`pos.y <= cap_h`, strictly above `screen_rect.y`).
@@ -895,23 +904,28 @@ impl SurfaceRenderer {
             let (rim, border_w) =
                 resolve_bezel_rim_style(&tile.owner, tile.reconnecting, self.surface_is_srgb);
 
-            // When idle (`hover_progress == 0.0`), emit ZERO dark bezel/frame around `screen_rect`!
-            // When hovered (`hover_progress > 0.0`), ONE single unified dark obsidian frame
-            // (`fill alpha = 0.94 * p`, single `1.0pt` outer hairline `alpha = 0.14 * p`) smoothly
-            // blooms outward (+6pt sides/bottom) & upward (+36pt top) with fading macOS traffic
-            // lights strictly in `y < 36.0`.
+            // 1a. When hovered (`hover_progress > 0.0`), ONE single unified dark obsidian frame
+            //     body (`fill alpha = 0.94 * p`, ZERO dark border at idle `p == 0.0`!) smoothly
+            //     blooms outward (+6pt sides/bottom) & upward (+36pt top) behind `screen_rect`
+            //     with fading macOS traffic lights strictly in `y < 36.0`.
             if chrome_alpha > 0.001
                 && chrome.layout.shell_rect.w > 1.0
                 && chrome.layout.shell_rect.h > 1.0
             {
                 draws.push((
-                    build_hover_frame_uniform(logical_w, logical_h, chrome, self.surface_is_srgb),
+                    build_hover_frame_body_uniform(
+                        logical_w,
+                        logical_h,
+                        chrome,
+                        self.surface_is_srgb,
+                    ),
                     TexKind::Dummy,
                 ));
             }
 
-            // Stationary 100% unobstructed live video screen with platform-accurate rounded corners
-            // (`x = 6, y = 36, w = window_w - 12, h = window_h - 42`; NEVER moves a single pixel!).
+            // 1b. Stationary 100% unobstructed live video screen clipped to hardware-exact 4-corner
+            //     `screen_radii` (`x = 6, y = 36, w = window_w - 12, h = window_h - 42`; NEVER
+            //     moves a single pixel, and NEVER clips square-corner status-bar icons!).
             let screen_tex = if self.video_texture.is_some() {
                 TexKind::Video
             } else {
@@ -928,6 +942,23 @@ impl SurfaceRenderer {
                 ),
                 screen_tex,
             ));
+
+            // 1c. ONE single continuous subtle translucent white glass hairline
+            //     (`rgba(255, 255, 255, 0.16)`, 1.0pt) ALWAYS tracing the exact outer edge of the
+            //     unified bloom frame across ALL `p in [0.0..=1.0]`:
+            //     - At idle (`p == 0.0`): hugs `screen_rect` tightly with exact `screen_radii`!
+            //     - On hover (`p: 0.0 -> 1.0`): expands seamlessly outward with the dark border!
+            if chrome.layout.bezel_rect.w > 1.0 && chrome.layout.bezel_rect.h > 1.0 {
+                draws.push((
+                    build_hover_frame_hairline_uniform(
+                        logical_w,
+                        logical_h,
+                        chrome,
+                        self.surface_is_srgb,
+                    ),
+                    TexKind::Dummy,
+                ));
+            }
 
             // Native Retina analytical SDF touch-point circle composited strictly inside THIS
             // phone's rounded video viewport (ZERO draw call when cursor is outside/in chrome).
@@ -1158,11 +1189,13 @@ fn build_top_hover_hit_floor_uniform(
     }
 }
 
-/// Builds the Mode 3 single bloom-on-hover dark obsidian frame uniform for a live phone window:
-/// - `progress == 0.0`: `fill_color.a == 0.0`, `border_color.a == 0.0`, `rect == screen_rect`
-///   (completely invisible — ZERO black border in idle!).
-/// - `progress == 1.0`: `fill_color.a == 0.94`, `1.0pt` hairline `border_color.a == 0.14`,
-///   `rect == (0, 0, window_w, window_h)`, `top_r == 12.0`, `bottom_r == screen_radius + 6.0`.
+/// Builds the canonical Mode 3 single bloom-on-hover dark obsidian frame uniform for a live phone
+/// window with ONE continuous subtle white hairline across ALL `p in [0.0..=1.0]`:
+/// - `progress == 0.0`: `fill_color.a == 0.0` (ZERO black border!), `border_color.a == 0.16`
+///   (subtle translucent white glass edge), `rect == screen_rect`, `corner_radii == screen_radii`!
+/// - `progress == 1.0`: `fill_color.a == 0.94`, `border_color.a == 0.16` (the EXACT SAME hairline
+///   expanded outward), `rect == (0, 0, window_w, window_h)`, `top_r == 12.0`,
+///   `bottom_r == screen_bottom_r + 6.0`.
 fn build_hover_frame_uniform(
     logical_w: f32,
     logical_h: f32,
@@ -1175,11 +1208,7 @@ fn build_hover_frame_uniform(
         HOVER_FRAME_FILL_ALPHA * progress,
         surface_is_srgb,
     );
-    let border = srgb_rgba_for_surface(
-        [255, 255, 255],
-        HOVER_FRAME_BORDER_ALPHA * progress,
-        surface_is_srgb,
-    );
+    let border = srgb_rgba_for_surface([255, 255, 255], HOVER_FRAME_BORDER_ALPHA, surface_is_srgb);
     build_unified_bezel_uniform(
         logical_w,
         logical_h,
@@ -1189,6 +1218,41 @@ fn build_hover_frame_uniform(
         HOVER_FRAME_BORDER_WIDTH,
         surface_is_srgb,
     )
+}
+
+/// Body-only pass of the single bloom-on-hover frame drawn behind `screen_rect` when `p > 0.0`
+/// (with `border_color.a == 0.0` so the single continuous white hairline is rendered cleanly once
+/// on top by [`build_hover_frame_hairline_uniform`]).
+fn build_hover_frame_body_uniform(
+    logical_w: f32,
+    logical_h: f32,
+    chrome: OuterChromeRenderState<'_>,
+    surface_is_srgb: bool,
+) -> QuadUniform {
+    let mut u = build_hover_frame_uniform(logical_w, logical_h, chrome, surface_is_srgb);
+    u.border_color = [0.0; 4];
+    u.viewport[2] = 0.0;
+    u
+}
+
+/// Single continuous 1.0pt translucent white glass hairline (`rgba(255, 255, 255, 0.16)`) tracing
+/// the exact outer edge of `unified_bezel_at(p)` at ALL `p in [0.0..=1.0]` (`fill_color.a == 0.0`,
+/// zero traffic-light overdraw). Drawn after the video screen so at `p == 0.0..0.17` the hairline
+/// tightly hugs `screen_rect` without being occluded and expands seamlessly outward with the dark
+/// bloom frame.
+fn build_hover_frame_hairline_uniform(
+    logical_w: f32,
+    logical_h: f32,
+    chrome: OuterChromeRenderState<'_>,
+    surface_is_srgb: bool,
+) -> QuadUniform {
+    let mut u = build_hover_frame_uniform(logical_w, logical_h, chrome, surface_is_srgb);
+    u.fill_color = [0.0; 4];
+    // Suppress duplicate traffic-light draw in the hairline pass (body pass draws traffic lights).
+    u.params[2] = 0.0;
+    u.params[3] = 0.0;
+    u.extra[0] = 0.0;
+    u
 }
 
 fn build_screen_quad_uniform(
@@ -1204,14 +1268,14 @@ fn build_screen_quad_uniform(
         viewport: [
             logical_w,
             logical_h,
-            tile_layout.screen_radius,
+            tile_layout.screen_radii.max_radius(),
             rim_width.max(0.0),
         ],
         fill_color: [0.0, 0.0, 0.0, 1.0],
         border_color: rim_color,
         params: [1.0, 0.0, 1.0, 0.0],
         extra: [scale_factor.max(1.0), 0.0, 0.0, 0.0],
-        corner_radii: [tile_layout.screen_radius; 4],
+        corner_radii: tile_layout.screen_radii.to_wgsl_vec4(),
     }
 }
 
@@ -1268,7 +1332,7 @@ fn build_sdf_cursor_uniform(
         viewport: [
             logical_w,
             logical_h,
-            layout.screen_radius,
+            layout.screen_radii.max_radius(),
             cursor.scale_factor,
         ],
         fill_color: srgb_rgba_for_surface(cursor.fill_srgb.0, cursor.fill_srgb.1, surface_is_srgb),
@@ -1285,7 +1349,7 @@ fn build_sdf_cursor_uniform(
             cursor.shadow_max_alpha,
             1.0,
         ],
-        corner_radii: [layout.screen_radius; 4],
+        corner_radii: layout.screen_radii.to_wgsl_vec4(),
     }
 }
 
@@ -1375,6 +1439,7 @@ mod tests {
     use super::{
         HOVER_FRAME_BORDER_ALPHA, HOVER_FRAME_BORDER_WIDTH, HOVER_FRAME_FILL_ALPHA,
         IDLE_TOP_TRIGGER_ALPHA, OuterChromeRenderState, QUAD_WGSL, QuadUniform, UNIFORM_STRIDE,
+        build_hover_frame_body_uniform, build_hover_frame_hairline_uniform,
         build_hover_frame_uniform, build_screen_quad_uniform, build_sdf_cursor_uniform,
         build_top_hover_hit_floor_uniform, resolve_bezel_rim_style, select_transparent_alpha_mode,
         should_render_approval_pill,
@@ -1406,6 +1471,7 @@ mod tests {
                 remote_peer_id: None,
                 capabilities: DeviceCapabilities::default(),
                 detail: None,
+                display_corner_radii_px: Some([142.0; 4]),
             },
             session_id: Some(Uuid::new_v4()),
             owner: ControlOwner::Idle,
@@ -1562,36 +1628,55 @@ mod tests {
     }
 
     #[test]
-    fn single_hover_frame_is_zero_alpha_at_idle_and_blooms_outward_to_full_window_on_hover() {
+    fn single_hover_frame_has_zero_dark_fill_and_continuous_white_hairline_from_idle_to_hover() {
         assert_eq!(BEZEL_PAD, 0.0);
         assert_eq!(FRAME_PAD, 6.0);
         assert_eq!(OUTER_SHELL_MARGIN, 6.0);
-        for (spec, expected_screen_range) in [
+        assert!((HOVER_FRAME_BORDER_ALPHA - 0.16).abs() < 1e-6);
+        for (spec, expected_top_range) in [
             (
                 TileSpec {
-                    device_id: "ios:1".to_string(),
+                    device_id: "ios:12pro".to_string(),
                     device_width: 1170,
                     device_height: 2532,
                     platform: Some(Platform::Ios),
                     is_desktop: false,
+                    display_corner_radii_px: Some([142.0; 4]),
                 },
-                34.0_f32..=38.0_f32,
+                37.0_f32..=39.0_f32,
             ),
             (
                 TileSpec {
-                    device_id: "android:oppo".to_string(),
+                    device_id: "android:smartisan".to_string(),
+                    device_width: 1080,
+                    device_height: 2160,
+                    platform: Some(Platform::Android),
+                    is_desktop: false,
+                    display_corner_radii_px: Some([0.0; 4]),
+                },
+                0.0_f32..=0.0_f32,
+            ),
+            (
+                TileSpec {
+                    device_id: "android:pixel".to_string(),
                     device_width: 1080,
                     device_height: 2400,
                     platform: Some(Platform::Android),
                     is_desktop: false,
+                    display_corner_radii_px: Some([120.0, 120.0, 96.0, 96.0]),
                 },
-                18.0_f32..=22.0_f32,
+                30.0_f32..=36.0_f32,
             ),
         ] {
             let (vw, vh) = compute_ideal_window_size(Some(&spec), 1440.0, 900.0);
             let wl = compute_window_layout(vw, vh, Some(&spec));
             let tile = wl.tile.as_ref().expect("phone tile");
-            assert!(expected_screen_range.contains(&tile.screen_radius));
+            assert!(
+                expected_top_range.contains(&tile.screen_radii.top_left),
+                "{}: unexpected top_left radius {}",
+                spec.device_id,
+                tile.screen_radii.top_left
+            );
             assert!(!wl.chrome.header_rect.intersects(tile.screen_rect));
             assert!(
                 !wl.chrome
@@ -1599,7 +1684,7 @@ mod tests {
                     .intersects(tile.screen_rect)
             );
 
-            // Stationary live video screen quad: exact (6, 36, vw-12, vh-42), zero border in idle!
+            // Stationary live video screen quad: exact (6, 36, vw-12, vh-42), exact 4-corner WGSL radii!
             let (idle_rim, idle_rim_w) = resolve_bezel_rim_style(&ControlOwner::Idle, false, false);
             let u_screen = build_screen_quad_uniform(vw, vh, tile, idle_rim, idle_rim_w, 2.0);
             assert_eq!(u_screen.params[0], 1.0);
@@ -1607,12 +1692,13 @@ mod tests {
             assert!((u_screen.rect[1] - OUTER_HEADER_HEIGHT).abs() < 1e-4);
             assert!((u_screen.rect[2] - (vw - FRAME_PAD * 2.0)).abs() < 1e-4);
             assert!((u_screen.rect[3] - (vh - OUTER_HEADER_HEIGHT - FRAME_PAD)).abs() < 1e-4);
-            assert_eq!(u_screen.corner_radii, [tile.screen_radius; 4]);
+            assert_eq!(u_screen.corner_radii, tile.screen_radii.to_wgsl_vec4());
             assert_eq!(u_screen.viewport[3], 0.0);
             assert_eq!(u_screen.border_color[3], 0.0);
 
-            // 1. Idle (`progress == 0.0`): ZERO black border! Frame alpha == 0.0, border alpha == 0.0,
-            //    and frame rect == screen_rect with uniform screen_radius!
+            // 1. Idle (`progress == 0.0`): ZERO dark border (`fill_color.a == 0.0`), while ONE
+            //    continuous subtle translucent white hairline (`rgba(255, 255, 255, 0.16)`) hugs
+            //    `screen_rect` tightly with exact 4-corner `screen_radii`!
             let idle_state = OuterChromeRenderState {
                 layout: &wl.chrome,
                 alpha: 0.0,
@@ -1622,16 +1708,28 @@ mod tests {
             let u_idle = build_hover_frame_uniform(vw, vh, idle_state, false);
             assert_eq!(u_idle.params, [3.0, 0.0, 0.0, 0.0]);
             assert_eq!(u_idle.fill_color[3], 0.0);
-            assert_eq!(u_idle.border_color[3], 0.0);
+            assert!((u_idle.border_color[0] - 1.0).abs() < 1e-5);
+            assert!((u_idle.border_color[1] - 1.0).abs() < 1e-5);
+            assert!((u_idle.border_color[2] - 1.0).abs() < 1e-5);
+            assert!((u_idle.border_color[3] - HOVER_FRAME_BORDER_ALPHA).abs() < 1e-5);
             assert_eq!(u_idle.rect, u_screen.rect);
             assert_eq!(u_idle.extra[0], 0.0);
-            assert_eq!(u_idle.corner_radii, [tile.screen_radius; 4]);
+            assert_eq!(u_idle.corner_radii, tile.screen_radii.to_wgsl_vec4());
             assert_eq!(u_idle.viewport[2], HOVER_FRAME_BORDER_WIDTH);
             assert_eq!(u_idle.viewport[3], 2.0);
 
+            let u_idle_hairline = build_hover_frame_hairline_uniform(vw, vh, idle_state, false);
+            assert_eq!(u_idle_hairline.fill_color[3], 0.0);
+            assert!((u_idle_hairline.border_color[3] - HOVER_FRAME_BORDER_ALPHA).abs() < 1e-5);
+            assert_eq!(u_idle_hairline.rect, u_screen.rect);
+            assert_eq!(
+                u_idle_hairline.corner_radii,
+                tile.screen_radii.to_wgsl_vec4()
+            );
+
             // 2. Mid-bloom (`progress == 0.5`): smoothly expands halfway outward (+3pt sides/bottom,
-            //    +18pt top), top corners interpolate toward 12pt, bottom corners to screen_radius + 3pt,
-            //    fill alpha = 0.47, hairline alpha = 0.07!
+            //    +18pt top), top corners interpolate toward 12pt, bottom corners to screen_bottom + 3pt,
+            //    fill alpha = 0.47, and THE EXACT SAME white hairline stays constant at 0.16!
             let mid_state = OuterChromeRenderState {
                 layout: &wl.chrome,
                 alpha: 0.5,
@@ -1640,24 +1738,32 @@ mod tests {
             };
             let u_mid = build_hover_frame_uniform(vw, vh, mid_state, false);
             assert!((u_mid.fill_color[3] - HOVER_FRAME_FILL_ALPHA * 0.5).abs() < 1e-5);
-            assert!((u_mid.border_color[3] - HOVER_FRAME_BORDER_ALPHA * 0.5).abs() < 1e-5);
+            assert!((u_mid.border_color[3] - HOVER_FRAME_BORDER_ALPHA).abs() < 1e-5);
             assert!((u_mid.rect[0] - FRAME_PAD * 0.5).abs() < 1e-4);
             assert!((u_mid.rect[1] - OUTER_HEADER_HEIGHT * 0.5).abs() < 1e-4);
             assert!((u_mid.rect[2] - (vw - FRAME_PAD)).abs() < 1e-4);
             assert!(((u_mid.rect[1] + u_mid.rect[3]) - (vh - FRAME_PAD * 0.5)).abs() < 1e-4);
             assert!((u_mid.extra[0] - OUTER_HEADER_HEIGHT * 0.5).abs() < 1e-4);
-            let expected_mid_top_r = (tile.screen_radius + OUTER_SHELL_TOP_RADIUS) * 0.5;
-            let expected_mid_bottom_r = tile.screen_radius + FRAME_PAD * 0.5;
+            let expected_mid_tl = (tile.screen_radii.top_left + OUTER_SHELL_TOP_RADIUS) * 0.5;
+            let expected_mid_tr = (tile.screen_radii.top_right + OUTER_SHELL_TOP_RADIUS) * 0.5;
+            let expected_mid_bl = tile.screen_radii.bottom_left + FRAME_PAD * 0.5;
+            let expected_mid_br = tile.screen_radii.bottom_right + FRAME_PAD * 0.5;
             let [mid_tr, mid_br, mid_tl, mid_bl] = u_mid.corner_radii;
-            assert!((mid_tl - expected_mid_top_r).abs() < 1e-4);
-            assert!((mid_tr - expected_mid_top_r).abs() < 1e-4);
-            assert!((mid_bl - expected_mid_bottom_r).abs() < 1e-4);
-            assert!((mid_br - expected_mid_bottom_r).abs() < 1e-4);
+            assert!((mid_tl - expected_mid_tl).abs() < 1e-4);
+            assert!((mid_tr - expected_mid_tr).abs() < 1e-4);
+            assert!((mid_bl - expected_mid_bl).abs() < 1e-4);
+            assert!((mid_br - expected_mid_br).abs() < 1e-4);
+
+            // Body-only pass suppresses border (zero double hairline); hairline pass suppresses fill & traffic lights.
+            let u_mid_body = build_hover_frame_body_uniform(vw, vh, mid_state, false);
+            assert_eq!(u_mid_body.border_color[3], 0.0);
+            assert_eq!(u_mid_body.viewport[2], 0.0);
+            assert!((u_mid_body.fill_color[3] - HOVER_FRAME_FILL_ALPHA * 0.5).abs() < 1e-5);
 
             // 3. Fully bloomed (`progress == 1.0`): ONE single unified frame spanning (0, 0, vw, vh)
-            //    with crisp 12.0pt top corners, concentric `screen_radius + 6.0pt` bottom corners,
-            //    fill alpha = 0.94, 1.0pt outer hairline alpha = 0.14, and traffic lights centered
-            //    at (19/39/59, 18) strictly above screen_rect!
+            //    with crisp 12.0pt top corners, concentric `screen_bottom + 6.0pt` bottom corners,
+            //    fill alpha = 0.94, same 1.0pt outer white hairline alpha = 0.16, and traffic lights
+            //    centered at (19/39/59, 18) strictly above screen_rect!
             let full_state = OuterChromeRenderState {
                 layout: &wl.chrome,
                 alpha: 1.0,
@@ -1679,13 +1785,14 @@ mod tests {
             let [tr, br, tl, bl] = u_full.corner_radii;
             assert!((tl - OUTER_SHELL_TOP_RADIUS).abs() < 1e-4);
             assert!((tr - OUTER_SHELL_TOP_RADIUS).abs() < 1e-4);
-            assert!((bl - (tile.screen_radius + FRAME_PAD)).abs() < 1e-4);
-            assert!((br - (tile.screen_radius + FRAME_PAD)).abs() < 1e-4);
+            assert!((bl - (tile.screen_radii.bottom_left + FRAME_PAD)).abs() < 1e-4);
+            assert!((br - (tile.screen_radii.bottom_right + FRAME_PAD)).abs() < 1e-4);
 
             // 4. Invisible top hover hit floor (Mode 6) covers ONLY the top 36pt header strip
-            //    (`y in [0.0, 36.0)`); left/right/bottom 6pt margins stay strictly alpha = 0.0!
+            //    (`y in [0.0, 36.0)`); strictly zero RGB and ~1/255 alpha!
             let u_floor = build_top_hover_hit_floor_uniform(vw, vh, idle_state);
             assert_eq!(u_floor.params, [6.0, 0.0, IDLE_TOP_TRIGGER_ALPHA, 0.0]);
+            assert_eq!(u_floor.fill_color, [0.0; 4]);
             assert_eq!(u_floor.rect, [0.0, 0.0, vw, OUTER_HEADER_HEIGHT]);
             assert_eq!(
                 u_floor.corner_radii,
@@ -1702,6 +1809,7 @@ mod tests {
             device_height: 2400,
             platform: Some(Platform::Android),
             is_desktop: false,
+            display_corner_radii_px: Some([96.0, 96.0, 72.0, 72.0]),
         };
         let (vw, vh) = compute_ideal_window_size(Some(&spec), 1440.0, 900.0);
         let wl = compute_window_layout(vw, vh, Some(&spec));
@@ -1728,7 +1836,11 @@ mod tests {
                 tile.screen_rect.h
             ]
         );
-        assert_eq!(u_hover.viewport, [vw, vh, tile.screen_radius, 2.0]);
+        assert_eq!(
+            u_hover.viewport,
+            [vw, vh, tile.screen_radii.max_radius(), 2.0]
+        );
+        assert_eq!(u_hover.corner_radii, tile.screen_radii.to_wgsl_vec4());
 
         let pressed_3x = SdfTouchCursor::from_logical((lx, ly), 3.0, TouchCursorStyle::Pressed);
         let u_pressed = build_sdf_cursor_uniform(vw, vh, tile, pressed_3x, true);

@@ -411,6 +411,7 @@ impl ControlBackend for AndroidSelfBackend {
                         .unwrap_or("accessibility+app_process"),
                     ANDROID_SELF_ABSTRACT_SOCKET
                 )),
+                display_corner_radii_px: None,
             }],
             _ => vec![MobileSelfBackend::descriptor_for(
                 Platform::Android,
@@ -712,6 +713,7 @@ impl ControlBackend for IosSelfBackend {
                         detail: Some(
                             "iOS localhost MIT MgoRunnerServer active (Developer Mode / non-App-Store XCUITest boundary)".into(),
                         ),
+                        display_corner_radii_px: None,
                     }];
                 }
                 vec![MobileSelfBackend::descriptor_for(
@@ -1011,6 +1013,7 @@ impl ControlBackend for HarmonySelfBackend {
                     "HarmonyOS on-device loopback IPC bridge ready ({})",
                     resp.bridge.as_deref().unwrap_or("accessibility+uitest")
                 )),
+                display_corner_radii_px: None,
             }],
             _ => vec![MobileSelfBackend::descriptor_for(
                 Platform::HarmonyOs,
@@ -1249,6 +1252,7 @@ impl MobileSelfBackend {
                 detail: Some(
                     "Direction C1 fail-closed: on-device Android AccessibilityService / app_process bridge not connected (unverified on hardware)".into(),
                 ),
+                display_corner_radii_px: None,
             },
             Platform::HarmonyOs => DeviceDescriptor {
                 id: HarmonySelfBackend::DEVICE_ID.to_string(),
@@ -1268,6 +1272,7 @@ impl MobileSelfBackend {
                 detail: Some(
                     "Direction C3 fail-closed: on-device HarmonyOS Accessibility / uitest IPC bridge not connected (unverified on hardware)".into(),
                 ),
+                display_corner_radii_px: None,
             },
             _ => DeviceDescriptor {
                 id: IosSelfBackend::DEVICE_ID.to_string(),
@@ -1287,6 +1292,7 @@ impl MobileSelfBackend {
                 detail: Some(
                     "Direction C2 iOS boundary (fail-closed): iOS App Sandbox prohibits cross-app touch injection; requires Developer Mode localhost MIT MgoRunnerServer XCUITest bridge (non-App-Store)".into(),
                 ),
+                display_corner_radii_px: None,
             },
         }
     }

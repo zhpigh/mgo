@@ -189,6 +189,7 @@ impl MockBackend {
                 remote_peer_id: None,
                 capabilities: caps.clone(),
                 detail: Some("explicit --mock device; NOT real hardware evidence".to_string()),
+                display_corner_radii_px: None,
             };
             map.insert(
                 phone.id.clone(),
@@ -209,6 +210,7 @@ impl MockBackend {
                     remote_peer_id: None,
                     capabilities: caps,
                     detail: Some("explicit --mock device; NOT real hardware evidence".to_string()),
+                    display_corner_radii_px: None,
                 };
                 map.insert(
                     desktop.id.clone(),
@@ -233,6 +235,7 @@ impl MockBackend {
                     remote_peer_id: None,
                     capabilities: caps.clone(),
                     detail: Some("explicit --mock device; NOT real hardware evidence".to_string()),
+                    display_corner_radii_px: None,
                 };
                 map.insert(id, Arc::new(Mutex::new(MockDeviceState::new(dev))));
             }
@@ -251,6 +254,7 @@ impl MockBackend {
                     remote_peer_id: None,
                     capabilities: caps.clone(),
                     detail: Some("explicit --mock device; NOT real hardware evidence".to_string()),
+                    display_corner_radii_px: None,
                 };
                 map.insert(id, Arc::new(Mutex::new(MockDeviceState::new(dev))));
             }

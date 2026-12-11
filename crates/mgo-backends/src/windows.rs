@@ -712,6 +712,7 @@ impl ControlBackend for WindowsDesktopBackend {
                     human_preemption: true,
                 },
                 detail: Some(detail),
+                display_corner_radii_px: None,
             }]
         }
         #[cfg(not(target_os = "windows"))]

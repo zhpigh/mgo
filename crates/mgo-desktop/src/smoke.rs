@@ -107,6 +107,7 @@ pub async fn run_smoke_mock(mock_devices: usize) -> Result<SmokeMetrics, String>
             device_height: snap.descriptor.height,
             platform: Some(snap.descriptor.platform),
             is_desktop: snap.is_desktop(),
+            display_corner_radii_px: snap.descriptor.display_corner_radii_px,
         };
         let (win_w, win_h) = compute_ideal_window_size(Some(&spec), 1440.0, 900.0);
         let pos = planner.plan_next(win_w, win_h, &placed_rects);

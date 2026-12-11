@@ -346,6 +346,7 @@ pub fn build_wayland_device_descriptor(
             detail: Some(format!(
                 "WaylandSessionUnsupported: Wayland session ({wayland_display}) detected, but xdg-desktop-portal (org.freedesktop.portal.Desktop) and grim are unavailable; failing closed"
             )),
+            display_corner_radii_px: None,
         };
     }
 
@@ -418,6 +419,7 @@ pub fn build_wayland_device_descriptor(
         detail: Some(format!(
             "Wayland ({wayland_display}) xdg-desktop-portal [{iface_summary}]; {stream_note}; {input_note}"
         )),
+        display_corner_radii_px: None,
     }
 }
 
@@ -1671,6 +1673,7 @@ impl ControlBackend for LinuxDesktopBackend {
                         human_preemption: true,
                     },
                     detail: Some(reason),
+                    display_corner_radii_px: None,
                 }],
                 LinuxDisplaySession::Wayland {
                     wayland_display, ..
@@ -1731,6 +1734,7 @@ impl ControlBackend for LinuxDesktopBackend {
                                     human_preemption: true,
                                 },
                                 detail: Some(detail),
+                                display_corner_radii_px: None,
                             }]
                         }
                         None => vec![DeviceDescriptor {
@@ -1749,6 +1753,7 @@ impl ControlBackend for LinuxDesktopBackend {
                                 ..Default::default()
                             },
                             detail: Some(format!("X11 display {disp} unreachable (fail-closed)")),
+                            display_corner_radii_px: None,
                         }],
                     }
                 }

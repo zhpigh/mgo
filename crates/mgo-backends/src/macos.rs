@@ -385,6 +385,7 @@ impl ControlBackend for MacosDesktopBackend {
                 } else {
                     Some("TCC Accessibility not granted (fail-closed; read-only check)".to_string())
                 },
+                display_corner_radii_px: None,
             }]
         }
         #[cfg(not(target_os = "macos"))]

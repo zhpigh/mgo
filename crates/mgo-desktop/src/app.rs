@@ -1022,6 +1022,7 @@ impl InteractionState {
         self.last_sent_move = None;
         let had_hover = self.hover_chrome.set_target(false, now)
             || self.hover_chrome.alpha() > 0.001
+            || self.hover_chrome.is_animating()
             || self.hovering_traffic_lights;
         self.hovering_traffic_lights = false;
         self.modifiers = Modifiers::default();
@@ -1044,6 +1045,7 @@ impl InteractionState {
         self.trackpad.reset();
         let had_hover = self.hover_chrome.set_target(false, now)
             || self.hover_chrome.alpha() > 0.001
+            || self.hover_chrome.is_animating()
             || self.hovering_traffic_lights;
         self.hovering_traffic_lights = false;
         let effects =
@@ -1274,6 +1276,7 @@ impl PhoneWindow {
             device_height: t.device_height,
             platform: t.platform,
             is_desktop: t.is_desktop,
+            display_corner_radii_px: t.display_corner_radii_px,
         })
     }
 
@@ -1416,6 +1419,7 @@ impl MirrorApp {
             device_height,
             platform: Some(tile.descriptor.platform),
             is_desktop: tile.is_desktop(),
+            display_corner_radii_px: tile.descriptor.display_corner_radii_px,
         }
     }
 
@@ -1478,7 +1482,10 @@ impl MirrorApp {
 
         #[cfg(target_os = "macos")]
         {
-            attrs = attrs.with_has_shadow(true);
+            // Disable NSWindow rectangular shadow on transparent frameless phone windows so macOS
+            // WindowServer never draws a ghost rectangular box around the invisible 36pt top
+            // hover-hit strip when a phone window is clicked/focused.
+            attrs = attrs.with_has_shadow(false);
         }
         #[cfg(target_os = "linux")]
         {
@@ -1669,6 +1676,16 @@ impl MirrorApp {
                     if let Some(gpu) = self.gpu.as_ref() {
                         pw.resize_to_ideal(gpu, Some(&spec));
                     }
+                } else if pw
+                    .layout
+                    .tile
+                    .as_ref()
+                    .and_then(|t| t.display_corner_radii_px)
+                    != spec.display_corner_radii_px
+                {
+                    let (vw, vh, _) = pw.logical_viewport();
+                    pw.layout = compute_window_layout(vw, vh, Some(&spec));
+                    pw.needs_redraw = true;
                 }
             }
 
@@ -2416,6 +2433,7 @@ mod tests {
                 remote_peer_id: None,
                 capabilities: DeviceCapabilities::default(),
                 detail: None,
+                display_corner_radii_px: None,
             },
             session_id: Some(Uuid::new_v4()),
             owner: ControlOwner::Idle,
@@ -2447,6 +2465,7 @@ mod tests {
             device_height: h,
             platform,
             is_desktop: false,
+            display_corner_radii_px: None,
         };
         let (vw, vh) = compute_ideal_window_size(Some(&spec), 1440.0, 900.0);
         let wl = compute_window_layout(vw, vh, Some(&spec));
@@ -3530,7 +3549,7 @@ mod tests {
         assert!((tile.screen_rect.w - (vw - FRAME_PAD * 2.0)).abs() < 1e-4);
         assert!((tile.screen_rect.h - (vh - OUTER_HEADER_HEIGHT - FRAME_PAD)).abs() < 1e-4);
         assert_eq!(tile.bezel_rect, tile.screen_rect);
-        assert_eq!(tile.bezel_radius, tile.screen_radius);
+        assert_eq!(tile.bezel_radii, tile.screen_radii);
 
         let mut st = InteractionState {
             window_focused: true,
@@ -3542,8 +3561,7 @@ mod tests {
         assert_eq!(st.hover_chrome().alpha(), 0.0);
         let idle = chrome.unified_bezel_at(st.hover_chrome().alpha());
         assert_eq!(idle.rect, tile.screen_rect);
-        assert_eq!(idle.radii.top_left, tile.screen_radius);
-        assert_eq!(idle.radii.bottom_left, tile.screen_radius);
+        assert_eq!(idle.radii, tile.screen_radii);
 
         // Clicking idle transparent 6pt left margin MUST be ignored (zero dark border in idle!).
         let left_margin_pt = (2.0_f64 * 2.0, (tile.screen_rect.y + 100.0) as f64 * 2.0);
@@ -3566,10 +3584,13 @@ mod tests {
         assert!(mid.rect.y > 0.0 && mid.rect.y < OUTER_HEADER_HEIGHT);
         assert!(mid.rect.right() > tile.screen_rect.right() && mid.rect.right() < vw);
         assert!(mid.rect.bottom() > tile.screen_rect.bottom() && mid.rect.bottom() < vh);
-        assert!((mid.radii.bottom_left - (tile.screen_radius + FRAME_PAD * p_mid)).abs() < 1e-4);
+        assert!(
+            (mid.radii.bottom_left - (tile.screen_radii.bottom_left + FRAME_PAD * p_mid)).abs()
+                < 1e-4
+        );
 
         // 3. Settled at 160ms+ -> single unified frame spans exact (0, 0, vw, vh) with 12pt top
-        //    corners and concentric `screen_radius + 6.0pt` bottom corners!
+        //    corners and concentric `screen_bottom_r + 6.0pt` bottom corners!
         let (p_full, anim_full) = st.hover_chrome.advance(t0 + Duration::from_millis(200));
         assert_eq!(p_full, 1.0);
         assert!(!anim_full);
@@ -3579,7 +3600,9 @@ mod tests {
         assert!((full.rect.w - vw).abs() < 1e-4);
         assert!((full.rect.h - vh).abs() < 1e-4);
         assert!((full.radii.top_left - OUTER_SHELL_TOP_RADIUS).abs() < 1e-4);
-        assert!((full.radii.bottom_left - (tile.screen_radius + FRAME_PAD)).abs() < 1e-4);
+        assert!(
+            (full.radii.bottom_left - (tile.screen_radii.bottom_left + FRAME_PAD)).abs() < 1e-4
+        );
 
         // Clicking revealed 6pt bloom frame drags the window cleanly!
         assert_eq!(
@@ -3612,7 +3635,68 @@ mod tests {
         assert!(!anim_ret);
         let retracted = chrome.unified_bezel_at(p_retracted);
         assert_eq!(retracted.rect, tile.screen_rect);
-        assert_eq!(retracted.radii.top_left, tile.screen_radius);
-        assert_eq!(retracted.radii.bottom_left, tile.screen_radius);
+        assert_eq!(retracted.radii, tile.screen_radii);
+    }
+
+    #[test]
+    fn click_focused_phone_then_hover_top_header_then_cursor_left_retracts_cleanly_to_zero_fill() {
+        use crate::layout::OUTER_HEADER_HEIGHT;
+        use crate::renderer::HOVER_FRAME_FILL_ALPHA;
+
+        let t0 = Instant::now();
+        let now = 20_000_000u64;
+        let (_vw, _vh, wl) = single_phone_layout("android:oppo", 1080, 2400);
+        let tile = wl.tile.as_ref().expect("phone tile");
+        let tile_snap = make_tile_snapshot("android:oppo", None);
+        let chrome = &wl.chrome;
+
+        let mut st = InteractionState {
+            window_focused: true,
+            cursor_inside_window: true,
+            ..Default::default()
+        };
+
+        // 1. User clicks inside the phone screen (focusing the window).
+        let center_pt = (
+            (tile.screen_rect.x + tile.screen_rect.w * 0.5) as f64 * 2.0,
+            (tile.screen_rect.y + tile.screen_rect.h * 0.5) as f64 * 2.0,
+        );
+        assert!(matches!(
+            route_pointer_press(Some(&tile_snap), &wl, 0.0, center_pt, 2.0, now),
+            PointerPressOutcome::PhoneTouch { .. }
+        ));
+
+        // 2. User moves cursor into top 36pt header -> reveals dark bloom frame.
+        let header_pt = (
+            (tile.screen_rect.x + tile.screen_rect.w * 0.5) as f64 * 2.0,
+            (OUTER_HEADER_HEIGHT * 0.5) as f64 * 2.0,
+        );
+        assert!(st.sync_hover_chrome(chrome, header_pt, 2.0, t0));
+        let (p_revealed, _) = st.hover_chrome.advance(t0 + Duration::from_millis(200));
+        assert_eq!(p_revealed, 1.0);
+        assert!(st.hover_chrome.target_revealed());
+
+        // 3. User swiftly moves cursor out of the top/side of the window (`WindowEvent::CursorLeft`).
+        let t_leave = t0 + Duration::from_millis(210);
+        let (needs_chrome_redraw, effects) = st.on_cursor_left(header_pt, t_leave);
+        assert!(
+            needs_chrome_redraw,
+            "CursorLeft MUST schedule chrome hide redraw"
+        );
+        assert!(!st.cursor_inside_window);
+        assert!(!st.hover_chrome.target_revealed());
+        assert!(st.os_cursor_visible);
+        let _ = effects;
+
+        // 4. Animation advances cleanly all the way down to alpha == 0.0 (zero dark background left!).
+        let (p_mid, anim_mid) = st.hover_chrome.advance(t_leave + Duration::from_millis(60));
+        assert!(anim_mid && p_mid > 0.0 && p_mid < 1.0);
+        let (p_end, anim_end) = st
+            .hover_chrome
+            .advance(t_leave + Duration::from_millis(220));
+        assert_eq!(p_end, 0.0);
+        assert!(!anim_end);
+        assert_eq!(HOVER_FRAME_FILL_ALPHA * p_end, 0.0);
+        assert_eq!(chrome.unified_bezel_at(p_end).rect, tile.screen_rect);
     }
 }

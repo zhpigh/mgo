@@ -58,6 +58,8 @@ struct XcDeviceEntry {
     platform: Option<String>,
     available: Option<bool>,
     simulator: Option<bool>,
+    #[serde(rename = "modelCode")]
+    model_code: Option<String>,
     #[cfg(target_os = "macos")]
     interface: Option<String>,
 }
@@ -79,6 +81,109 @@ pub struct RunnerHealth {
     pub screen_pixels: Option<RunnerDimensions>,
     #[serde(default)]
     pub scale: Option<f64>,
+    #[serde(default)]
+    pub product_type: Option<String>,
+    #[serde(default)]
+    pub display_corner_radius_px: Option<f32>,
+    #[serde(default)]
+    pub display_corner_radius_pt: Option<f32>,
+}
+
+/// Maps an Apple hardware ProductType (e.g. `"iPhone13,3"`, `"iPhone17,1"`, `"iPhone14,6"`,
+/// `"iPad16,3"`) to its exact published physical display corner radii `[tl, tr, br, bl]` in
+/// physical device pixels (`pt * scale`).
+///
+/// Home-button iPhones (SE 1/2/3, 6/7/8) and Home-button iPads return `Some([0.0; 4])` so square
+/// displays never clip status-bar or corner UI. Unknown identifiers return `None`.
+pub fn ios_display_corner_radii_px_for_product_type(product_type: &str) -> Option<[f32; 4]> {
+    let pt = product_type.trim();
+    if pt.is_empty() {
+        return None;
+    }
+
+    let radius_px: f32 =
+        match pt {
+            // iPhone X / XS / 11 Pro (39.0pt @3x = 117px)
+            "iPhone10,3" | "iPhone10,6" | "iPhone11,2" | "iPhone12,3" => 117.0,
+            // iPhone XS Max / 11 Pro Max (39.0pt @3x = 117px)
+            "iPhone11,4" | "iPhone11,6" | "iPhone12,5" => 117.0,
+            // iPhone XR / 11 (41.5pt @2x = 83px)
+            "iPhone11,8" | "iPhone12,1" => 83.0,
+            // iPhone 12 mini / 13 mini (44.0pt @3x = 132px)
+            "iPhone13,1" | "iPhone14,4" => 132.0,
+            // iPhone 12 / 12 Pro / 13 / 13 Pro / 14 / 16e (47.33pt @3x = 142px)
+            "iPhone13,2" | "iPhone13,3" | "iPhone14,2" | "iPhone14,5" | "iPhone14,7"
+            | "iPhone17,5" => 142.0,
+            // iPhone 12 Pro Max / 13 Pro Max / 14 Plus (53.33pt @3x = 160px)
+            "iPhone13,4" | "iPhone14,3" | "iPhone14,8" => 160.0,
+            // iPhone 14 Pro / 14 Pro Max / 15 / 15 Plus / 15 Pro / 15 Pro Max / 16 / 16 Plus (55.0pt @3x = 165px)
+            "iPhone15,2" | "iPhone15,3" | "iPhone15,4" | "iPhone15,5" | "iPhone16,1"
+            | "iPhone16,2" | "iPhone17,3" | "iPhone17,4" => 165.0,
+            // iPhone 16 Pro / 16 Pro Max / 17 family (62.0pt @3x = 186px)
+            "iPhone17,1" | "iPhone17,2" | "iPhone18,1" | "iPhone18,2" | "iPhone18,3"
+            | "iPhone18,4" => 186.0,
+            // Home-button iPhones: SE 2nd gen (iPhone12,8), SE 3rd gen (iPhone14,6), 8 / 8 Plus
+            "iPhone10,1" | "iPhone10,2" | "iPhone10,4" | "iPhone10,5" | "iPhone12,8"
+            | "iPhone14,6" => 0.0,
+            _ => {
+                if let Some(rest) = pt.strip_prefix("iPhone") {
+                    let major: u32 = rest.split(',').next()?.parse().ok()?;
+                    if major <= 9 {
+                        // iPhone 1 through iPhone 7 / SE 1st gen all have flat square displays.
+                        0.0
+                    } else {
+                        return None;
+                    }
+                } else {
+                    let rest = pt.strip_prefix("iPad")?;
+                    let major: u32 = rest.split(',').next()?.parse().ok()?;
+                    if major <= 7 || major == 11 || major == 12 {
+                        // Home-button iPads (including iPad 9th gen iPad12,x, Air 3 / mini 5 iPad11,x).
+                        0.0
+                    } else {
+                        // Modern rounded iPads (Pro 2018+ iPad8,x, Air 4+, mini 6+, 10th gen+: 18.0pt @2x = 36px).
+                        36.0
+                    }
+                }
+            }
+        };
+
+    Some([radius_px; 4])
+}
+
+/// Resolves exact iOS physical display corner radii `[tl, tr, br, bl]` in pixels, preferring
+/// runtime `UIScreen.main` measurements from the XCUITest runner `/health` payload when present,
+/// and otherwise mapping Apple's hardware ProductType (`xcdevice` `modelCode` or runner `uname`).
+pub fn resolve_ios_display_corner_radii_px(
+    product_type: Option<&str>,
+    runner: Option<&RunnerHealth>,
+) -> Option<[f32; 4]> {
+    if let Some(h) = runner {
+        if let Some(px) = h.display_corner_radius_px
+            && px.is_finite()
+            && (0.0..=400.0).contains(&px)
+        {
+            return Some([px; 4]);
+        }
+        if let Some(pt) = h.display_corner_radius_pt
+            && pt.is_finite()
+            && (0.0..=120.0).contains(&pt)
+            && let Some(scale) = h.scale
+            && scale.is_finite()
+            && scale > 0.0
+            && scale <= 6.0
+        {
+            let px = (pt * scale as f32).round();
+            return Some([px; 4]);
+        }
+    }
+    product_type
+        .and_then(ios_display_corner_radii_px_for_product_type)
+        .or_else(|| {
+            runner
+                .and_then(|h| h.product_type.as_deref())
+                .and_then(ios_display_corner_radii_px_for_product_type)
+        })
 }
 
 /// Default per-UDID TTL for caching positive `/health` responses (1500ms) so rapid or
@@ -1104,6 +1209,8 @@ pub fn build_ios_device_descriptor_with_transport(
         "discovered via xcdevice (read-only); CoreMediaIO video & XCUITest runner unavailable (fail-closed)".to_string()
     };
 
+    let display_corner_radii_px = resolve_ios_display_corner_radii_px(None, runner);
+
     DeviceDescriptor {
         id: format!("ios:{udid}"),
         name: name.to_string(),
@@ -1128,6 +1235,7 @@ pub fn build_ios_device_descriptor_with_transport(
             human_preemption: true,
         },
         detail: Some(detail),
+        display_corner_radii_px,
     }
 }
 
@@ -1733,7 +1841,11 @@ impl IosBackend {
             .map(|e| {
                 let avail = e.available.unwrap_or(false);
                 let name = e.name.unwrap_or_else(|| e.identifier.clone());
-                build_ios_device_descriptor(&e.identifier, &name, node_id, avail, false, None)
+                let mut desc =
+                    build_ios_device_descriptor(&e.identifier, &name, node_id, avail, false, None);
+                desc.display_corner_radii_px =
+                    resolve_ios_display_corner_radii_px(e.model_code.as_deref(), None);
+                desc
             })
             .collect()
     }
@@ -2313,6 +2425,10 @@ impl ControlBackend for IosBackend {
                         usb_attached,
                         has_capture,
                         true,
+                        runner_health.as_ref(),
+                    );
+                    desc.display_corner_radii_px = resolve_ios_display_corner_radii_px(
+                        e.model_code.as_deref(),
                         runner_health.as_ref(),
                     );
                     if desc.width == 0
@@ -3435,6 +3551,9 @@ mod tests {
                 height: 2532,
             }),
             scale: Some(3.0),
+            product_type: None,
+            display_corner_radius_px: None,
+            display_corner_radius_pt: None,
         };
         let full = build_ios_device_descriptor(
             "UDID-1",
@@ -4202,6 +4321,9 @@ mod tests {
                 height: 2532,
             }),
             scale: Some(3.0),
+            product_type: None,
+            display_corner_radius_px: None,
+            display_corner_radius_pt: None,
         };
 
         // 1. Cold miss invokes probe once and caches within TTL
@@ -5004,6 +5126,9 @@ mod tests {
                 height: 2532,
             }),
             scale: Some(3.0),
+            product_type: None,
+            display_corner_radius_px: None,
+            display_corner_radius_pt: None,
         };
         let runner_fallback = build_ios_device_descriptor_with_transport(
             "00008101-WIFI-ONLY",
@@ -5161,5 +5286,197 @@ mod tests {
         assert!(!alive.load(Ordering::Acquire));
         assert!(*shutdown_rx.borrow_and_update());
         assert_eq!(active_producers.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn apple_product_type_table_maps_exact_hardware_corner_radii_in_pixels() {
+        // iPhone X / XS / 11 Pro / XS Max / 11 Pro Max (39.0pt @3x = 117px)
+        for pt in [
+            "iPhone10,3",
+            "iPhone10,6",
+            "iPhone11,2",
+            "iPhone11,4",
+            "iPhone11,6",
+            "iPhone12,3",
+            "iPhone12,5",
+        ] {
+            assert_eq!(
+                ios_display_corner_radii_px_for_product_type(pt),
+                Some([117.0; 4]),
+                "unexpected radius for {pt}"
+            );
+        }
+
+        // iPhone XR / 11 (41.5pt @2x = 83px)
+        for pt in ["iPhone11,8", "iPhone12,1"] {
+            assert_eq!(
+                ios_display_corner_radii_px_for_product_type(pt),
+                Some([83.0; 4])
+            );
+        }
+
+        // iPhone 12 mini / 13 mini (44.0pt @3x = 132px)
+        for pt in ["iPhone13,1", "iPhone14,4"] {
+            assert_eq!(
+                ios_display_corner_radii_px_for_product_type(pt),
+                Some([132.0; 4])
+            );
+        }
+
+        // iPhone 12 / 12 Pro / 13 / 13 Pro / 14 / 16e (47.33pt @3x = 142px)
+        for pt in [
+            "iPhone13,2",
+            "iPhone13,3",
+            "iPhone14,2",
+            "iPhone14,5",
+            "iPhone14,7",
+            "iPhone17,5",
+        ] {
+            assert_eq!(
+                ios_display_corner_radii_px_for_product_type(pt),
+                Some([142.0; 4])
+            );
+        }
+
+        // iPhone 12 Pro Max / 13 Pro Max / 14 Plus (53.33pt @3x = 160px)
+        for pt in ["iPhone13,4", "iPhone14,3", "iPhone14,8"] {
+            assert_eq!(
+                ios_display_corner_radii_px_for_product_type(pt),
+                Some([160.0; 4])
+            );
+        }
+
+        // iPhone 14 Pro / 15 / 15 Pro / 16 / 16 Plus (55.0pt @3x = 165px)
+        for pt in [
+            "iPhone15,2",
+            "iPhone15,3",
+            "iPhone15,4",
+            "iPhone15,5",
+            "iPhone16,1",
+            "iPhone16,2",
+            "iPhone17,3",
+            "iPhone17,4",
+        ] {
+            assert_eq!(
+                ios_display_corner_radii_px_for_product_type(pt),
+                Some([165.0; 4])
+            );
+        }
+
+        // iPhone 16 Pro / 16 Pro Max (62.0pt @3x = 186px)
+        for pt in ["iPhone17,1", "iPhone17,2"] {
+            assert_eq!(
+                ios_display_corner_radii_px_for_product_type(pt),
+                Some([186.0; 4])
+            );
+        }
+
+        // Home-button iPhones (SE 1/2/3, 6/7/8): exact 0.0px square corners!
+        for pt in [
+            "iPhone8,4",
+            "iPhone9,1",
+            "iPhone10,1",
+            "iPhone12,8",
+            "iPhone14,6",
+        ] {
+            assert_eq!(
+                ios_display_corner_radii_px_for_product_type(pt),
+                Some([0.0; 4]),
+                "home-button iPhone {pt} must have 0.0px square corners"
+            );
+        }
+
+        // Modern rounded iPads (18.0pt @2x = 36px) vs Home-button iPads (0.0px)
+        assert_eq!(
+            ios_display_corner_radii_px_for_product_type("iPad8,1"),
+            Some([36.0; 4])
+        );
+        assert_eq!(
+            ios_display_corner_radii_px_for_product_type("iPad16,3"),
+            Some([36.0; 4])
+        );
+        assert_eq!(
+            ios_display_corner_radii_px_for_product_type("iPad12,1"),
+            Some([0.0; 4])
+        );
+        assert_eq!(
+            ios_display_corner_radii_px_for_product_type("iPad7,11"),
+            Some([0.0; 4])
+        );
+        assert_eq!(
+            ios_display_corner_radii_px_for_product_type("UnknownDevice1,1"),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_ios_corner_radii_prefers_runner_measurement_and_parses_xcdevice_model_code() {
+        let xcdevice_json = r#"[
+            {
+                "identifier": "00008101-000D0D9622B9003A",
+                "name": "Test iPhone 12 Pro",
+                "platform": "com.apple.platform.iphoneos",
+                "available": true,
+                "simulator": false,
+                "modelCode": "iPhone13,3"
+            },
+            {
+                "identifier": "00008110-SE3",
+                "name": "iPhone SE 3",
+                "platform": "com.apple.platform.iphoneos",
+                "available": true,
+                "simulator": false,
+                "modelCode": "iPhone14,6"
+            }
+        ]"#;
+        let devices = IosBackend::parse_xcdevice_json(xcdevice_json, "node-mac");
+        assert_eq!(devices.len(), 2);
+        assert_eq!(
+            devices[0].display_corner_radii_px,
+            Some([142.0, 142.0, 142.0, 142.0])
+        );
+        assert_eq!(
+            devices[1].display_corner_radii_px,
+            Some([0.0, 0.0, 0.0, 0.0])
+        );
+
+        // Runner-measured physical pixels take precedence over static table lookup.
+        let runner_measured = RunnerHealth {
+            ok: true,
+            runner: Some("mgo-ios-xcuitest".into()),
+            screen_points: None,
+            screen_pixels: None,
+            scale: Some(3.0),
+            product_type: Some("iPhone13,3".into()),
+            display_corner_radius_px: Some(144.0),
+            display_corner_radius_pt: Some(47.33),
+        };
+        assert_eq!(
+            resolve_ios_display_corner_radii_px(Some("iPhone13,3"), Some(&runner_measured)),
+            Some([144.0; 4])
+        );
+
+        // Runner pt * scale fallback when px is omitted.
+        let runner_pt = RunnerHealth {
+            display_corner_radius_px: None,
+            display_corner_radius_pt: Some(55.0),
+            ..runner_measured.clone()
+        };
+        assert_eq!(
+            resolve_ios_display_corner_radii_px(None, Some(&runner_pt)),
+            Some([165.0; 4])
+        );
+
+        // Runner product_type fallback (e.g. Windows without xcdevice).
+        let runner_pt_only = RunnerHealth {
+            display_corner_radius_px: None,
+            display_corner_radius_pt: None,
+            product_type: Some("iPhone17,1".into()),
+            ..runner_measured
+        };
+        assert_eq!(
+            resolve_ios_display_corner_radii_px(None, Some(&runner_pt_only)),
+            Some([186.0; 4])
+        );
     }
 }

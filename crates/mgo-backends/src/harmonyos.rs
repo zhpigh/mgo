@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 const HDC_DISCOVER_TIMEOUT: Duration = Duration::from_secs(5);
 const HDC_PARAM_TIMEOUT: Duration = Duration::from_secs(2);
+const HDC_DISPLAY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const HDC_CAPTURE_TIMEOUT: Duration = Duration::from_secs(8);
 const HDC_ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 const HDC_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -971,6 +972,55 @@ async fn remove_stream_if_matching_id(
     }
 }
 
+/// Parses hardware display corner radii `[top_left, top_right, bottom_right, bottom_left]`
+/// in physical pixels from `hdc shell hidumper -s DisplayManagerService` output.
+///
+/// Zero-clipping rule: if no positive corner radius is reported (or radius is 0), returns
+/// `[0.0, 0.0, 0.0, 0.0]` so edge status-bar icons are NEVER clipped.
+pub fn parse_harmony_display_corner_radii_px(hidumper_output: &str) -> [f32; 4] {
+    // 1. Android-style per-corner RoundedCorners block if surfaced by compatibility layer.
+    if hidumper_output.contains("RoundedCorners{[") {
+        return crate::android::parse_android_display_corner_radii_px(hidumper_output);
+    }
+
+    // 2. Look for `cornerRadius` / `roundedCornerRadius` numeric values.
+    for line in hidumper_output.lines() {
+        let lower = line.to_ascii_lowercase();
+        if !(lower.contains("cornerradius")
+            || lower.contains("corner_radius")
+            || lower.contains("roundedcorner"))
+        {
+            continue;
+        }
+        let after = line
+            .split_once(':')
+            .or_else(|| line.split_once('='))
+            .map(|(_, v)| v.trim())
+            .unwrap_or("");
+        if after.is_empty() {
+            continue;
+        }
+        let cleaned = after.trim_start_matches('[').trim_end_matches(']').trim();
+        let nums: Vec<f32> = cleaned
+            .split([',', ' ', '\t'])
+            .filter_map(|tok| {
+                let s = tok.trim().trim_end_matches("px");
+                s.parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (0.0..=500.0).contains(v))
+            })
+            .collect();
+        if nums.len() >= 4 {
+            return [nums[0], nums[1], nums[2], nums[3]];
+        }
+        if let Some(&r) = nums.first() {
+            return [r, r, r, r];
+        }
+    }
+
+    [0.0, 0.0, 0.0, 0.0]
+}
+
 /// HarmonyOS backend via `hdc` (`hdc list targets`, `snapshot_display` + `file recv`,
 /// `uitest dumpLayout`, `uitest uiInput`, and `aa start`).
 /// Fails closed cleanly whenever `hdc` is absent or a target is offline/unauthorized.
@@ -981,6 +1031,7 @@ pub struct HarmonyOsBackend {
     streams: Arc<RwLock<HashMap<String, Arc<HarmonyStreamState>>>>,
     next_stream_id: AtomicU64,
     known_dimensions: Arc<RwLock<HashMap<String, (u32, u32)>>>,
+    display_corner_radii_cache: Arc<RwLock<HashMap<String, [f32; 4]>>>,
     pointer_starts: Mutex<HashMap<String, PointerDragStart>>,
     latencies: Arc<RwLock<HashMap<String, Arc<Mutex<LatencyTracker>>>>>,
 }
@@ -1000,6 +1051,7 @@ impl HarmonyOsBackend {
             streams: Arc::new(RwLock::new(HashMap::new())),
             next_stream_id: AtomicU64::new(1),
             known_dimensions: Arc::new(RwLock::new(HashMap::new())),
+            display_corner_radii_cache: Arc::new(RwLock::new(HashMap::new())),
             pointer_starts: Mutex::new(HashMap::new()),
             latencies: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -1109,6 +1161,50 @@ impl HarmonyOsBackend {
         }
     }
 
+    async fn query_display_corner_radii_cached(&self, target: &str) -> [f32; 4] {
+        if let Some(cached) = self
+            .display_corner_radii_cache
+            .read()
+            .await
+            .get(target)
+            .copied()
+        {
+            return cached;
+        }
+        let Ok(hdc) = self.hdc() else {
+            return [0.0, 0.0, 0.0, 0.0];
+        };
+        let Ok(valid_target) = validate_hdc_target(target) else {
+            return [0.0, 0.0, 0.0, 0.0];
+        };
+        match run_hdc_output(
+            hdc,
+            &[
+                "-t",
+                valid_target,
+                "shell",
+                "hidumper",
+                "-s",
+                "DisplayManagerService",
+            ],
+            HDC_DISPLAY_PROBE_TIMEOUT,
+            "hidumper -s DisplayManagerService",
+        )
+        .await
+        {
+            Ok(out) if out.status.success() => {
+                let radii =
+                    parse_harmony_display_corner_radii_px(&String::from_utf8_lossy(&out.stdout));
+                self.display_corner_radii_cache
+                    .write()
+                    .await
+                    .insert(target.to_string(), radii);
+                radii
+            }
+            _ => [0.0, 0.0, 0.0, 0.0],
+        }
+    }
+
     async fn check_target_ready(&self, target: &str) -> Result<(), BackendError> {
         let targets = self.list_targets().await?;
         let dev = targets
@@ -1198,6 +1294,16 @@ impl ControlBackend for HarmonyOsBackend {
         let Ok(targets) = self.list_targets().await else {
             return Vec::new();
         };
+        let ready_targets: std::collections::HashSet<&str> = targets
+            .iter()
+            .filter(|t| t.state == ConnectionState::Ready)
+            .map(|t| t.target.as_str())
+            .collect();
+        self.display_corner_radii_cache
+            .write()
+            .await
+            .retain(|k, _| ready_targets.contains(k.as_str()));
+
         let dims = self.known_dimensions.read().await.clone();
         let mut descriptors = Vec::with_capacity(targets.len());
         for entry in targets {
@@ -1208,6 +1314,13 @@ impl ControlBackend for HarmonyOsBackend {
                 HarmonyFormFactor::Mobile
             };
             let is_desktop = form_factor == HarmonyFormFactor::Desktop;
+            let display_corner_radii_px = if ready && !is_desktop {
+                Some(self.query_display_corner_radii_cached(&entry.target).await)
+            } else if ready {
+                Some([0.0, 0.0, 0.0, 0.0])
+            } else {
+                None
+            };
             let (width, height) = dims.get(&entry.target).copied().unwrap_or((0, 0));
             let (name, platform, detail) = if is_desktop {
                 let detail = if ready {
@@ -1262,6 +1375,7 @@ impl ControlBackend for HarmonyOsBackend {
                     human_preemption: true,
                 },
                 detail: Some(detail),
+                display_corner_radii_px,
             });
         }
         descriptors
@@ -2904,5 +3018,25 @@ exit 1
             assert!(log.contains("-t HPHONE01 shell param get const.product.devicetype"));
             assert!(log.contains("-t HPC01 shell param get const.product.devicetype"));
         }
+    }
+
+    #[test]
+    fn parses_harmony_display_corner_radii_or_fails_safe_to_zero() {
+        assert_eq!(
+            parse_harmony_display_corner_radii_px("DisplayManagerService\ncornerRadius: 96\n"),
+            [96.0, 96.0, 96.0, 96.0]
+        );
+        assert_eq!(
+            parse_harmony_display_corner_radii_px("roundedCornerRadius: [108, 108, 84, 84]"),
+            [108.0, 108.0, 84.0, 84.0]
+        );
+        assert_eq!(
+            parse_harmony_display_corner_radii_px("DisplayManagerService\ncornerRadius: 0\n"),
+            [0.0, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            parse_harmony_display_corner_radii_px("DisplayManagerService: no corner metadata"),
+            [0.0, 0.0, 0.0, 0.0]
+        );
     }
 }
