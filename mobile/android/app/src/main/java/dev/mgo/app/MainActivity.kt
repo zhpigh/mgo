@@ -10,6 +10,8 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -65,6 +67,10 @@ class MainActivity : Activity() {
     private val destroyed = AtomicBoolean(false)
 
     private lateinit var statusView: TextView
+    private lateinit var readinessBadgeCard: LinearLayout
+    private lateinit var readinessBadgeTitle: TextView
+    private lateinit var readinessBadgeDetail: TextView
+    private lateinit var readinessWizardOverlay: ReadinessWizardOverlay
     private lateinit var peersContainer: LinearLayout
     private lateinit var devicesContainer: LinearLayout
     private lateinit var mirrorOverlay: FrameLayout
@@ -101,7 +107,16 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(buildRootView())
+        if (!AndroidReadinessChecker.hasSeenOnboarding(this)) {
+            readinessWizardOverlay.show()
+        }
         startEngine()
+        refreshReadiness()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshReadiness()
     }
 
     override fun onDestroy() {
@@ -125,27 +140,75 @@ class MainActivity : Activity() {
         val header = TextView(this).apply {
             text = "mgo"
             textSize = 24f
+            typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
         }
         statusView = TextView(this).apply {
             text = "Starting embedded Rust core..."
             textSize = 12f
             setTextColor(Color.parseColor("#9AA4B2"))
-            setPadding(0, 8, 0, 24)
+            setPadding(0, 8, 0, 18)
         }
+
+        // Top readiness badge: always shows live green-light progress and reopens wizard anytime.
+        readinessBadgeCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(30, 24, 30, 24)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                bottomMargin = 24
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 28f
+                setColor(Color.parseColor("#2A1B0A"))
+                setStroke(2, Color.parseColor("#F59E0B"))
+            }
+            setOnClickListener {
+                readinessWizardOverlay.show()
+                refreshReadiness()
+            }
+        }
+        readinessBadgeTitle = TextView(this).apply {
+            text = "连接电脑前准备：检测中..."
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+        }
+        readinessBadgeDetail = TextView(this).apply {
+            text = "点击查看一步一步绿灯向导 ›"
+            textSize = 12f
+            setTextColor(Color.parseColor("#FDE68A"))
+            setPadding(0, 6, 0, 0)
+        }
+        readinessBadgeCard.addView(readinessBadgeTitle)
+        readinessBadgeCard.addView(readinessBadgeDetail)
 
         val actionRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val refreshBtn = Button(this).apply {
             text = "Refresh"
-            setOnClickListener { refreshDiscovery() }
+            setOnClickListener {
+                refreshDiscovery()
+                refreshReadiness()
+            }
+        }
+        val wizardBtn = Button(this).apply {
+            text = "绿灯准备向导"
+            setOnClickListener {
+                readinessWizardOverlay.show()
+                refreshReadiness()
+            }
         }
         val selfBridgeBtn = Button(this).apply {
-            text = "C1 Self-Bridge Settings"
+            text = "C1 无障碍设置"
             setOnClickListener {
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
         }
         actionRow.addView(refreshBtn)
+        actionRow.addView(wizardBtn)
         actionRow.addView(selfBridgeBtn)
 
         val peersLabel = sectionHeader("Discovered Peers (LAN)")
@@ -156,6 +219,7 @@ class MainActivity : Activity() {
 
         col.addView(header)
         col.addView(statusView)
+        col.addView(readinessBadgeCard)
         col.addView(actionRow)
         col.addView(peersLabel)
         col.addView(peersContainer)
@@ -163,6 +227,27 @@ class MainActivity : Activity() {
         col.addView(devicesContainer)
         scroll.addView(col)
         root.addView(scroll)
+
+        // Step-by-step "All Green Lights" readiness onboarding wizard overlay
+        readinessWizardOverlay = ReadinessWizardOverlay(
+            activity = this,
+            onRefreshRequested = { refreshReadiness() },
+            onToggleOemConfirmed = { confirmed ->
+                AndroidReadinessChecker.setOemConfirmed(this, confirmed)
+                refreshReadiness()
+            },
+            onDismissRequested = {
+                AndroidReadinessChecker.markOnboardingSeen(this)
+                readinessWizardOverlay.hide()
+            },
+        )
+        root.addView(
+            readinessWizardOverlay.rootView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
 
         // Full-screen hardware mirror overlay
         mirrorOverlay = FrameLayout(this).apply {
@@ -306,6 +391,49 @@ class MainActivity : Activity() {
                 }
             }
             if (started) refreshDiscovery()
+            refreshReadiness()
+        }
+    }
+
+    private fun refreshReadiness() {
+        if (destroyed.get() || io.isShutdown) return
+        io.execute {
+            val report = AndroidReadinessChecker.evaluate(this, bridge)
+            val oemConfirmed = AndroidReadinessChecker.isOemConfirmed(this)
+            if (destroyed.get()) return@execute
+            runOnUiThread {
+                renderReadinessBadge(report)
+                readinessWizardOverlay.render(report, oemConfirmed)
+            }
+        }
+    }
+
+    private fun renderReadinessBadge(report: DeviceReadinessReport) {
+        if (report.allGreen) {
+            readinessBadgeCard.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 28f
+                setColor(Color.parseColor("#14532D"))
+                setStroke(2, Color.parseColor("#22C55E"))
+            }
+            readinessBadgeTitle.text = "✓ 全部绿灯 · 已就绪，现在可以连接电脑与 AI 协同"
+            readinessBadgeDetail.text = "${report.deviceName} · 点击查看就绪详情 ›"
+            readinessBadgeDetail.setTextColor(Color.parseColor("#BBF7D0"))
+        } else {
+            readinessBadgeCard.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 28f
+                setColor(Color.parseColor("#2A1B0A"))
+                setStroke(2, Color.parseColor("#F59E0B"))
+            }
+            readinessBadgeTitle.text = "连接电脑前准备：已就绪 ${report.requiredGreenCount}/${report.requiredTotalCount}"
+            val next = report.nextBlockingStep()
+            readinessBadgeDetail.text = if (next != null) {
+                "下一步：Step ${next.stepNumber} ${next.title} · 点击去配置 ›"
+            } else {
+                "点击查看一步一步绿灯向导 ›"
+            }
+            readinessBadgeDetail.setTextColor(Color.parseColor("#FDE68A"))
         }
     }
 

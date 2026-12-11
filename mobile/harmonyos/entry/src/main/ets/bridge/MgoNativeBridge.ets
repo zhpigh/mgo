@@ -552,4 +552,46 @@ export class MgoNativeBridge {
       );
     });
   }
+
+  /** Probes embedded Rust loopback core health (`GET /api/v2/health`). */
+  probeLoopbackHealth(): Promise<boolean> {
+    const base = this.baseUrl();
+    if (base.length === 0) {
+      return Promise.resolve(false);
+    }
+    return new Promise<boolean>((resolve) => {
+      const client = http.createHttp();
+      client.request(
+        `${base}/api/v2/health`,
+        {
+          method: http.RequestMethod.GET,
+          connectTimeout: 1200,
+          readTimeout: 1200,
+        },
+        (err, data) => {
+          client.destroy();
+          resolve(!err && data.responseCode >= 200 && data.responseCode < 300);
+        },
+      );
+    });
+  }
+
+  /** Probes Direction C3 local Accessibility self-bridge loopback endpoint. */
+  probeSelfBridgeHealth(): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      const client = http.createHttp();
+      client.request(
+        `http://127.0.0.1:${DEFAULT_HARMONY_SELF_PORT}/health`,
+        {
+          method: http.RequestMethod.GET,
+          connectTimeout: 800,
+          readTimeout: 800,
+        },
+        (err, data) => {
+          client.destroy();
+          resolve(!err && data.responseCode >= 200 && data.responseCode < 300);
+        },
+      );
+    });
+  }
 }

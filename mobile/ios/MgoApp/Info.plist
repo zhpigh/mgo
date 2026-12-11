@@ -24,6 +24,10 @@
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>mgo uses the local network to auto-discover and pair with your own Mac, PC, or mobile devices over LAN.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_mgo._tcp</string>
+    </array>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>
