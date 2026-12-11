@@ -56,10 +56,19 @@ try {
   if (init.result.serverInfo.name !== "mgo-mcp") throw new Error("bad serverInfo");
 
   const list = await rpc("tools/list");
-  if (list.result.tools.length !== 14) throw new Error(`expected 14 tools, got ${list.result.tools.length}`);
+  if (list.result.tools.length !== 17) throw new Error(`expected 17 tools, got ${list.result.tools.length}`);
 
   const sess = await callTool("mgo_open_session", { device_id: deviceId });
   const sid = sess.session_id;
+  const obsRes = await rpc("tools/call", { name: "mgo_observe", arguments: { session_id: sid } });
+  if (obsRes.result?.isError) throw new Error(`mgo_observe failed: ${JSON.stringify(obsRes.result)}`);
+  const imgBlock = (obsRes.result?.content || []).find(
+    (c) => c && c.type === "image" && c.mimeType === "image/png" && typeof c.data === "string" && c.data.length > 0,
+  );
+  if (!imgBlock) throw new Error(`expected native MCP image/png content block: ${JSON.stringify(obsRes.result)}`);
+  if (obsRes.result?.structuredContent?.png_base64 !== undefined) {
+    throw new Error("mgo_observe structuredContent must omit png_base64");
+  }
   const acq = await callTool("mgo_ai_acquire", { session_id: sid, actor: "mcp-smoke-mjs" });
   const act = await callTool("mgo_action", {
     session_id: sid,
@@ -73,7 +82,7 @@ try {
   const status = await callTool("mgo_session_status", { session_id: sid });
   if (status.owner.kind !== "ai") throw new Error("expected ai owner");
 
-  console.log(`OK: mcp-smoke.mjs drove ${deviceId} via 14-tool mgo mcp (effect=${act.outcome.verified_effect})`);
+  console.log(`OK: mcp-smoke.mjs drove ${deviceId} via 17-tool mgo mcp (effect=${act.outcome.verified_effect})`);
 } finally {
   child.stdin.end();
   rl.close();
