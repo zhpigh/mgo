@@ -56,8 +56,56 @@ const SCRCPY_BEFORE_MAX_AGE_MS: u64 = 1_500;
 const CONTROL_WRITE_TIMEOUT_MS: u64 = 2_500;
 const CLIPBOARD_ACK_TIMEOUT_MS: u64 = 500;
 const ANDROID_DISPLAY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const ANDROID_MAX_CORNER_RADIUS_PX: f32 = 400.0;
+const ANDROID_MAX_CORNER_RADIUS_DIM_RATIO: f32 = 0.45;
+const ANDROID_OEM_PROP_PREFIX: &str = "__MGO_PROP__";
 
-/// Parsed display metadata from a single bounded `dumpsys window displays` probe.
+/// Explicit OEM corner-radius properties checked before the split top/bottom pair.
+/// Only explicit rounded-corner radius properties are allowed (never notch/cutout properties).
+const ANDROID_OEM_CORNER_RADIUS_PROPS_BEFORE_SPLIT: &[&str] = &[
+    // OPPO / OnePlus / Realme (ColorOS / OxygenOS): 4-value [tl, tr, br, bl], 2-value [top, bottom], or 1-value
+    "ro.oplus.display.rc.size",
+    // Legacy OPPO
+    "ro.oppo.screen.round",
+    // Generic / AOSP OEM overlay
+    "persist.sys.display.rounded_corner_radius",
+];
+
+/// Split top/bottom vendor corner-radius property pair.
+const ANDROID_OEM_CORNER_RADIUS_TOP_PROP: &str = "ro.vendor.display.rounded_corner_radius_top";
+const ANDROID_OEM_CORNER_RADIUS_BOTTOM_PROP: &str =
+    "ro.vendor.display.rounded_corner_radius_bottom";
+
+/// Explicit OEM corner-radius properties checked after the split top/bottom pair.
+const ANDROID_OEM_CORNER_RADIUS_PROPS_AFTER_SPLIT: &[&str] = &[
+    "ro.vendor.display.rounded_corner_radius",
+    "ro.miui.rounded_corner_radius",
+    "ro.vivo.display.round_corner_radius",
+    "ro.vivo.screen.round_corner_radius",
+    "hw.display.roundcorner",
+];
+
+/// Single fast POSIX shell probe executed under [`ANDROID_DISPLAY_PROBE_TIMEOUT`]:
+/// runs `dumpsys window displays` and appends any non-empty explicit OEM corner-radius
+/// `getprop` keys in one ADB round-trip while preserving `dumpsys` exit status.
+const ANDROID_DISPLAY_PROBE_SHELL_CMD: &str = concat!(
+    "dumpsys window displays; rc=$?; ",
+    "for k in ",
+    "ro.oplus.display.rc.size ",
+    "ro.oppo.screen.round ",
+    "persist.sys.display.rounded_corner_radius ",
+    "ro.vendor.display.rounded_corner_radius_top ",
+    "ro.vendor.display.rounded_corner_radius_bottom ",
+    "ro.vendor.display.rounded_corner_radius ",
+    "ro.miui.rounded_corner_radius ",
+    "ro.vivo.display.round_corner_radius ",
+    "ro.vivo.screen.round_corner_radius ",
+    "hw.display.roundcorner",
+    "; do v=$(getprop \"$k\"); if [ -n \"$v\" ]; then echo \"__MGO_PROP__$k=$v\"; fi; done; ",
+    "exit $rc"
+);
+
+/// Parsed display metadata from a single bounded `dumpsys window displays` + OEM `getprop` probe.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct AndroidDisplayMeta {
     width: Option<u32>,
@@ -65,28 +113,35 @@ struct AndroidDisplayMeta {
     corner_radii_px: [f32; 4],
 }
 
-/// Parses exact hardware display corner radii `[top_left, top_right, bottom_right, bottom_left]`
-/// in physical pixels from `dumpsys window displays` (or `dumpsys display`) output.
-///
-/// Zero-clipping rule:
-/// - When Android 12+ reports real non-zero `mRoundedCorners=RoundedCorners{[...]}` pixel radii,
-///   returns the exact 4-corner radii `[tl, tr, br, bl]` in physical pixels.
-/// - When Android reports `radius=0` (e.g. OPPO PDYM20) or omits `mRoundedCorners` (e.g. Android
-///   <= 11 / SDK < 31 such as Smartisan OE106), returns `[0.0, 0.0, 0.0, 0.0]` so status-bar and
-///   battery icons at the display edges are NEVER clipped.
-pub fn parse_android_display_corner_radii_px(dumpsys_output: &str) -> [f32; 4] {
-    let mut radii = [0.0_f32; 4];
-    let Some(start) = dumpsys_output
+fn max_sane_corner_radius_px(dims: Option<(u32, u32)>) -> f32 {
+    match dims {
+        Some((w, h)) if w > 0 && h > 0 => {
+            let dim_cap = (w.min(h) as f32) * ANDROID_MAX_CORNER_RADIUS_DIM_RATIO;
+            ANDROID_MAX_CORNER_RADIUS_PX.min(dim_cap)
+        }
+        _ => ANDROID_MAX_CORNER_RADIUS_PX,
+    }
+}
+
+fn is_known_oem_corner_prop(key: &str) -> bool {
+    ANDROID_OEM_CORNER_RADIUS_PROPS_BEFORE_SPLIT.contains(&key)
+        || ANDROID_OEM_CORNER_RADIUS_PROPS_AFTER_SPLIT.contains(&key)
+        || key == ANDROID_OEM_CORNER_RADIUS_TOP_PROP
+        || key == ANDROID_OEM_CORNER_RADIUS_BOTTOM_PROP
+}
+
+fn parse_aosp_rounded_corners_px(
+    dumpsys_output: &str,
+    dims: Option<(u32, u32)>,
+) -> Option<[f32; 4]> {
+    let start = dumpsys_output
         .find("mRoundedCorners=RoundedCorners{[")
         .map(|i| i + "mRoundedCorners=RoundedCorners{[".len())
         .or_else(|| {
             dumpsys_output
                 .find("RoundedCorners{[")
                 .map(|i| i + "RoundedCorners{[".len())
-        })
-    else {
-        return radii;
-    };
+        })?;
 
     let tail = &dumpsys_output[start..];
     let block = tail
@@ -95,6 +150,8 @@ pub fn parse_android_display_corner_radii_px(dumpsys_output: &str) -> [f32; 4] {
         .or_else(|| tail.split(']').next())
         .unwrap_or(tail);
 
+    let max_px = max_sane_corner_radius_px(dims);
+    let mut radii = [0.0_f32; 4];
     for entry in block.split("RoundedCorner{").skip(1) {
         let segment = entry.split('}').next().unwrap_or(entry);
         let Some(pos_start) = segment.find("position=").map(|i| i + "position=".len()) else {
@@ -125,15 +182,195 @@ pub fn parse_android_display_corner_radii_px(dumpsys_output: &str) -> [f32; 4] {
             .next()
             .unwrap_or("")
             .trim();
-        if let Ok(val) = rad_token.parse::<f32>()
-            && val.is_finite()
-            && (0.0..=500.0).contains(&val)
+        if rad_token.starts_with('-') {
+            return None;
+        }
+        let val = rad_token.parse::<f32>().ok()?;
+        if !val.is_finite() || val < 0.0 || val > max_px {
+            return None;
+        }
+        radii[idx] = val;
+    }
+
+    if radii.iter().any(|r| *r > 0.0) {
+        Some(radii)
+    } else {
+        None
+    }
+}
+
+fn parse_sane_corner_number(tok: &str, max_px: f32) -> Option<f32> {
+    let tok = tok.trim();
+    if tok.is_empty() || tok.starts_with('-') {
+        return None;
+    }
+    let val = tok.parse::<f32>().ok()?;
+    if val.is_finite() && val >= 0.0 && val <= max_px {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// Parses an OEM corner-radius property value into `[top_left, top_right, bottom_right, bottom_left]`
+/// in physical pixels.
+///
+/// Accepts 1 (`"96"` -> `[96; 4]`), 2 (`"96,112"` -> `[96, 96, 112, 112]`), or 4 clockwise
+/// (`"102,102,102,102"` -> `[tl, tr, br, bl]`) finite non-negative numbers within sanity bounds,
+/// requiring at least one positive corner radius. Rejects malformed, negative, NaN/infinite,
+/// out-of-range, or wrong-arity values.
+fn parse_oem_corner_radius_value(raw: &str, dims: Option<(u32, u32)>) -> Option<[f32; 4]> {
+    let trimmed = raw.trim();
+    let inner = if let Some(stripped) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+    {
+        stripped.trim()
+    } else {
+        trimmed
+    };
+    if inner.is_empty() {
+        return None;
+    }
+
+    let max_px = max_sane_corner_radius_px(dims);
+    let parts: Vec<&str> = inner.split(',').collect();
+    let radii = match parts.as_slice() {
+        [single] => {
+            let r = parse_sane_corner_number(single, max_px)?;
+            [r, r, r, r]
+        }
+        [top, bottom] => {
+            let t = parse_sane_corner_number(top, max_px)?;
+            let b = parse_sane_corner_number(bottom, max_px)?;
+            [t, t, b, b]
+        }
+        [tl, tr, br, bl] => [
+            parse_sane_corner_number(tl, max_px)?,
+            parse_sane_corner_number(tr, max_px)?,
+            parse_sane_corner_number(br, max_px)?,
+            parse_sane_corner_number(bl, max_px)?,
+        ],
+        _ => return None,
+    };
+
+    if radii.iter().any(|r| *r > 0.0) {
+        Some(radii)
+    } else {
+        None
+    }
+}
+
+fn parse_oem_top_bottom_corner_radii(
+    top_raw: Option<&str>,
+    bottom_raw: Option<&str>,
+    dims: Option<(u32, u32)>,
+) -> Option<[f32; 4]> {
+    if top_raw.is_none() && bottom_raw.is_none() {
+        return None;
+    }
+    let max_px = max_sane_corner_radius_px(dims);
+    let top = match top_raw {
+        Some(raw) => parse_sane_corner_number(raw, max_px)?,
+        None => 0.0,
+    };
+    let bottom = match bottom_raw {
+        Some(raw) => parse_sane_corner_number(raw, max_px)?,
+        None => 0.0,
+    };
+    if top > 0.0 || bottom > 0.0 {
+        Some([top, top, bottom, bottom])
+    } else {
+        None
+    }
+}
+
+fn extract_oem_corner_props(output: &str) -> HashMap<&str, &str> {
+    let mut props = HashMap::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        let parsed = if let Some(rest) = line.strip_prefix(ANDROID_OEM_PROP_PREFIX) {
+            rest.split_once('=').map(|(k, v)| (k.trim(), v.trim()))
+        } else if let Some(rest) = line.strip_prefix('[') {
+            rest.split_once("]: [")
+                .and_then(|(k, v)| v.strip_suffix(']').map(|val| (k.trim(), val.trim())))
+        } else {
+            None
+        };
+        if let Some((key, val)) = parsed
+            && !val.is_empty()
+            && is_known_oem_corner_prop(key)
         {
-            radii[idx] = val;
+            props.insert(key, val);
+        }
+    }
+    props
+}
+
+fn parse_oem_corner_radii_from_output_px(
+    probe_output: &str,
+    dims: Option<(u32, u32)>,
+) -> Option<[f32; 4]> {
+    let props = extract_oem_corner_props(probe_output);
+    if props.is_empty() {
+        return None;
+    }
+
+    for key in ANDROID_OEM_CORNER_RADIUS_PROPS_BEFORE_SPLIT {
+        if let Some(val) = props.get(key)
+            && let Some(radii) = parse_oem_corner_radius_value(val, dims)
+        {
+            return Some(radii);
         }
     }
 
-    radii
+    if let Some(radii) = parse_oem_top_bottom_corner_radii(
+        props.get(ANDROID_OEM_CORNER_RADIUS_TOP_PROP).copied(),
+        props.get(ANDROID_OEM_CORNER_RADIUS_BOTTOM_PROP).copied(),
+        dims,
+    ) {
+        return Some(radii);
+    }
+
+    for key in ANDROID_OEM_CORNER_RADIUS_PROPS_AFTER_SPLIT {
+        if let Some(val) = props.get(key)
+            && let Some(radii) = parse_oem_corner_radius_value(val, dims)
+        {
+            return Some(radii);
+        }
+    }
+
+    None
+}
+
+fn parse_android_display_corner_radii_with_dims_px(
+    probe_output: &str,
+    dims: Option<(u32, u32)>,
+) -> [f32; 4] {
+    // Priority 1: Standard AOSP Android 12+ `mRoundedCorners` with at least one positive corner.
+    if let Some(radii) = parse_aosp_rounded_corners_px(probe_output, dims) {
+        return radii;
+    }
+    // Priority 2: Explicit OEM corner-radius system properties (e.g., OPPO ColorOS `ro.oplus.display.rc.size`).
+    if let Some(radii) = parse_oem_corner_radii_from_output_px(probe_output, dims) {
+        return radii;
+    }
+    // Priority 3: Zero-clipping fallback.
+    [0.0, 0.0, 0.0, 0.0]
+}
+
+/// Parses exact hardware display corner radii `[top_left, top_right, bottom_right, bottom_left]`
+/// in physical pixels from combined `dumpsys window displays` + OEM `getprop` probe output.
+///
+/// Resolution priority & zero-clipping rule:
+/// 1. Standard AOSP Android 12+ `mRoundedCorners=RoundedCorners{[...]}` when at least one
+///    corner radius is positive and within sanity bounds (`<= 400.0` px and `<= min(w, h) * 0.45`).
+/// 2. Explicit OEM corner-radius `getprop` properties (e.g. OPPO/OnePlus/Realme
+///    `ro.oplus.display.rc.size=102,102,102,102`) when AOSP reports all zeros or omits
+///    `mRoundedCorners`.
+/// 3. `[0.0, 0.0, 0.0, 0.0]` when neither source exposes a positive finite radius (e.g.
+///    Smartisan OE106 / flat displays) so edge status-bar icons are NEVER clipped.
+pub fn parse_android_display_corner_radii_px(dumpsys_output: &str) -> [f32; 4] {
+    let dims = parse_android_display_dimensions_px(dumpsys_output);
+    parse_android_display_corner_radii_with_dims_px(dumpsys_output, dims)
 }
 
 /// Parses primary display pixel dimensions `(width, height)` from `dumpsys window displays`
@@ -1780,9 +2017,7 @@ impl AndroidBackend {
             "-s".to_string(),
             serial.to_string(),
             "shell".to_string(),
-            "dumpsys".to_string(),
-            "window".to_string(),
-            "displays".to_string(),
+            ANDROID_DISPLAY_PROBE_SHELL_CMD.to_string(),
         ];
         match timeout(ANDROID_DISPLAY_PROBE_TIMEOUT, self.adb.run_adb(&args)).await {
             Ok(Ok(out)) if out.success => {
@@ -1791,7 +2026,7 @@ impl AndroidBackend {
                 let meta = AndroidDisplayMeta {
                     width: dims.map(|(w, _)| w),
                     height: dims.map(|(_, h)| h),
-                    corner_radii_px: parse_android_display_corner_radii_px(&text),
+                    corner_radii_px: parse_android_display_corner_radii_with_dims_px(&text, dims),
                 };
                 self.display_meta_cache
                     .write()
@@ -3894,11 +4129,16 @@ mod tests {
                         stderr: Vec::new(),
                     });
                 }
-                if args.len() >= 6 && args[2] == "shell" && args[3] == "dumpsys" {
+                if args.len() >= 4
+                    && args[2] == "shell"
+                    && args[3].starts_with("dumpsys window displays")
+                {
                     self.dumpsys_calls.fetch_add(1, Ordering::SeqCst);
                     let serial = &args[1];
                     let stdout = if serial == "PIXEL9" {
                         "init=1080x2424 cur=1080x2424\nmRoundedCorners=RoundedCorners{[RoundedCorner{position=TopLeft, radius=112, center=Point(112, 112)}, RoundedCorner{position=TopRight, radius=112, center=Point(968, 112)}, RoundedCorner{position=BottomRight, radius=112, center=Point(968, 2312)}, RoundedCorner{position=BottomLeft, radius=112, center=Point(112, 2312)}]}\n"
+                    } else if serial == "PDYM20" {
+                        "init=1080x2400 cur=1080x2400\nmRoundedCorners=RoundedCorners{[RoundedCorner{position=TopLeft, radius=0, center=Point(0, 0)}, RoundedCorner{position=TopRight, radius=0, center=Point(0, 0)}, RoundedCorner{position=BottomRight, radius=0, center=Point(0, 0)}, RoundedCorner{position=BottomLeft, radius=0, center=Point(0, 0)}]}\n__MGO_PROP__ro.oplus.display.rc.size=102,102,102,102\n"
                     } else {
                         "init=1080x2160 cur=1080x2160\n"
                     };
@@ -3930,7 +4170,7 @@ mod tests {
 
         let runner = Arc::new(CornerProbeAdbRunner {
             devices_output: Mutex::new(
-                "List of devices attached\nPIXEL9 device model:Pixel_9\nOE106 device model:OE106\n"
+                "List of devices attached\nPIXEL9 device model:Pixel_9\nPDYM20 device model:PDYM20\nOE106 device model:OE106\n"
                     .to_string(),
             ),
             dumpsys_calls: AtomicU32::new(0),
@@ -3941,10 +4181,10 @@ mod tests {
             None,
         );
 
-        // First discover probes each serial once (2 dumpsys calls total).
+        // First discover probes each serial once (3 single-shell calls total).
         let d1 = backend.discover().await;
-        assert_eq!(d1.len(), 2);
-        assert_eq!(runner.dumpsys_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(d1.len(), 3);
+        assert_eq!(runner.dumpsys_calls.load(Ordering::SeqCst), 3);
         let pixel = d1.iter().find(|d| d.id == "android:PIXEL9").unwrap();
         assert_eq!(pixel.width, 1080);
         assert_eq!(pixel.height, 2424);
@@ -3952,28 +4192,192 @@ mod tests {
             pixel.display_corner_radii_px,
             Some([112.0, 112.0, 112.0, 112.0])
         );
+        let oppo = d1.iter().find(|d| d.id == "android:PDYM20").unwrap();
+        assert_eq!(oppo.width, 1080);
+        assert_eq!(oppo.height, 2400);
+        assert_eq!(
+            oppo.display_corner_radii_px,
+            Some([102.0, 102.0, 102.0, 102.0])
+        );
         let oe106 = d1.iter().find(|d| d.id == "android:OE106").unwrap();
         assert_eq!(oe106.width, 1080);
         assert_eq!(oe106.height, 2160);
         assert_eq!(oe106.display_corner_radii_px, Some([0.0, 0.0, 0.0, 0.0]));
 
-        // Second & third discover hit the cache with ZERO additional dumpsys calls!
+        // Second & third discover hit the cache with ZERO additional probe calls!
         let _ = backend.discover().await;
         let _ = backend.discover().await;
-        assert_eq!(runner.dumpsys_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(runner.dumpsys_calls.load(Ordering::SeqCst), 3);
 
-        // Unplug OE106 -> evicted from cache; replug -> probed fresh once more (call #3).
+        // Unplug OE106 -> evicted from cache; replug -> probed fresh once more (call #4).
         *runner.devices_output.lock().await =
-            "List of devices attached\nPIXEL9 device model:Pixel_9\n".to_string();
+            "List of devices attached\nPIXEL9 device model:Pixel_9\nPDYM20 device model:PDYM20\n"
+                .to_string();
         let d_unplugged = backend.discover().await;
-        assert_eq!(d_unplugged.len(), 1);
-        assert_eq!(runner.dumpsys_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(d_unplugged.len(), 2);
+        assert_eq!(runner.dumpsys_calls.load(Ordering::SeqCst), 3);
 
         *runner.devices_output.lock().await =
-            "List of devices attached\nPIXEL9 device model:Pixel_9\nOE106 device model:OE106\n"
+            "List of devices attached\nPIXEL9 device model:Pixel_9\nPDYM20 device model:PDYM20\nOE106 device model:OE106\n"
                 .to_string();
         let d_replugged = backend.discover().await;
-        assert_eq!(d_replugged.len(), 2);
-        assert_eq!(runner.dumpsys_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(d_replugged.len(), 3);
+        assert_eq!(runner.dumpsys_calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn parses_oem_corner_radii_priority_formats_and_sanity_bounds() {
+        // 1. AOSP positive mRoundedCorners takes precedence over OEM properties.
+        let aosp_and_oem = r#"
+    init=1080x2400 cur=1080x2400
+    mRoundedCorners=RoundedCorners{[RoundedCorner{position=TopLeft, radius=120}, RoundedCorner{position=TopRight, radius=120}, RoundedCorner{position=BottomRight, radius=108}, RoundedCorner{position=BottomLeft, radius=108}]}
+__MGO_PROP__ro.oplus.display.rc.size=102,102,102,102
+"#;
+        assert_eq!(
+            parse_android_display_corner_radii_px(aosp_and_oem),
+            [120.0, 120.0, 108.0, 108.0]
+        );
+
+        // 2. AOSP all-zero mRoundedCorners falls through to OPPO ColorOS `ro.oplus.display.rc.size`.
+        let oppo_coloros = r#"
+    init=1080x2400 480dpi cur=1080x2400 app=1080x2158 rng=1080x970-2158x2158
+      mRoundedCorners=RoundedCorners{[RoundedCorner{position=TopLeft, radius=0, center=Point(0, 0)}, RoundedCorner{position=TopRight, radius=0, center=Point(0, 0)}, RoundedCorner{position=BottomRight, radius=0, center=Point(0, 0)}, RoundedCorner{position=BottomLeft, radius=0, center=Point(0, 0)}]}
+__MGO_PROP__ro.oplus.display.rc.size=102,102,102,102
+"#;
+        assert_eq!(
+            parse_android_display_corner_radii_px(oppo_coloros),
+            [102.0, 102.0, 102.0, 102.0]
+        );
+
+        // Also supports raw `getprop` `[key]: [val]` syntax.
+        let oppo_raw_getprop = r#"
+    cur=1080x2400
+[ro.oplus.display.rc.size]: [102,102,102,102]
+"#;
+        assert_eq!(
+            parse_android_display_corner_radii_px(oppo_raw_getprop),
+            [102.0, 102.0, 102.0, 102.0]
+        );
+
+        // 3. 1-value and 2-value OEM formats + 4-value asymmetric clockwise order [tl, tr, br, bl].
+        assert_eq!(
+            parse_android_display_corner_radii_px(
+                "cur=1080x2400\n__MGO_PROP__ro.oppo.screen.round=96\n"
+            ),
+            [96.0, 96.0, 96.0, 96.0]
+        );
+        assert_eq!(
+            parse_android_display_corner_radii_px(
+                "cur=1080x2400\n__MGO_PROP__ro.oplus.display.rc.size=96,112\n"
+            ),
+            [96.0, 96.0, 112.0, 112.0]
+        );
+        assert_eq!(
+            parse_android_display_corner_radii_px(
+                "cur=1080x2400\n__MGO_PROP__ro.oplus.display.rc.size=100,104,88,84\n"
+            ),
+            [100.0, 104.0, 88.0, 84.0]
+        );
+
+        // 4. Separate top/bottom vendor props (both set, or only one set).
+        let split_both = concat!(
+            "cur=1080x2400\n",
+            "__MGO_PROP__ro.vendor.display.rounded_corner_radius_top=124\n",
+            "__MGO_PROP__ro.vendor.display.rounded_corner_radius_bottom=92\n",
+        );
+        assert_eq!(
+            parse_android_display_corner_radii_px(split_both),
+            [124.0, 124.0, 92.0, 92.0]
+        );
+        let split_top_only =
+            "cur=1080x2400\n__MGO_PROP__ro.vendor.display.rounded_corner_radius_top=88\n";
+        assert_eq!(
+            parse_android_display_corner_radii_px(split_top_only),
+            [88.0, 88.0, 0.0, 0.0]
+        );
+
+        // 5. Other explicit OEM properties (MIUI, Vivo, Huawei numeric px) work, while notch/cutout props are ignored.
+        assert_eq!(
+            parse_android_display_corner_radii_px(
+                "cur=1080x2400\n__MGO_PROP__ro.miui.rounded_corner_radius=110\n"
+            ),
+            [110.0, 110.0, 110.0, 110.0]
+        );
+        assert_eq!(
+            parse_android_display_corner_radii_px(
+                "cur=1080x2400\n__MGO_PROP__ro.vivo.display.round_corner_radius=98\n"
+            ),
+            [98.0, 98.0, 98.0, 98.0]
+        );
+        assert_eq!(
+            parse_android_display_corner_radii_px(
+                "cur=1080x2400\n__MGO_PROP__hw.display.roundcorner=90\n"
+            ),
+            [90.0, 90.0, 90.0, 90.0]
+        );
+        // Non-corner notch/cutout properties must NEVER be interpreted as corner radii.
+        let notch_only = concat!(
+            "cur=1080x2400\n",
+            "[ro.config.hw_notch_size]: [240,80,0,0]\n",
+            "[ro.config.hw_curved_side_disp]: [32,0,32,0]\n",
+            "[ro.oplus.display.screen.heteromorphism]: [0,0:158,110]\n",
+        );
+        assert_eq!(
+            parse_android_display_corner_radii_px(notch_only),
+            [0.0, 0.0, 0.0, 0.0]
+        );
+
+        // 6. Malformed / negative / empty / non-numeric / wrong-arity / absurdly large (>400px or >0.45*min_dim)
+        //    values are rejected safely and fall back to [0.0; 4].
+        for bad in [
+            "cur=1080x2400\n__MGO_PROP__ro.oplus.display.rc.size=\n",
+            "cur=1080x2400\n__MGO_PROP__ro.oplus.display.rc.size=0,0,0,0\n",
+            "cur=1080x2400\n__MGO_PROP__ro.oplus.display.rc.size=-10,10,10,10\n",
+            "cur=1080x2400\n__MGO_PROP__ro.oplus.display.rc.size=NaN\n",
+            "cur=1080x2400\n__MGO_PROP__ro.oplus.display.rc.size=inf\n",
+            "cur=1080x2400\n__MGO_PROP__ro.oplus.display.rc.size=abc,102,102,102\n",
+            "cur=1080x2400\n__MGO_PROP__ro.oplus.display.rc.size=102,102,102\n",
+            "cur=1080x2400\n__MGO_PROP__ro.oplus.display.rc.size=401,401,401,401\n",
+            "cur=1440x3200\n__MGO_PROP__ro.oplus.display.rc.size=450\n",
+            // 320 * 0.45 = 144.0 < 160.0 -> rejected by dimension ratio cap
+            "cur=320x480\n__MGO_PROP__ro.oplus.display.rc.size=160\n",
+            // Non-numeric boolean Huawei flag -> rejected
+            "cur=1080x2400\n__MGO_PROP__hw.display.roundcorner=true\n",
+            // Corrupted split top/bottom pair -> rejected as a pair
+            "cur=1080x2400\n__MGO_PROP__ro.vendor.display.rounded_corner_radius_top=96\n__MGO_PROP__ro.vendor.display.rounded_corner_radius_bottom=-5\n",
+            // Absurd AOSP radius (>400px) -> rejected safely
+            "cur=1080x2400\nmRoundedCorners=RoundedCorners{[RoundedCorner{position=TopLeft, radius=450}]}\n",
+        ] {
+            assert_eq!(
+                parse_android_display_corner_radii_px(bad),
+                [0.0, 0.0, 0.0, 0.0],
+                "expected safe zero fallback for malformed/out-of-bounds input: {bad:?}"
+            );
+        }
+
+        // 7. Smartisan OE106 (no mRoundedCorners, no OEM props) -> [0.0; 4] (zero clipping).
+        let smartisan_oe106 = "Display: mDisplayId=0\n  init=1080x2160 400dpi cur=1080x2160\n";
+        assert_eq!(
+            parse_android_display_corner_radii_px(smartisan_oe106),
+            [0.0, 0.0, 0.0, 0.0]
+        );
+
+        // 8. Every explicit OEM property in the parser allowlist is queried by the single-shell probe.
+        for key in ANDROID_OEM_CORNER_RADIUS_PROPS_BEFORE_SPLIT
+            .iter()
+            .chain(ANDROID_OEM_CORNER_RADIUS_PROPS_AFTER_SPLIT.iter())
+            .chain(
+                [
+                    ANDROID_OEM_CORNER_RADIUS_TOP_PROP,
+                    ANDROID_OEM_CORNER_RADIUS_BOTTOM_PROP,
+                ]
+                .iter(),
+            )
+        {
+            assert!(
+                ANDROID_DISPLAY_PROBE_SHELL_CMD.contains(key),
+                "shell probe command missing OEM property {key}"
+            );
+        }
     }
 }
