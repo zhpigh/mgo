@@ -12,7 +12,7 @@ use crate::client::{
 };
 use crate::clipboard::read_host_clipboard_text_async;
 use crate::cursor::{
-    CursorState, MirrorCursors, resolve_cursor_state_with_approvals, sanitize_scale_factor,
+    CursorState, MirrorCursors, resolve_cursor_state_with_context, sanitize_scale_factor,
 };
 use crate::layout::{
     ApprovalPillAction, PillAction, TileLayout, TileSpec, compute_grid_layout,
@@ -376,6 +376,7 @@ struct InteractionState {
     dragging_device: Option<String>,
     last_sent_move: Option<(i32, i32)>,
     active_approval_devices: Vec<String>,
+    busy_devices: Vec<String>,
     trackpad: TrackpadSwipeState,
     modifiers: Modifiers,
 }
@@ -392,6 +393,7 @@ impl Default for InteractionState {
             dragging_device: None,
             last_sent_move: None,
             active_approval_devices: Vec::new(),
+            busy_devices: Vec::new(),
             trackpad: TrackpadSwipeState::default(),
             modifiers: Modifiers::default(),
         }
@@ -422,12 +424,13 @@ impl InteractionState {
         (pointer_up, had_hover)
     }
 
-    /// Synchronizes active (unexpired) approval-bar visibility against `tiles` at `now`.
+    /// Synchronizes active (unexpired) approval-bar visibility and AI-controlled (busy) tile state
+    /// against `tiles` at `now`.
     ///
-    /// Whenever any tile's approval-bar visibility changes (appears, dismissed, approved, or
-    /// TTL-expired) while the pointer is inside the window, immediately recomputes and updates
-    /// `cursor_state` using the last known physical cursor coordinates so the OS cursor never
-    /// stays stuck in `TopPillButton` or `TouchHover` until the next `CursorMoved` event.
+    /// Whenever any tile's approval-bar visibility or AI control ownership changes while the
+    /// pointer is inside the window, immediately recomputes and updates `cursor_state` using the
+    /// last known physical cursor coordinates so the OS cursor never stays stuck in an outdated
+    /// state until the next `CursorMoved` event.
     fn sync_approval_visibility_and_cursor(
         &mut self,
         tiles: &[TileSnapshot],
@@ -445,10 +448,17 @@ impl InteractionState {
             })
             .map(|t| t.descriptor.id.clone())
             .collect();
-        let visibility_changed = next_approval_devices != self.active_approval_devices;
+        let next_busy_devices: Vec<String> = tiles
+            .iter()
+            .filter(|t| matches!(t.owner, ControlOwner::Ai { .. }))
+            .map(|t| t.descriptor.id.clone())
+            .collect();
+        let state_changed = next_approval_devices != self.active_approval_devices
+            || next_busy_devices != self.busy_devices;
         self.active_approval_devices = next_approval_devices;
+        self.busy_devices = next_busy_devices;
 
-        if !visibility_changed || !self.cursor_inside_window {
+        if !state_changed || !self.cursor_inside_window {
             return None;
         }
 
@@ -458,11 +468,13 @@ impl InteractionState {
             .iter()
             .map(String::as_str)
             .collect();
-        let next = resolve_cursor_state_with_approvals(
+        let busy_refs: Vec<&str> = self.busy_devices.iter().map(String::as_str).collect();
+        let next = resolve_cursor_state_with_context(
             layouts,
             self.hovered_top_device.as_deref(),
             self.dragging_device.as_deref(),
             &approval_refs,
+            &busy_refs,
             lx,
             ly,
         );
@@ -517,6 +529,13 @@ impl InteractionState {
         self.active_approval_devices
             .retain(|id| live_ids.contains(&id.as_str()));
         if self.active_approval_devices.len() != prev_approvals {
+            invalidated = true;
+        }
+
+        let prev_busy = self.busy_devices.len();
+        self.busy_devices
+            .retain(|id| live_ids.contains(&id.as_str()));
+        if self.busy_devices.len() != prev_busy {
             invalidated = true;
         }
 
@@ -661,11 +680,18 @@ impl MirrorApp {
             })
             .map(|t| t.descriptor.id.as_str())
             .collect();
-        let next = resolve_cursor_state_with_approvals(
+        let busy_ids: Vec<&str> = self
+            .tiles
+            .iter()
+            .filter(|t| matches!(t.owner, ControlOwner::Ai { .. }))
+            .map(|t| t.descriptor.id.as_str())
+            .collect();
+        let next = resolve_cursor_state_with_context(
             &self.layouts,
             self.input.hovered_top_device.as_deref(),
             self.input.dragging_device.as_deref(),
             &approval_ids,
+            &busy_ids,
             lx,
             ly,
         );
@@ -1262,8 +1288,9 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                 self.scale_factor = new_sf;
                 self.cursor_phys = rescale_cursor_physical(self.cursor_phys, old_sf, new_sf);
 
-                // Regenerate HiDPI touch-point cursors at the new monitor scale factor and
-                // re-apply the current cursor state directly in-place (zero flicker).
+                // Regenerate touch-point cursors at the new monitor scale factor when required by
+                // the host OS coordinate space (Windows/Linux physical pixels; macOS stays pinned
+                // to 1x logical points so 1x<->2x Retina transitions never bloat or shrink it).
                 if let Some(cursors) = &mut self.cursors
                     && cursors.rebuild_for_scale(event_loop, new_sf)
                     && let Some(win) = &self.window
@@ -2190,5 +2217,49 @@ mod tests {
             None
         );
         assert_eq!(st.cursor_state, CursorState::Outside);
+    }
+
+    #[test]
+    fn cursor_state_resyncs_between_touch_hover_and_busy_when_ai_ownership_changes() {
+        let now = 8_000_000u64;
+        let specs = vec![TileSpec {
+            device_id: "android:oppo".to_string(),
+            device_width: 1080,
+            device_height: 2400,
+            is_desktop: false,
+        }];
+        let layouts = compute_grid_layout(346.0, 720.0, &specs);
+        let tile = &layouts[0];
+        let cx = tile.screen_rect.x + tile.screen_rect.w * 0.5;
+        let cy = tile.screen_rect.y + tile.screen_rect.h * 0.5;
+        let cursor_phys = (cx as f64 * 2.0, cy as f64 * 2.0);
+
+        let mut st = InteractionState {
+            cursor_state: CursorState::TouchHover,
+            cursor_inside_window: true,
+            focused_device: Some("android:oppo".to_string()),
+            ..Default::default()
+        };
+
+        let idle_tiles = vec![make_tile_snapshot("android:oppo", None)];
+        let mut busy_tile = make_tile_snapshot("android:oppo", None);
+        busy_tile.owner = ControlOwner::Ai {
+            lease_id: Uuid::new_v4(),
+            actor: "agent-test".to_string(),
+            acquired_at_ms: now,
+        };
+        let busy_tiles = vec![busy_tile];
+
+        assert_eq!(
+            st.sync_approval_visibility_and_cursor(&busy_tiles, &layouts, cursor_phys, 2.0, now),
+            Some(CursorState::TouchBusy)
+        );
+        assert_eq!(st.cursor_state, CursorState::TouchBusy);
+
+        assert_eq!(
+            st.sync_approval_visibility_and_cursor(&idle_tiles, &layouts, cursor_phys, 2.0, now),
+            Some(CursorState::TouchHover)
+        );
+        assert_eq!(st.cursor_state, CursorState::TouchHover);
     }
 }
