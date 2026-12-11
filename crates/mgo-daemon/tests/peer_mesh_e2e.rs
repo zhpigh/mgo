@@ -1,11 +1,11 @@
 use futures_util::StreamExt;
-use mgo_backends::{PEER_ACTION_AAD, RemotePeerBackend};
+use mgo_backends::{PEER_ACTION_AAD, PEER_ACTION_RESP_AAD, RemotePeerBackend};
 use mgo_core::{
     Action, ActionOutcome, ApprovalToken, ControlBackend, ControlOwner, DiscoveredPeer,
     EffectVerdict, ErrorCode, FramePacket, PAIRING_TTL_MS, PeerChallenge, PeerPublicView,
     PeerTrustState, PendingApproval, Platform, SessionView, TargetKind, compute_approval_digest,
-    derive_x25519_shared_key, generate_x25519_keypair, hex_encode, now_ms, random_bytes_32,
-    seal_peer_envelope, sign_peer_request,
+    derive_x25519_shared_key, generate_x25519_keypair, hex_decode, hex_encode, now_ms,
+    open_peer_envelope, random_bytes_32, seal_peer_envelope, sign_peer_request,
 };
 use mgo_daemon::{
     AiActionResponse, DaemonConfig, DevicesResponse, LanDiscoveryConfig, start_daemon,
@@ -1332,6 +1332,93 @@ async fn cross_peer_high_risk_approval_forwarding_and_target_authoritative_verif
     assert_eq!(
         approval_info.payload_digest,
         launch_settings.payload_sha256()
+    );
+
+    // Prove directly on the wire that Target Node B AEAD-encrypts post-auth 403 APPROVAL_REQUIRED
+    // (never plaintext JSON on the peer link) and binds the exact pending approval_id.
+    let raw_req_plain = serde_json::to_vec(&json!({
+        "device_id": "mock-android-01",
+        "action": launch_settings,
+        "simulate_unknown": false
+    }))
+    .unwrap();
+    let req_seed = random_bytes_32();
+    let mut req_aead_nonce = [0u8; 12];
+    req_aead_nonce.copy_from_slice(&req_seed[..12]);
+    let req_ct = seal_peer_envelope(
+        &derived_key,
+        &req_aead_nonce,
+        PEER_ACTION_AAD,
+        &raw_req_plain,
+    )
+    .unwrap();
+    let wire_ts = now_ms();
+    let wire_nonce = Uuid::new_v4().simple().to_string();
+    let wire_sig = sign_peer_request(
+        &derived_key,
+        wire_ts,
+        &wire_nonce,
+        "POST",
+        "/api/v2/peer/remote/action",
+        &req_ct,
+    );
+    let wire_403 = http
+        .post(format!("{b_peer}/api/v2/peer/remote/action"))
+        .header("Content-Type", "application/octet-stream")
+        .header("X-Mgo-Encrypted", "chacha20poly1305")
+        .header("X-Mgo-Aead-Nonce", hex_encode(&req_aead_nonce))
+        .header("X-Mgo-Peer-Id", "node-hr-ctrl")
+        .header("X-Mgo-Timestamp", wire_ts.to_string())
+        .header("X-Mgo-Nonce", &wire_nonce)
+        .header("X-Mgo-Signature", &wire_sig)
+        .body(req_ct)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wire_403.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(
+        wire_403
+            .headers()
+            .get("x-mgo-encrypted")
+            .and_then(|v| v.to_str().ok()),
+        Some("chacha20poly1305"),
+        "post-auth 403 APPROVAL_REQUIRED on peer link MUST be ChaCha20-Poly1305 AEAD encrypted"
+    );
+    let resp_nonce_hex = wire_403
+        .headers()
+        .get("x-mgo-aead-nonce")
+        .and_then(|v| v.to_str().ok())
+        .expect("AEAD 403 must carry X-Mgo-Aead-Nonce")
+        .to_string();
+    let resp_nonce12: [u8; 12] = hex_decode(&resp_nonce_hex)
+        .unwrap()
+        .try_into()
+        .expect("12-byte AEAD nonce");
+    let wire_403_ct = wire_403.bytes().await.unwrap();
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&wire_403_ct).is_err(),
+        "raw wire bytes of 403 APPROVAL_REQUIRED must be ciphertext, not plaintext JSON"
+    );
+    let wire_403_plain = open_peer_envelope(
+        &derived_key,
+        &resp_nonce12,
+        PEER_ACTION_RESP_AAD,
+        &wire_403_ct,
+    )
+    .expect("AEAD 403 APPROVAL_REQUIRED must decrypt cleanly with paired key");
+    let wire_403_json: serde_json::Value = serde_json::from_slice(&wire_403_plain).unwrap();
+    assert_eq!(wire_403_json["code"], "APPROVAL_REQUIRED");
+    assert_eq!(
+        wire_403_json["approval_id"].as_str(),
+        Some(target_approval_id.to_string().as_str())
+    );
+    assert_eq!(
+        wire_403_json["approval"]["target_node_id"],
+        "node-hr-target"
+    );
+    assert_eq!(
+        wire_403_json["approval"]["target_device_id"],
+        "mock-android-01"
     );
 
     // Target daemon MUST list this pending approval on loopback `/api/v2/approvals/pending`.

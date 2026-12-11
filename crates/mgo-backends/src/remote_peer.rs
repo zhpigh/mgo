@@ -32,6 +32,8 @@ const RECEIVER_POLL_INTERVAL_MS: u64 = 50;
 const ACTIVE_STREAM_RECEIVER_CHECK_MS: u64 = 250;
 const WS_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const WS_INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Strict upper bound on remote peer HTTP error response bodies (16 KiB) to prevent OOM / DoS.
+const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 
 type RemoteMirrorWsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -88,6 +90,8 @@ struct RemoteActionResponse {
 struct RemoteErrorBody {
     code: Option<ErrorCode>,
     error: Option<String>,
+    #[serde(default)]
+    approval_id: Option<Uuid>,
     #[serde(default)]
     approval: Option<ApprovalRequiredInfo>,
     #[serde(default)]
@@ -313,30 +317,241 @@ impl RemotePeerBackend {
             .map_err(|e| BackendError::Internal(format!("decode remote audit failed: {e}")))
     }
 
+    /// Strictly bounded chunked read for remote HTTP error responses (capped at `MAX_ERROR_BODY_BYTES`).
+    /// Fails closed (`None`) if `Content-Length` or accumulated chunks exceed the limit or read errors.
+    async fn read_bounded_error_body(mut resp: reqwest::Response) -> Option<Vec<u8>> {
+        if let Some(len) = resp.content_length()
+            && len > MAX_ERROR_BODY_BYTES as u64
+        {
+            return None;
+        }
+        let mut buf = Vec::new();
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if buf.len().saturating_add(chunk.len()) > MAX_ERROR_BODY_BYTES {
+                        return None;
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => return Some(buf),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Strict allowlist of remote `ErrorCode` variants permitted on non-action endpoints
+    /// (`observe`, `ui_tree`, `audit`, `mirror WS`, `discover`).
+    /// NEVER propagates controller-local lease/fence errors (`StaleFence`, `LeaseRequired`,
+    /// `OperationInFlight`), `HumanControlActive`, or `ApprovalRequired`.
+    fn map_allowed_non_action_error_code(
+        status: reqwest::StatusCode,
+        code: ErrorCode,
+        msg: String,
+    ) -> BackendError {
+        match code {
+            ErrorCode::PeerRevoked | ErrorCode::PeerNotAuthorized | ErrorCode::PeerNotPaired => {
+                BackendError::Peer(code, msg)
+            }
+            ErrorCode::DeviceUnauthorized => BackendError::Unauthorized(msg),
+            ErrorCode::NotFound => BackendError::DeviceNotFound(msg),
+            ErrorCode::DeviceUnavailable => BackendError::Unavailable(msg),
+            disallowed => BackendError::Unavailable(format!(
+                "remote peer returned disallowed non-action error code {disallowed:?} (HTTP {status})"
+            )),
+        }
+    }
+
+    /// Strict allowlist of non-approval remote `ErrorCode` variants permitted on action RPCs.
+    /// NEVER propagates controller-local lease/fence errors (`StaleFence`, `LeaseRequired`,
+    /// `OperationInFlight`) or unverified `ApprovalRequired`.
+    fn map_allowed_action_error_code(
+        status: reqwest::StatusCode,
+        code: ErrorCode,
+        msg: String,
+    ) -> BackendError {
+        match code {
+            ErrorCode::PeerRevoked
+            | ErrorCode::PeerNotAuthorized
+            | ErrorCode::PeerNotPaired
+            | ErrorCode::HumanControlActive => BackendError::Peer(code, msg),
+            ErrorCode::DeviceUnauthorized => BackendError::Unauthorized(msg),
+            ErrorCode::NotFound => BackendError::DeviceNotFound(msg),
+            ErrorCode::DeviceUnavailable => BackendError::Unavailable(msg),
+            ErrorCode::InvalidInput => BackendError::InvalidInput(msg),
+            disallowed => BackendError::Unavailable(format!(
+                "remote peer returned disallowed action error code {disallowed:?} (HTTP {status})"
+            )),
+        }
+    }
+
+    fn extract_remote_error_code(
+        status: reqwest::StatusCode,
+        err: RemoteErrorBody,
+    ) -> Option<(
+        ErrorCode,
+        String,
+        Option<Uuid>,
+        Option<ApprovalRequiredInfo>,
+    )> {
+        if let Some(code) = err.code {
+            let msg = err
+                .error
+                .unwrap_or_else(|| format!("remote peer returned {status}"));
+            return Some((code, msg, err.approval_id, err.approval));
+        }
+        if let Some(ActionOutcome::NotSent { code, reason }) = err.outcome {
+            return Some((code, reason, err.approval_id, err.approval));
+        }
+        None
+    }
+
+    /// Maps non-2xx responses for non-action endpoints (`observe`, `ui_tree`, `audit`) using
+    /// a strictly bounded error body read and strict non-action error code allowlist.
     async fn map_error(resp: reqwest::Response) -> BackendError {
         let status = resp.status();
-        if let Ok(err) = resp.json::<RemoteErrorBody>().await {
-            if let Some(code) = err.code {
-                let msg = err
-                    .error
-                    .unwrap_or_else(|| format!("remote peer returned {status}"));
-                if code == ErrorCode::ApprovalRequired {
-                    return BackendError::ApprovalRequired {
-                        reason: msg,
-                        approval: err.approval.map(Box::new),
-                    };
-                }
-                return BackendError::Peer(code, msg);
+        let Some(body) = Self::read_bounded_error_body(resp).await else {
+            return BackendError::Unavailable(format!(
+                "remote peer returned HTTP {status} (error body exceeded {MAX_ERROR_BODY_BYTES} bytes or unreadable)"
+            ));
+        };
+        if let Ok(err) = serde_json::from_slice::<RemoteErrorBody>(&body)
+            && let Some((code, msg, _, _)) = Self::extract_remote_error_code(status, err)
+        {
+            return Self::map_allowed_non_action_error_code(status, code, msg);
+        }
+        BackendError::Unavailable(format!("remote peer returned HTTP {status}"))
+    }
+
+    /// Maps non-2xx responses for `POST /api/v2/peer/remote/action`:
+    /// - Enforces bounded `MAX_ERROR_BODY_BYTES` reads for both plaintext and AEAD errors.
+    /// - Rejects plaintext (unencrypted) `APPROVAL_REQUIRED` fail-closed.
+    /// - Decrypts AEAD-encrypted `APPROVAL_REQUIRED` responses with `peer.shared_key` + `PEER_ACTION_RESP_AAD`
+    ///   and strictly validates `ApprovalRequiredInfo` bindings (`target_node_id`, `target_device_id`,
+    ///   `action_kind`, `payload_digest`, and `approval_id` consistency) fail-closed.
+    /// - Enforces a strict allowlist of remote `ErrorCode` variants (never propagating controller-local
+    ///   `StaleFence`, `LeaseRequired`, or `OperationInFlight`).
+    async fn map_action_error(
+        resp: reqwest::Response,
+        peer: &PeerRecord,
+        remote_device_id: &str,
+        action: &Action,
+    ) -> BackendError {
+        let status = resp.status();
+        let enc_hdr = resp
+            .headers()
+            .get("X-Mgo-Encrypted")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        let nonce_hdr = resp
+            .headers()
+            .get("X-Mgo-Aead-Nonce")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+
+        let is_aead = enc_hdr.is_some() || nonce_hdr.is_some();
+        let Some(raw_body) = Self::read_bounded_error_body(resp).await else {
+            return BackendError::Unavailable(format!(
+                "remote peer action returned HTTP {status} (error body exceeded {MAX_ERROR_BODY_BYTES} bytes or unreadable)"
+            ));
+        };
+
+        if is_aead {
+            if enc_hdr.as_deref() != Some("chacha20poly1305") {
+                return BackendError::Unavailable(
+                    "remote peer action returned unsupported AEAD error cipher".into(),
+                );
             }
-            if let Some(ActionOutcome::NotSent { code, reason }) = err.outcome {
-                if code == ErrorCode::ApprovalRequired {
-                    return BackendError::ApprovalRequired {
-                        reason,
-                        approval: err.approval.map(Box::new),
-                    };
+            let Some(nonce_hex) = nonce_hdr.as_deref() else {
+                return BackendError::Unavailable(
+                    "remote peer AEAD error response missing X-Mgo-Aead-Nonce".into(),
+                );
+            };
+            let Ok(nonce_vec) = hex_decode(nonce_hex) else {
+                return BackendError::Unavailable(
+                    "invalid remote peer AEAD error X-Mgo-Aead-Nonce hex".into(),
+                );
+            };
+            let Ok(nonce12): Result<[u8; 12], _> = nonce_vec.try_into() else {
+                return BackendError::Unavailable(
+                    "remote peer AEAD error X-Mgo-Aead-Nonce must be 12 bytes".into(),
+                );
+            };
+            let Ok(plain) =
+                open_peer_envelope(&peer.shared_key, &nonce12, PEER_ACTION_RESP_AAD, &raw_body)
+            else {
+                return BackendError::Unavailable(
+                    "remote peer AEAD error response authentication failed".into(),
+                );
+            };
+            let Ok(err) = serde_json::from_slice::<RemoteErrorBody>(&plain) else {
+                return BackendError::Unavailable(format!(
+                    "remote peer returned undecodable AEAD error body (HTTP {status})"
+                ));
+            };
+            let Some((code, msg, approval_id, approval)) =
+                Self::extract_remote_error_code(status, err)
+            else {
+                return BackendError::Unavailable(format!(
+                    "remote peer returned AEAD error without code (HTTP {status})"
+                ));
+            };
+            if code == ErrorCode::ApprovalRequired {
+                if status != reqwest::StatusCode::FORBIDDEN {
+                    return BackendError::Unavailable(format!(
+                        "remote peer returned APPROVAL_REQUIRED with non-403 status {status}"
+                    ));
                 }
-                return BackendError::Peer(code, reason);
+                match approval {
+                    Some(info) => {
+                        let expected_kind = action.kind_name();
+                        let expected_digest = action.payload_sha256();
+                        let id_matches = approval_id.is_none_or(|id| id == info.approval_id);
+                        if !id_matches
+                            || info.target_node_id.as_deref() != Some(peer.peer_id.as_str())
+                            || info.target_device_id != remote_device_id
+                            || info.action_kind != expected_kind
+                            || info.payload_digest != expected_digest
+                        {
+                            return BackendError::Unavailable(
+                                "remote peer ApprovalRequiredInfo failed strict action/target binding validation"
+                                    .into(),
+                            );
+                        }
+                        return BackendError::ApprovalRequired {
+                            reason: msg,
+                            approval: Some(Box::new(info)),
+                        };
+                    }
+                    None => {
+                        if approval_id.is_some() {
+                            return BackendError::Unavailable(
+                                "remote peer returned unbound approval_id without ApprovalRequiredInfo"
+                                    .into(),
+                            );
+                        }
+                        return BackendError::ApprovalRequired {
+                            reason: msg,
+                            approval: None,
+                        };
+                    }
+                }
             }
+            return Self::map_allowed_action_error_code(status, code, msg);
+        }
+
+        // Plaintext error body (e.g. pre-auth PEER_REVOKED / PEER_NOT_AUTHORIZED or 409 HUMAN_CONTROL_ACTIVE).
+        // Plaintext APPROVAL_REQUIRED is ALWAYS rejected fail-closed (must be AEAD-encrypted!).
+        if let Ok(err) = serde_json::from_slice::<RemoteErrorBody>(&raw_body)
+            && let Some((code, msg, _, _)) = Self::extract_remote_error_code(status, err)
+        {
+            if code == ErrorCode::ApprovalRequired {
+                return BackendError::Unavailable(
+                    "rejected unencrypted remote APPROVAL_REQUIRED response (ChaCha20-Poly1305 AEAD required)"
+                        .into(),
+                );
+            }
+            return Self::map_allowed_action_error_code(status, code, msg);
         }
         BackendError::Unavailable(format!("remote peer returned HTTP {status}"))
     }
@@ -455,17 +670,18 @@ impl RemotePeerBackend {
                     tokio_tungstenite::tungstenite::Error::Http(resp) => {
                         let status = resp.status();
                         let status_u16 = status.as_u16();
-                        if let Some(body) = resp.body() {
+                        if let Some(body) = resp.body()
+                            && body.len() <= MAX_ERROR_BODY_BYTES
+                        {
                             if let Ok(parsed) = serde_json::from_slice::<RemoteErrorBody>(body)
                                 && let Some(code) = parsed.code
                             {
-                                let err = BackendError::Peer(
-                                    code,
-                                    parsed.error.unwrap_or_else(|| {
-                                        format!("remote mirror rejected ({status})")
-                                    }),
-                                );
-                                return if Self::is_fatal_peer_error_code(code)
+                                let msg = parsed.error.unwrap_or_else(|| {
+                                    format!("remote mirror rejected ({status})")
+                                });
+                                let err =
+                                    Self::map_allowed_non_action_error_code(status, code, msg);
+                                return if Self::is_fatal_peer_error_code(err.error_code())
                                     || status_u16 == 401
                                     || status_u16 == 403
                                 {
@@ -1107,7 +1323,7 @@ impl ControlBackend for RemotePeerBackend {
             }
         };
         if !resp.status().is_success() {
-            return Err(Self::map_error(resp).await);
+            return Err(Self::map_action_error(resp, &peer, &remote_device_id, action).await);
         }
         let plain =
             Self::open_encrypted_response(resp, &peer.shared_key, PEER_ACTION_RESP_AAD).await?;
@@ -1122,16 +1338,11 @@ impl ControlBackend for RemotePeerBackend {
         match parsed.outcome {
             ActionOutcome::Sent { .. } => Ok(ActionExecResult::ok("remote peer action executed")),
             ActionOutcome::OutcomeUnknown { reason } => Ok(ActionExecResult::unknown(reason)),
-            ActionOutcome::NotSent { code, reason } => {
-                if code == ErrorCode::ApprovalRequired {
-                    Err(BackendError::ApprovalRequired {
-                        reason,
-                        approval: None,
-                    })
-                } else {
-                    Err(BackendError::Peer(code, reason))
-                }
-            }
+            ActionOutcome::NotSent { code, reason } => Err(Self::map_allowed_action_error_code(
+                reqwest::StatusCode::OK,
+                code,
+                reason,
+            )),
         }
     }
 
@@ -1634,5 +1845,375 @@ mod tests {
             "AEAD auth failure must terminate immediately with ZERO retries"
         );
         server.abort();
+    }
+
+    async fn spawn_raw_http_once(raw_response: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream.write_all(&raw_response).await;
+            let _ = stream.shutdown().await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn build_aead_http_response(status_line: &str, json_body: &serde_json::Value) -> Vec<u8> {
+        let shared_key = [9u8; 32];
+        let seed = random_bytes_32();
+        let mut nonce12 = [0u8; 12];
+        nonce12.copy_from_slice(&seed[..12]);
+        let plain = serde_json::to_vec(json_body).unwrap();
+        let ct = seal_peer_envelope(&shared_key, &nonce12, PEER_ACTION_RESP_AAD, &plain).unwrap();
+        let header = format!(
+            "HTTP/1.1 {status_line}\r\n\
+             Content-Type: application/octet-stream\r\n\
+             X-Mgo-Encrypted: chacha20poly1305\r\n\
+             X-Mgo-Aead-Nonce: {}\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            hex_encode(&nonce12),
+            ct.len()
+        );
+        let mut raw = header.into_bytes();
+        raw.extend_from_slice(&ct);
+        raw
+    }
+
+    #[tokio::test]
+    async fn oversized_error_body_is_rejected_without_unbounded_read() {
+        // Case A: Content-Length > 16 KiB on non-action endpoint (`latest_rgba`)
+        let pad = "x".repeat(MAX_ERROR_BODY_BYTES + 4096);
+        let big_json = format!(r#"{{"code":"PEER_REVOKED","error":"{pad}"}}"#);
+        let raw_cl = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{big_json}",
+            big_json.len()
+        )
+        .into_bytes();
+        let (url_a, srv_a) = spawn_raw_http_once(raw_cl).await;
+        let (backend_a, dev_a) = test_peer_backend(url_a);
+        let err_a = backend_a
+            .latest_rgba(&dev_a)
+            .await
+            .expect_err("oversized Content-Length error body must fail closed");
+        assert!(
+            matches!(err_a, BackendError::Unavailable(_)),
+            "expected Unavailable for oversized error body, got {err_a:?}"
+        );
+        srv_a.abort();
+
+        // Case B: Streaming chunked body > 16 KiB (NO Content-Length header) on action endpoint
+        let chunk_data = "A".repeat(4096);
+        let mut chunked_raw = String::from(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        );
+        for _ in 0..8 {
+            chunked_raw.push_str(&format!("{:x}\r\n{chunk_data}\r\n", chunk_data.len()));
+        }
+        chunked_raw.push_str("0\r\n\r\n");
+        let (url_b, srv_b) = spawn_raw_http_once(chunked_raw.into_bytes()).await;
+        let (backend_b, dev_b) = test_peer_backend(url_b);
+        let err_b = backend_b
+            .execute_action_with_approval(&dev_b, &Action::Tap { x: 1, y: 1 }, None, None, false)
+            .await
+            .expect_err("oversized chunked error body must fail closed");
+        assert!(
+            matches!(err_b, BackendError::Unavailable(_)),
+            "expected Unavailable for oversized chunked error body, got {err_b:?}"
+        );
+        srv_b.abort();
+    }
+
+    #[tokio::test]
+    async fn spoofed_controller_local_and_non_action_error_codes_are_not_propagated() {
+        // Controller-local lease/fence codes MUST NEVER propagate from remote action RPCs
+        // (whether plaintext HTTP error, AEAD HTTP error, or HTTP 200 AEAD NotSent).
+        for spoofed_code in ["STALE_FENCE", "LEASE_REQUIRED", "OPERATION_IN_FLIGHT"] {
+            // 1. Plaintext HTTP 409/403 error on action RPC
+            let body = format!(r#"{{"code":"{spoofed_code}","error":"spoofed"}}"#);
+            let raw = format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes();
+            let (url, srv) = spawn_raw_http_once(raw).await;
+            let (backend, dev_id) = test_peer_backend(url);
+            let err = backend
+                .execute_action_with_approval(
+                    &dev_id,
+                    &Action::Tap { x: 5, y: 5 },
+                    None,
+                    None,
+                    false,
+                )
+                .await
+                .expect_err("spoofed controller-local error must fail closed");
+            assert!(
+                matches!(err, BackendError::Unavailable(_)),
+                "plaintext {spoofed_code} must map to Unavailable, got {err:?}"
+            );
+            srv.abort();
+
+            // 2. AEAD-encrypted HTTP 409 error on action RPC
+            let aead_raw = build_aead_http_response(
+                "409 Conflict",
+                &serde_json::json!({ "code": spoofed_code, "error": "spoofed_aead" }),
+            );
+            let (url2, srv2) = spawn_raw_http_once(aead_raw).await;
+            let (backend2, dev_id2) = test_peer_backend(url2);
+            let err2 = backend2
+                .execute_action_with_approval(
+                    &dev_id2,
+                    &Action::Tap { x: 5, y: 5 },
+                    None,
+                    None,
+                    false,
+                )
+                .await
+                .expect_err("AEAD spoofed controller-local error must fail closed");
+            assert!(
+                matches!(err2, BackendError::Unavailable(_)),
+                "AEAD {spoofed_code} must map to Unavailable, got {err2:?}"
+            );
+            srv2.abort();
+
+            // 3. HTTP 200 AEAD ActionOutcome::NotSent with spoofed code
+            let ok_notsent = build_aead_http_response(
+                "200 OK",
+                &serde_json::json!({
+                    "outcome": {
+                        "status": "not_sent",
+                        "code": spoofed_code,
+                        "reason": "spoofed_200_notsent"
+                    }
+                }),
+            );
+            let (url3, srv3) = spawn_raw_http_once(ok_notsent).await;
+            let (backend3, dev_id3) = test_peer_backend(url3);
+            let err3 = backend3
+                .execute_action_with_approval(
+                    &dev_id3,
+                    &Action::Tap { x: 5, y: 5 },
+                    None,
+                    None,
+                    false,
+                )
+                .await
+                .expect_err("HTTP 200 NotSent with spoofed code must fail closed");
+            assert!(
+                matches!(err3, BackendError::Unavailable(_)),
+                "HTTP 200 NotSent {spoofed_code} must map to Unavailable, got {err3:?}"
+            );
+            srv3.abort();
+        }
+
+        // Non-action endpoints (`latest_rgba`, `fetch_remote_audit`) MUST NEVER propagate
+        // `APPROVAL_REQUIRED`, `STALE_FENCE`, `LEASE_REQUIRED`, or `OPERATION_IN_FLIGHT`.
+        for disallowed in [
+            "APPROVAL_REQUIRED",
+            "STALE_FENCE",
+            "LEASE_REQUIRED",
+            "OPERATION_IN_FLIGHT",
+        ] {
+            let body = format!(r#"{{"code":"{disallowed}","error":"spoofed_non_action"}}"#);
+            let raw = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes();
+            let (url, srv) = spawn_raw_http_once(raw.clone()).await;
+            let (backend, dev_id) = test_peer_backend(url);
+            let obs_err = backend
+                .latest_rgba(&dev_id)
+                .await
+                .expect_err("non-action observe must reject disallowed error code");
+            assert!(
+                matches!(obs_err, BackendError::Unavailable(_)),
+                "observe {disallowed} must map to Unavailable, got {obs_err:?}"
+            );
+            srv.abort();
+
+            let (url2, srv2) = spawn_raw_http_once(raw).await;
+            let (backend2, _) = test_peer_backend(url2);
+            let audit_err = backend2
+                .fetch_remote_audit("peer-test", Some(5))
+                .await
+                .expect_err("non-action audit must reject disallowed error code");
+            assert!(
+                matches!(audit_err, BackendError::Unavailable(_)),
+                "audit {disallowed} must map to Unavailable, got {audit_err:?}"
+            );
+            srv2.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn plaintext_tampered_and_mismatched_approval_required_are_rejected_fail_closed() {
+        let action = Action::LaunchApp {
+            app_id: "com.android.settings".into(),
+        };
+        let valid_approval_id = Uuid::new_v4();
+        let valid_info = ApprovalRequiredInfo {
+            approval_id: valid_approval_id,
+            target_node_id: Some("peer-test".into()),
+            target_device_id: "dev-1".into(),
+            action_kind: action.kind_name().into(),
+            payload_digest: action.payload_sha256(),
+            expires_at_ms: now_ms() + 60_000,
+        };
+        let valid_payload = serde_json::json!({
+            "code": "APPROVAL_REQUIRED",
+            "error": "high-risk action requires daemon-signed human approval",
+            "approval_id": valid_approval_id,
+            "approval": valid_info,
+        });
+
+        // 1. Plaintext (unencrypted) 403 APPROVAL_REQUIRED -> MUST fail closed as Unavailable
+        let plain_str = valid_payload.to_string();
+        let plain_raw = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{plain_str}",
+            plain_str.len()
+        )
+        .into_bytes();
+        let (url1, srv1) = spawn_raw_http_once(plain_raw).await;
+        let (backend1, dev1) = test_peer_backend(url1);
+        let err1 = backend1
+            .execute_action_with_approval(&dev1, &action, None, None, false)
+            .await
+            .expect_err("plaintext 403 APPROVAL_REQUIRED must fail closed");
+        assert!(
+            matches!(err1, BackendError::Unavailable(_)),
+            "plaintext 403 APPROVAL_REQUIRED must map to Unavailable, got {err1:?}"
+        );
+        srv1.abort();
+
+        // 2. Tampered AEAD 403 ciphertext -> MUST fail closed as Unavailable
+        let mut tampered_raw = build_aead_http_response("403 Forbidden", &valid_payload);
+        let last = tampered_raw.len() - 1;
+        tampered_raw[last] ^= 0xff;
+        let (url2, srv2) = spawn_raw_http_once(tampered_raw).await;
+        let (backend2, dev2) = test_peer_backend(url2);
+        let err2 = backend2
+            .execute_action_with_approval(&dev2, &action, None, None, false)
+            .await
+            .expect_err("tampered AEAD 403 APPROVAL_REQUIRED must fail closed");
+        assert!(
+            matches!(err2, BackendError::Unavailable(_)),
+            "tampered AEAD 403 must map to Unavailable, got {err2:?}"
+        );
+        srv2.abort();
+
+        // 3. Mismatched ApprovalRequiredInfo bindings (target_node_id, target_device_id,
+        //    action_kind, payload_digest, and unbound approval_id) -> ALL fail closed!
+        let mismatched_cases = vec![
+            (
+                "wrong_target_node_id",
+                serde_json::json!({
+                    "code": "APPROVAL_REQUIRED",
+                    "error": "approval required",
+                    "approval_id": valid_approval_id,
+                    "approval": {
+                        "approval_id": valid_approval_id,
+                        "target_node_id": "evil-other-peer",
+                        "target_device_id": "dev-1",
+                        "action_kind": action.kind_name(),
+                        "payload_digest": action.payload_sha256(),
+                        "expires_at_ms": now_ms() + 60_000,
+                    }
+                }),
+            ),
+            (
+                "wrong_target_device_id",
+                serde_json::json!({
+                    "code": "APPROVAL_REQUIRED",
+                    "error": "approval required",
+                    "approval_id": valid_approval_id,
+                    "approval": {
+                        "approval_id": valid_approval_id,
+                        "target_node_id": "peer-test",
+                        "target_device_id": "dev-other",
+                        "action_kind": action.kind_name(),
+                        "payload_digest": action.payload_sha256(),
+                        "expires_at_ms": now_ms() + 60_000,
+                    }
+                }),
+            ),
+            (
+                "wrong_action_kind",
+                serde_json::json!({
+                    "code": "APPROVAL_REQUIRED",
+                    "error": "approval required",
+                    "approval_id": valid_approval_id,
+                    "approval": {
+                        "approval_id": valid_approval_id,
+                        "target_node_id": "peer-test",
+                        "target_device_id": "dev-1",
+                        "action_kind": "tap",
+                        "payload_digest": action.payload_sha256(),
+                        "expires_at_ms": now_ms() + 60_000,
+                    }
+                }),
+            ),
+            (
+                "wrong_payload_digest",
+                serde_json::json!({
+                    "code": "APPROVAL_REQUIRED",
+                    "error": "approval required",
+                    "approval_id": valid_approval_id,
+                    "approval": {
+                        "approval_id": valid_approval_id,
+                        "target_node_id": "peer-test",
+                        "target_device_id": "dev-1",
+                        "action_kind": action.kind_name(),
+                        "payload_digest": "0".repeat(64),
+                        "expires_at_ms": now_ms() + 60_000,
+                    }
+                }),
+            ),
+            (
+                "unbound_approval_id_without_info",
+                serde_json::json!({
+                    "code": "APPROVAL_REQUIRED",
+                    "error": "approval required",
+                    "approval_id": valid_approval_id,
+                }),
+            ),
+        ];
+
+        for (label, bad_payload) in mismatched_cases {
+            let aead_raw = build_aead_http_response("403 Forbidden", &bad_payload);
+            let (url, srv) = spawn_raw_http_once(aead_raw).await;
+            let (backend, dev_id) = test_peer_backend(url);
+            let err = backend
+                .execute_action_with_approval(&dev_id, &action, None, None, false)
+                .await
+                .expect_err("mismatched ApprovalRequiredInfo must fail closed");
+            assert!(
+                matches!(err, BackendError::Unavailable(_)),
+                "{label} must fail closed as Unavailable, got {err:?}"
+            );
+            srv.abort();
+        }
+
+        // 4. Genuine AEAD-encrypted 403 APPROVAL_REQUIRED with exact binding -> ACCEPTED!
+        let good_raw = build_aead_http_response("403 Forbidden", &valid_payload);
+        let (url_ok, srv_ok) = spawn_raw_http_once(good_raw).await;
+        let (backend_ok, dev_ok) = test_peer_backend(url_ok);
+        let err_ok = backend_ok
+            .execute_action_with_approval(&dev_ok, &action, None, None, false)
+            .await
+            .expect_err("valid AEAD 403 returns ApprovalRequired error");
+        match err_ok {
+            BackendError::ApprovalRequired { approval, .. } => {
+                let info = approval.expect("bound ApprovalRequiredInfo preserved");
+                assert_eq!(info.approval_id, valid_approval_id);
+                assert_eq!(info.target_node_id.as_deref(), Some("peer-test"));
+                assert_eq!(info.target_device_id, "dev-1");
+            }
+            other => panic!("expected BackendError::ApprovalRequired, got {other:?}"),
+        }
+        srv_ok.abort();
     }
 }

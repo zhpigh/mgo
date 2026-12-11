@@ -680,20 +680,23 @@ fn err_resp(code: ErrorCode, msg: impl Into<String>) -> axum::response::Response
         .into_response()
 }
 
-fn approval_required_resp(
+fn encrypted_approval_required_resp(
+    shared_key: &[u8; 32],
     reason: impl Into<String>,
     approval: Option<ApprovalRequiredInfo>,
 ) -> axum::response::Response {
-    (
+    let payload = ApiError {
+        code: ErrorCode::ApprovalRequired,
+        error: reason.into(),
+        approval_id: approval.as_ref().map(|a| a.approval_id),
+        approval,
+    };
+    encrypted_peer_json_response(
         StatusCode::FORBIDDEN,
-        Json(ApiError {
-            code: ErrorCode::ApprovalRequired,
-            error: reason.into(),
-            approval_id: approval.as_ref().map(|a| a.approval_id),
-            approval,
-        }),
+        shared_key,
+        PEER_ACTION_RESP_AAD,
+        &payload,
     )
-        .into_response()
 }
 
 fn code_to_status(code: ErrorCode) -> StatusCode {
@@ -2112,7 +2115,7 @@ async fn peer_remote_action(
             "not_sent:APPROVAL_REQUIRED",
             st.node_info.is_mock,
         );
-        return approval_required_resp(reason, approval_info);
+        return encrypted_approval_required_resp(&shared_key, reason, approval_info);
     }
     let (outcome, _approval_info) = execute_and_verify(
         &st,
