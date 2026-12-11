@@ -2,24 +2,26 @@
 //!
 //! Renders an authentic Apple macOS iPhone Mirroring-style floating rounded phone window
 //! with true alpha=0 transparent exterior, zero permanent traffic lights or square borders,
-//! 0ms hardware OS touch-point cursor (`CustomCursor`), smooth top-28pt hover control pill,
-//! macOS trackpad two-finger swipe gestures, HiDPI-accurate 0ms human preemption pointer/drag/key
-//! forwarding, keyboard shortcuts (`Cmd/Ctrl+W/Q` close, `Cmd/Ctrl+T` takeover, `Cmd/Ctrl+R`
-//! release, `Cmd/Ctrl+H` home, `Escape` back, `Tab` cycle focus), and clean daemon teardown on exit.
+//! native-Retina GPU analytical SDF touch-point cursor with leak-free OS cursor hiding,
+//! smooth top-28pt hover control pill, macOS trackpad two-finger swipe gestures,
+//! HiDPI-accurate 0ms human preemption pointer/drag/key forwarding, keyboard shortcuts
+//! (`Cmd/Ctrl+W/Q` close, `Cmd/Ctrl+T` takeover, `Cmd/Ctrl+R` release, `Cmd/Ctrl+H` home,
+//! `Escape` back, `Tab` cycle focus), and clean daemon teardown on exit.
 
 use crate::client::{
     DEFAULT_APPROVAL_POLL_INTERVAL, DaemonClientHandle, TileSnapshot, is_pending_approval_active,
 };
 use crate::clipboard::read_host_clipboard_text_async;
 use crate::cursor::{
-    CursorState, MirrorCursors, resolve_cursor_state_with_context, sanitize_scale_factor,
+    CursorState, ResolvedCursorTarget, SdfTouchCursor, TouchCursorStyle,
+    resolve_cursor_target_with_context, sanitize_scale_factor,
 };
 use crate::layout::{
     ApprovalPillAction, PillAction, TileLayout, TileSpec, compute_grid_layout,
     compute_ideal_window_size, hit_test_physical, map_logical_to_device, monitor_work_area_bounds,
     physical_to_logical,
 };
-use crate::renderer::GpuRenderer;
+use crate::renderer::{ActiveSdfCursor, GpuRenderer};
 use mgo_core::{ControlOwner, HumanInputEvent, now_ms};
 use std::sync::Arc;
 use std::time::Instant;
@@ -39,7 +41,7 @@ use winit::platform::macos::WindowAttributesExtMacOS;
 use winit::platform::windows::WindowAttributesExtWindows;
 #[cfg(target_os = "linux")]
 use winit::platform::x11::WindowAttributesExtX11;
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{Cursor, CursorIcon, Window, WindowAttributes, WindowId};
 
 /// Canonical lowercase product & window display name across all platforms.
 pub const APP_DISPLAY_NAME: &str = "mgo";
@@ -364,11 +366,31 @@ impl TrackpadSwipeState {
     }
 }
 
-/// Pure UI interaction state extracted so focus-loss, cursor-leave, approval-bar visibility,
-/// and device-disconnect cleanup can be exhaustively verified in unit tests without a display server.
+/// Side-effect commands emitted by [`InteractionState`] when OS cursor visibility,
+/// OS cursor icon, or GPU SDF touch-circle rendering state changes.
+///
+/// Guarantees `set_os_cursor_visible` is ONLY emitted on actual state transitions
+/// (never double-hiding or leaking hide counts) and `request_redraw` fires immediately
+/// whenever the GPU SDF touch circle moves, appears, disappears, or changes mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CursorSyncEffects {
+    pub set_os_cursor_visible: Option<bool>,
+    pub set_os_cursor_icon: Option<CursorIcon>,
+    pub request_redraw: bool,
+}
+
+/// Pure UI interaction state extracted so focus-loss, cursor-leave, OS cursor visibility,
+/// approval-bar visibility, and device-disconnect cleanup can be exhaustively verified in
+/// unit tests without a display server.
 struct InteractionState {
+    window_focused: bool,
     cursor_state: CursorState,
     cursor_inside_window: bool,
+    os_cursor_visible: bool,
+    os_cursor_icon: CursorIcon,
+    sdf_cursor_device: Option<String>,
+    sdf_cursor_style: Option<TouchCursorStyle>,
+    last_sdf_cursor_phys: Option<(f64, f64)>,
     focused_device: Option<String>,
     hovered_top_device: Option<String>,
     pill_render_device: Option<String>,
@@ -384,8 +406,14 @@ struct InteractionState {
 impl Default for InteractionState {
     fn default() -> Self {
         Self {
+            window_focused: false,
             cursor_state: CursorState::Outside,
             cursor_inside_window: false,
+            os_cursor_visible: true,
+            os_cursor_icon: CursorIcon::Default,
+            sdf_cursor_device: None,
+            sdf_cursor_style: None,
+            last_sdf_cursor_phys: None,
             focused_device: None,
             hovered_top_device: None,
             pill_render_device: None,
@@ -401,14 +429,141 @@ impl Default for InteractionState {
 }
 
 impl InteractionState {
-    /// Finalizes any active drag and clears transient hover/modifier/trackpad/cursor state on focus loss.
-    /// Returns `Some((device_id, PointerUp))` if an active drag should be finalized on a live tile.
+    /// Returns the active GPU SDF touch-point cursor to render ONLY when the window is focused,
+    /// the pointer is inside an active phone tile video viewport, and the OS cursor is hidden.
+    fn active_sdf_cursor(
+        &self,
+        cursor_phys: (f64, f64),
+        scale_factor: f64,
+    ) -> Option<ActiveSdfCursor<'_>> {
+        if !self.window_focused || !self.cursor_inside_window || self.os_cursor_visible {
+            return None;
+        }
+        let device_id = self.sdf_cursor_device.as_deref()?;
+        let style = self.sdf_cursor_style?;
+        Some(ActiveSdfCursor {
+            device_id,
+            cursor: SdfTouchCursor::from_physical(cursor_phys, scale_factor, style),
+        })
+    }
+
+    /// Transitions OS cursor visibility, OS cursor icon, and GPU SDF touch-circle state
+    /// strictly on real state changes (never emitting redundant `set_cursor_visible` calls).
+    fn apply_resolved_cursor(
+        &mut self,
+        target: ResolvedCursorTarget,
+        cursor_phys: (f64, f64),
+    ) -> CursorSyncEffects {
+        let mut effects = CursorSyncEffects::default();
+
+        // Fail closed: GPU SDF touch cursor (and OS cursor hiding) is ONLY allowed when the window
+        // is focused AND the pointer is inside an active phone video viewport.
+        let allow_sdf = self.window_focused && self.cursor_inside_window;
+        let active_touch = if allow_sdf {
+            target.touch_device_id.zip(target.state.touch_style())
+        } else {
+            None
+        };
+
+        let effective_state = if active_touch.is_some() {
+            target.state
+        } else if target.state.uses_gpu_sdf() {
+            CursorState::Outside
+        } else {
+            target.state
+        };
+        self.cursor_state = effective_state;
+
+        if let Some((dev_id, style)) = active_touch {
+            if self.os_cursor_visible {
+                self.os_cursor_visible = false;
+                effects.set_os_cursor_visible = Some(false);
+            }
+            let moved = self.last_sdf_cursor_phys.is_none_or(|(px, py)| {
+                (px - cursor_phys.0).abs() > 1e-4 || (py - cursor_phys.1).abs() > 1e-4
+            });
+            let changed = self.sdf_cursor_style != Some(style)
+                || self.sdf_cursor_device.as_deref() != Some(dev_id.as_str())
+                || moved;
+            self.sdf_cursor_device = Some(dev_id);
+            self.sdf_cursor_style = Some(style);
+            self.last_sdf_cursor_phys = Some(cursor_phys);
+            if changed {
+                effects.request_redraw = true;
+            }
+        } else {
+            let next_icon = effective_state.os_cursor_icon();
+            if !self.os_cursor_visible || next_icon != self.os_cursor_icon {
+                self.os_cursor_icon = next_icon;
+                effects.set_os_cursor_icon = Some(next_icon);
+            }
+            if !self.os_cursor_visible {
+                self.os_cursor_visible = true;
+                effects.set_os_cursor_visible = Some(true);
+            }
+            if self.sdf_cursor_style.is_some() || self.sdf_cursor_device.is_some() {
+                self.sdf_cursor_device = None;
+                self.sdf_cursor_style = None;
+                self.last_sdf_cursor_phys = None;
+                effects.request_redraw = true;
+            }
+        }
+
+        effects
+    }
+
+    /// Recomputes cursor presentation against current `layouts` and cached approval/busy device sets.
+    fn sync_cursor_for_current_state(
+        &mut self,
+        layouts: &[TileLayout],
+        cursor_phys: (f64, f64),
+        scale_factor: f64,
+    ) -> CursorSyncEffects {
+        if !self.window_focused || !self.cursor_inside_window || layouts.is_empty() {
+            return self.apply_resolved_cursor(
+                ResolvedCursorTarget::os(CursorState::Outside),
+                cursor_phys,
+            );
+        }
+        let (lx, ly) = physical_to_logical(cursor_phys.0, cursor_phys.1, scale_factor);
+        let approval_refs: Vec<&str> = self
+            .active_approval_devices
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let busy_refs: Vec<&str> = self.busy_devices.iter().map(String::as_str).collect();
+        let target = resolve_cursor_target_with_context(
+            layouts,
+            self.hovered_top_device.as_deref(),
+            self.dragging_device.as_deref(),
+            &approval_refs,
+            &busy_refs,
+            lx,
+            ly,
+        );
+        self.apply_resolved_cursor(target, cursor_phys)
+    }
+
+    /// Marks window focused and immediately resyncs cursor presentation if the pointer is inside.
+    fn on_focus_gained(
+        &mut self,
+        layouts: &[TileLayout],
+        cursor_phys: (f64, f64),
+        scale_factor: f64,
+    ) -> CursorSyncEffects {
+        self.window_focused = true;
+        self.sync_cursor_for_current_state(layouts, cursor_phys, scale_factor)
+    }
+
+    /// Finalizes any active drag, clears transient hover/modifier/trackpad state on focus loss,
+    /// and immediately restores `os_cursor_visible = true` + `CursorIcon::Default`.
+    /// Returns `(pointer_up, had_hover, cursor_effects)`.
     fn on_focus_lost(
         &mut self,
         layouts: &[TileLayout],
         cursor_phys: (f64, f64),
         scale_factor: f64,
-    ) -> (Option<(String, HumanInputEvent)>, bool) {
+    ) -> (Option<(String, HumanInputEvent)>, bool, CursorSyncEffects) {
         let pointer_up = self.dragging_device.take().and_then(|dev_id| {
             let tile = layouts.iter().find(|l| l.device_id == dev_id)?;
             let (lx, ly) = physical_to_logical(cursor_phys.0, cursor_phys.1, scale_factor);
@@ -419,27 +574,53 @@ impl InteractionState {
         let had_hover = self.hovered_top_device.take().is_some();
         self.modifiers = Modifiers::default();
         self.trackpad.reset();
+        self.window_focused = false;
         self.cursor_inside_window = false;
-        self.cursor_state = CursorState::Outside;
-        (pointer_up, had_hover)
+        let effects =
+            self.apply_resolved_cursor(ResolvedCursorTarget::os(CursorState::Outside), cursor_phys);
+        (pointer_up, had_hover, effects)
     }
 
-    /// Synchronizes active (unexpired) approval-bar visibility and AI-controlled (busy) tile state
-    /// against `tiles` at `now`.
+    /// Immediately restores `os_cursor_visible = true` + `CursorIcon::Default` and hides the GPU
+    /// SDF touch circle when the pointer leaves the window.
+    fn on_cursor_left(&mut self, cursor_phys: (f64, f64)) -> (bool, CursorSyncEffects) {
+        self.cursor_inside_window = false;
+        self.trackpad.reset();
+        let had_hover = self.hovered_top_device.take().is_some();
+        let effects =
+            self.apply_resolved_cursor(ResolvedCursorTarget::os(CursorState::Outside), cursor_phys);
+        (had_hover, effects)
+    }
+
+    /// Immediately restores `os_cursor_visible = true` + `CursorIcon::Default` on window close
+    /// or application shutdown.
+    fn on_shutdown(&mut self, cursor_phys: (f64, f64)) -> CursorSyncEffects {
+        self.window_focused = false;
+        self.cursor_inside_window = false;
+        self.dragging_device = None;
+        self.last_sent_move = None;
+        self.hovered_top_device = None;
+        self.trackpad.reset();
+        self.apply_resolved_cursor(ResolvedCursorTarget::os(CursorState::Outside), cursor_phys)
+    }
+
+    /// Atomically prunes disconnected devices, updates active approval/AI-busy device sets, and
+    /// resynchronizes OS cursor visibility & GPU SDF cursor state in a single pass.
     ///
-    /// Whenever any tile's approval-bar visibility or AI control ownership changes while the
-    /// pointer is inside the window, immediately recomputes and updates `cursor_state` using the
-    /// last known physical cursor coordinates so the OS cursor never stays stuck in an outdated
-    /// state until the next `CursorMoved` event.
-    fn sync_approval_visibility_and_cursor(
+    /// Fixes the simultaneous disconnect + approval/owner change race so a removed device and a
+    /// concurrent approval/owner flip on another tile can never drop a cursor transition.
+    fn sync_tiles_and_cursor(
         &mut self,
         tiles: &[TileSnapshot],
         layouts: &[TileLayout],
         cursor_phys: (f64, f64),
         scale_factor: f64,
         now: u64,
-    ) -> Option<CursorState> {
-        let next_approval_devices: Vec<String> = tiles
+    ) -> CursorSyncEffects {
+        let live_ids: Vec<&str> = tiles.iter().map(|t| t.descriptor.id.as_str()).collect();
+        let _disconnected = self.prune_disconnected(&live_ids);
+
+        self.active_approval_devices = tiles
             .iter()
             .filter(|t| {
                 t.pending_approval
@@ -448,46 +629,22 @@ impl InteractionState {
             })
             .map(|t| t.descriptor.id.clone())
             .collect();
-        let next_busy_devices: Vec<String> = tiles
+        self.busy_devices = tiles
             .iter()
             .filter(|t| matches!(t.owner, ControlOwner::Ai { .. }))
             .map(|t| t.descriptor.id.clone())
             .collect();
-        let state_changed = next_approval_devices != self.active_approval_devices
-            || next_busy_devices != self.busy_devices;
-        self.active_approval_devices = next_approval_devices;
-        self.busy_devices = next_busy_devices;
 
-        if !state_changed || !self.cursor_inside_window {
-            return None;
-        }
-
-        let (lx, ly) = physical_to_logical(cursor_phys.0, cursor_phys.1, scale_factor);
-        let approval_refs: Vec<&str> = self
-            .active_approval_devices
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let busy_refs: Vec<&str> = self.busy_devices.iter().map(String::as_str).collect();
-        let next = resolve_cursor_state_with_context(
-            layouts,
-            self.hovered_top_device.as_deref(),
-            self.dragging_device.as_deref(),
-            &approval_refs,
-            &busy_refs,
-            lx,
-            ly,
-        );
-        if next != self.cursor_state {
-            self.cursor_state = next;
-            Some(next)
+        if tiles.is_empty() {
+            self.apply_resolved_cursor(ResolvedCursorTarget::os(CursorState::Outside), cursor_phys)
         } else {
-            None
+            self.sync_cursor_for_current_state(layouts, cursor_phys, scale_factor)
         }
     }
 
-    /// Prunes references to disconnected devices from focus, hover, pill, drag, approval, and trackpad state.
-    /// Returns `true` if a removed device invalidated active drag/hover/approval state and cursor should resync.
+    /// Prunes references to disconnected devices from focus, hover, pill, drag, SDF cursor,
+    /// approval, and trackpad state.
+    /// Returns `true` if a removed device invalidated active interaction state.
     fn prune_disconnected(&mut self, live_ids: &[&str]) -> bool {
         let mut invalidated = false;
 
@@ -518,6 +675,12 @@ impl InteractionState {
             invalidated = true;
         }
 
+        if let Some(ref sdf_dev) = self.sdf_cursor_device
+            && !live_ids.contains(&sdf_dev.as_str())
+        {
+            invalidated = true;
+        }
+
         if let Some(ref pr) = self.pill_render_device
             && !live_ids.contains(&pr.as_str())
         {
@@ -536,6 +699,10 @@ impl InteractionState {
         self.busy_devices
             .retain(|id| live_ids.contains(&id.as_str()));
         if self.busy_devices.len() != prev_busy {
+            invalidated = true;
+        }
+
+        if live_ids.is_empty() && (!self.os_cursor_visible || self.sdf_cursor_style.is_some()) {
             invalidated = true;
         }
 
@@ -612,7 +779,6 @@ pub fn run_native_window(rt: tokio::runtime::Handle, cfg: DesktopAppConfig) -> R
         title: resolve_window_title(&cfg.window_title),
         window: None,
         renderer: None,
-        cursors: None,
         tiles: Vec::new(),
         layouts: Vec::new(),
         input: InteractionState::default(),
@@ -637,7 +803,6 @@ struct MirrorApp {
     title: String,
     window: Option<Arc<Window>>,
     renderer: Option<GpuRenderer>,
-    cursors: Option<MirrorCursors>,
     tiles: Vec<TileSnapshot>,
     layouts: Vec<TileLayout>,
     input: InteractionState,
@@ -658,44 +823,32 @@ impl MirrorApp {
         }
     }
 
-    fn apply_cursor_state(&mut self, next: CursorState) {
-        if next == self.input.cursor_state {
-            return;
-        }
-        self.input.cursor_state = next;
-        if let (Some(win), Some(cursors)) = (&self.window, &self.cursors) {
-            win.set_cursor(cursors.cursor_for(next));
+    fn apply_os_cursor_effects(&self, effects: CursorSyncEffects) {
+        if let Some(win) = &self.window {
+            // Apply icon BEFORE revealing cursor so macOS/X11/Wayland never flash a stale icon.
+            if let Some(icon) = effects.set_os_cursor_icon {
+                win.set_cursor(Cursor::Icon(icon));
+            }
+            if let Some(visible) = effects.set_os_cursor_visible {
+                win.set_cursor_visible(visible);
+            }
         }
     }
 
-    fn sync_cursor_at_logical(&mut self, lx: f32, ly: f32) {
+    fn apply_cursor_effects(&self, effects: CursorSyncEffects) {
+        self.apply_os_cursor_effects(effects);
+        if effects.request_redraw {
+            self.request_redraw_if_visible();
+        }
+    }
+
+    fn sync_cursor_current(&mut self) {
+        let (_, _, sf) = self.logical_viewport();
         let now = now_ms();
-        let approval_ids: Vec<&str> = self
-            .tiles
-            .iter()
-            .filter(|t| {
-                t.pending_approval
-                    .as_ref()
-                    .is_some_and(|p| is_pending_approval_active(p, now))
-            })
-            .map(|t| t.descriptor.id.as_str())
-            .collect();
-        let busy_ids: Vec<&str> = self
-            .tiles
-            .iter()
-            .filter(|t| matches!(t.owner, ControlOwner::Ai { .. }))
-            .map(|t| t.descriptor.id.as_str())
-            .collect();
-        let next = resolve_cursor_state_with_context(
-            &self.layouts,
-            self.input.hovered_top_device.as_deref(),
-            self.input.dragging_device.as_deref(),
-            &approval_ids,
-            &busy_ids,
-            lx,
-            ly,
-        );
-        self.apply_cursor_state(next);
+        let effects =
+            self.input
+                .sync_tiles_and_cursor(&self.tiles, &self.layouts, self.cursor_phys, sf, now);
+        self.apply_cursor_effects(effects);
     }
 
     fn logical_viewport(&self) -> (f32, f32, f64) {
@@ -759,20 +912,6 @@ impl MirrorApp {
             .collect()
     }
 
-    fn sync_cursor_if_approval_visibility_changed(&mut self, now: u64) {
-        let (_, _, sf) = self.logical_viewport();
-        if let Some(next) = self.input.sync_approval_visibility_and_cursor(
-            &self.tiles,
-            &self.layouts,
-            self.cursor_phys,
-            sf,
-            now,
-        ) && let (Some(win), Some(cursors)) = (&self.window, &self.cursors)
-        {
-            win.set_cursor(cursors.cursor_for(next));
-        }
-    }
-
     fn clear_local_pending_approval(&mut self, device_id: &str, approval_id: Uuid, now: u64) {
         if let Some(tile) = self.tiles.iter_mut().find(|t| t.descriptor.id == device_id)
             && tile
@@ -782,7 +921,11 @@ impl MirrorApp {
         {
             tile.pending_approval = None;
         }
-        self.sync_cursor_if_approval_visibility_changed(now);
+        let (_, _, sf) = self.logical_viewport();
+        let effects =
+            self.input
+                .sync_tiles_and_cursor(&self.tiles, &self.layouts, self.cursor_phys, sf, now);
+        self.apply_cursor_effects(effects);
     }
 
     fn refresh_layout(&mut self) {
@@ -814,32 +957,19 @@ impl MirrorApp {
         let (vw, vh, sf) = self.logical_viewport();
         self.layouts = compute_grid_layout(vw, vh, &specs);
 
-        let live_ids: Vec<&str> = self
-            .tiles
-            .iter()
-            .map(|t| t.descriptor.id.as_str())
-            .collect();
-        let disconnected = self.input.prune_disconnected(&live_ids);
-        let approval_cursor = self.input.sync_approval_visibility_and_cursor(
-            &self.tiles,
-            &self.layouts,
-            self.cursor_phys,
-            sf,
-            now,
-        );
-        if disconnected {
-            if self.input.cursor_inside_window {
-                let (lx, ly) = physical_to_logical(self.cursor_phys.0, self.cursor_phys.1, sf);
-                self.sync_cursor_at_logical(lx, ly);
-            }
-        } else if let Some(next) = approval_cursor
-            && let (Some(win), Some(cursors)) = (&self.window, &self.cursors)
-        {
-            win.set_cursor(cursors.cursor_for(next));
-        }
+        // Atomically prune disconnected tiles and resync approval/owner/OS-cursor/SDF state.
+        // We apply OS cursor transitions immediately; callers either render on this exact tick
+        // (`RedrawRequested`) or schedule a redraw right after (`resumed`).
+        let effects =
+            self.input
+                .sync_tiles_and_cursor(&self.tiles, &self.layouts, self.cursor_phys, sf, now);
+        self.apply_os_cursor_effects(effects);
     }
 
     fn handle_pointer_button(&mut self, event_loop: &ActiveEventLoop, state: ElementState) {
+        if !self.input.window_focused && self.window.as_ref().is_some_and(|w| w.has_focus()) {
+            self.input.window_focused = true;
+        }
         let (_, _, sf) = self.logical_viewport();
         let (lx, ly) = physical_to_logical(self.cursor_phys.0, self.cursor_phys.1, sf);
 
@@ -861,18 +991,10 @@ impl MirrorApp {
                                     // and smoothly resize the remaining grid.
                                     self.client.dismiss_device(&hov_id);
                                     self.tiles.retain(|t| t.descriptor.id != hov_id);
-                                    let live_ids: Vec<&str> = self
-                                        .tiles
-                                        .iter()
-                                        .map(|t| t.descriptor.id.as_str())
-                                        .collect();
-                                    self.input.prune_disconnected(&live_ids);
-                                    let (lx, ly) = physical_to_logical(
-                                        self.cursor_phys.0,
-                                        self.cursor_phys.1,
-                                        sf,
-                                    );
-                                    self.sync_cursor_at_logical(lx, ly);
+                                    let (vw, vh, _) = self.logical_viewport();
+                                    let specs = Self::build_specs(&self.tiles);
+                                    self.layouts = compute_grid_layout(vw, vh, &specs);
+                                    self.sync_cursor_current();
                                     self.request_redraw_if_visible();
                                 }
                                 return;
@@ -964,7 +1086,7 @@ impl MirrorApp {
                     if hit.in_screen && in_rounded_screen {
                         self.input.dragging_device = Some(hit.device_id.clone());
                         self.input.last_sent_move = Some((hit.device_x, hit.device_y));
-                        self.apply_cursor_state(CursorState::TouchPressed);
+                        self.sync_cursor_current();
                         let _ = self.client.send_input(
                             &hit.device_id,
                             HumanInputEvent::PointerDown {
@@ -991,7 +1113,7 @@ impl MirrorApp {
                         .client
                         .send_input(&dev_id, HumanInputEvent::PointerUp { x: dx, y: dy });
                 }
-                self.sync_cursor_at_logical(lx, ly);
+                self.sync_cursor_current();
             }
         }
     }
@@ -999,6 +1121,9 @@ impl MirrorApp {
     fn handle_pointer_move(&mut self, phys_x: f64, phys_y: f64) {
         self.cursor_phys = (phys_x, phys_y);
         self.input.cursor_inside_window = true;
+        if !self.input.window_focused && self.window.as_ref().is_some_and(|w| w.has_focus()) {
+            self.input.window_focused = true;
+        }
         let (_, _, sf) = self.logical_viewport();
         let (lx, ly) = physical_to_logical(phys_x, phys_y, sf);
 
@@ -1020,7 +1145,7 @@ impl MirrorApp {
             self.request_redraw_if_visible();
         }
 
-        self.sync_cursor_at_logical(lx, ly);
+        self.sync_cursor_current();
 
         if let Some(dev_id) = &self.input.dragging_device
             && let Some(tile) = self.layouts.iter().find(|l| l.device_id == *dev_id)
@@ -1168,6 +1293,9 @@ impl MirrorApp {
     }
 
     fn ensure_cleanup(&mut self) {
+        // Always restore OS cursor visibility + default arrow before exiting/closing.
+        let effects = self.input.on_shutdown(self.cursor_phys);
+        self.apply_os_cursor_effects(effects);
         if !self.cleaned_up {
             self.cleaned_up = true;
             let closed = self.client.shutdown_blocking(&self.rt);
@@ -1223,10 +1351,7 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
             Ok(win) => {
                 let win = Arc::new(win);
                 self.scale_factor = sanitize_scale_factor(win.scale_factor());
-                self.cursors = Some(MirrorCursors::build_for_scale(
-                    event_loop,
-                    self.scale_factor,
-                ));
+                self.input.window_focused = win.has_focus();
                 match GpuRenderer::new(Arc::clone(&win)) {
                     Ok(renderer) => {
                         info!(
@@ -1277,6 +1402,7 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                     let vh = (new_size.height as f64 / sf) as f32;
                     let specs = Self::build_specs(&self.tiles);
                     self.layouts = compute_grid_layout(vw, vh, &specs);
+                    self.sync_cursor_current();
                     if let Some(w) = &self.window {
                         w.request_redraw();
                     }
@@ -1287,16 +1413,6 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                 let new_sf = sanitize_scale_factor(scale_factor);
                 self.scale_factor = new_sf;
                 self.cursor_phys = rescale_cursor_physical(self.cursor_phys, old_sf, new_sf);
-
-                // Regenerate touch-point cursors at the new monitor scale factor when required by
-                // the host OS coordinate space (Windows/Linux physical pixels; macOS stays pinned
-                // to 1x logical points so 1x<->2x Retina transitions never bloat or shrink it).
-                if let Some(cursors) = &mut self.cursors
-                    && cursors.rebuild_for_scale(event_loop, new_sf)
-                    && let Some(win) = &self.window
-                {
-                    win.set_cursor(cursors.cursor_for(self.input.cursor_state));
-                }
 
                 // Keep multi-device grid bounded inside the new monitor's work area.
                 let (vw, vh, _) = self.logical_viewport();
@@ -1315,22 +1431,31 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                     }
                 }
 
+                let (vw, vh, _) = self.logical_viewport();
+                let specs = Self::build_specs(&self.tiles);
+                self.layouts = compute_grid_layout(vw, vh, &specs);
+                self.sync_cursor_current();
                 self.request_redraw_if_visible();
             }
             WindowEvent::ModifiersChanged(mods) => {
                 self.input.modifiers = mods;
             }
+            WindowEvent::Focused(true) => {
+                let (_, _, sf) = self.logical_viewport();
+                let effects = self
+                    .input
+                    .on_focus_gained(&self.layouts, self.cursor_phys, sf);
+                self.apply_cursor_effects(effects);
+            }
             WindowEvent::Focused(false) => {
                 let (_, _, sf) = self.logical_viewport();
-                let (pointer_up, had_hover) =
+                let (pointer_up, had_hover, effects) =
                     self.input
                         .on_focus_lost(&self.layouts, self.cursor_phys, sf);
                 if let Some((dev_id, ev)) = pointer_up {
                     let _ = self.client.send_input(&dev_id, ev);
                 }
-                if let (Some(win), Some(cursors)) = (&self.window, &self.cursors) {
-                    win.set_cursor(cursors.cursor_for(CursorState::Outside));
-                }
+                self.apply_cursor_effects(effects);
                 if had_hover {
                     self.pill_last_tick = Instant::now();
                     self.request_redraw_if_visible();
@@ -1340,10 +1465,9 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                 self.handle_pointer_move(position.x, position.y);
             }
             WindowEvent::CursorLeft { .. } => {
-                self.input.cursor_inside_window = false;
-                self.input.trackpad.reset();
-                self.apply_cursor_state(CursorState::Outside);
-                if self.input.hovered_top_device.take().is_some() {
+                let (had_hover, effects) = self.input.on_cursor_left(self.cursor_phys);
+                self.apply_cursor_effects(effects);
+                if had_hover {
                     self.pill_last_tick = Instant::now();
                     self.request_redraw_if_visible();
                 }
@@ -1383,11 +1507,12 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                 let pill_animating = (target_visible && self.input.pill_opacity < 0.999)
                     || (!target_visible && self.input.pill_opacity > 0.001);
 
-                let (vw, vh, _) = self.logical_viewport();
+                let (vw, vh, sf) = self.logical_viewport();
                 let connected = self.client.daemon_connected();
                 let focused = self.input.focused_device.as_deref();
                 let hovered = self.input.pill_render_device.as_deref();
                 let pill_opacity = self.input.pill_opacity;
+                let sdf_cursor = self.input.active_sdf_cursor(self.cursor_phys, sf);
                 if let Some(renderer) = &mut self.renderer {
                     match renderer.render(
                         vw,
@@ -1398,6 +1523,7 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                         hovered,
                         pill_opacity,
                         connected,
+                        sdf_cursor,
                     ) {
                         Ok(()) => {}
                         Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -1431,13 +1557,14 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        APP_DISPLAY_NAME, ApprovalClickOutcome, InteractionState, KeyDispatchAction,
-        TrackpadSwipeState, active_pending_approval_for_focused, compute_trackpad_swipe_points,
-        rescale_cursor_physical, resolve_key_action, resolve_key_action_with_approval,
-        resolve_window_title, route_approval_pill_click, should_skip_redraw, step_pill_opacity,
+        APP_DISPLAY_NAME, ApprovalClickOutcome, CursorSyncEffects, InteractionState,
+        KeyDispatchAction, TrackpadSwipeState, active_pending_approval_for_focused,
+        compute_trackpad_swipe_points, rescale_cursor_physical, resolve_key_action,
+        resolve_key_action_with_approval, resolve_window_title, route_approval_pill_click,
+        should_skip_redraw, step_pill_opacity,
     };
     use crate::client::TileSnapshot;
-    use crate::cursor::{CursorState, resolve_cursor_state_with_approvals};
+    use crate::cursor::{CursorState, TouchCursorStyle, resolve_cursor_state_with_approvals};
     use crate::layout::{TileSpec, compute_grid_layout, hit_test_physical};
     use mgo_core::{
         ConnectionState, ControlOwner, DeviceCapabilities, DeviceDescriptor, HumanInputEvent,
@@ -1447,6 +1574,7 @@ mod tests {
     use uuid::Uuid;
     use winit::event::{ElementState, TouchPhase};
     use winit::keyboard::{Key, ModifiersState, NamedKey};
+    use winit::window::CursorIcon;
 
     #[test]
     fn window_title_defaults_strictly_to_mgo() {
@@ -1580,7 +1708,12 @@ mod tests {
         let cy_phys = (tile.screen_rect.y + tile.screen_rect.h * 0.5) as f64 * 2.0;
 
         let mut st = InteractionState {
+            window_focused: true,
+            cursor_inside_window: true,
+            os_cursor_visible: false,
             cursor_state: CursorState::TouchPressed,
+            sdf_cursor_device: Some("ios:1".to_string()),
+            sdf_cursor_style: Some(TouchCursorStyle::Pressed),
             focused_device: Some("ios:1".to_string()),
             hovered_top_device: Some("ios:1".to_string()),
             pill_render_device: Some("ios:1".to_string()),
@@ -1596,7 +1729,7 @@ mod tests {
                 .is_none()
         );
 
-        let (pointer_up, had_hover) = st.on_focus_lost(&layouts, (cx_phys, cy_phys), 2.0);
+        let (pointer_up, had_hover, effects) = st.on_focus_lost(&layouts, (cx_phys, cy_phys), 2.0);
         assert!(had_hover);
         let (dev_id, ev) = pointer_up.expect("active drag must emit PointerUp on focus loss");
         assert_eq!(dev_id, "ios:1");
@@ -1605,6 +1738,12 @@ mod tests {
         assert!(st.last_sent_move.is_none());
         assert!(st.hovered_top_device.is_none());
         assert_eq!(st.cursor_state, CursorState::Outside);
+        assert!(st.os_cursor_visible);
+        assert_eq!(st.os_cursor_icon, CursorIcon::Default);
+        assert!(st.active_sdf_cursor((cx_phys, cy_phys), 2.0).is_none());
+        assert_eq!(effects.set_os_cursor_visible, Some(true));
+        assert_eq!(effects.set_os_cursor_icon, Some(CursorIcon::Default));
+        assert!(effects.request_redraw);
         // Trackpad accumulators were reset so a follow-up Ended does not fire a stale swipe.
         assert!(
             st.trackpad
@@ -2151,23 +2290,28 @@ mod tests {
         let (ax, ay) = tile.approval_approve_center();
         let cursor_phys = (ax as f64 * 2.0, ay as f64 * 2.0);
 
-        // Pointer is stationary inside the window over the Approve button spot (currently idle screen).
+        // Pointer is stationary inside the focused window over the Approve button spot (currently idle screen).
         let mut st = InteractionState {
-            cursor_state: CursorState::TouchHover,
+            window_focused: true,
             cursor_inside_window: true,
             focused_device: Some("ios:phone-1".to_string()),
             ..Default::default()
         };
 
         let idle_tiles = vec![make_tile_snapshot("ios:phone-1", None)];
-        // Initial idle sync: no visibility change, stays TouchHover.
-        assert_eq!(
-            st.sync_approval_visibility_and_cursor(&idle_tiles, &layouts, cursor_phys, 2.0, now),
-            None
-        );
+        // Initial idle sync: enters TouchHover, hides OS cursor once, activates GPU SDF circle.
+        let eff_init = st.sync_tiles_and_cursor(&idle_tiles, &layouts, cursor_phys, 2.0, now);
         assert_eq!(st.cursor_state, CursorState::TouchHover);
+        assert!(!st.os_cursor_visible);
+        assert_eq!(eff_init.set_os_cursor_visible, Some(false));
+        assert!(eff_init.request_redraw);
 
-        // 1. Approval bar appears via poll (ZERO CursorMoved event!) -> cursor immediately becomes TopPillButton.
+        // Repeated identical sync emits ZERO redundant set_cursor_visible calls.
+        let eff_noop = st.sync_tiles_and_cursor(&idle_tiles, &layouts, cursor_phys, 2.0, now);
+        assert_eq!(eff_noop, CursorSyncEffects::default());
+
+        // 1. Approval bar appears via poll (ZERO CursorMoved event!) -> immediately restores OS cursor
+        //    to TopPillButton (Pointer) and hides GPU SDF circle.
         let pending = PendingApproval {
             pending_id: Uuid::new_v4(),
             session_id: Uuid::new_v4(),
@@ -2179,44 +2323,49 @@ mod tests {
             expires_at_ms: now + 30_000,
         };
         let active_tiles = vec![make_tile_snapshot("ios:phone-1", Some(pending.clone()))];
-        assert_eq!(
-            st.sync_approval_visibility_and_cursor(&active_tiles, &layouts, cursor_phys, 2.0, now),
-            Some(CursorState::TopPillButton)
-        );
+        let eff_show = st.sync_tiles_and_cursor(&active_tiles, &layouts, cursor_phys, 2.0, now);
         assert_eq!(st.cursor_state, CursorState::TopPillButton);
+        assert!(st.os_cursor_visible);
+        assert_eq!(eff_show.set_os_cursor_visible, Some(true));
+        assert_eq!(eff_show.set_os_cursor_icon, Some(CursorIcon::Pointer));
+        assert!(eff_show.request_redraw);
+        assert!(st.active_sdf_cursor(cursor_phys, 2.0).is_none());
 
-        // 2. Approval bar disappears via Dismiss/Approve (ZERO CursorMoved event!) -> cursor immediately reverts to TouchHover.
-        assert_eq!(
-            st.sync_approval_visibility_and_cursor(&idle_tiles, &layouts, cursor_phys, 2.0, now),
-            Some(CursorState::TouchHover)
-        );
+        // 2. Approval bar disappears via Dismiss/Approve (ZERO CursorMoved event!) -> reverts to TouchHover.
+        let eff_hide = st.sync_tiles_and_cursor(&idle_tiles, &layouts, cursor_phys, 2.0, now);
         assert_eq!(st.cursor_state, CursorState::TouchHover);
+        assert!(!st.os_cursor_visible);
+        assert_eq!(eff_hide.set_os_cursor_visible, Some(false));
+        assert!(eff_hide.request_redraw);
 
         // 3. Approval bar appears again, then expires by TTL (`now = expires_at_ms`, ZERO CursorMoved!) -> reverts to TouchHover.
-        assert_eq!(
-            st.sync_approval_visibility_and_cursor(&active_tiles, &layouts, cursor_phys, 2.0, now),
-            Some(CursorState::TopPillButton)
-        );
-        assert_eq!(
-            st.sync_approval_visibility_and_cursor(
-                &active_tiles,
-                &layouts,
-                cursor_phys,
-                2.0,
-                pending.expires_at_ms
-            ),
-            Some(CursorState::TouchHover)
+        let eff_show2 = st.sync_tiles_and_cursor(&active_tiles, &layouts, cursor_phys, 2.0, now);
+        assert_eq!(st.cursor_state, CursorState::TopPillButton);
+        assert!(st.os_cursor_visible);
+        assert_eq!(eff_show2.set_os_cursor_visible, Some(true));
+
+        let eff_exp = st.sync_tiles_and_cursor(
+            &active_tiles,
+            &layouts,
+            cursor_phys,
+            2.0,
+            pending.expires_at_ms,
         );
         assert_eq!(st.cursor_state, CursorState::TouchHover);
+        assert!(!st.os_cursor_visible);
+        assert_eq!(eff_exp.set_os_cursor_visible, Some(false));
 
         // 4. When pointer is outside the window, approval visibility change must NOT hijack Outside cursor.
-        st.cursor_inside_window = false;
-        st.cursor_state = CursorState::Outside;
-        assert_eq!(
-            st.sync_approval_visibility_and_cursor(&active_tiles, &layouts, cursor_phys, 2.0, now),
-            None
-        );
+        let (_, eff_leave) = st.on_cursor_left(cursor_phys);
+        assert_eq!(eff_leave.set_os_cursor_visible, Some(true));
+        assert_eq!(eff_leave.set_os_cursor_icon, Some(CursorIcon::Default));
+        assert!(st.os_cursor_visible);
         assert_eq!(st.cursor_state, CursorState::Outside);
+
+        let eff_outside = st.sync_tiles_and_cursor(&active_tiles, &layouts, cursor_phys, 2.0, now);
+        assert_eq!(eff_outside, CursorSyncEffects::default());
+        assert_eq!(st.cursor_state, CursorState::Outside);
+        assert!(st.os_cursor_visible);
     }
 
     #[test]
@@ -2235,7 +2384,7 @@ mod tests {
         let cursor_phys = (cx as f64 * 2.0, cy as f64 * 2.0);
 
         let mut st = InteractionState {
-            cursor_state: CursorState::TouchHover,
+            window_focused: true,
             cursor_inside_window: true,
             focused_device: Some("android:oppo".to_string()),
             ..Default::default()
@@ -2250,16 +2399,297 @@ mod tests {
         };
         let busy_tiles = vec![busy_tile];
 
-        assert_eq!(
-            st.sync_approval_visibility_and_cursor(&busy_tiles, &layouts, cursor_phys, 2.0, now),
-            Some(CursorState::TouchBusy)
-        );
-        assert_eq!(st.cursor_state, CursorState::TouchBusy);
-
-        assert_eq!(
-            st.sync_approval_visibility_and_cursor(&idle_tiles, &layouts, cursor_phys, 2.0, now),
-            Some(CursorState::TouchHover)
-        );
+        let eff_enter = st.sync_tiles_and_cursor(&idle_tiles, &layouts, cursor_phys, 2.0, now);
         assert_eq!(st.cursor_state, CursorState::TouchHover);
+        assert_eq!(eff_enter.set_os_cursor_visible, Some(false));
+
+        // Transition TouchHover -> TouchBusy keeps OS cursor hidden (NO redundant hide call!)
+        // and triggers an immediate GPU redraw for the amber-gold SDF circle.
+        let eff_busy = st.sync_tiles_and_cursor(&busy_tiles, &layouts, cursor_phys, 2.0, now);
+        assert_eq!(st.cursor_state, CursorState::TouchBusy);
+        assert!(!st.os_cursor_visible);
+        assert_eq!(eff_busy.set_os_cursor_visible, None);
+        assert!(eff_busy.request_redraw);
+        assert_eq!(
+            st.active_sdf_cursor(cursor_phys, 2.0)
+                .map(|c| c.cursor.style),
+            Some(TouchCursorStyle::Busy)
+        );
+
+        // Transition TouchBusy -> TouchHover also avoids redundant hide calls and redraws cleanly.
+        let eff_idle = st.sync_tiles_and_cursor(&idle_tiles, &layouts, cursor_phys, 2.0, now);
+        assert_eq!(st.cursor_state, CursorState::TouchHover);
+        assert!(!st.os_cursor_visible);
+        assert_eq!(eff_idle.set_os_cursor_visible, None);
+        assert!(eff_idle.request_redraw);
+        assert_eq!(
+            st.active_sdf_cursor(cursor_phys, 2.0)
+                .map(|c| c.cursor.style),
+            Some(TouchCursorStyle::Hover)
+        );
+    }
+
+    #[test]
+    fn os_cursor_visibility_state_machine_restores_on_every_exit_without_redundant_calls() {
+        let now = 10_000_000u64;
+        let specs = vec![
+            TileSpec {
+                device_id: "android:1".to_string(),
+                device_width: 1080,
+                device_height: 2400,
+                is_desktop: false,
+            },
+            TileSpec {
+                device_id: "ios:2".to_string(),
+                device_width: 1170,
+                device_height: 2532,
+                is_desktop: false,
+            },
+        ];
+        let layouts = compute_grid_layout(800.0, 720.0, &specs);
+        let tile1 = &layouts[0];
+        let tile2 = &layouts[1];
+        let tiles = vec![
+            make_tile_snapshot("android:1", None),
+            make_tile_snapshot("ios:2", None),
+        ];
+
+        let t1_center = (
+            (tile1.screen_rect.x + tile1.screen_rect.w * 0.5) as f64 * 2.0,
+            (tile1.screen_rect.y + tile1.screen_rect.h * 0.5) as f64 * 2.0,
+        );
+        let t1_center_moved = (t1_center.0 + 4.0, t1_center.1 + 2.0);
+        let t1_pill = (
+            (tile1.pill_rect.x + tile1.pill_rect.h * 0.5) as f64 * 2.0,
+            (tile1.pill_rect.y + tile1.pill_rect.h * 0.5) as f64 * 2.0,
+        );
+        let t1_approve = {
+            let (ax, ay) = tile1.approval_approve_center();
+            (ax as f64 * 2.0, ay as f64 * 2.0)
+        };
+        let t2_center = (
+            (tile2.screen_rect.x + tile2.screen_rect.w * 0.5) as f64 * 2.0,
+            (tile2.screen_rect.y + tile2.screen_rect.h * 0.5) as f64 * 2.0,
+        );
+
+        #[derive(Default)]
+        struct VisibilityLog {
+            hide_calls: usize,
+            show_calls: usize,
+        }
+        impl VisibilityLog {
+            fn record(&mut self, eff: CursorSyncEffects) {
+                match eff.set_os_cursor_visible {
+                    Some(false) => self.hide_calls += 1,
+                    Some(true) => self.show_calls += 1,
+                    None => {}
+                }
+            }
+            fn counts(&self) -> (usize, usize) {
+                (self.hide_calls, self.show_calls)
+            }
+        }
+        let mut vis = VisibilityLog::default();
+
+        // 0. Initial state: OS cursor visible, unfocused, no GPU SDF.
+        let mut st = InteractionState::default();
+        assert!(st.os_cursor_visible);
+        assert_eq!(st.os_cursor_icon, CursorIcon::Default);
+
+        // 1. Unfocused hover inside phone screen MUST NOT hide OS cursor or draw GPU SDF!
+        st.cursor_inside_window = true;
+        let eff = st.sync_tiles_and_cursor(&tiles, &layouts, t1_center, 2.0, now);
+        vis.record(eff);
+        assert!(st.os_cursor_visible);
+        assert_eq!(vis.counts(), (0, 0));
+        assert!(st.active_sdf_cursor(t1_center, 2.0).is_none());
+
+        // 2. Window gains focus -> hides OS cursor ONCE, renders GPU SDF on android:1.
+        let eff = st.on_focus_gained(&layouts, t1_center, 2.0);
+        vis.record(eff);
+        assert!(!st.os_cursor_visible);
+        assert_eq!(vis.counts(), (1, 0));
+        assert!(eff.request_redraw);
+        assert_eq!(
+            st.active_sdf_cursor(t1_center, 2.0)
+                .map(|c| (c.device_id, c.cursor.style)),
+            Some(("android:1", TouchCursorStyle::Hover))
+        );
+
+        // 3. Moving inside the screen requests GPU redraw every move with ZERO extra hide calls!
+        let eff = st.sync_tiles_and_cursor(&tiles, &layouts, t1_center_moved, 2.0, now);
+        vis.record(eff);
+        assert!(!st.os_cursor_visible);
+        assert_eq!(vis.counts(), (1, 0));
+        assert!(eff.request_redraw);
+
+        // 4. Entering top hover pill restores OS cursor ONCE (Pointer) & hides GPU SDF.
+        st.hovered_top_device = Some("android:1".to_string());
+        let eff = st.sync_tiles_and_cursor(&tiles, &layouts, t1_pill, 2.0, now);
+        vis.record(eff);
+        assert!(st.os_cursor_visible);
+        assert_eq!(st.os_cursor_icon, CursorIcon::Pointer);
+        assert_eq!(vis.counts(), (1, 1));
+        assert!(eff.request_redraw);
+        assert!(st.active_sdf_cursor(t1_pill, 2.0).is_none());
+
+        // 5. Re-entering screen hides OS cursor again (hide=2, show=1), then moving outside tile
+        //    bounds restores OS cursor + Default + hides GPU SDF.
+        st.hovered_top_device = None;
+        let eff = st.sync_tiles_and_cursor(&tiles, &layouts, t1_center, 2.0, now);
+        vis.record(eff);
+        assert!(!st.os_cursor_visible);
+        assert_eq!(vis.counts(), (2, 1));
+
+        let outside_corner = (1.0, 1.0);
+        let eff = st.sync_tiles_and_cursor(&tiles, &layouts, outside_corner, 2.0, now);
+        vis.record(eff);
+        assert!(st.os_cursor_visible);
+        assert_eq!(st.os_cursor_icon, CursorIcon::Default);
+        assert_eq!(vis.counts(), (2, 2));
+        assert!(st.active_sdf_cursor(outside_corner, 2.0).is_none());
+
+        // 5b. Re-enter screen -> CursorLeft restores OS cursor + Default + hides SDF.
+        let eff = st.sync_tiles_and_cursor(&tiles, &layouts, t1_center, 2.0, now);
+        vis.record(eff);
+        assert!(!st.os_cursor_visible);
+        assert_eq!(vis.counts(), (3, 2));
+
+        let (_, eff) = st.on_cursor_left(t1_center);
+        vis.record(eff);
+        assert!(st.os_cursor_visible);
+        assert_eq!(st.os_cursor_icon, CursorIcon::Default);
+        assert_eq!(vis.counts(), (3, 3));
+        assert!(st.active_sdf_cursor(t1_center, 2.0).is_none());
+
+        // Redundant CursorLeft emits ZERO extra show calls!
+        let (_, eff_dup) = st.on_cursor_left(t1_center);
+        vis.record(eff_dup);
+        assert_eq!(vis.counts(), (3, 3));
+
+        // 6. Re-enter screen -> Focused(false) restores OS cursor + Default + hides SDF.
+        st.cursor_inside_window = true;
+        let eff = st.sync_tiles_and_cursor(&tiles, &layouts, t1_center, 2.0, now);
+        vis.record(eff);
+        assert!(!st.os_cursor_visible);
+        assert_eq!(vis.counts(), (4, 3));
+
+        let (_, _, eff) = st.on_focus_lost(&layouts, t1_center, 2.0);
+        vis.record(eff);
+        assert!(st.os_cursor_visible);
+        assert_eq!(st.os_cursor_icon, CursorIcon::Default);
+        assert_eq!(vis.counts(), (4, 4));
+        assert!(st.active_sdf_cursor(t1_center, 2.0).is_none());
+
+        // 7. Refocus + hover over bottom approval bar -> restores OS cursor cleanly.
+        st.cursor_inside_window = true;
+        let eff = st.on_focus_gained(&layouts, t1_center, 2.0);
+        vis.record(eff);
+        assert!(!st.os_cursor_visible);
+        assert_eq!(vis.counts(), (5, 4));
+
+        let pending = PendingApproval {
+            pending_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            device_id: "android:1".to_string(),
+            app_id: Some("com.example.pay".to_string()),
+            action_kind: "tap".to_string(),
+            payload_digest: "e".repeat(64),
+            created_at_ms: now,
+            expires_at_ms: now + 30_000,
+        };
+        let tiles_with_approval = vec![
+            make_tile_snapshot("android:1", Some(pending)),
+            make_tile_snapshot("ios:2", None),
+        ];
+        let eff = st.sync_tiles_and_cursor(&tiles_with_approval, &layouts, t1_approve, 2.0, now);
+        vis.record(eff);
+        assert!(st.os_cursor_visible);
+        assert_eq!(st.os_cursor_icon, CursorIcon::Pointer);
+        assert_eq!(vis.counts(), (5, 5));
+
+        // 8. Hover ios:2 -> active hovered device disconnects leaving only android:1 (pointer now
+        //    outside remaining tile bounds) -> IMMEDIATELY restores OS cursor + Default.
+        let eff = st.sync_tiles_and_cursor(&tiles, &layouts, t2_center, 2.0, now);
+        vis.record(eff);
+        assert!(!st.os_cursor_visible);
+        assert_eq!(st.cursor_state, CursorState::TouchHover);
+        assert_eq!(vis.counts(), (6, 5));
+
+        let only_android_tiles = vec![make_tile_snapshot("android:1", None)];
+        let only_android_layouts = compute_grid_layout(800.0, 720.0, &specs[0..1]);
+        let eff = st.sync_tiles_and_cursor(
+            &only_android_tiles,
+            &only_android_layouts,
+            t2_center,
+            2.0,
+            now,
+        );
+        vis.record(eff);
+        assert!(st.os_cursor_visible);
+        assert_eq!(st.os_cursor_icon, CursorIcon::Default);
+        assert_eq!(st.cursor_state, CursorState::Outside);
+        assert_eq!(vis.counts(), (6, 6));
+        assert!(st.active_sdf_cursor(t2_center, 2.0).is_none());
+
+        // 8b. Simultaneous disconnect of android:1 + AI ownership flip on ios:2 while hovering ios:2
+        //     (PR #63 review edge case): cursor cleanly transitions to TouchBusy on ios:2 with zero lost sync!
+        let eff = st.sync_tiles_and_cursor(&tiles, &layouts, t2_center, 2.0, now);
+        vis.record(eff);
+        assert!(!st.os_cursor_visible);
+        assert_eq!(st.cursor_state, CursorState::TouchHover);
+        assert_eq!(vis.counts(), (7, 6));
+
+        let mut busy_ios = make_tile_snapshot("ios:2", None);
+        busy_ios.owner = ControlOwner::Ai {
+            lease_id: Uuid::new_v4(),
+            actor: "agent-test".to_string(),
+            acquired_at_ms: now,
+        };
+        let remaining_tiles = vec![busy_ios];
+        let remaining_specs = vec![specs[1].clone()];
+        let remaining_layouts = compute_grid_layout(800.0, 720.0, &remaining_specs);
+        let rem_center = (
+            (remaining_layouts[0].screen_rect.x + remaining_layouts[0].screen_rect.w * 0.5) as f64
+                * 2.0,
+            (remaining_layouts[0].screen_rect.y + remaining_layouts[0].screen_rect.h * 0.5) as f64
+                * 2.0,
+        );
+        let eff =
+            st.sync_tiles_and_cursor(&remaining_tiles, &remaining_layouts, rem_center, 2.0, now);
+        vis.record(eff);
+        assert_eq!(st.cursor_state, CursorState::TouchBusy);
+        assert!(!st.os_cursor_visible);
+        assert_eq!(vis.counts(), (7, 6));
+        assert!(eff.request_redraw);
+
+        // 9. Device list becomes empty -> IMMEDIATELY restores OS cursor + Default + hides SDF.
+        let eff = st.sync_tiles_and_cursor(&[], &[], rem_center, 2.0, now);
+        vis.record(eff);
+        assert!(st.os_cursor_visible);
+        assert_eq!(st.os_cursor_icon, CursorIcon::Default);
+        assert_eq!(st.cursor_state, CursorState::Outside);
+        assert_eq!(vis.counts(), (7, 7));
+        assert!(st.active_sdf_cursor(rem_center, 2.0).is_none());
+
+        // 10. Active SDF on tile -> CloseRequested / shutdown ALWAYS restores OS cursor + Default!
+        let eff =
+            st.sync_tiles_and_cursor(&remaining_tiles, &remaining_layouts, rem_center, 2.0, now);
+        vis.record(eff);
+        assert!(!st.os_cursor_visible);
+        assert_eq!(vis.counts(), (8, 7));
+
+        let eff = st.on_shutdown(rem_center);
+        vis.record(eff);
+        assert!(st.os_cursor_visible);
+        assert_eq!(st.os_cursor_icon, CursorIcon::Default);
+        assert_eq!(st.cursor_state, CursorState::Outside);
+        assert_eq!(vis.counts(), (8, 8));
+        assert!(st.active_sdf_cursor(rem_center, 2.0).is_none());
+
+        // Double shutdown (e.g. CloseRequested + exiting()) emits ZERO redundant show calls!
+        let eff_dup = st.on_shutdown(rem_center);
+        vis.record(eff_dup);
+        assert_eq!(vis.counts(), (8, 8));
     }
 }

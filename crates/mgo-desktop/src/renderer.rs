@@ -11,6 +11,7 @@
 //!   bottom SDF vector pill with a crisp green check button (Approve) and subtle X button (Dismiss).
 
 use crate::client::{TileSnapshot, is_pending_approval_active};
+use crate::cursor::SdfTouchCursor;
 use crate::layout::{Rect, TileLayout};
 use bytemuck::{Pod, Zeroable};
 use mgo_core::{ControlOwner, now_ms};
@@ -25,10 +26,11 @@ const UNIFORM_STRIDE: usize = 256;
 const QUAD_WGSL: &str = r#"
 struct QuadUniform {
     rect: vec4<f32>,         // x, y, w, h in logical px
-    viewport: vec4<f32>,     // vw, vh, radius, border_width
+    viewport: vec4<f32>,     // vw, vh, radius, border_width (mode 5: scale_factor)
     fill_color: vec4<f32>,   // linear rgba
-    border_color: vec4<f32>, // linear rgba (mode 3: status dot rgb; mode 4: amber alert rgb)
-    params: vec4<f32>,       // mode (0=bezel, 1=textured, 2=backdrop, 3=hover_pill, 4=approval_pill), accent, opacity, unused
+    border_color: vec4<f32>, // linear rgba (mode 3: status dot rgb; mode 4: amber alert rgb; mode 5: cursor rim rgba)
+    params: vec4<f32>,       // mode (0=bezel, 1=textured, 2=backdrop, 3=hover_pill, 4=approval_pill, 5=sdf_cursor), ...
+    extra: vec4<f32>,        // mode 5: rim_width_px, shadow_feather_px, shadow_max_alpha, opacity
 };
 
 @group(0) @binding(0) var<uniform> u: QuadUniform;
@@ -90,6 +92,50 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let aa = 1.0 - smoothstep(-0.75, 0.75, dist);
     if (aa <= 0.001) {
         discard;
+    }
+
+    if (mode > 4.5) {
+        // Mode 5: Native Retina analytical SDF touch-point circle composited strictly inside the
+        // rounded phone video viewport (`u.rect` / `u.viewport.z`), evaluated at full physical
+        // framebuffer pixel resolution (`in.clip_pos.xy`) with 1.0 physical-pixel smoothstep AA.
+        let center_px = vec2<f32>(u.params.y, u.params.z);
+        let radius_px = u.params.w;
+        let rim_w_px = u.extra.x;
+        let shadow_px = u.extra.y;
+        let shadow_max_a = u.extra.z;
+        let cursor_opacity = u.extra.w;
+
+        let dist_px = length(in.clip_pos.xy - center_px);
+        let d_outer = dist_px - radius_px;
+        if (d_outer > shadow_px + 1.5) {
+            discard;
+        }
+
+        // Exact 1.0 physical-pixel smoothstep anti-aliasing at outer circle and inner rim edges.
+        let outer_cov = 1.0 - smoothstep(-0.5, 0.5, d_outer);
+        let d_inner = dist_px - max(radius_px - rim_w_px, 0.0);
+        let inner_cov = 1.0 - smoothstep(-0.5, 0.5, d_inner);
+        let rim_cov = clamp(outer_cov - inner_cov, 0.0, 1.0);
+
+        // Soft dark outer drop-shadow halo feathering cleanly outside the disc so the touch circle
+        // pops crisply on both bright white and dark phone screens without muddying the interior.
+        let shadow_t = clamp(1.0 - max(d_outer, 0.0) / max(shadow_px, 0.001), 0.0, 1.0);
+        let outside_cov = 1.0 - outer_cov;
+        let shadow_a = shadow_t * shadow_t * shadow_max_a * outside_cov;
+
+        // Disjoint sub-pixel area integration across interior, luminous rim, and outer shadow
+        // (inner_cov + rim_cov + outside_cov == 1.0 exactly -> zero seam at rim boundaries).
+        let fill_a = u.fill_color.a * inner_cov;
+        let rim_a = u.border_color.a * rim_cov;
+        let premul_rgb = u.fill_color.rgb * fill_a + u.border_color.rgb * rim_a;
+        let out_a = fill_a + rim_a + shadow_a;
+
+        let final_a = out_a * aa * cursor_opacity;
+        if (final_a <= 0.001) {
+            discard;
+        }
+        let straight_rgb = premul_rgb / max(out_a, 0.0001);
+        return vec4<f32>(straight_rgb, final_a);
     }
 
     if (mode > 3.5) {
@@ -235,6 +281,14 @@ struct QuadUniform {
     fill_color: [f32; 4],
     border_color: [f32; 4],
     params: [f32; 4],
+    extra: [f32; 4],
+}
+
+/// Active GPU SDF touch-point cursor to composite over a specific phone tile's video viewport.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActiveSdfCursor<'a> {
+    pub device_id: &'a str,
+    pub cursor: SdfTouchCursor,
 }
 
 struct GpuTextureEntry {
@@ -507,6 +561,7 @@ impl GpuRenderer {
         hovered_top_device: Option<&str>,
         pill_opacity: f32,
         daemon_connected: bool,
+        sdf_cursor: Option<ActiveSdfCursor<'_>>,
     ) -> Result<(), wgpu::SurfaceError> {
         // Upload any newly decoded video frames to per-device GPU textures.
         for tile in tiles {
@@ -560,7 +615,7 @@ impl GpuRenderer {
             Dummy,
             Tile(String),
         }
-        let mut draws: Vec<(QuadUniform, TexKind)> = Vec::with_capacity(tiles.len() * 5 + 3);
+        let mut draws: Vec<(QuadUniform, TexKind)> = Vec::with_capacity(tiles.len() * 6 + 3);
         let pill_alpha = pill_opacity.clamp(0.0, 1.0);
         let srgb_flag = if self.surface_is_srgb { 1.0 } else { 0.0 };
         let now = now_ms();
@@ -587,6 +642,7 @@ impl GpuRenderer {
                     fill_color: self.color(22, 23, 28, 1.0),
                     border_color: rim,
                     params: [0.0, 0.0, 1.0, 0.0],
+                    extra: [0.0; 4],
                 },
                 TexKind::Dummy,
             ));
@@ -604,9 +660,27 @@ impl GpuRenderer {
                     fill_color: [0.0, 0.0, 0.0, 1.0],
                     border_color: [0.0, 0.0, 0.0, 0.0],
                     params: [1.0, 0.0, 1.0, 0.0],
+                    extra: [0.0; 4],
                 },
                 screen_tex,
             ));
+
+            // Native Retina analytical SDF touch-point circle composited strictly inside this
+            // tile's rounded phone video viewport (ZERO draw call when cursor is outside or hidden).
+            if let Some(active) = sdf_cursor
+                && active.device_id == tile.descriptor.id
+            {
+                draws.push((
+                    build_sdf_cursor_uniform(
+                        logical_w,
+                        logical_h,
+                        layout,
+                        active.cursor,
+                        self.surface_is_srgb,
+                    ),
+                    TexKind::Dummy,
+                ));
+            }
 
             // Subtle 4px colored bezel indicator dot ONLY when AI/Human/Reconnecting is active
             // and the hover pill is completely hidden.
@@ -622,6 +696,7 @@ impl GpuRenderer {
                         fill_color: dot_col,
                         border_color: dot_col,
                         params: [0.0, 0.0, 0.95, 0.0],
+                        extra: [0.0; 4],
                     },
                     TexKind::Dummy,
                 ));
@@ -638,6 +713,7 @@ impl GpuRenderer {
                         fill_color: self.color(18, 20, 25, 0.86),
                         border_color: dot_col,
                         params: [3.0, srgb_flag, pill_alpha, 0.0],
+                        extra: [0.0; 4],
                     },
                     TexKind::Dummy,
                 ));
@@ -653,6 +729,7 @@ impl GpuRenderer {
                         fill_color: self.color(18, 20, 26, 0.90),
                         border_color: self.color(245, 158, 11, 1.0),
                         params: [4.0, srgb_flag, 1.0, 0.0],
+                        extra: [0.0; 4],
                     },
                     TexKind::Dummy,
                 ));
@@ -672,6 +749,7 @@ impl GpuRenderer {
                     fill_color: self.color(16, 17, 21, 1.0),
                     border_color: self.color(54, 58, 68, 0.55),
                     params: [0.0, 0.0, 1.0, 0.0],
+                    extra: [0.0; 4],
                 },
                 TexKind::Dummy,
             ));
@@ -694,6 +772,7 @@ impl GpuRenderer {
                     fill_color: dot_col,
                     border_color: dot_col,
                     params: [0.0, 0.0, 1.0, 0.0],
+                    extra: [0.0; 4],
                 },
                 TexKind::Dummy,
             ));
@@ -846,6 +925,56 @@ pub fn select_transparent_alpha_mode(
     }
 }
 
+fn srgb_rgba_for_surface(rgb: [u8; 3], a: f32, surface_is_srgb: bool) -> [f32; 4] {
+    if surface_is_srgb {
+        [
+            srgb_u8_to_linear(rgb[0]),
+            srgb_u8_to_linear(rgb[1]),
+            srgb_u8_to_linear(rgb[2]),
+            a,
+        ]
+    } else {
+        [
+            rgb[0] as f32 / 255.0,
+            rgb[1] as f32 / 255.0,
+            rgb[2] as f32 / 255.0,
+            a,
+        ]
+    }
+}
+
+fn build_sdf_cursor_uniform(
+    logical_w: f32,
+    logical_h: f32,
+    layout: &TileLayout,
+    cursor: SdfTouchCursor,
+    surface_is_srgb: bool,
+) -> QuadUniform {
+    QuadUniform {
+        rect: rect_arr(layout.screen_rect),
+        viewport: [
+            logical_w,
+            logical_h,
+            layout.screen_radius,
+            cursor.scale_factor,
+        ],
+        fill_color: srgb_rgba_for_surface(cursor.fill_srgb.0, cursor.fill_srgb.1, surface_is_srgb),
+        border_color: srgb_rgba_for_surface(cursor.rim_srgb.0, cursor.rim_srgb.1, surface_is_srgb),
+        params: [
+            5.0,
+            cursor.center_px[0],
+            cursor.center_px[1],
+            cursor.radius_px,
+        ],
+        extra: [
+            cursor.rim_width_px,
+            cursor.shadow_feather_px,
+            cursor.shadow_max_alpha,
+            1.0,
+        ],
+    }
+}
+
 fn srgb_u8_to_linear(c: u8) -> f32 {
     let s = c as f32 / 255.0;
     if s <= 0.04045 {
@@ -930,9 +1059,12 @@ fn upload_rgba(queue: &wgpu::Queue, texture: &wgpu::Texture, width: u32, height:
 #[cfg(test)]
 mod tests {
     use super::{
-        resolve_bezel_rim_style, select_transparent_alpha_mode, should_render_approval_pill,
+        QUAD_WGSL, QuadUniform, UNIFORM_STRIDE, build_sdf_cursor_uniform, resolve_bezel_rim_style,
+        select_transparent_alpha_mode, should_render_approval_pill,
     };
     use crate::client::TileSnapshot;
+    use crate::cursor::{SdfTouchCursor, TouchCursorStyle};
+    use crate::layout::{TileSpec, compute_grid_layout};
     use mgo_core::{
         ConnectionState, ControlOwner, DeviceCapabilities, DeviceDescriptor, LatencyStats,
         PendingApproval, Platform, TargetKind,
@@ -1044,5 +1176,102 @@ mod tests {
         assert_ne!(multi_focused.0, multi_unfocused.0);
         assert!(multi_focused.1 > multi_unfocused.1);
         assert_eq!(multi_unfocused, single_unfocused);
+    }
+
+    #[test]
+    fn wgsl_shader_parses_and_validates_with_naga() {
+        assert!(
+            std::mem::size_of::<QuadUniform>() <= UNIFORM_STRIDE,
+            "QuadUniform ({} bytes) must fit inside UNIFORM_STRIDE ({UNIFORM_STRIDE})",
+            std::mem::size_of::<QuadUniform>()
+        );
+        assert_eq!(std::mem::size_of::<QuadUniform>(), 96);
+
+        let module = wgpu::naga::front::wgsl::parse_str(QUAD_WGSL)
+            .expect("QUAD_WGSL must parse without WGSL syntax errors");
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        );
+        let info = validator
+            .validate(&module)
+            .expect("QUAD_WGSL must pass full naga semantic validation");
+
+        let entry_names: Vec<&str> = module
+            .entry_points
+            .iter()
+            .map(|ep| ep.name.as_str())
+            .collect();
+        assert!(
+            entry_names.contains(&"vs_main"),
+            "missing vs_main entry point"
+        );
+        assert!(
+            entry_names.contains(&"fs_main"),
+            "missing fs_main entry point"
+        );
+        assert!(
+            info.get_entry_point(1).may_kill,
+            "fs_main should allow discard"
+        );
+    }
+
+    #[test]
+    fn sdf_cursor_uniform_encodes_exact_physical_parameters_and_clips_to_tile_screen() {
+        let specs = vec![
+            TileSpec {
+                device_id: "ios:1".to_string(),
+                device_width: 1170,
+                device_height: 2532,
+                is_desktop: false,
+            },
+            TileSpec {
+                device_id: "android:2".to_string(),
+                device_width: 1080,
+                device_height: 2400,
+                is_desktop: false,
+            },
+        ];
+        let layouts = compute_grid_layout(720.0, 720.0, &specs);
+        let tile = &layouts[1];
+        let lx = tile.screen_rect.x + tile.screen_rect.w * 0.4;
+        let ly = tile.screen_rect.y + tile.screen_rect.h * 0.6;
+
+        let hover_2x = SdfTouchCursor::from_logical((lx, ly), 2.0, TouchCursorStyle::Hover);
+        let u_hover = build_sdf_cursor_uniform(720.0, 720.0, tile, hover_2x, true);
+        assert_eq!(u_hover.params[0], 5.0);
+        assert!((u_hover.params[1] - lx * 2.0).abs() < 1e-4);
+        assert!((u_hover.params[2] - ly * 2.0).abs() < 1e-4);
+        assert!((u_hover.params[3] - 20.0).abs() < 1e-5); // 20px physical radius = 40px Retina diameter
+        assert!((u_hover.extra[0] - 2.0).abs() < 1e-5); // 1.0pt rim = 2.0px physical
+        assert!((u_hover.extra[1] - 5.0).abs() < 1e-5); // 2.5pt shadow = 5.0px physical
+        assert!((u_hover.extra[2] - 0.24).abs() < 1e-6);
+        assert_eq!(u_hover.extra[3], 1.0);
+        assert_eq!(
+            u_hover.rect,
+            [
+                tile.screen_rect.x,
+                tile.screen_rect.y,
+                tile.screen_rect.w,
+                tile.screen_rect.h
+            ]
+        );
+        assert_eq!(u_hover.viewport, [720.0, 720.0, tile.screen_radius, 2.0]);
+
+        let pressed_3x = SdfTouchCursor::from_logical((lx, ly), 3.0, TouchCursorStyle::Pressed);
+        let u_pressed = build_sdf_cursor_uniform(720.0, 720.0, tile, pressed_3x, true);
+        assert!((u_pressed.params[3] - 24.0).abs() < 1e-5); // 8.0pt * 3x = 24px physical radius (48px diameter)
+        assert!((u_pressed.extra[0] - 3.6).abs() < 1e-5); // 1.2pt * 3x = 3.6px physical rim
+        assert!((u_pressed.fill_color[3] - 0.38).abs() < 1e-6);
+        assert!((u_pressed.border_color[3] - 0.95).abs() < 1e-6);
+
+        let busy_2x = SdfTouchCursor::from_logical((lx, ly), 2.0, TouchCursorStyle::Busy);
+        let u_busy = build_sdf_cursor_uniform(720.0, 720.0, tile, busy_2x, false);
+        assert!((u_busy.params[3] - 20.0).abs() < 1e-5);
+        assert!((u_busy.border_color[0] - 1.0).abs() < 1e-5);
+        assert!((u_busy.border_color[1] - 196.0 / 255.0).abs() < 1e-4);
+        assert!((u_busy.border_color[2] - 61.0 / 255.0).abs() < 1e-4);
+        assert!((u_busy.border_color[3] - 0.92).abs() < 1e-6);
+        assert!((u_busy.fill_color[3] - 0.20).abs() < 1e-6);
     }
 }
