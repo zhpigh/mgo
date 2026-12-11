@@ -19,6 +19,9 @@ pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 pub const LOOPBACK_TIMEOUT: Duration = Duration::from_millis(800);
 /// Maximum bytes read from a diagnostic subprocess stdout or stderr stream (64 KiB).
 const MAX_PROBE_OUTPUT_BYTES: usize = 64 * 1024;
+/// Maximum bytes read from a process-list probe (`ps -eo comm=`) on macOS (256 KiB).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MAX_PROCESS_LIST_OUTPUT_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -263,6 +266,15 @@ pub async fn run_argv_bounded(
     args: &[&str],
     cmd_timeout: Duration,
 ) -> Result<BoundedOutput, ProbeError> {
+    run_argv_bounded_with_limit(program, args, cmd_timeout, MAX_PROBE_OUTPUT_BYTES).await
+}
+
+async fn run_argv_bounded_with_limit(
+    program: &Path,
+    args: &[&str],
+    cmd_timeout: Duration,
+    max_output_bytes: usize,
+) -> Result<BoundedOutput, ProbeError> {
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -284,7 +296,7 @@ pub async fn run_argv_bounded(
         .ok_or_else(|| ProbeError::Io("failed to capture subprocess stderr".into()))?;
 
     let io_fut = async {
-        let limit = MAX_PROBE_OUTPUT_BYTES as u64;
+        let limit = max_output_bytes as u64;
         let read_out = async {
             let mut buf = Vec::new();
             stdout_pipe
@@ -1015,7 +1027,14 @@ async fn probe_iphone_mirroring_running() -> bool {
         let Some(ps) = ps_bin else {
             return false;
         };
-        match run_argv_bounded(&ps, &["-eo", "comm="], PROBE_TIMEOUT).await {
+        match run_argv_bounded_with_limit(
+            &ps,
+            &["-eo", "comm="],
+            PROBE_TIMEOUT,
+            MAX_PROCESS_LIST_OUTPUT_BYTES,
+        )
+        .await
+        {
             Ok(out) if out.success => detect_iphone_mirroring_in_process_list(&out.stdout),
             _ => false,
         }

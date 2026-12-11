@@ -517,7 +517,7 @@ async fn post_value(
 }
 
 fn build_observe_metadata(
-    sid: &str,
+    sid: Uuid,
     mut raw_obs: Value,
     session_meta: Option<Value>,
 ) -> (Option<String>, Value) {
@@ -529,7 +529,7 @@ fn build_observe_metadata(
 
     let has_screenshot = png_base64.is_some();
     if let Some(obj) = raw_obs.as_object_mut() {
-        obj.insert("session_id".to_string(), json!(sid));
+        obj.insert("session_id".to_string(), json!(sid.to_string()));
         obj.insert("has_screenshot".to_string(), json!(has_screenshot));
         if let Some(sess) = session_meta {
             if let Some(fence) = sess.get("fence_epoch") {
@@ -564,19 +564,19 @@ async fn dispatch_tool(
             .map(ToolCallOutput::text_json)
         }
         "mgo_close_session" => {
-            let sid = req_str(&args, "session_id")?;
+            let sid = req_uuid(&args, "session_id")?;
             delete_value(http, &format!("{base}/api/v2/sessions/{sid}"))
                 .await
                 .map(ToolCallOutput::text_json)
         }
         "mgo_session_status" => {
-            let sid = req_str(&args, "session_id")?;
+            let sid = req_uuid(&args, "session_id")?;
             get_value(http, &format!("{base}/api/v2/sessions/{sid}"))
                 .await
                 .map(ToolCallOutput::text_json)
         }
         "mgo_observe" => {
-            let sid = req_str(&args, "session_id")?;
+            let sid = req_uuid(&args, "session_id")?;
             let include_screenshot = args
                 .get("include_screenshot")
                 .and_then(|v| v.as_bool())
@@ -609,7 +609,7 @@ async fn dispatch_tool(
             })
         }
         "mgo_ui_tree" => {
-            let sid = req_str(&args, "session_id")?;
+            let sid = req_uuid(&args, "session_id")?;
             let obs_url = format!("{base}/api/v2/sessions/{sid}/observe");
             let sess_url = format!("{base}/api/v2/sessions/{sid}");
             let (obs_res, sess_res) =
@@ -628,7 +628,7 @@ async fn dispatch_tool(
             Ok(ToolCallOutput::compact_text_json(meta))
         }
         "mgo_ai_acquire" => {
-            let sid = req_str(&args, "session_id")?;
+            let sid = req_uuid(&args, "session_id")?;
             let actor = args
                 .get("actor")
                 .and_then(|v| v.as_str())
@@ -642,7 +642,7 @@ async fn dispatch_tool(
             .map(ToolCallOutput::text_json)
         }
         "mgo_ai_release" => {
-            let sid = req_str(&args, "session_id")?;
+            let sid = req_uuid(&args, "session_id")?;
             let close_on_unsupported = args
                 .get("close_on_unsupported")
                 .and_then(|v| v.as_bool())
@@ -662,42 +662,51 @@ async fn dispatch_tool(
                 let owner_kind = view
                     .get("owner")
                     .and_then(|o| o.get("kind"))
-                    .and_then(|k| k.as_str())
-                    .unwrap_or("unknown");
-                if owner_kind == "human" {
-                    return Err(
-                        "HUMAN_CONTROL_ACTIVE: cannot release AI lease while human holds control"
-                            .to_string(),
-                    );
+                    .and_then(|k| k.as_str());
+                match owner_kind {
+                    Some("human") => {
+                        return Err(
+                            "HUMAN_CONTROL_ACTIVE: cannot release AI lease while human holds control"
+                                .to_string(),
+                        );
+                    }
+                    Some("idle") => {
+                        return Ok(ToolCallOutput::text_json(json!({
+                            "released": true,
+                            "method": "already_idle",
+                            "session": view,
+                        })));
+                    }
+                    Some("ai") => {
+                        if close_on_unsupported {
+                            let closed =
+                                delete_value(http, &format!("{base}/api/v2/sessions/{sid}"))
+                                    .await?;
+                            return Ok(ToolCallOutput::text_json(json!({
+                                "released": true,
+                                "method": "session_closed",
+                                "daemon_supports_ai_release": false,
+                                "session": closed,
+                            })));
+                        }
+                        return Ok(ToolCallOutput::text_json(json!({
+                            "released": false,
+                            "daemon_supports_ai_release": false,
+                            "session": view,
+                            "hint": "Daemon does not expose POST /api/v2/sessions/{id}/ai/release; pass close_on_unsupported=true or call mgo_close_session to release immediately, or wait for AI lease TTL expiration."
+                        })));
+                    }
+                    other => {
+                        return Err(format!(
+                            "fail-closed: unrecognized session owner kind ({other:?}); refusing to release or close potentially human-controlled session"
+                        ));
+                    }
                 }
-                if owner_kind == "idle" {
-                    return Ok(ToolCallOutput::text_json(json!({
-                        "released": true,
-                        "method": "already_idle",
-                        "session": view,
-                    })));
-                }
-                if close_on_unsupported {
-                    let closed =
-                        delete_value(http, &format!("{base}/api/v2/sessions/{sid}")).await?;
-                    return Ok(ToolCallOutput::text_json(json!({
-                        "released": true,
-                        "method": "session_closed",
-                        "daemon_supports_ai_release": false,
-                        "session": closed,
-                    })));
-                }
-                return Ok(ToolCallOutput::text_json(json!({
-                    "released": false,
-                    "daemon_supports_ai_release": false,
-                    "session": view,
-                    "hint": "Daemon does not expose POST /api/v2/sessions/{id}/ai/release; pass close_on_unsupported=true or call mgo_close_session to release immediately, or wait for AI lease TTL expiration."
-                })));
             }
             Err(format!("HTTP {status}: {text}"))
         }
         "mgo_action" => {
-            let sid = req_str(&args, "session_id")?;
+            let sid = req_uuid(&args, "session_id")?;
             let action = args.get("action").cloned().unwrap_or(Value::Null);
             let action_kind = action.get("kind").and_then(|v| v.as_str()).unwrap_or("");
             if action_kind == "wait" {
@@ -711,7 +720,7 @@ async fn dispatch_tool(
                     tokio::time::sleep(std::time::Duration::from_millis(clamped_ms)).await;
                 }
                 return Ok(ToolCallOutput::text_json(json!({
-                    "session_id": sid,
+                    "session_id": sid.to_string(),
                     "action": "wait",
                     "duration_ms": clamped_ms,
                     "status": "ok"
@@ -735,12 +744,8 @@ async fn dispatch_tool(
                 }
                 return Err(format!("HTTP {status}: {text}"));
             }
+            let op_id = opt_uuid(&args, "operation_id")?.unwrap_or_else(Uuid::new_v4);
             let (lease_id, fence) = resolve_lease(http, base, sid, &args).await?;
-            let op_id = args
-                .get("operation_id")
-                .and_then(|v| v.as_str())
-                .and_then(|s| Uuid::parse_str(s).ok())
-                .unwrap_or_else(Uuid::new_v4);
             let mut body = json!({
                 "lease_id": lease_id,
                 "expected_fence_epoch": fence,
@@ -763,14 +768,10 @@ async fn dispatch_tool(
             .map(ToolCallOutput::text_json)
         }
         "mgo_launch_app" => {
-            let sid = req_str(&args, "session_id")?;
+            let sid = req_uuid(&args, "session_id")?;
             let app_id = req_str(&args, "app_id")?;
+            let op_id = opt_uuid(&args, "operation_id")?.unwrap_or_else(Uuid::new_v4);
             let (lease_id, fence) = resolve_lease(http, base, sid, &args).await?;
-            let op_id = args
-                .get("operation_id")
-                .and_then(|v| v.as_str())
-                .and_then(|s| Uuid::parse_str(s).ok())
-                .unwrap_or_else(Uuid::new_v4);
             let mut body = json!({
                 "lease_id": lease_id,
                 "expected_fence_epoch": fence,
@@ -790,7 +791,7 @@ async fn dispatch_tool(
             .map(ToolCallOutput::text_json)
         }
         "mgo_human_takeover" => {
-            let sid = req_str(&args, "session_id")?;
+            let sid = req_uuid(&args, "session_id")?;
             let reason = args
                 .get("reason")
                 .and_then(|v| v.as_str())
@@ -804,7 +805,7 @@ async fn dispatch_tool(
             .map(ToolCallOutput::text_json)
         }
         "mgo_human_release" => {
-            let sid = req_str(&args, "session_id")?;
+            let sid = req_uuid(&args, "session_id")?;
             post_value(
                 http,
                 &format!("{base}/api/v2/sessions/{sid}/human/release"),
@@ -836,7 +837,7 @@ async fn dispatch_tool(
                     .map(ToolCallOutput::text_json)
                 }
                 "confirm" => {
-                    let pairing_id = req_str(&args, "pairing_id")?;
+                    let pairing_id = req_uuid(&args, "pairing_id")?;
                     let code = req_str(&args, "code")?;
                     post_value(
                         http,
@@ -872,7 +873,7 @@ async fn dispatch_tool(
         "mgo_audit" => {
             let mut url = format!("{base}/api/v2/audit");
             let mut qs = Vec::new();
-            if let Some(sid) = args.get("session_id").and_then(|v| v.as_str()) {
+            if let Some(sid) = opt_uuid(&args, "session_id")? {
                 qs.push(format!("session_id={sid}"));
             }
             if let Some(lim) = args.get("limit").and_then(|v| v.as_u64()) {
@@ -903,16 +904,40 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing required parameter: {key}"))
 }
 
+fn parse_strict_uuid(key: &str, raw: &str) -> Result<Uuid, String> {
+    if raw.is_empty() || raw.len() > 36 || !raw.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+    {
+        return Err(format!("invalid {key}: must be a canonical UUID"));
+    }
+    Uuid::parse_str(raw).map_err(|_| format!("invalid {key}: must be a canonical UUID"))
+}
+
+fn req_uuid(args: &Value, key: &str) -> Result<Uuid, String> {
+    let raw = req_str(args, key)?;
+    parse_strict_uuid(key, raw)
+}
+
+fn opt_uuid(args: &Value, key: &str) -> Result<Option<Uuid>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| format!("invalid {key}: expected UUID string"))?;
+            parse_strict_uuid(key, raw).map(Some)
+        }
+    }
+}
+
 async fn resolve_lease(
     http: &reqwest::Client,
     base: &str,
-    sid: &str,
+    sid: Uuid,
     args: &Value,
 ) -> Result<(Uuid, u64), String> {
+    let explicit_lease = opt_uuid(args, "lease_id")?;
     if let (Some(lease), Some(fence)) = (
-        args.get("lease_id")
-            .and_then(|v| v.as_str())
-            .and_then(|s| Uuid::parse_str(s).ok()),
+        explicit_lease,
         args.get("expected_fence_epoch").and_then(|v| v.as_u64()),
     ) {
         return Ok((lease, fence));
@@ -1921,5 +1946,229 @@ mod tests {
         );
 
         daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rejects_path_traversal_and_non_uuid_ids_before_any_http_request() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            while let Ok((_sock, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+        let valid_uuid = Uuid::new_v4().to_string();
+
+        let bad_sids = [
+            format!("../approvals/{valid_uuid}/approve#"),
+            format!("{valid_uuid}/human/release#"),
+            format!("../approvals/pending/{valid_uuid}"),
+            format!("{valid_uuid}?limit=1"),
+            format!("{valid_uuid} "),
+            format!("urn:uuid:{valid_uuid}"),
+            "not-a-uuid".to_string(),
+            "".to_string(),
+        ];
+
+        for bad in &bad_sids {
+            for (tool, args) in [
+                ("mgo_ai_release", json!({"session_id": bad})),
+                ("mgo_close_session", json!({"session_id": bad})),
+                ("mgo_session_status", json!({"session_id": bad})),
+                ("mgo_observe", json!({"session_id": bad})),
+                ("mgo_ui_tree", json!({"session_id": bad})),
+                ("mgo_ai_acquire", json!({"session_id": bad})),
+                (
+                    "mgo_action",
+                    json!({"session_id": bad, "action": {"kind": "home"}}),
+                ),
+                (
+                    "mgo_launch_app",
+                    json!({"session_id": bad, "app_id": "com.android.settings"}),
+                ),
+                ("mgo_human_takeover", json!({"session_id": bad})),
+                ("mgo_human_release", json!({"session_id": bad})),
+                ("mgo_audit", json!({"session_id": bad})),
+            ] {
+                let res = call_rpc(
+                    &http,
+                    &base,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": tool, "arguments": args }
+                    }),
+                )
+                .await;
+                assert_eq!(
+                    res["result"]["isError"], true,
+                    "tool {tool} MUST reject malicious/non-UUID session_id={bad:?}"
+                );
+            }
+        }
+
+        // Also reject malformed optional operation_id, lease_id, and pairing_id before HTTP!
+        let bad_op = call_rpc(
+            &http,
+            &base,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "mgo_action",
+                    "arguments": {
+                        "session_id": valid_uuid,
+                        "operation_id": "../bad-op",
+                        "action": { "kind": "home" }
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bad_op["result"]["isError"], true);
+
+        let bad_lease = call_rpc(
+            &http,
+            &base,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "mgo_action",
+                    "arguments": {
+                        "session_id": valid_uuid,
+                        "lease_id": "not-a-uuid",
+                        "expected_fence_epoch": 2,
+                        "action": { "kind": "home" }
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bad_lease["result"]["isError"], true);
+
+        let bad_pair = call_rpc(
+            &http,
+            &base,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "mgo_peer_pair",
+                    "arguments": {
+                        "operation": "confirm",
+                        "pairing_id": "../evil",
+                        "code": "123456"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bad_pair["result"]["isError"], true);
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "ZERO HTTP requests may reach daemon when UUID validation fails"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn mgo_ai_release_fails_closed_on_unknown_owner_kind() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let delete_hits = Arc::new(AtomicUsize::new(0));
+        let delete_hits_srv = Arc::clone(&delete_hits);
+        let sid = Uuid::new_v4().to_string();
+        let sid_srv = sid.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                        .await
+                        .unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("DELETE ") {
+                        delete_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let (status, body) = if req.contains("/ai/release") {
+                        ("404 Not Found", r#"{"error":"not found"}"#.to_string())
+                    } else {
+                        // Return unrecognized owner kind (neither "ai", "idle", nor "human")
+                        (
+                            "200 OK",
+                            json!({
+                                "session_id": sid_srv,
+                                "device_id": "mock-android-01",
+                                "is_mock": true,
+                                "owner": { "kind": "unknown" },
+                                "fence_epoch": 2
+                            })
+                            .to_string(),
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // Even with close_on_unsupported=true, unknown owner_kind MUST fail closed and NEVER DELETE!
+        let res = call_rpc(
+            &http,
+            &base,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mgo_ai_release",
+                    "arguments": { "session_id": sid, "close_on_unsupported": true }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(res["result"]["isError"], true);
+        assert!(
+            res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("fail-closed")
+        );
+        assert_eq!(
+            delete_hits.load(Ordering::SeqCst),
+            0,
+            "mgo_ai_release must NEVER send DELETE when owner kind is unrecognized"
+        );
+        srv.abort();
     }
 }
