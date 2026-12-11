@@ -57,13 +57,17 @@ fn frame_stats(png_bytes: &[u8], ts_ms: u64) -> Result<(u32, u32, f64, f64), Str
     ))
 }
 
-async fn http_json(
+async fn http_json_with_header(
     http: &reqwest::Client,
     method: reqwest::Method,
     url: &str,
     body: Option<&Value>,
+    extra_header: Option<(&str, &str)>,
 ) -> Result<(u16, Value), String> {
     let mut req = http.request(method, url);
+    if let Some((k, v)) = extra_header {
+        req = req.header(k, v);
+    }
     if let Some(b) = body {
         req = req.json(b);
     }
@@ -75,6 +79,15 @@ async fn http_json(
     let text = resp.text().await.unwrap_or_default();
     let val = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({ "raw": text }));
     Ok((status, val))
+}
+
+async fn http_json(
+    http: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    body: Option<&Value>,
+) -> Result<(u16, Value), String> {
+    http_json_with_header(http, method, url, body, None).await
 }
 
 async fn check_ws_mirror(
@@ -553,6 +566,8 @@ async fn run_d10(args: &HashMap<String, String>) -> Result<Value, String> {
         .ok_or("missing --mac-peer-url")?
         .clone();
     let coord_url = args.get("coord-url").ok_or("missing --coord-url")?.clone();
+    let coord_token = args.get("coord-token").cloned();
+    let coord_header = coord_token.as_deref().map(|tok| ("X-Mgo-Coord-Token", tok));
     let mac_node_id = args
         .get("mac-node-id")
         .ok_or("missing --mac-node-id")?
@@ -731,11 +746,12 @@ async fn run_d10(args: &HashMap<String, String>) -> Result<Value, String> {
     .await?;
 
     // 4. Signal Mac to explicitly authorize Android peer
-    let (auth_code, auth_resp) = http_json(
+    let (auth_code, auth_resp) = http_json_with_header(
         &http,
         reqwest::Method::POST,
         &format!("{coord_url}/phase"),
         Some(&json!({ "phase": "authorize", "peer_id": android_node_id })),
+        coord_header,
     )
     .await?;
     if auth_code != 200 {
@@ -846,11 +862,12 @@ async fn run_d10(args: &HashMap<String, String>) -> Result<Value, String> {
     let raud_redacted = !raud_str.contains(test_text);
 
     // 10. 0ms Mac Human Preemption
-    let (tk_code, tk_resp) = http_json(
+    let (tk_code, tk_resp) = http_json_with_header(
         &http,
         reqwest::Method::POST,
         &format!("{coord_url}/phase"),
         Some(&json!({ "phase": "mac_human_takeover", "peer_id": android_node_id })),
+        coord_header,
     )
     .await?;
     if tk_code != 200 {
@@ -888,11 +905,12 @@ async fn run_d10(args: &HashMap<String, String>) -> Result<Value, String> {
     }
 
     let t_rev = Instant::now();
-    let (rev_code, rev_resp) = http_json(
+    let (rev_code, rev_resp) = http_json_with_header(
         &http,
         reqwest::Method::POST,
         &format!("{coord_url}/phase"),
         Some(&json!({ "phase": "mac_release_and_revoke", "peer_id": android_node_id })),
+        coord_header,
     )
     .await?;
     if rev_code != 200 {

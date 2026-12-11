@@ -19,10 +19,14 @@ Verifies end-to-end from the physical Android phone to this Mac:
   7. Complete redacted JSONL audit on both nodes + clean SIGTERM teardown.
 """
 
+import hmac
 import http.server
 import json
 import os
-import socket
+from pathlib import Path
+import secrets
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,15 +45,40 @@ ANDROID_VERIFIER_BIN = os.environ.get(
     "ANDROID_VERIFIER_BIN",
     "./target/aarch64-unknown-linux-musl/release/examples/verify_android_ondevice",
 )
-ADB_BIN = os.environ.get(
-    "ADB_BIN", "/Users/zhanping/Library/Android/sdk/platform-tools/adb"
-)
 ANDROID_SERIAL = os.environ.get("MGO_ANDROID_SERIAL", "DEEILVH6XOHQH6FM")
 MAC_DAEMON_PORT = int(os.environ.get("MGO_D10_MAC_DAEMON_PORT", "17351"))
 MAC_PEER_PORT = int(os.environ.get("MGO_D10_MAC_PEER_PORT", "17352"))
 COORD_PORT = int(os.environ.get("MGO_D10_COORD_PORT", "17355"))
 ANDROID_DAEMON_PORT = int(os.environ.get("MGO_D10_ANDROID_DAEMON_PORT", "17350"))
 MAC_NODE_NAME = os.environ.get("MGO_D10_MAC_NODE_NAME", "Mac-D10-Target")
+MAX_COORD_BODY_BYTES = 1024 * 1024  # 1 MiB cap for CoordHandler requests
+
+
+def discover_adb_bin() -> str:
+    env_adb = os.environ.get("ADB_BIN", "").strip()
+    if env_adb:
+        return env_adb
+    found = shutil.which("adb")
+    if found:
+        return found
+    candidates = []
+    for sdk_env in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        root = os.environ.get(sdk_env, "").strip()
+        if root:
+            candidates.append(Path(root) / "platform-tools" / "adb")
+    candidates.extend(
+        [
+            Path.home() / "Library" / "Android" / "sdk" / "platform-tools" / "adb",
+            Path.home() / "Android" / "Sdk" / "platform-tools" / "adb",
+        ]
+    )
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return "adb"
+
+
+ADB_BIN = discover_adb_bin()
 
 
 def detect_lan_ipv4() -> str:
@@ -68,9 +97,9 @@ def check_mac_unlocked() -> dict:
     swift_code = (
         "import Quartz; import Foundation; "
         "let d = CGSessionCopyCurrentDictionary() as? [String: Any] ?? [:]; "
-        "let locked = (d[\"CGSSessionScreenIsLocked\"] as? Int) ?? 0; "
-        "let onConsole = (d[\"kCGSSessionOnConsoleKey\"] as? Int) ?? 0; "
-        "print(\"{\\\"locked\\\": \\(locked), \\\"on_console\\\": \\(onConsole)}\")"
+        'let locked = (d["CGSSessionScreenIsLocked"] as? Int) ?? 0; '
+        'let onConsole = (d["kCGSessionOnConsoleKey"] as? Int) ?? 0; '
+        'print("{\\"locked\\": \\(locked), \\"on_console\\": \\(onConsole)}")'
     )
     out = subprocess.check_output(["swift", "-e", swift_code], text=True, timeout=15).strip()
     return json.loads(out)
@@ -129,6 +158,8 @@ def main() -> int:
     coord_server = None
     android_daemon_pid = None
     used_adb_reverse = False
+    pushed_binaries = False
+    coord_token = secrets.token_hex(16)
     mac_local_sid = {"id": None}
     phase_log = []
 
@@ -207,23 +238,79 @@ def main() -> int:
 
             threading.Thread(target=read_scratch, daemon=True).start()
 
-            # 3. Start Mac-side phase coordinator
+            # 3. Probe direct Wi-Fi LAN reachability from Android to Mac; fallback to adb reverse if isolated
+            lan_ping = adb(
+                "shell",
+                f"ping -c 1 -W 2 {shlex.quote(mac_lan_ip)} >/dev/null 2>&1 && echo OK || echo FAIL",
+                check=False,
+            ).stdout.strip()
+            if lan_ping == "OK" and mac_lan_ip != "127.0.0.1":
+                transport_mode = "wifi_lan_ipv4"
+                coord_bind_host = mac_lan_ip
+                mac_peer_url_from_android = f"http://{mac_lan_ip}:{MAC_PEER_PORT}"
+                coord_url_from_android = f"http://{mac_lan_ip}:{COORD_PORT}"
+            else:
+                transport_mode = "adb_reverse_usb_tcp"
+                coord_bind_host = "127.0.0.1"
+                # Mark flag BEFORE running adb reverse so partial setup is always cleaned up.
+                used_adb_reverse = True
+                adb("reverse", f"tcp:{MAC_PEER_PORT}", f"tcp:{MAC_PEER_PORT}")
+                adb("reverse", f"tcp:{COORD_PORT}", f"tcp:{COORD_PORT}")
+                mac_peer_url_from_android = f"http://127.0.0.1:{MAC_PEER_PORT}"
+                coord_url_from_android = f"http://127.0.0.1:{COORD_PORT}"
+
+            # 4. Start authenticated Mac-side phase coordinator (bound strictly to 127.0.0.1 or specific LAN IP)
             class CoordHandler(http.server.BaseHTTPRequestHandler):
                 protocol_version = "HTTP/1.1"
 
                 def log_message(self, format, *args):
                     pass
 
+                def _send_json(self, status_code: int, payload: dict) -> None:
+                    out = json.dumps(payload).encode("utf-8")
+                    self.send_response(status_code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(out)
+
                 def do_POST(self):
                     if self.path != "/phase":
-                        self.send_response(404)
-                        self.send_header("Content-Length", "0")
-                        self.send_header("Connection", "close")
-                        self.end_headers()
+                        self._send_json(404, {"error": "not found"})
                         return
-                    length = int(self.headers.get("Content-Length", "0"))
+
+                    provided_token = self.headers.get("X-Mgo-Coord-Token", "")
+                    if not hmac.compare_digest(provided_token, coord_token):
+                        self._send_json(403, {"error": "invalid or missing X-Mgo-Coord-Token"})
+                        return
+
+                    raw_len = self.headers.get("Content-Length", "0")
+                    try:
+                        length = int(raw_len)
+                    except ValueError:
+                        self._send_json(400, {"error": "invalid Content-Length"})
+                        return
+                    if length < 0:
+                        self._send_json(400, {"error": "negative Content-Length"})
+                        return
+                    if length > MAX_COORD_BODY_BYTES:
+                        self._send_json(
+                            413,
+                            {"error": f"payload exceeds {MAX_COORD_BODY_BYTES} byte cap"},
+                        )
+                        return
+
                     raw = self.rfile.read(length) if length > 0 else b"{}"
-                    body = json.loads(raw.decode("utf-8"))
+                    try:
+                        body = json.loads(raw.decode("utf-8"))
+                    except Exception:
+                        self._send_json(400, {"error": "malformed JSON body"})
+                        return
+                    if not isinstance(body, dict):
+                        self._send_json(400, {"error": "JSON body must be an object"})
+                        return
+
                     phase = body.get("phase")
                     peer_id = body.get("peer_id")
 
@@ -267,72 +354,60 @@ def main() -> int:
                     phase_log.append(
                         {"phase": phase, "http": sc, "ts_ms": int(time.time() * 1000)}
                     )
-                    out = json.dumps(res).encode("utf-8")
-                    self.send_response(sc)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(out)))
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    self.wfile.write(out)
+                    self._send_json(sc, res)
 
             coord_server = http.server.ThreadingHTTPServer(
-                ("0.0.0.0", COORD_PORT), CoordHandler
+                (coord_bind_host, COORD_PORT), CoordHandler
             )
             threading.Thread(target=coord_server.serve_forever, daemon=True).start()
 
-            # 4. Probe direct Wi-Fi LAN reachability from Android to Mac; fallback to adb reverse if isolated
-            lan_ping = adb(
-                "shell", f"ping -c 1 -W 2 {mac_lan_ip} >/dev/null 2>&1 && echo OK || echo FAIL",
-                check=False,
-            ).stdout.strip()
-            if lan_ping == "OK":
-                transport_mode = "wifi_lan_ipv4"
-                mac_peer_url_from_android = f"http://{mac_lan_ip}:{MAC_PEER_PORT}"
-                coord_url_from_android = f"http://{mac_lan_ip}:{COORD_PORT}"
-            else:
-                transport_mode = "adb_reverse_usb_tcp"
-                adb("reverse", f"tcp:{MAC_PEER_PORT}", f"tcp:{MAC_PEER_PORT}")
-                adb("reverse", f"tcp:{COORD_PORT}", f"tcp:{COORD_PORT}")
-                used_adb_reverse = True
-                mac_peer_url_from_android = f"http://127.0.0.1:{MAC_PEER_PORT}"
-                coord_url_from_android = f"http://127.0.0.1:{COORD_PORT}"
-
             # 5. Ensure static aarch64 binaries are present on device & start real mgo daemon ON the OPPO phone
-            pushed_binaries = False
             has_bins = adb(
                 "shell",
                 "test -x /data/local/tmp/mgo && test -x /data/local/tmp/verify_android_ondevice && echo YES || echo NO",
                 check=False,
             ).stdout.strip()
             if has_bins != "YES":
-                if not (os.path.isfile(ANDROID_MGO_BIN) and os.path.isfile(ANDROID_VERIFIER_BIN)):
+                if not (
+                    os.path.isfile(ANDROID_MGO_BIN)
+                    and os.path.isfile(ANDROID_VERIFIER_BIN)
+                ):
                     raise RuntimeError(
                         "Cross-compiled Android binaries not found locally; build with:\n"
-                        "  RUST_LLD=\"$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld\"\n"
-                        "  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=\"$RUST_LLD\" "
+                        '  RUST_LLD="$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld"\n'
+                        '  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$RUST_LLD" '
                         "cargo build --release --target aarch64-unknown-linux-musl -p mgo-cli --bin mgo --example verify_android_ondevice"
                     )
+                # Mark flag BEFORE pushing so partial uploads are always removed in finally.
+                pushed_binaries = True
                 adb("push", ANDROID_MGO_BIN, "/data/local/tmp/mgo")
                 adb("push", ANDROID_VERIFIER_BIN, "/data/local/tmp/verify_android_ondevice")
-                adb("shell", "chmod +x /data/local/tmp/mgo /data/local/tmp/verify_android_ondevice")
-                pushed_binaries = True
+                adb(
+                    "shell",
+                    "chmod +x /data/local/tmp/mgo /data/local/tmp/verify_android_ondevice",
+                )
 
-            adb("shell", f"rm -f {android_audit_jsonl} /data/local/tmp/mgo-d10-daemon.log")
-            start_cmd = (
-                f"nohup /data/local/tmp/mgo daemon "
-                f"--bind 127.0.0.1:{ANDROID_DAEMON_PORT} "
-                f"--node-name Oppo-PDYM20-D10 "
-                f"--audit-path {android_audit_jsonl} "
-                f">/data/local/tmp/mgo-d10-daemon.log 2>&1 </dev/null & echo $!"
+            adb(
+                "shell",
+                f"rm -f {shlex.quote(android_audit_jsonl)} /data/local/tmp/mgo-d10-daemon.log",
             )
-            android_daemon_pid = adb("shell", start_cmd).stdout.strip().splitlines()[-1].strip()
+            start_cmd = (
+                "nohup /data/local/tmp/mgo daemon "
+                f"--bind {shlex.quote(f'127.0.0.1:{ANDROID_DAEMON_PORT}')} "
+                "--node-name Oppo-PDYM20-D10 "
+                f"--audit-path {shlex.quote(android_audit_jsonl)} "
+                ">/data/local/tmp/mgo-d10-daemon.log 2>&1 </dev/null & echo $!"
+            )
+            android_daemon_pid = (
+                adb("shell", start_cmd).stdout.strip().splitlines()[-1].strip()
+            )
 
             # Wait for on-device Android daemon to become healthy & read its real node_id
             android_node_id = None
             for _ in range(40):
                 probe = adb(
                     "shell",
-                    f"/data/local/tmp/mgo --daemon-url http://127.0.0.1:{ANDROID_DAEMON_PORT} --json devices",
+                    f"/data/local/tmp/mgo --daemon-url {shlex.quote(f'http://127.0.0.1:{ANDROID_DAEMON_PORT}')} --json devices",
                     check=False,
                 )
                 if probe.returncode == 0 and probe.stdout.strip():
@@ -345,7 +420,9 @@ def main() -> int:
                         pass
                 time.sleep(0.15)
             if not android_node_id:
-                dlog = adb("shell", "cat /data/local/tmp/mgo-d10-daemon.log", check=False).stdout
+                dlog = adb(
+                    "shell", "cat /data/local/tmp/mgo-d10-daemon.log", check=False
+                ).stdout
                 raise RuntimeError(f"on-device Android daemon failed to start:\n{dlog}")
 
             # 6. Initiate 6-digit X25519 mutual-consent pairing challenge on Mac using Android's real node_id
@@ -363,21 +440,38 @@ def main() -> int:
                 raise RuntimeError(f"pair/init failed ({code}): {ch}")
 
             # 7. Execute native on-device D10 verifier directly ON the OPPO Android phone
-            verify_cmd = (
-                f"/data/local/tmp/verify_android_ondevice --mode d10 "
-                f"--daemon-url http://127.0.0.1:{ANDROID_DAEMON_PORT} "
-                f"--mac-peer-url {mac_peer_url_from_android} "
-                f"--coord-url {coord_url_from_android} "
-                f"--mac-node-id {mac_node_id} "
-                f"--mac-node-name {MAC_NODE_NAME} "
-                f"--android-node-id {android_node_id} "
-                f"--pairing-id {ch['pairing_id']} "
-                f"--pairing-code {ch['pairing_code']} "
-                f"--mac-x25519-pub {ch['ephemeral_x25519_pubkey_hex']} "
-                f"--scratch-cx {cx} "
-                f"--scratch-cy {cy} "
-                f"--audit-path {android_audit_jsonl}"
-            )
+            verify_argv = [
+                "/data/local/tmp/verify_android_ondevice",
+                "--mode",
+                "d10",
+                "--daemon-url",
+                f"http://127.0.0.1:{ANDROID_DAEMON_PORT}",
+                "--mac-peer-url",
+                mac_peer_url_from_android,
+                "--coord-url",
+                coord_url_from_android,
+                "--coord-token",
+                coord_token,
+                "--mac-node-id",
+                str(mac_node_id),
+                "--mac-node-name",
+                MAC_NODE_NAME,
+                "--android-node-id",
+                str(android_node_id),
+                "--pairing-id",
+                str(ch["pairing_id"]),
+                "--pairing-code",
+                str(ch["pairing_code"]),
+                "--mac-x25519-pub",
+                str(ch["ephemeral_x25519_pubkey_hex"]),
+                "--scratch-cx",
+                str(cx),
+                "--scratch-cy",
+                str(cy),
+                "--audit-path",
+                android_audit_jsonl,
+            ]
+            verify_cmd = " ".join(shlex.quote(arg) for arg in verify_argv)
             vproc = adb("shell", verify_cmd, check=False, timeout=120)
             stdout = vproc.stdout or ""
             stderr = vproc.stderr or ""
@@ -417,28 +511,68 @@ def main() -> int:
             )
             unlock_independent_passed = bool(
                 android_result
-                and android_result.get("pairing", {}).get("remote_state_after_pair") == "paired_unauth"
-                and android_result.get("paired_unauth_fail_closed", {}).get("observe_http") == 403
-                and android_result.get("paired_unauth_fail_closed", {}).get("mirror_ws", {}).get("closed_without_frames") is True
-                and android_result.get("paired_unauth_fail_closed", {}).get("action_http") == 403
-                and android_result.get("paired_unauth_fail_closed", {}).get("audit_http") == 403
-                and android_result.get("authorized_mirror_ws", {}).get("init_received") is True
-                and (android_result.get("authorized_mirror_ws", {}).get("frames_received") or 0) >= 2
+                and android_result.get("pairing", {}).get("remote_state_after_pair")
+                == "paired_unauth"
+                and android_result.get("paired_unauth_fail_closed", {}).get(
+                    "observe_http"
+                )
+                == 403
+                and android_result.get("paired_unauth_fail_closed", {})
+                .get("mirror_ws", {})
+                .get("closed_without_frames")
+                is True
+                and android_result.get("paired_unauth_fail_closed", {}).get(
+                    "action_http"
+                )
+                == 403
+                and android_result.get("paired_unauth_fail_closed", {}).get(
+                    "audit_http"
+                )
+                == 403
+                and android_result.get("authorized_mirror_ws", {}).get("init_received")
+                is True
+                and (
+                    android_result.get("authorized_mirror_ws", {}).get(
+                        "frames_received"
+                    )
+                    or 0
+                )
+                >= 2
                 and android_result.get("authorized_observe", {}).get("http") == 200
                 and android_result.get("remote_tap", {}).get("http") == 200
-                and android_result.get("remote_tap", {}).get("replay_deduplicated") is True
+                and android_result.get("remote_tap", {}).get("replay_deduplicated")
+                is True
                 and android_result.get("remote_text", {}).get("http") == 200
                 and android_result.get("remote_audit", {}).get("http") == 200
-                and android_result.get("remote_audit", {}).get("redacted_free_text") is True
+                and android_result.get("remote_audit", {}).get("redacted_free_text")
+                is True
                 and android_result.get("mac_human_preemption", {}).get("http") == 409
-                and android_result.get("mac_human_preemption", {}).get("code") == "HUMAN_CONTROL_ACTIVE"
-                and android_result.get("peer_revocation", {}).get("active_stream_terminated") is True
-                and android_result.get("peer_revocation", {}).get("post_revoke_action_http") == 403
-                and android_result.get("peer_revocation", {}).get("post_revoke_action_code") == "PEER_REVOKED"
-                and android_result.get("peer_revocation", {}).get("post_revoke_audit_http") == 403
-                and android_result.get("peer_revocation", {}).get("post_revoke_audit_code") == "PEER_REVOKED"
-                and android_result.get("android_audit", {}).get("coverage_complete") is True
-                and android_result.get("android_audit", {}).get("jsonl_redacted") is True
+                and android_result.get("mac_human_preemption", {}).get("code")
+                == "HUMAN_CONTROL_ACTIVE"
+                and android_result.get("peer_revocation", {}).get(
+                    "active_stream_terminated"
+                )
+                is True
+                and android_result.get("peer_revocation", {}).get(
+                    "post_revoke_action_http"
+                )
+                == 403
+                and android_result.get("peer_revocation", {}).get(
+                    "post_revoke_action_code"
+                )
+                == "PEER_REVOKED"
+                and android_result.get("peer_revocation", {}).get(
+                    "post_revoke_audit_http"
+                )
+                == 403
+                and android_result.get("peer_revocation", {}).get(
+                    "post_revoke_audit_code"
+                )
+                == "PEER_REVOKED"
+                and android_result.get("android_audit", {}).get("coverage_complete")
+                is True
+                and android_result.get("android_audit", {}).get("jsonl_redacted")
+                is True
                 and mac_audit.get("coverage_complete") is True
                 and mac_jsonl_redacted
             )
@@ -458,6 +592,7 @@ def main() -> int:
                 "mac_session_lock": session_lock,
                 "transport": {
                     "mode": transport_mode,
+                    "coord_bind_host": coord_bind_host,
                     "mac_en0_ipv4": mac_lan_ip,
                     "android_wlan0_ipv4": android_wlan_ip,
                     "wifi_lan_ping": lan_ping,
@@ -495,15 +630,39 @@ def main() -> int:
             return 0 if overall_passed else 1
         finally:
             if android_daemon_pid:
-                adb("shell", f"kill -TERM {android_daemon_pid} 2>/dev/null || true", check=False)
+                pid_q = shlex.quote(android_daemon_pid)
+                try:
+                    adb("shell", f"kill -TERM {pid_q} 2>/dev/null || true", check=False)
+                except Exception:
+                    pass
                 time.sleep(0.3)
-                adb("shell", f"kill -KILL {android_daemon_pid} 2>/dev/null || true", check=False)
-            adb("shell", "rm -f /data/local/tmp/mgo-d10-android-audit.jsonl /data/local/tmp/mgo-d10-daemon.log", check=False)
-            if locals().get("pushed_binaries"):
-                adb("shell", "rm -f /data/local/tmp/mgo /data/local/tmp/verify_android_ondevice", check=False)
+                try:
+                    adb("shell", f"kill -KILL {pid_q} 2>/dev/null || true", check=False)
+                except Exception:
+                    pass
+            try:
+                adb(
+                    "shell",
+                    f"rm -f {shlex.quote(android_audit_jsonl)} /data/local/tmp/mgo-d10-daemon.log",
+                    check=False,
+                )
+            except Exception:
+                pass
+            if pushed_binaries:
+                try:
+                    adb(
+                        "shell",
+                        "rm -f /data/local/tmp/mgo /data/local/tmp/verify_android_ondevice",
+                        check=False,
+                    )
+                except Exception:
+                    pass
             if used_adb_reverse:
-                adb("reverse", "--remove", f"tcp:{MAC_PEER_PORT}", check=False)
-                adb("reverse", "--remove", f"tcp:{COORD_PORT}", check=False)
+                for port in (MAC_PEER_PORT, COORD_PORT):
+                    try:
+                        adb("reverse", "--remove", f"tcp:{port}", check=False)
+                    except Exception:
+                        pass
             if coord_server is not None:
                 try:
                     coord_server.shutdown()
@@ -518,13 +677,19 @@ def main() -> int:
                         scratch_proc.stdin.close()
                     scratch_proc.wait(timeout=3)
                 except Exception:
-                    scratch_proc.kill()
+                    try:
+                        scratch_proc.kill()
+                    except Exception:
+                        pass
             if mac_daemon_proc is not None:
                 try:
                     mac_daemon_proc.terminate()
                     mac_daemon_proc.wait(timeout=5)
                 except Exception:
-                    mac_daemon_proc.kill()
+                    try:
+                        mac_daemon_proc.kill()
+                    except Exception:
+                        pass
 
 
 if __name__ == "__main__":
