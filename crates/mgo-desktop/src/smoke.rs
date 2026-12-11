@@ -5,7 +5,10 @@
 //! cross-device isolation, and clean session teardown — requiring zero GUI display server.
 
 use crate::client::DaemonClientHandle;
-use crate::layout::{TileSpec, compute_grid_layout, hit_test_physical};
+use crate::layout::{
+    Rect, TileSpec, WindowPlacementPlanner, compute_ideal_window_size, compute_window_layout,
+    hit_test_physical,
+};
 use crate::telemetry::DeviceDecodeTelemetry;
 use mgo_core::{
     Action, ActionOutcome, ControlOwner, ErrorCode, HumanInputEvent, LatencyStats, SessionView,
@@ -92,30 +95,39 @@ pub async fn run_smoke_mock(mock_devices: usize) -> Result<SmokeMetrics, String>
         sleep(Duration::from_millis(30)).await;
     };
 
-    // 2. Compute responsive multi-tile layout and HiDPI 2x Retina hit-test on device 0.
-    let specs: Vec<TileSpec> = ready_snaps
-        .iter()
-        .map(|s| TileSpec {
-            device_id: s.descriptor.id.clone(),
-            device_width: s.descriptor.width,
-            device_height: s.descriptor.height,
-            is_desktop: s.is_desktop(),
-        })
-        .collect();
-    let layouts = compute_grid_layout(1440.0, 900.0, &specs);
-    let tile0 = layouts
-        .first()
-        .ok_or_else(|| "expected at least one laid-out tile".to_string())?;
+    // 2. Plan independent floating windows for each connected device and verify HiDPI 2x Retina
+    //    hit-test on device 0's own independent window layout.
+    let planner = WindowPlacementPlanner::for_monitor(0.0, 0.0, 1440.0, 900.0);
+    let mut placed_rects: Vec<Rect> = Vec::with_capacity(ready_snaps.len());
+    let mut dev0_tile = None;
+    for (idx, snap) in ready_snaps.iter().enumerate() {
+        let spec = TileSpec {
+            device_id: snap.descriptor.id.clone(),
+            device_width: snap.descriptor.width,
+            device_height: snap.descriptor.height,
+            is_desktop: snap.is_desktop(),
+        };
+        let (win_w, win_h) = compute_ideal_window_size(Some(&spec), 1440.0, 900.0);
+        let pos = planner.plan_next(win_w, win_h, &placed_rects);
+        placed_rects.push(pos.rect(win_w, win_h));
+        if idx == 0 {
+            let wl = compute_window_layout(win_w, win_h, Some(&spec));
+            dev0_tile = wl.tile;
+        }
+    }
+    let tile0 = dev0_tile
+        .as_ref()
+        .ok_or_else(|| "expected laid-out single-phone window for device 0".to_string())?;
     let dev0 = ready_snaps[0].descriptor.id.clone();
     let dev1 = ready_snaps[1].descriptor.id.clone();
 
     let hit0 = hit_test_physical(
-        &layouts,
+        Some(tile0),
         (tile0.screen_rect.x + tile0.screen_rect.w * 0.5) as f64 * 2.0,
         (tile0.screen_rect.y + tile0.screen_rect.h * 0.5) as f64 * 2.0,
         2.0,
     )
-    .ok_or_else(|| "HiDPI hit-test missed tile 0".to_string())?;
+    .ok_or_else(|| "HiDPI hit-test missed device 0 independent window".to_string())?;
     if hit0.device_id != dev0 || !hit0.in_screen {
         return Err(format!("unexpected hit-test result: {hit0:?}"));
     }

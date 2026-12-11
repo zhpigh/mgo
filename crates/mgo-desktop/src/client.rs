@@ -143,13 +143,22 @@ impl TileEntry {
 #[derive(Default)]
 pub struct TileStore {
     tiles: BTreeMap<String, TileEntry>,
+    user_dismissed_devices: HashSet<String>,
     daemon_connected: bool,
 }
 
 impl TileStore {
     pub fn snapshots(&self) -> Vec<TileSnapshot> {
         let now = now_ms();
-        self.tiles.values().map(|t| t.snapshot_at(now)).collect()
+        self.tiles
+            .iter()
+            .filter(|(id, _)| !self.user_dismissed_devices.contains(id.as_str()))
+            .map(|(_, t)| t.snapshot_at(now))
+            .collect()
+    }
+
+    pub fn is_user_dismissed(&self, device_id: &str) -> bool {
+        self.user_dismissed_devices.contains(device_id)
     }
 
     /// Removes any pending approvals whose `expires_at_ms <= now`.
@@ -381,11 +390,15 @@ impl DaemonClientHandle {
         });
     }
 
-    /// Closes ONLY the specified device's mirror stream and daemon session without affecting other tiles.
+    /// Closes ONLY the specified device's mirror stream and daemon session without affecting other
+    /// windows, and immediately suppresses hotplug reopening until physically unplugged & replugged.
     pub fn dismiss_device(&self, device_id: impl Into<String>) {
-        let _ = self.cmd_tx.send(ClientCommand::Dismiss {
-            device_id: device_id.into(),
-        });
+        let device_id = device_id.into();
+        {
+            let mut guard = self.store.lock().expect("tile store lock");
+            guard.user_dismissed_devices.insert(device_id.clone());
+        }
+        let _ = self.cmd_tx.send(ClientCommand::Dismiss { device_id });
     }
 
     /// Approves a pending high-risk action for `device_id` via `POST /api/v2/sessions/{id}/human/approve`.
@@ -652,8 +665,18 @@ async fn poll_devices(
         .filter(|d| should_mirror_device(d, include_local_desktop))
         .collect();
     let all_ready_ids: HashSet<String> = all_ready.iter().map(|d| d.id.clone()).collect();
-    // If a dismissed device was physically unplugged, forget the dismissal so replugging mirrors it again.
-    dismissed_devices.retain(|id| all_ready_ids.contains(id));
+    // Synchronize UI-initiated dismissals with orchestrator state, and forget any dismissed device
+    // that was physically unplugged so replugging it later opens a fresh mirror window!
+    {
+        let mut guard = store.lock().expect("tile store lock");
+        for id in &guard.user_dismissed_devices {
+            dismissed_devices.insert(id.clone());
+        }
+        dismissed_devices.retain(|id| all_ready_ids.contains(id));
+        guard
+            .user_dismissed_devices
+            .retain(|id| all_ready_ids.contains(id));
+    }
 
     let ready_devices: Vec<DeviceDescriptor> = all_ready
         .into_iter()
@@ -1817,5 +1840,40 @@ mod tests {
             .send()
             .await;
         daemon.shutdown().await;
+    }
+
+    #[test]
+    fn user_dismissed_device_is_immediately_suppressed_from_snapshots() {
+        let mut store = TileStore::default();
+        store.tiles.insert(
+            "phone-a".to_string(),
+            TileEntry::new(make_dev(
+                "phone-a",
+                TargetKind::AttachedPhone,
+                ConnectionState::Ready,
+            )),
+        );
+        store.tiles.insert(
+            "phone-b".to_string(),
+            TileEntry::new(make_dev(
+                "phone-b",
+                TargetKind::AttachedPhone,
+                ConnectionState::Ready,
+            )),
+        );
+
+        assert_eq!(store.snapshots().len(), 2);
+        store.user_dismissed_devices.insert("phone-a".to_string());
+        assert!(store.is_user_dismissed("phone-a"));
+        assert!(!store.is_user_dismissed("phone-b"));
+
+        let snaps = store.snapshots();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].descriptor.id, "phone-b");
+
+        // Clearing after physical unplug allows phone-a back on replug.
+        store.user_dismissed_devices.remove("phone-a");
+        assert!(!store.is_user_dismissed("phone-a"));
+        assert_eq!(store.snapshots().len(), 2);
     }
 }

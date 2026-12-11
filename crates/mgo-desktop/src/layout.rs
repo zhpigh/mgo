@@ -1,19 +1,21 @@
-//! Responsive multi-device tile layout, authentic macOS iPhone Mirroring outer hover-chrome
-//! geometry, tight window auto-sizing, and HiDPI-aware coordinate mapping.
+//! Independent per-phone floating window geometry, authentic macOS iPhone Mirroring outer
+//! hover-chrome layout, smart auto-staggered multi-window placement, and HiDPI-aware hit-testing.
 //!
 //! Geometry model:
-//! - The frameless transparent window reserves a completely invisible outer gutter around the
-//!   floating rounded phone bezel(s):
+//! - Every connected phone owns its OWN independent frameless transparent floating window (NEVER
+//!   wrapping multiple phones inside one shared box).
+//! - Each window reserves a completely invisible outer gutter around its single floating rounded
+//!   phone bezel:
 //!   - Top outer header gutter: `OUTER_HEADER_HEIGHT` (`36.0` logical pt) strictly ABOVE the
-//!     phone bezel(s) — ZERO pixel overlap with any phone video screen.
+//!     phone bezel — ZERO pixel overlap with the phone video screen.
 //!   - Left / Right / Bottom outer shell margin: `OUTER_SHELL_MARGIN` (`8.0` logical pt).
-//! - When idle (`hover_chrome_alpha == 0.0`), only the pure floating rounded phone bezel(s) are
-//!   visible; clicking anywhere inside a phone's `screen_rect` (including the very top status bar /
-//!   Dynamic Island pixel `y == screen_rect.y`) ALWAYS dispatches to the phone.
-//! - When hovering the top outer header (or the subtle `OUTER_TOP_TRIGGER_LIP` strictly along the
-//!   top bezel rim above `screen_rect.y`), the dark translucent rounded outer shell and external
-//!   macOS traffic lights smoothly animate in around the phone(s) without overlapping a single
-//!   pixel of any phone screen.
+//! - When idle (`hover_chrome_alpha == 0.0`), only the pure floating rounded phone bezel is
+//!   visible; clicking anywhere inside the phone's `screen_rect` (including the very top status bar
+//!   / Dynamic Island pixel `y == screen_rect.y`) ALWAYS dispatches to the phone.
+//! - When hovering ONLY this window's top outer edge (or the subtle `OUTER_TOP_TRIGGER_LIP` strictly
+//!   along the top bezel rim above `screen_rect.y`), the dark translucent rounded outer shell and
+//!   external macOS traffic lights smoothly animate in around this phone without overlapping a
+//!   single pixel of its screen.
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
@@ -49,23 +51,28 @@ impl Rect {
     }
 }
 
-/// Top outer header gutter strictly above the phone bezel(s) in logical points.
+/// Top outer header gutter strictly above the phone bezel in logical points.
 pub const OUTER_HEADER_HEIGHT: f32 = 36.0;
-/// Left, right, and bottom outer shell margin around the phone bezel(s) in logical points.
+/// Left, right, and bottom outer shell margin around the phone bezel in logical points.
 pub const OUTER_SHELL_MARGIN: f32 = 8.0;
 /// Subtle top-edge reveal/hysteresis lip along the top bezel rim strictly ABOVE `screen_rect.y`.
 /// Strictly smaller than `BEZEL_PAD` (`6.0pt`) so it NEVER intersects any phone screen pixel.
 pub const OUTER_TOP_TRIGGER_LIP: f32 = 5.0;
-/// Metallic phone bezel thickness around each phone display in logical points.
+/// Metallic phone bezel thickness around the phone display in logical points.
 pub const BEZEL_PAD: f32 = 6.0;
-/// Gap between adjacent tiles in multi-device grid mode in logical points.
-pub const TILE_GAP: f32 = 14.0;
 /// Authentic macOS traffic-light button diameter (`12.0pt`).
 pub const TRAFFIC_LIGHT_DIAMETER: f32 = 12.0;
 /// Authentic macOS traffic-light button radius (`6.0pt`).
 pub const TRAFFIC_LIGHT_RADIUS: f32 = TRAFFIC_LIGHT_DIAMETER * 0.5;
 /// Center-to-center spacing between adjacent macOS traffic lights (`20.0pt`).
 pub const TRAFFIC_LIGHT_SPACING: f32 = 20.0;
+/// Clean horizontal gap between adjacent independent floating phone windows in logical points.
+pub const WINDOW_HORIZONTAL_GAP: f32 = 20.0;
+/// Horizontal cascade step when spawning additional windows after a row overflows monitor width.
+pub const WINDOW_CASCADE_STEP_X: f32 = 28.0;
+/// Vertical cascade step when spawning additional windows after a row overflows monitor width.
+pub const WINDOW_CASCADE_STEP_Y: f32 = 28.0;
+
 const TRAFFIC_LIGHT_MIN_LEFT_INSET: f32 = 18.0;
 const TRAFFIC_LIGHT_HIT_SLOP: f32 = 1.0;
 
@@ -98,28 +105,23 @@ impl CircleButton {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct TileCloseButton {
-    pub device_id: String,
-    pub button: CircleButton,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderAction {
+    /// Red macOS traffic light: closes ONLY this phone window.
     CloseWindow,
+    /// Yellow macOS traffic light: minimizes ONLY this phone window.
     MinimizeWindow,
     /// Authentic Apple iPhone Mirroring muted grey disabled-zoom dot (non-interactive).
     DisabledZoom,
-    /// Per-tile close button placed strictly in the outer top header above a tile.
-    CloseTile(String),
     /// Remaining top outer header drag handle (`window.drag_window()`).
     DragWindow,
 }
 
-/// Geometry of the external macOS iPhone Mirroring hover shell & top traffic-light header.
+/// Geometry of the external macOS iPhone Mirroring hover shell & top traffic-light header
+/// for a single independent floating phone window.
 ///
-/// Every header rect and button is guaranteed to sit strictly above all phone bezels and
-/// have ZERO pixel intersection with any tile's `screen_rect`.
+/// Every header rect and button is guaranteed to sit strictly above the phone bezel and
+/// have ZERO pixel intersection with `screen_rect`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OuterChromeLayout {
     pub shell_rect: Rect,
@@ -130,7 +132,6 @@ pub struct OuterChromeLayout {
     pub minimize_button: CircleButton,
     pub zoom_button: CircleButton,
     pub traffic_light_cluster_rect: Rect,
-    pub tile_close_buttons: Vec<TileCloseButton>,
 }
 
 impl OuterChromeLayout {
@@ -157,18 +158,8 @@ impl OuterChromeLayout {
         self.traffic_light_cluster_rect.contains(lx, ly) && self.contains_rounded_shell(lx, ly)
     }
 
-    /// Returns the index of the hovered multi-device per-tile close button, if any.
-    pub fn hovered_tile_close_index(&self, lx: f32, ly: f32) -> Option<usize> {
-        if !self.contains_header(lx, ly) {
-            return None;
-        }
-        self.tile_close_buttons
-            .iter()
-            .position(|b| b.button.contains_with_slop(lx, ly, TRAFFIC_LIGHT_HIT_SLOP))
-    }
-
     /// Hit-tests the external top outer header strip. Returns `None` for any coordinate outside
-    /// `header_rect` (and therefore ALWAYS returns `None` for every pixel inside every phone screen).
+    /// `header_rect` (and therefore ALWAYS returns `None` for every pixel inside the phone screen).
     pub fn hit_test_header(&self, lx: f32, ly: f32) -> Option<HeaderAction> {
         if !self.contains_header(lx, ly) {
             return None;
@@ -191,26 +182,26 @@ impl OuterChromeLayout {
         {
             return Some(HeaderAction::DisabledZoom);
         }
-        for tile_btn in &self.tile_close_buttons {
-            if tile_btn
-                .button
-                .contains_with_slop(lx, ly, TRAFFIC_LIGHT_HIT_SLOP)
-            {
-                return Some(HeaderAction::CloseTile(tile_btn.device_id.clone()));
-            }
-        }
         Some(HeaderAction::DragWindow)
     }
 }
 
-/// Complete logical window layout: all mirrored device tiles plus the external outer hover chrome.
+/// Complete logical layout for one independent floating phone window (or waiting placeholder):
+/// its optional single phone tile plus the external outer hover chrome.
 #[derive(Debug, Clone)]
 pub struct WindowLayout {
-    pub tiles: Vec<TileLayout>,
+    pub tile: Option<TileLayout>,
     pub chrome: OuterChromeLayout,
 }
 
-#[derive(Debug, Clone)]
+impl WindowLayout {
+    /// Returns the tile layout as a 0- or 1-element slice for cursor/hit-test helpers.
+    pub fn tile_slice(&self) -> &[TileLayout] {
+        self.tile.as_slice()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TileSpec {
     pub device_id: String,
     pub device_width: u32,
@@ -265,7 +256,7 @@ impl TileLayout {
         (r.x + r.w - r.h * 0.5, r.y + r.h * 0.5)
     }
 
-    /// Hit-tests the on-demand translucent bottom approval pill when a tile has an active
+    /// Hit-tests the on-demand translucent bottom approval pill when this phone window has an active
     /// pending high-risk approval.
     ///
     /// Returns `None` outside the rounded pill capsule so normal screen touches work elsewhere.
@@ -316,7 +307,7 @@ pub struct TileHit {
 }
 
 /// Computes the maximum usable logical work area `(max_w, max_h)` bounded inside the host
-/// monitor so frameless multi-device grids (up to 15+ devices) never overflow off-screen.
+/// monitor so floating phone windows never overflow off-screen.
 pub fn monitor_work_area_bounds(monitor_logical_w: f32, monitor_logical_h: f32) -> (f32, f32) {
     let mon_w = if monitor_logical_w.is_finite() && monitor_logical_w > 320.0 {
         monitor_logical_w
@@ -334,253 +325,313 @@ pub fn monitor_work_area_bounds(monitor_logical_w: f32, monitor_logical_h: f32) 
     (max_w, max_h)
 }
 
-/// Computes the ideal tight native window logical size `(width, height)` for the active devices,
-/// reserving the invisible `36pt` top outer header gutter and `8pt` left/right/bottom margins
-/// while dynamically fitting inside the host monitor work area.
+/// Computes the ideal tight native window logical size `(width, height)` for a single independent
+/// phone window (or the 0-device waiting placeholder when `spec` is `None`), reserving the
+/// invisible `36pt` top outer header gutter and `8pt` left/right/bottom margins while matching
+/// the phone's exact aspect ratio.
 pub fn compute_ideal_window_size(
-    specs: &[TileSpec],
+    spec: Option<&TileSpec>,
     monitor_logical_w: f32,
     monitor_logical_h: f32,
 ) -> (f32, f32) {
     let (max_w, max_h) = monitor_work_area_bounds(monitor_logical_w, monitor_logical_h);
     let chrome_w = OUTER_SHELL_MARGIN * 2.0;
     let chrome_h = OUTER_HEADER_HEIGHT + OUTER_SHELL_MARGIN;
+    let pad_x = chrome_w + BEZEL_PAD * 2.0;
+    let pad_y = chrome_h + BEZEL_PAD * 2.0;
 
-    if specs.is_empty() {
-        let pad_x = chrome_w + BEZEL_PAD * 2.0;
-        let pad_y = chrome_h + BEZEL_PAD * 2.0;
-        let (sw, sh) = fit_aspect(
-            (max_w - pad_x).max(160.0),
-            (max_h - pad_y).max(240.0),
-            1170.0,
-            2532.0,
-        );
-        return (
-            (sw + pad_x).round().min(max_w),
-            (sh + pad_y).round().min(max_h),
-        );
-    }
-
-    if specs.len() == 1 {
-        let s = &specs[0];
-        let dw = s.device_width.max(1) as f32;
-        let dh = s.device_height.max(1) as f32;
-        let pad_x = chrome_w + BEZEL_PAD * 2.0;
-        let pad_y = chrome_h + BEZEL_PAD * 2.0;
-        let (sw, sh) = fit_aspect(
-            (max_w - pad_x).max(160.0),
-            (max_h - pad_y).max(240.0),
-            dw,
-            dh,
-        );
-        return (
-            (sw + pad_x).round().clamp(240.0, max_w),
-            (sh + pad_y).round().clamp(300.0, max_h),
-        );
-    }
-
-    // Multi-device: pick the grid shape `cols in 1..=n` that maximizes rendered screen area inside
-    // the content box below the 36pt outer header, then tight-wrap to exact bezel + outer margins.
-    let n = specs.len();
-    let avail_w = (max_w - chrome_w).max(64.0);
-    let avail_h = (max_h - chrome_h).max(64.0);
-
-    let mut best_area = -1.0f32;
-    let mut best_win = (max_w.round(), max_h.round());
-
-    for cols in 1..=n {
-        let rows = n.div_ceil(cols);
-        let gap_w = TILE_GAP * (cols.saturating_sub(1) as f32);
-        let gap_h = TILE_GAP * (rows.saturating_sub(1) as f32);
-        let cell_w = (avail_w - gap_w) / cols as f32;
-        let cell_h = (avail_h - gap_h) / rows as f32;
-        if cell_w < 32.0 || cell_h < 32.0 {
-            continue;
-        }
-
-        let mut total_area = 0.0f32;
-        let mut max_bezel_w = 0.0f32;
-        let mut max_bezel_h = 0.0f32;
-        for s in specs {
-            let (sw, sh) = fit_aspect(
-                (cell_w - BEZEL_PAD * 2.0).max(16.0),
-                (cell_h - BEZEL_PAD * 2.0).max(16.0),
-                s.device_width.max(1) as f32,
-                s.device_height.max(1) as f32,
-            );
-            total_area += sw * sh;
-            max_bezel_w = max_bezel_w.max(sw + BEZEL_PAD * 2.0);
-            max_bezel_h = max_bezel_h.max(sh + BEZEL_PAD * 2.0);
-        }
-
-        if total_area > best_area {
-            best_area = total_area;
-            let win_w = (max_bezel_w * cols as f32 + gap_w + chrome_w)
-                .min(max_w)
-                .round()
-                .max(260.0_f32.min(max_w));
-            let win_h = (max_bezel_h * rows as f32 + gap_h + chrome_h)
-                .min(max_h)
-                .round()
-                .max(300.0_f32.min(max_h));
-            best_win = (win_w, win_h);
-        }
-    }
-
-    best_win
+    let (dw, dh) = match spec {
+        Some(s) => (s.device_width.max(1) as f32, s.device_height.max(1) as f32),
+        None => (1170.0, 2532.0),
+    };
+    let (sw, sh) = fit_aspect(
+        (max_w - pad_x).max(160.0),
+        (max_h - pad_y).max(240.0),
+        dw,
+        dh,
+    );
+    (
+        (sw + pad_x).round().clamp(240.0_f32.min(max_w), max_w),
+        (sh + pad_y).round().clamp(300.0_f32.min(max_h), max_h),
+    )
 }
 
-/// Computes the complete window layout (tile grid + external outer hover chrome shell) in logical
-/// points for `0..=15+` devices.
-pub fn compute_window_layout(viewport_w: f32, viewport_h: f32, specs: &[TileSpec]) -> WindowLayout {
+/// Planned logical outer top-left position `(x, y)` for a floating phone window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowPlacement {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl WindowPlacement {
+    pub fn rect(self, w: f32, h: f32) -> Rect {
+        Rect {
+            x: self.x,
+            y: self.y,
+            w,
+            h,
+        }
+    }
+}
+
+/// Pure, deterministic auto-staggered window placement planner for `1..=15+` independent
+/// floating phone windows on any monitor work area.
+///
+/// Placement strategy:
+/// 1. First phone lands at a clean centered-left vertical-center default inside `work_area`.
+/// 2. Subsequent phones place side-by-side to the right with a clean `20pt` (`WINDOW_HORIZONTAL_GAP`)
+///    gap and strictly ZERO overlap while fitting inside the monitor width.
+/// 3. Once the primary row overflows monitor width, additional phones wrap cleanly into staggered
+///    cascade waves (`+28pt` X/Y step, safely bounded inside `work_area`) so `2..=15` phones NEVER
+///    blindly stack on top of each other and every window's top header remains accessible.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowPlacementPlanner {
+    pub work_area: Rect,
+    pub horizontal_gap: f32,
+    pub cascade_step_x: f32,
+    pub cascade_step_y: f32,
+}
+
+impl WindowPlacementPlanner {
+    pub fn for_monitor(origin_x: f32, origin_y: f32, logical_w: f32, logical_h: f32) -> Self {
+        let w = if logical_w.is_finite() && logical_w > 320.0 {
+            logical_w
+        } else {
+            1440.0
+        };
+        let h = if logical_h.is_finite() && logical_h > 320.0 {
+            logical_h
+        } else {
+            900.0
+        };
+        let ox = if origin_x.is_finite() { origin_x } else { 0.0 };
+        let oy = if origin_y.is_finite() { origin_y } else { 0.0 };
+        Self {
+            work_area: Rect { x: ox, y: oy, w, h },
+            horizontal_gap: WINDOW_HORIZONTAL_GAP,
+            cascade_step_x: WINDOW_CASCADE_STEP_X,
+            cascade_step_y: WINDOW_CASCADE_STEP_Y,
+        }
+    }
+
+    /// Plans the next window's logical `(x, y)` outer position given `(win_w, win_h)` and the
+    /// logical rects of all currently open floating phone windows.
+    pub fn plan_next(&self, win_w: f32, win_h: f32, existing_windows: &[Rect]) -> WindowPlacement {
+        let area = self.work_area;
+        let eff_w = win_w.clamp(1.0, area.w);
+        let eff_h = win_h.clamp(1.0, area.h);
+
+        let slack_x = (area.w - eff_w).max(0.0);
+        let slack_y = (area.h - eff_h).max(0.0);
+        let edge_margin_x = (area.w * 0.04).clamp(16.0, 48.0).min(slack_x * 0.5);
+        let top_margin = (area.h * 0.04).clamp(24.0, 44.0).min(slack_y * 0.5);
+        let bottom_margin = (area.h * 0.03).clamp(12.0, 32.0).min(slack_y * 0.5);
+
+        let min_x = area.x + edge_margin_x;
+        let max_x = (area.right() - eff_w - edge_margin_x).max(min_x);
+        let min_y = area.y + top_margin;
+        let max_y = (area.bottom() - eff_h - bottom_margin).max(min_y);
+
+        // Neat centered-left default for Phone 1, leaving generous room to place Phone 2..N
+        // side-by-side to the right with a clean ~20pt gap.
+        let base_x = (area.x + area.w * 0.08).clamp(min_x, max_x).round();
+        let base_y = (area.y + (area.h - eff_h) * 0.5)
+            .clamp(min_y, max_y)
+            .round();
+
+        // Phase 1: Side-by-side along the primary row with strictly ZERO overlap.
+        let mut cursor_x = base_x;
+        let mut safety = 0usize;
+        while cursor_x <= max_x + 0.5 && safety < 64 {
+            safety += 1;
+            let cand = Rect {
+                x: cursor_x.min(max_x),
+                y: base_y,
+                w: eff_w,
+                h: eff_h,
+            };
+            if let Some(blocker) = existing_windows.iter().find(|r| r.intersects(cand)) {
+                let next_x = (blocker.right() + self.horizontal_gap).round();
+                if next_x <= cursor_x {
+                    break;
+                }
+                cursor_x = next_x;
+            } else {
+                return WindowPlacement {
+                    x: cand.x,
+                    y: cand.y,
+                };
+            }
+        }
+
+        // Phase 2: Primary row overflowed monitor width -> wrap cleanly into staggered cascade
+        // waves strictly inside `[min_x..=max_x] x [min_y..=max_y]`, guaranteeing every spawned
+        // window has a distinct top-left origin separated from all open windows!
+        let col_stride = (eff_w + self.horizontal_gap).max(self.cascade_step_x);
+        let avail_x = (max_x - min_x).max(0.0);
+        let avail_y = (max_y - min_y).max(0.0);
+        let min_origin_sep = (self.cascade_step_x.min(self.cascade_step_y) * 0.72).max(16.0);
+
+        let is_distinct_origin = |x: f32, y: f32, threshold: f32| -> bool {
+            existing_windows
+                .iter()
+                .all(|r| (r.x - x).abs().max((r.y - y).abs()) >= threshold)
+        };
+
+        for sep_scale in [1.0_f32, 0.65_f32] {
+            let threshold = min_origin_sep * sep_scale;
+            for wave in 1..=48usize {
+                let wave_f = wave as f32;
+                let wave_y = if avail_y >= 1.0 {
+                    let span = avail_y + self.cascade_step_y;
+                    let wrapped =
+                        ((base_y - min_y) + wave_f * self.cascade_step_y).rem_euclid(span);
+                    (min_y + wrapped.min(avail_y)).round().clamp(min_y, max_y)
+                } else {
+                    base_y
+                };
+
+                let wave_start_x = if avail_x >= 1.0 {
+                    let shift = ((base_x - min_x) + wave_f * self.cascade_step_x)
+                        .rem_euclid((col_stride).min(avail_x).max(1.0));
+                    (min_x + shift).round().clamp(min_x, max_x)
+                } else {
+                    min_x
+                };
+
+                let mut col_x = wave_start_x;
+                for _col in 0..16usize {
+                    if col_x > max_x + 0.5 {
+                        break;
+                    }
+                    let cx = col_x.min(max_x).round();
+                    if is_distinct_origin(cx, wave_y, threshold) {
+                        return WindowPlacement { x: cx, y: wave_y };
+                    }
+                    col_x += col_stride;
+                }
+            }
+        }
+
+        // Deterministic fallback if monitor is extremely tiny: pick the candidate inside bounds
+        // maximizing minimum distance to all existing window origins.
+        let mut best = WindowPlacement {
+            x: base_x,
+            y: base_y,
+        };
+        let mut best_dist = -1.0_f32;
+        for gy in 0..=8 {
+            let ty = gy as f32 / 8.0;
+            let cy = (min_y + avail_y * ty).round();
+            for gx in 0..=8 {
+                let tx = gx as f32 / 8.0;
+                let cx = (min_x + avail_x * tx).round();
+                let min_d = existing_windows
+                    .iter()
+                    .map(|r| (r.x - cx).hypot(r.y - cy))
+                    .fold(f32::INFINITY, f32::min);
+                if min_d > best_dist {
+                    best_dist = min_d;
+                    best = WindowPlacement { x: cx, y: cy };
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Computes the complete logical layout for ONE independent floating phone window (or 0-device
+/// waiting placeholder when `spec` is `None`).
+pub fn compute_window_layout(
+    viewport_w: f32,
+    viewport_h: f32,
+    spec: Option<&TileSpec>,
+) -> WindowLayout {
     if viewport_w <= 1.0 || viewport_h <= 1.0 {
         return WindowLayout {
-            tiles: Vec::new(),
+            tile: None,
             chrome: build_empty_outer_chrome(viewport_w.max(0.0), viewport_h.max(0.0)),
         };
     }
 
-    if specs.is_empty() {
+    let Some(spec) = spec else {
         return WindowLayout {
-            tiles: Vec::new(),
+            tile: None,
             chrome: build_empty_outer_chrome(viewport_w, viewport_h),
         };
-    }
+    };
 
-    let n = specs.len();
     let header_h = OUTER_HEADER_HEIGHT.min((viewport_h * 0.25).max(0.0));
     let avail_w = (viewport_w - OUTER_SHELL_MARGIN * 2.0).max(32.0);
     let avail_h = (viewport_h - header_h - OUTER_SHELL_MARGIN).max(32.0);
 
-    let mut best_cols = 1usize;
-    let mut best_area = -1.0f32;
+    let dev_w = spec.device_width.max(1);
+    let dev_h = spec.device_height.max(1);
+    let (screen_w, screen_h) = fit_aspect(
+        (avail_w - BEZEL_PAD * 2.0).max(16.0),
+        (avail_h - BEZEL_PAD * 2.0).max(16.0),
+        dev_w as f32,
+        dev_h as f32,
+    );
 
-    for cols in 1..=n {
-        let rows = n.div_ceil(cols);
-        let cell_w = (avail_w - TILE_GAP * (cols.saturating_sub(1) as f32)) / cols as f32;
-        let cell_h = (avail_h - TILE_GAP * (rows.saturating_sub(1) as f32)) / rows as f32;
-        if cell_w < 32.0 || cell_h < 32.0 {
-            continue;
-        }
-        let mut total_area = 0.0f32;
-        for spec in specs {
-            let (sw, sh) = fit_aspect(
-                (cell_w - BEZEL_PAD * 2.0).max(16.0),
-                (cell_h - BEZEL_PAD * 2.0).max(16.0),
-                spec.device_width.max(1) as f32,
-                spec.device_height.max(1) as f32,
-            );
-            total_area += sw * sh;
-        }
-        if total_area > best_area {
-            best_area = total_area;
-            best_cols = cols;
-        }
+    let bezel_w = screen_w + BEZEL_PAD * 2.0;
+    let bezel_h = screen_h + BEZEL_PAD * 2.0;
+    let bezel_x = OUTER_SHELL_MARGIN + ((avail_w - bezel_w) * 0.5).max(0.0);
+    let bezel_y = header_h + ((avail_h - bezel_h) * 0.5).max(0.0);
+
+    let bezel_rect = Rect {
+        x: bezel_x,
+        y: bezel_y,
+        w: bezel_w,
+        h: bezel_h,
+    };
+    let screen_rect = Rect {
+        x: bezel_x + BEZEL_PAD,
+        y: bezel_y + BEZEL_PAD,
+        w: screen_w,
+        h: screen_h,
+    };
+
+    // Sleek on-demand bottom rounded-glass approval pill (ONLY rendered/hit-tested when
+    // THIS phone window has an active pending high-risk approval; zero idle chrome!).
+    let approval_pill_h = 30.0_f32.min((screen_h * 0.14).max(20.0));
+    let approval_pill_w = (screen_w * 0.54)
+        .clamp(112.0, 168.0)
+        .min((screen_w - 14.0).max(68.0));
+    let approval_bottom_margin = (screen_h * 0.045).clamp(10.0, 22.0);
+    let approval_pill_rect = Rect {
+        x: screen_rect.x + (screen_rect.w - approval_pill_w) * 0.5,
+        y: (screen_rect.bottom() - approval_bottom_margin - approval_pill_h)
+            .max(screen_rect.y + 4.0),
+        w: approval_pill_w,
+        h: approval_pill_h,
+    };
+
+    // Concentric modern iPhone corner radii (~12% of screen short edge).
+    let (screen_radius, bezel_radius) = if spec.is_desktop {
+        (8.0, 8.0 + BEZEL_PAD * 0.7)
+    } else {
+        let sr = (screen_w.min(screen_h) * 0.12).clamp(10.0, 42.0);
+        (sr, sr + BEZEL_PAD)
+    };
+
+    let tile = TileLayout {
+        device_id: spec.device_id.clone(),
+        bezel_rect,
+        screen_rect,
+        approval_pill_rect,
+        bezel_radius,
+        screen_radius,
+        device_width: dev_w,
+        device_height: dev_h,
+        is_desktop: spec.is_desktop,
+    };
+
+    let chrome = build_outer_chrome_for_tile(viewport_w, viewport_h, header_h, &tile);
+    WindowLayout {
+        tile: Some(tile),
+        chrome,
     }
-
-    let cols = best_cols;
-    let rows = n.div_ceil(cols);
-    let cell_w = ((avail_w - TILE_GAP * (cols.saturating_sub(1) as f32)) / cols as f32).max(32.0);
-    let cell_h = ((avail_h - TILE_GAP * (rows.saturating_sub(1) as f32)) / rows as f32).max(32.0);
-
-    let grid_w = cell_w * cols as f32 + TILE_GAP * (cols.saturating_sub(1) as f32);
-    let grid_h = cell_h * rows as f32 + TILE_GAP * (rows.saturating_sub(1) as f32);
-    let origin_x = OUTER_SHELL_MARGIN + ((avail_w - grid_w) * 0.5).max(0.0);
-    let origin_y = header_h + ((avail_h - grid_h) * 0.5).max(0.0);
-
-    let mut tiles = Vec::with_capacity(n);
-    for (idx, spec) in specs.iter().enumerate() {
-        let row = idx / cols;
-        let col = idx % cols;
-        let row_items = if row == rows - 1 {
-            n - row * cols
-        } else {
-            cols
-        };
-        let row_offset_x = if row_items < cols {
-            let row_w = cell_w * row_items as f32 + TILE_GAP * (row_items.saturating_sub(1) as f32);
-            (grid_w - row_w) * 0.5
-        } else {
-            0.0
-        };
-
-        let cell_x = origin_x + row_offset_x + col as f32 * (cell_w + TILE_GAP);
-        let cell_y = origin_y + row as f32 * (cell_h + TILE_GAP);
-
-        let dev_w = spec.device_width.max(1);
-        let dev_h = spec.device_height.max(1);
-        let (screen_w, screen_h) = fit_aspect(
-            (cell_w - BEZEL_PAD * 2.0).max(16.0),
-            (cell_h - BEZEL_PAD * 2.0).max(16.0),
-            dev_w as f32,
-            dev_h as f32,
-        );
-
-        let bezel_w = screen_w + BEZEL_PAD * 2.0;
-        let bezel_h = screen_h + BEZEL_PAD * 2.0;
-        let bezel_x = cell_x + (cell_w - bezel_w) * 0.5;
-        let bezel_y = cell_y + (cell_h - bezel_h) * 0.5;
-
-        let bezel_rect = Rect {
-            x: bezel_x,
-            y: bezel_y,
-            w: bezel_w,
-            h: bezel_h,
-        };
-        let screen_rect = Rect {
-            x: bezel_x + BEZEL_PAD,
-            y: bezel_y + BEZEL_PAD,
-            w: screen_w,
-            h: screen_h,
-        };
-
-        // Sleek on-demand bottom rounded-glass approval pill (ONLY rendered/hit-tested when
-        // a tile has an active pending high-risk approval; zero idle chrome!).
-        let approval_pill_h = 30.0_f32.min((screen_h * 0.14).max(20.0));
-        let approval_pill_w = (screen_w * 0.54)
-            .clamp(112.0, 168.0)
-            .min((screen_w - 14.0).max(68.0));
-        let approval_bottom_margin = (screen_h * 0.045).clamp(10.0, 22.0);
-        let approval_pill_rect = Rect {
-            x: screen_rect.x + (screen_rect.w - approval_pill_w) * 0.5,
-            y: (screen_rect.bottom() - approval_bottom_margin - approval_pill_h)
-                .max(screen_rect.y + 4.0),
-            w: approval_pill_w,
-            h: approval_pill_h,
-        };
-
-        // Concentric modern iPhone corner radii (~12% of screen short edge).
-        let (screen_radius, bezel_radius) = if spec.is_desktop {
-            (8.0, 8.0 + BEZEL_PAD * 0.7)
-        } else {
-            let sr = (screen_w.min(screen_h) * 0.12).clamp(10.0, 42.0);
-            (sr, sr + BEZEL_PAD)
-        };
-
-        tiles.push(TileLayout {
-            device_id: spec.device_id.clone(),
-            bezel_rect,
-            screen_rect,
-            approval_pill_rect,
-            bezel_radius,
-            screen_radius,
-            device_width: dev_w,
-            device_height: dev_h,
-            is_desktop: spec.is_desktop,
-        });
-    }
-
-    let chrome = build_outer_chrome_for_tiles(viewport_w, viewport_h, header_h, rows, &tiles);
-    WindowLayout { tiles, chrome }
-}
-
-/// Computes responsive grid tile layouts in logical pixels for `1..=15+` devices.
-pub fn compute_grid_layout(
-    viewport_w: f32,
-    viewport_h: f32,
-    specs: &[TileSpec],
-) -> Vec<TileLayout> {
-    compute_window_layout(viewport_w, viewport_h, specs).tiles
 }
 
 fn build_empty_outer_chrome(viewport_w: f32, viewport_h: f32) -> OuterChromeLayout {
@@ -622,37 +673,19 @@ fn build_empty_outer_chrome(viewport_w: f32, viewport_h: f32) -> OuterChromeLayo
         minimize_button,
         zoom_button,
         traffic_light_cluster_rect,
-        tile_close_buttons: Vec::new(),
     }
 }
 
-fn build_outer_chrome_for_tiles(
+fn build_outer_chrome_for_tile(
     viewport_w: f32,
     viewport_h: f32,
     header_h: f32,
-    rows: usize,
-    tiles: &[TileLayout],
+    tile: &TileLayout,
 ) -> OuterChromeLayout {
-    let mut min_bezel_x = f32::INFINITY;
-    let mut max_bezel_r = f32::NEG_INFINITY;
-    let mut min_bezel_y = f32::INFINITY;
-    let mut max_bezel_b = f32::NEG_INFINITY;
-    let mut min_screen_y = f32::INFINITY;
-    let mut max_bezel_radius = 16.0f32;
-
-    for tile in tiles {
-        min_bezel_x = min_bezel_x.min(tile.bezel_rect.x);
-        max_bezel_r = max_bezel_r.max(tile.bezel_rect.right());
-        min_bezel_y = min_bezel_y.min(tile.bezel_rect.y);
-        max_bezel_b = max_bezel_b.max(tile.bezel_rect.bottom());
-        min_screen_y = min_screen_y.min(tile.screen_rect.y);
-        max_bezel_radius = max_bezel_radius.max(tile.bezel_radius);
-    }
-
-    let shell_x = (min_bezel_x - OUTER_SHELL_MARGIN).max(0.0);
-    let shell_y = (min_bezel_y - header_h).max(0.0);
-    let shell_r = (max_bezel_r + OUTER_SHELL_MARGIN).min(viewport_w);
-    let shell_b = (max_bezel_b + OUTER_SHELL_MARGIN).min(viewport_h);
+    let shell_x = (tile.bezel_rect.x - OUTER_SHELL_MARGIN).max(0.0);
+    let shell_y = (tile.bezel_rect.y - header_h).max(0.0);
+    let shell_r = (tile.bezel_rect.right() + OUTER_SHELL_MARGIN).min(viewport_w);
+    let shell_b = (tile.bezel_rect.bottom() + OUTER_SHELL_MARGIN).min(viewport_h);
     let shell_rect = Rect {
         x: shell_x,
         y: shell_y,
@@ -662,61 +695,31 @@ fn build_outer_chrome_for_tiles(
 
     // Concentric outer corner radius matching the phone bezel radius + outer shell margin,
     // clamped cleanly so top-left traffic lights always sit comfortably inside the corner arc.
-    let shell_radius = (max_bezel_radius + OUTER_SHELL_MARGIN)
+    let shell_radius = (tile.bezel_radius + OUTER_SHELL_MARGIN)
         .min(shell_rect.w * 0.22)
         .min(shell_rect.h * 0.22)
         .clamp(12.0, 46.0);
 
-    // Strictly above every tile's bezel_rect.y (and therefore >= BEZEL_PAD above screen_rect.y).
+    // Strictly above the phone's bezel_rect.y (and therefore >= BEZEL_PAD above screen_rect.y).
     let header_rect = Rect {
         x: shell_rect.x,
         y: shell_rect.y,
         w: shell_rect.w,
-        h: (min_bezel_y - shell_rect.y).max(0.0),
+        h: (tile.bezel_rect.y - shell_rect.y).max(0.0),
     };
 
-    // Subtle top-edge trigger lip along the top bezel rim, strictly above every screen_rect.y.
-    let safe_lip_h = OUTER_TOP_TRIGGER_LIP.min((min_screen_y - min_bezel_y - 0.5).max(0.0));
+    // Subtle top-edge trigger lip along the top bezel rim, strictly above screen_rect.y.
+    let safe_lip_h =
+        OUTER_TOP_TRIGGER_LIP.min((tile.screen_rect.y - tile.bezel_rect.y - 0.5).max(0.0));
     let top_trigger_lip = Rect {
-        x: min_bezel_x,
-        y: min_bezel_y,
-        w: (max_bezel_r - min_bezel_x).max(0.0),
+        x: tile.bezel_rect.x,
+        y: tile.bezel_rect.y,
+        w: tile.bezel_rect.w,
         h: safe_lip_h,
     };
 
     let (close_button, minimize_button, zoom_button, traffic_light_cluster_rect) =
         compute_traffic_lights(shell_rect, shell_radius, header_rect);
-
-    // Multi-device single-row grids (>= 2 phones side-by-side): place a subtle per-tile close dot
-    // strictly inside the external top header directly above each tile's top-right edge (never
-    // overlapping the window traffic lights and NEVER inside any phone screen).
-    let mut tile_close_buttons = Vec::new();
-    if tiles.len() >= 2 && rows == 1 && header_rect.h >= TRAFFIC_LIGHT_DIAMETER + 4.0 {
-        let cy = header_rect.y + header_rect.h * 0.5;
-        let min_x_after_tl = zoom_button.cx + zoom_button.radius + TRAFFIC_LIGHT_RADIUS + 10.0;
-        for tile in tiles {
-            let cx = tile.bezel_rect.right() - 14.0;
-            let btn = CircleButton {
-                cx,
-                cy,
-                radius: TRAFFIC_LIGHT_RADIUS,
-            };
-            let fits_horizontally =
-                cx >= min_x_after_tl && cx + btn.radius + 4.0 <= shell_rect.right();
-            let inside_rounded_top_right = point_in_rounded_rect(
-                shell_rect,
-                shell_radius,
-                cx + btn.radius * 0.75,
-                cy - btn.radius * 0.75,
-            );
-            if fits_horizontally && inside_rounded_top_right {
-                tile_close_buttons.push(TileCloseButton {
-                    device_id: tile.device_id.clone(),
-                    button: btn,
-                });
-            }
-        }
-    }
 
     OuterChromeLayout {
         shell_rect,
@@ -727,7 +730,6 @@ fn build_outer_chrome_for_tiles(
         minimize_button,
         zoom_button,
         traffic_light_cluster_rect,
-        tile_close_buttons,
     }
 }
 
@@ -806,7 +808,7 @@ pub fn physical_to_logical(phys_x: f64, phys_y: f64, scale_factor: f64) -> (f32,
     ((phys_x / sf) as f32, (phys_y / sf) as f32)
 }
 
-/// Maps logical cursor coordinates inside a tile's screen rect to device pixel space.
+/// Maps logical cursor coordinates inside a phone tile's screen rect to device pixel space.
 pub fn map_logical_to_device(tile: &TileLayout, logical_x: f32, logical_y: f32) -> (i32, i32) {
     let nx = ((logical_x - tile.screen_rect.x) / tile.screen_rect.w.max(1.0)).clamp(0.0, 1.0);
     let ny = ((logical_y - tile.screen_rect.y) / tile.screen_rect.h.max(1.0)).clamp(0.0, 1.0);
@@ -815,33 +817,33 @@ pub fn map_logical_to_device(tile: &TileLayout, logical_x: f32, logical_y: f32) 
     ((nx * max_x).round() as i32, (ny * max_y).round() as i32)
 }
 
-/// Hit-tests physical cursor coordinates (winit `CursorMoved` / `MouseInput`) against all tiles.
+/// Hit-tests physical cursor coordinates (winit `CursorMoved` / `MouseInput`) against a single
+/// phone window's tile layout.
 pub fn hit_test_physical(
-    tiles: &[TileLayout],
+    tile: Option<&TileLayout>,
     phys_x: f64,
     phys_y: f64,
     scale_factor: f64,
 ) -> Option<TileHit> {
+    let tile = tile?;
     let (lx, ly) = physical_to_logical(phys_x, phys_y, scale_factor);
-    for tile in tiles {
-        if tile.screen_rect.contains(lx, ly) {
-            let (dx, dy) = map_logical_to_device(tile, lx, ly);
-            return Some(TileHit {
-                device_id: tile.device_id.clone(),
-                device_x: dx,
-                device_y: dy,
-                in_screen: true,
-            });
-        }
-        if tile.bezel_rect.contains(lx, ly) {
-            let (dx, dy) = map_logical_to_device(tile, lx, ly);
-            return Some(TileHit {
-                device_id: tile.device_id.clone(),
-                device_x: dx,
-                device_y: dy,
-                in_screen: false,
-            });
-        }
+    if tile.screen_rect.contains(lx, ly) {
+        let (dx, dy) = map_logical_to_device(tile, lx, ly);
+        return Some(TileHit {
+            device_id: tile.device_id.clone(),
+            device_x: dx,
+            device_y: dy,
+            in_screen: true,
+        });
+    }
+    if tile.bezel_rect.contains(lx, ly) {
+        let (dx, dy) = map_logical_to_device(tile, lx, ly);
+        return Some(TileHit {
+            device_id: tile.device_id.clone(),
+            device_x: dx,
+            device_y: dy,
+            in_screen: false,
+        });
     }
     None
 }
@@ -850,32 +852,24 @@ pub fn hit_test_physical(
 mod tests {
     use super::*;
 
-    fn phone_specs(n: usize) -> Vec<TileSpec> {
-        (1..=n)
-            .map(|i| TileSpec {
-                device_id: format!("mock-phone-{i:02}"),
-                device_width: 360,
-                device_height: 640,
-                is_desktop: false,
-            })
-            .collect()
+    fn sample_phone(id: &str, w: u32, h: u32) -> TileSpec {
+        TileSpec {
+            device_id: id.to_string(),
+            device_width: w,
+            device_height: h,
+            is_desktop: false,
+        }
     }
 
     #[test]
-    fn ideal_window_size_reserves_outer_header_and_margins_for_single_and_multi_phone() {
-        let iphone = vec![TileSpec {
-            device_id: "ios:12pro".to_string(),
-            device_width: 1170,
-            device_height: 2532,
-            is_desktop: false,
-        }];
-        let (w, h) = compute_ideal_window_size(&iphone, 1440.0, 900.0);
+    fn ideal_window_size_matches_single_phone_aspect_and_reserves_outer_chrome() {
+        let iphone = sample_phone("ios:12pro", 1170, 2532);
+        let (w, h) = compute_ideal_window_size(Some(&iphone), 1440.0, 900.0);
         assert!(h <= 900.0 * 0.82, "window height {h} exceeds 82% of 900pt");
-        assert!(w < h, "single iPhone window must be portrait ({w}x{h})");
+        assert!(w < h, "portrait iPhone window must be portrait ({w}x{h})");
 
-        let wl = compute_window_layout(w, h, &iphone);
-        assert_eq!(wl.tiles.len(), 1);
-        let tile = &wl.tiles[0];
+        let wl = compute_window_layout(w, h, Some(&iphone));
+        let tile = wl.tile.as_ref().expect("single phone tile");
         let chrome = &wl.chrome;
 
         // Exact 36pt top outer header strictly above the phone bezel and 8pt left/right/bottom margins.
@@ -885,132 +879,100 @@ mod tests {
         assert!(((w - tile.bezel_rect.right()) - OUTER_SHELL_MARGIN).abs() < 1.0);
         assert!(((h - tile.bezel_rect.bottom()) - OUTER_SHELL_MARGIN).abs() < 1.0);
 
-        // Two phones scale wider cleanly while preserving outer margins.
-        let two_phones = vec![iphone[0].clone(), iphone[0].clone()];
-        let (w2, h2) = compute_ideal_window_size(&two_phones, 1440.0, 900.0);
-        assert!(w2 > w * 1.8 && w2 <= 1440.0 * 0.90);
-        assert!(h2 <= 900.0 * 0.82);
+        let expected_aspect = 1170.0 / 2532.0;
+        let actual_aspect = tile.screen_rect.w / tile.screen_rect.h;
+        assert!(
+            (actual_aspect - expected_aspect).abs() < 0.01,
+            "aspect mismatch: {actual_aspect} vs {expected_aspect}"
+        );
+
+        // Landscape rotation resizes cleanly to landscape window with identical outer margins.
+        let landscape = sample_phone("ios:12pro", 2532, 1170);
+        let (lw, lh) = compute_ideal_window_size(Some(&landscape), 1440.0, 900.0);
+        assert!(lw > lh, "rotated phone must be landscape ({lw}x{lh})");
+        assert!(lw <= 1440.0 * 0.90 && lh <= 900.0 * 0.82);
+
+        // Waiting placeholder (None) matches default portrait iPhone proportions.
+        let (pw, ph) = compute_ideal_window_size(None, 1440.0, 900.0);
+        assert_eq!((pw, ph), (w, h));
     }
 
     #[test]
-    fn outer_chrome_and_traffic_lights_have_zero_overlap_with_any_screen_across_1_to_15_and_dpis() {
-        for count in 1..=15 {
-            let specs = phone_specs(count);
-            let (vw, vh) = compute_ideal_window_size(&specs, 1440.0, 900.0);
-            let wl = compute_window_layout(vw, vh, &specs);
-            assert_eq!(wl.tiles.len(), count);
-            let chrome = &wl.chrome;
+    fn outer_chrome_and_traffic_lights_have_zero_overlap_with_phone_screen_across_devices_and_dpis()
+    {
+        let devices = [
+            sample_phone("ios:12pro", 1170, 2532),
+            sample_phone("android:pixel", 1080, 2400),
+            sample_phone("harmony:mate", 1260, 2720),
+            sample_phone("android:landscape", 2400, 1080),
+            TileSpec {
+                device_id: "desktop:mac".to_string(),
+                device_width: 1440,
+                device_height: 900,
+                is_desktop: true,
+            },
+        ];
 
-            // Verify exact macOS traffic-light geometry (12pt diameter, 20pt center-to-center, centered in 36pt header).
-            assert_eq!(chrome.close_button.radius * 2.0, TRAFFIC_LIGHT_DIAMETER);
-            assert_eq!(chrome.minimize_button.radius * 2.0, TRAFFIC_LIGHT_DIAMETER);
-            assert_eq!(chrome.zoom_button.radius * 2.0, TRAFFIC_LIGHT_DIAMETER);
-            assert!(
-                ((chrome.minimize_button.cx - chrome.close_button.cx) - TRAFFIC_LIGHT_SPACING)
-                    .abs()
-                    < 1e-4
-            );
-            assert!(
-                ((chrome.zoom_button.cx - chrome.minimize_button.cx) - TRAFFIC_LIGHT_SPACING).abs()
-                    < 1e-4
-            );
-            let expected_cy = chrome.header_rect.y + chrome.header_rect.h * 0.5;
-            assert!((chrome.close_button.cy - expected_cy).abs() < 1e-4);
-            assert!((chrome.minimize_button.cy - expected_cy).abs() < 1e-4);
-            assert!((chrome.zoom_button.cy - expected_cy).abs() < 1e-4);
+        for spec in &devices {
+            for &(mon_w, mon_h) in &[(1440.0_f32, 900.0_f32), (1920.0, 1080.0), (1280.0, 720.0)] {
+                let (vw, vh) = compute_ideal_window_size(Some(spec), mon_w, mon_h);
+                let wl = compute_window_layout(vw, vh, Some(spec));
+                let tile = wl.tile.as_ref().expect("phone tile");
+                let chrome = &wl.chrome;
 
-            // Traffic light dots sit strictly inside the rounded outer shell contour.
-            for btn in [
-                chrome.close_button,
-                chrome.minimize_button,
-                chrome.zoom_button,
-            ] {
+                // Exact macOS traffic-light geometry (12pt diameter, 20pt spacing, centered in 36pt header).
+                assert_eq!(chrome.close_button.radius * 2.0, TRAFFIC_LIGHT_DIAMETER);
+                assert_eq!(chrome.minimize_button.radius * 2.0, TRAFFIC_LIGHT_DIAMETER);
+                assert_eq!(chrome.zoom_button.radius * 2.0, TRAFFIC_LIGHT_DIAMETER);
                 assert!(
-                    chrome.contains_rounded_shell(btn.cx, btn.cy),
-                    "count={count}: traffic light center outside rounded shell"
+                    ((chrome.minimize_button.cx - chrome.close_button.cx) - TRAFFIC_LIGHT_SPACING)
+                        .abs()
+                        < 1e-4
                 );
                 assert!(
-                    chrome.header_rect.contains(btn.cx, btn.cy - btn.radius)
-                        && chrome.header_rect.contains(btn.cx, btn.cy + btn.radius),
-                    "count={count}: traffic light escapes header_rect vertically"
+                    ((chrome.zoom_button.cx - chrome.minimize_button.cx) - TRAFFIC_LIGHT_SPACING)
+                        .abs()
+                        < 1e-4
                 );
-            }
+                let expected_cy = chrome.header_rect.y + chrome.header_rect.h * 0.5;
+                assert!((chrome.close_button.cy - expected_cy).abs() < 1e-4);
+                assert!((chrome.minimize_button.cy - expected_cy).abs() < 1e-4);
+                assert!((chrome.zoom_button.cy - expected_cy).abs() < 1e-4);
 
-            // ZERO pixel intersection between ANY outer chrome element and ANY phone screen_rect
-            // across 1x, 2x, and 3x physical DPIs!
-            for tile in &wl.tiles {
-                assert!(
-                    !chrome.header_rect.intersects(tile.screen_rect),
-                    "count={count}: header_rect overlapped screen_rect of {}",
-                    tile.device_id
-                );
-                assert!(
-                    !chrome.header_rect.intersects(tile.bezel_rect),
-                    "count={count}: header_rect overlapped bezel_rect of {}",
-                    tile.device_id
-                );
-                assert!(
-                    !chrome.top_trigger_lip.intersects(tile.screen_rect),
-                    "count={count}: top_trigger_lip overlapped screen_rect of {}",
-                    tile.device_id
-                );
-                assert!(
-                    !chrome
-                        .close_button
-                        .bounding_rect()
-                        .intersects(tile.screen_rect),
-                    "count={count}: close_button overlapped screen_rect"
-                );
-                assert!(
-                    !chrome
-                        .minimize_button
-                        .bounding_rect()
-                        .intersects(tile.screen_rect),
-                    "count={count}: minimize_button overlapped screen_rect"
-                );
-                assert!(
-                    !chrome
-                        .zoom_button
-                        .bounding_rect()
-                        .intersects(tile.screen_rect),
-                    "count={count}: zoom_button overlapped screen_rect"
-                );
+                for btn in [
+                    chrome.close_button,
+                    chrome.minimize_button,
+                    chrome.zoom_button,
+                ] {
+                    assert!(chrome.contains_rounded_shell(btn.cx, btn.cy));
+                    assert!(
+                        chrome.header_rect.contains(btn.cx, btn.cy - btn.radius)
+                            && chrome.header_rect.contains(btn.cx, btn.cy + btn.radius)
+                    );
+                    assert!(!btn.bounding_rect().intersects(tile.screen_rect));
+                }
+
+                // Strictly ZERO overlap between outer chrome and phone screen_rect.
+                assert!(!chrome.header_rect.intersects(tile.screen_rect));
+                assert!(!chrome.header_rect.intersects(tile.bezel_rect));
+                assert!(!chrome.top_trigger_lip.intersects(tile.screen_rect));
                 assert!(
                     !chrome
                         .traffic_light_cluster_rect
-                        .intersects(tile.screen_rect),
-                    "count={count}: traffic_light_cluster_rect overlapped screen_rect"
+                        .intersects(tile.screen_rect)
                 );
 
-                for tbtn in &chrome.tile_close_buttons {
-                    assert!(
-                        !tbtn.button.bounding_rect().intersects(tile.screen_rect),
-                        "count={count}: tile_close_button overlapped screen_rect"
-                    );
-                    assert!(
-                        chrome.header_rect.contains(tbtn.button.cx, tbtn.button.cy),
-                        "count={count}: tile_close_button must stay strictly inside header_rect"
-                    );
-                }
-
-                // Verify at 1x, 2x, and 3x physical DPI that the very top pixel of every phone screen
+                // Verify at 1x, 2x, and 3x physical DPI that the very top pixel of the phone screen
                 // NEVER hits the outer header and ALWAYS hits the phone screen at device_y == 0!
                 let top_cx = tile.screen_rect.x + tile.screen_rect.w * 0.5;
                 let top_y = tile.screen_rect.y;
                 for &scale in &[1.0_f64, 2.0_f64, 3.0_f64] {
                     let (lx, ly) =
                         physical_to_logical(top_cx as f64 * scale, top_y as f64 * scale, scale);
-                    assert_eq!(
-                        chrome.hit_test_header(lx, ly),
-                        None,
-                        "count={count} scale={scale}: top pixel of screen falsely hit header"
-                    );
-                    assert!(
-                        !chrome.is_in_reveal_trigger(lx, ly),
-                        "count={count} scale={scale}: top pixel of screen must not be in reveal trigger"
-                    );
+                    assert_eq!(chrome.hit_test_header(lx, ly), None);
+                    assert!(!chrome.is_in_reveal_trigger(lx, ly));
                     let hit = hit_test_physical(
-                        &wl.tiles,
+                        Some(tile),
                         top_cx as f64 * scale,
                         top_y as f64 * scale,
                         scale,
@@ -1025,10 +987,10 @@ mod tests {
     }
 
     #[test]
-    fn header_hit_test_routes_traffic_lights_drag_and_multi_device_tile_close() {
-        let specs = phone_specs(2);
-        let (vw, vh) = compute_ideal_window_size(&specs, 1440.0, 900.0);
-        let wl = compute_window_layout(vw, vh, &specs);
+    fn header_hit_test_routes_traffic_lights_and_drag_handle_without_tile_close_dots() {
+        let iphone = sample_phone("ios:12pro", 1170, 2532);
+        let (vw, vh) = compute_ideal_window_size(Some(&iphone), 1440.0, 900.0);
+        let wl = compute_window_layout(vw, vh, Some(&iphone));
         let chrome = &wl.chrome;
 
         assert_eq!(
@@ -1048,7 +1010,7 @@ mod tests {
             chrome.is_hovering_traffic_lights(chrome.minimize_button.cx, chrome.minimize_button.cy)
         );
 
-        // Open header drag space between traffic lights and tile close dots -> DragWindow
+        // Open header drag space to the right of traffic lights -> DragWindow.
         let drag_x = chrome.zoom_button.cx + 40.0;
         let drag_y = chrome.header_rect.y + chrome.header_rect.h * 0.5;
         assert_eq!(
@@ -1057,22 +1019,9 @@ mod tests {
         );
         assert!(!chrome.is_hovering_traffic_lights(drag_x, drag_y));
 
-        // Multi-device single-row per-tile close buttons sit strictly inside header_rect above each tile.
-        assert_eq!(chrome.tile_close_buttons.len(), 2);
-        for (idx, tbtn) in chrome.tile_close_buttons.iter().enumerate() {
-            assert_eq!(
-                chrome.hit_test_header(tbtn.button.cx, tbtn.button.cy),
-                Some(HeaderAction::CloseTile(tbtn.device_id.clone()))
-            );
-            assert_eq!(
-                chrome.hovered_tile_close_index(tbtn.button.cx, tbtn.button.cy),
-                Some(idx)
-            );
-        }
-
-        // Empty state still provides valid traffic lights & header drag handle.
-        let empty = compute_window_layout(340.0, 720.0, &[]);
-        assert!(empty.tiles.is_empty());
+        // Empty waiting placeholder still provides valid traffic lights & drag handle.
+        let empty = compute_window_layout(340.0, 720.0, None);
+        assert!(empty.tile.is_none());
         assert_eq!(
             empty
                 .chrome
@@ -1089,18 +1038,129 @@ mod tests {
     }
 
     #[test]
+    fn window_placement_planner_places_1_2_5_15_phones_non_overlapping_and_staggered() {
+        let iphone = sample_phone("ios:phone", 1170, 2532);
+
+        for &(mon_w, mon_h) in &[(1440.0_f32, 900.0_f32), (1920.0_f32, 1080.0_f32)] {
+            let planner = WindowPlacementPlanner::for_monitor(0.0, 0.0, mon_w, mon_h);
+            let (win_w, win_h) = compute_ideal_window_size(Some(&iphone), mon_w, mon_h);
+
+            for &count in &[1usize, 2, 5, 15] {
+                let mut placed: Vec<Rect> = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let pos = planner.plan_next(win_w, win_h, &placed);
+                    let rect = pos.rect(win_w, win_h);
+
+                    // Every window fits completely inside monitor work area bounds!
+                    assert!(
+                        rect.x >= planner.work_area.x - 0.5
+                            && rect.right() <= planner.work_area.right() + 0.5,
+                        "mon={mon_w}x{mon_h} count={count}: x out of bounds: {rect:?}"
+                    );
+                    assert!(
+                        rect.y >= planner.work_area.y - 0.5
+                            && rect.bottom() <= planner.work_area.bottom() + 0.5,
+                        "mon={mon_w}x{mon_h} count={count}: y out of bounds: {rect:?}"
+                    );
+                    placed.push(rect);
+                }
+
+                // 1 phone: neat centered-left horizontal position and vertically centered.
+                assert!(
+                    placed[0].x >= 16.0 && placed[0].x < mon_w * 0.25,
+                    "mon={mon_w}x{mon_h}: phone 1 expected centered-left, got x={}",
+                    placed[0].x
+                );
+
+                // 2 phones: strictly side-by-side non-overlapping with exact ~20pt gap!
+                if count >= 2 {
+                    assert!(
+                        !placed[0].intersects(placed[1]),
+                        "mon={mon_w}x{mon_h}: phone 1 and 2 must not overlap: {:?} vs {:?}",
+                        placed[0],
+                        placed[1]
+                    );
+                    assert!(
+                        (placed[1].x - (placed[0].right() + WINDOW_HORIZONTAL_GAP)).abs() <= 1.0,
+                        "mon={mon_w}x{mon_h}: expected ~20pt gap, got {}",
+                        placed[1].x - placed[0].right()
+                    );
+                    assert_eq!(
+                        placed[0].y, placed[1].y,
+                        "mon={mon_w}x{mon_h}: first two phones should align on primary row"
+                    );
+                }
+
+                // On 1920x1080, first 4 phones all fit side-by-side with zero overlap!
+                if mon_w >= 1900.0 && count >= 5 {
+                    for i in 0..4 {
+                        for j in (i + 1)..4 {
+                            assert!(
+                                !placed[i].intersects(placed[j]),
+                                "1920x1080: primary row phones {i} and {j} overlapped"
+                            );
+                        }
+                    }
+                }
+
+                // Across ALL pairs up to 15 phones, ZERO windows ever blindly stack on top of
+                // each other: every pair maintains clear staggered top-left separation!
+                for i in 0..placed.len() {
+                    for j in (i + 1)..placed.len() {
+                        let sep = (placed[i].x - placed[j].x)
+                            .abs()
+                            .max((placed[i].y - placed[j].y).abs());
+                        assert!(
+                            sep >= 14.0,
+                            "mon={mon_w}x{mon_h} count={count}: windows {i} {:?} and {j} {:?} stacked too closely (sep={sep})",
+                            placed[i],
+                            placed[j]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn window_placement_planner_respects_secondary_monitor_origin_and_reuses_closed_slot() {
+        let planner = WindowPlacementPlanner::for_monitor(1440.0, 0.0, 1920.0, 1080.0);
+        let iphone = sample_phone("ios:phone", 1170, 2532);
+        let (w, h) = compute_ideal_window_size(Some(&iphone), 1920.0, 1080.0);
+
+        let p0 = planner.plan_next(w, h, &[]);
+        assert!(p0.x >= 1440.0 && p0.x + w <= 1440.0 + 1920.0);
+        let r0 = p0.rect(w, h);
+
+        let p1 = planner.plan_next(w, h, &[r0]);
+        let r1 = p1.rect(w, h);
+        assert!(!r0.intersects(r1));
+        assert!((r1.x - (r0.right() + WINDOW_HORIZONTAL_GAP)).abs() <= 1.0);
+
+        let p2 = planner.plan_next(w, h, &[r0, r1]);
+        let r2 = p2.rect(w, h);
+        assert!(!r0.intersects(r2) && !r1.intersects(r2));
+
+        // If Phone 2 (middle slot) is closed and a fresh phone connects, planner neatly reuses
+        // the free middle slot without overlapping Phone 1 or Phone 3!
+        let p_reused = planner.plan_next(w, h, &[r0, r2]);
+        let r_reused = p_reused.rect(w, h);
+        assert!(!r0.intersects(r_reused) && !r2.intersects(r_reused));
+        assert_eq!(r_reused, r1);
+    }
+
+    #[test]
     fn hidpi_coordinate_mapping_exact_across_1x_2x_and_1_5x() {
-        let specs = phone_specs(1);
-        let tiles = compute_grid_layout(900.0, 800.0, &specs);
-        assert_eq!(tiles.len(), 1);
-        let t = &tiles[0];
+        let spec = sample_phone("mock-phone-01", 360, 640);
+        let wl = compute_window_layout(400.0, 720.0, Some(&spec));
+        let t = wl.tile.as_ref().expect("single phone tile");
 
         let cx_logical = t.screen_rect.x + t.screen_rect.w * 0.5;
         let cy_logical = t.screen_rect.y + t.screen_rect.h * 0.5;
 
         for &scale in &[1.0_f64, 2.0_f64, 1.5_f64] {
             let hit = hit_test_physical(
-                &tiles,
+                Some(t),
                 cx_logical as f64 * scale,
                 cy_logical as f64 * scale,
                 scale,
@@ -1108,20 +1168,12 @@ mod tests {
             .expect("center hit");
             assert_eq!(hit.device_id, "mock-phone-01");
             assert!(hit.in_screen);
-            assert!(
-                (hit.device_x - 180).abs() <= 1,
-                "scale={scale} dx={}",
-                hit.device_x
-            );
-            assert!(
-                (hit.device_y - 320).abs() <= 1,
-                "scale={scale} dy={}",
-                hit.device_y
-            );
+            assert!((hit.device_x - 180).abs() <= 1);
+            assert!((hit.device_y - 320).abs() <= 1);
 
             // Top-left corner of screen maps to (0, 0)
             let tl = hit_test_physical(
-                &tiles,
+                Some(t),
                 t.screen_rect.x as f64 * scale,
                 t.screen_rect.y as f64 * scale,
                 scale,
@@ -1131,7 +1183,7 @@ mod tests {
 
             // Bottom-right corner of screen maps to (359, 639)
             let br = hit_test_physical(
-                &tiles,
+                Some(t),
                 (t.screen_rect.right() as f64 - 0.01) * scale,
                 (t.screen_rect.bottom() as f64 - 0.01) * scale,
                 scale,
@@ -1142,135 +1194,37 @@ mod tests {
     }
 
     #[test]
-    fn multi_tile_layout_and_hit_testing_across_1_5_and_15_tiles() {
-        for &count in &[1usize, 5, 15] {
-            let vw = 1600.0f32;
-            let vh = 1000.0f32;
-            let specs = phone_specs(count);
-            let tiles = compute_grid_layout(vw, vh, &specs);
-            assert_eq!(tiles.len(), count);
+    fn approval_pill_hit_testing_distinguishes_approve_dismiss_body_and_outside() {
+        let spec = sample_phone("ios:phone-1", 1170, 2532);
+        let (vw, vh) = compute_ideal_window_size(Some(&spec), 1440.0, 900.0);
+        let wl = compute_window_layout(vw, vh, Some(&spec));
+        let tile = wl.tile.as_ref().expect("phone tile");
+        let r = tile.approval_pill_rect;
 
-            // Verify every bezel fits inside viewport, preserves aspect ratio, and never overlaps.
-            for (i, a) in tiles.iter().enumerate() {
-                assert!(a.bezel_rect.x >= 0.0 && a.bezel_rect.right() <= vw + 0.5);
-                assert!(
-                    a.bezel_rect.y >= OUTER_HEADER_HEIGHT - 0.5
-                        && a.bezel_rect.bottom() <= vh + 0.5
-                );
+        assert!(r.x >= tile.screen_rect.x && r.right() <= tile.screen_rect.right() + 0.5);
+        assert!(r.y >= tile.screen_rect.y && r.bottom() <= tile.screen_rect.bottom() + 0.5);
 
-                let expected_aspect = 360.0 / 640.0;
-                let actual_aspect = a.screen_rect.w / a.screen_rect.h;
-                assert!(
-                    (actual_aspect - expected_aspect).abs() < 0.02,
-                    "count={count} tile={i} aspect mismatch: {actual_aspect} vs {expected_aspect}"
-                );
+        let (ax, ay) = tile.approval_approve_center();
+        assert_eq!(
+            tile.hit_test_approval_pill(ax, ay),
+            Some(ApprovalPillAction::Approve)
+        );
 
-                for b in &tiles[i + 1..] {
-                    assert!(
-                        !a.bezel_rect.intersects(b.bezel_rect),
-                        "count={count} overlapping bezels: {} vs {}",
-                        a.device_id,
-                        b.device_id
-                    );
-                }
+        let (dx, dy) = tile.approval_dismiss_center();
+        assert_eq!(
+            tile.hit_test_approval_pill(dx, dy),
+            Some(ApprovalPillAction::Dismiss)
+        );
 
-                // Hit test center at Retina 2x scale
-                let cx = (a.screen_rect.x + a.screen_rect.w * 0.5) as f64 * 2.0;
-                let cy = (a.screen_rect.y + a.screen_rect.h * 0.5) as f64 * 2.0;
-                let hit = hit_test_physical(&tiles, cx, cy, 2.0).expect("tile center hit");
-                assert_eq!(hit.device_id, a.device_id);
-                assert!(hit.in_screen);
-            }
-        }
-    }
+        let body_x = r.x + r.h * 0.5;
+        let body_y = r.y + r.h * 0.5;
+        assert_eq!(
+            tile.hit_test_approval_pill(body_x, body_y),
+            Some(ApprovalPillAction::ConsumeOnly)
+        );
 
-    #[test]
-    fn hotplug_window_sizing_scales_1_2_5_15_and_bounds_inside_monitor_work_area() {
-        for &(mon_w, mon_h) in &[(1440.0_f32, 900.0_f32), (1280.0, 720.0), (960.0, 600.0)] {
-            let (max_w, max_h) = monitor_work_area_bounds(mon_w, mon_h);
-            let mut sizes = Vec::new();
-
-            for &count in &[1usize, 2, 5, 15] {
-                let specs = phone_specs(count);
-                let (w, h) = compute_ideal_window_size(&specs, mon_w, mon_h);
-                assert!(
-                    w <= max_w + 0.5 && w <= mon_w,
-                    "mon={mon_w}x{mon_h} count={count}: width {w} overflowed work area {max_w}"
-                );
-                assert!(
-                    h <= max_h + 0.5 && h <= mon_h,
-                    "mon={mon_w}x{mon_h} count={count}: height {h} overflowed work area {max_h}"
-                );
-
-                // Every tile laid out inside the computed window fits with zero overlap.
-                let tiles = compute_grid_layout(w, h, &specs);
-                assert_eq!(tiles.len(), count);
-                for (i, a) in tiles.iter().enumerate() {
-                    assert!(a.bezel_rect.x >= 0.0 && a.bezel_rect.right() <= w + 0.5);
-                    assert!(a.bezel_rect.y >= 0.0 && a.bezel_rect.bottom() <= h + 0.5);
-                    for b in &tiles[i + 1..] {
-                        assert!(
-                            !a.bezel_rect.intersects(b.bezel_rect),
-                            "overlap at count={count} on {mon_w}x{mon_h}"
-                        );
-                    }
-                }
-                sizes.push((count, w, h));
-            }
-
-            // 1 -> 2 grows wider; 2 -> 1 returns to exact single-phone size.
-            assert!(sizes[1].1 > sizes[0].1, "2 phones should be wider than 1");
-            let (back_w, back_h) = compute_ideal_window_size(&phone_specs(1), mon_w, mon_h);
-            assert_eq!((back_w, back_h), (sizes[0].1, sizes[0].2));
-        }
-    }
-
-    #[test]
-    fn approval_pill_hit_testing_distinguishes_approve_dismiss_body_and_outside_across_grids() {
-        for &count in &[1usize, 5, 15] {
-            let specs = phone_specs(count);
-            let (vw, vh) = compute_ideal_window_size(&specs, 1440.0, 900.0);
-            let tiles = compute_grid_layout(vw, vh, &specs);
-            assert_eq!(tiles.len(), count);
-
-            for tile in &tiles {
-                let r = tile.approval_pill_rect;
-                assert!(
-                    r.x >= tile.screen_rect.x && r.right() <= tile.screen_rect.right() + 0.5,
-                    "count={count}: approval pill x out of screen bounds"
-                );
-                assert!(
-                    r.y >= tile.screen_rect.y && r.bottom() <= tile.screen_rect.bottom() + 0.5,
-                    "count={count}: approval pill y out of screen bounds"
-                );
-
-                // Green Approve check center -> Approve
-                let (ax, ay) = tile.approval_approve_center();
-                assert_eq!(
-                    tile.hit_test_approval_pill(ax, ay),
-                    Some(ApprovalPillAction::Approve)
-                );
-
-                // Subtle Dismiss X center -> Dismiss
-                let (dx, dy) = tile.approval_dismiss_center();
-                assert_eq!(
-                    tile.hit_test_approval_pill(dx, dy),
-                    Some(ApprovalPillAction::Dismiss)
-                );
-
-                // Left indicator / pill body -> ConsumeOnly (blocks tap leakage!)
-                let body_x = r.x + r.h * 0.5;
-                let body_y = r.y + r.h * 0.5;
-                assert_eq!(
-                    tile.hit_test_approval_pill(body_x, body_y),
-                    Some(ApprovalPillAction::ConsumeOnly)
-                );
-
-                // Center of screen well above the bottom pill -> None
-                let screen_cx = tile.screen_rect.x + tile.screen_rect.w * 0.5;
-                let screen_cy = tile.screen_rect.y + tile.screen_rect.h * 0.35;
-                assert_eq!(tile.hit_test_approval_pill(screen_cx, screen_cy), None);
-            }
-        }
+        let screen_cx = tile.screen_rect.x + tile.screen_rect.w * 0.5;
+        let screen_cy = tile.screen_rect.y + tile.screen_rect.h * 0.35;
+        assert_eq!(tile.hit_test_approval_pill(screen_cx, screen_cy), None);
     }
 }
