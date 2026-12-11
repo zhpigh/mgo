@@ -55,10 +55,10 @@ const UNIFORM_STRIDE: usize = 256;
 pub const IDLE_TOP_TRIGGER_ALPHA: f32 = 0.004;
 /// Maximum obsidian fill opacity of the single hover-bloom frame at `hover_progress == 1.0`.
 pub const HOVER_FRAME_FILL_ALPHA: f32 = 0.94;
-/// Constant subtle translucent white glass hairline opacity (`rgba(255, 255, 255, 0.16)`) tracing
-/// the outer edge of the single unified bloom frame at ALL progress values `p in [0.0..=1.0]`:
-/// hugs `screen_rect` tightly at idle (`p == 0.0`) and expands seamlessly outward with the dark
-/// border as `p: 0.0 -> 1.0`.
+/// Default subtle translucent white glass hairline opacity (`rgba(255, 255, 255, 0.16)`) for Idle
+/// state on THE ONE AND ONLY 1.0pt continuous hairline tracing the outer edge of the unified bloom
+/// frame at ALL progress values `p in [0.0..=1.0]`: hugs `screen_rect` tightly at idle (`p == 0.0`)
+/// and expands seamlessly outward with the dark border as `p: 0.0 -> 1.0`.
 pub const HOVER_FRAME_BORDER_ALPHA: f32 = 0.16;
 /// Subtle outer hairline width in logical points on the single unified bloom frame.
 pub const HOVER_FRAME_BORDER_WIDTH: f32 = 1.0;
@@ -1045,9 +1045,6 @@ impl SurfaceRenderer {
 
         // 1. Zero-bezel idle phone screen + single unified bloom-on-hover dark obsidian frame.
         if let (Some(tile), Some(tile_layout)) = (tile, layout.tile.as_ref()) {
-            let (rim, border_w) =
-                resolve_bezel_rim_style(&tile.owner, tile.reconnecting, self.surface_is_srgb);
-
             // 1a. When hovered (`hover_progress > 0.0`), ONE single unified dark obsidian frame
             //     body (`fill alpha = 0.94 * p`, ZERO dark border at idle `p == 0.0`!) smoothly
             //     blooms outward (+6pt sides/bottom) & upward (+36pt top) behind `screen_rect`
@@ -1077,35 +1074,32 @@ impl SurfaceRenderer {
 
             // 1b. Stationary 100% unobstructed live video screen clipped to hardware-exact 4-corner
             //     `screen_radii` (`x = 6, y = 36, w = window_w - 12, h = window_h - 42`; NEVER
-            //     moves a single pixel, and NEVER clips square-corner status-bar icons!).
+            //     moves a single pixel, NEVER draws an inner border of its own, and NEVER clips
+            //     square-corner status-bar icons!).
             let screen_tex = if self.video_texture.is_some() {
                 TexKind::Video
             } else {
                 TexKind::Dummy
             };
             draws.push((
-                build_screen_quad_uniform(
-                    logical_w,
-                    logical_h,
-                    tile_layout,
-                    rim,
-                    border_w,
-                    chrome.scale_factor,
-                ),
+                build_screen_quad_uniform(logical_w, logical_h, tile_layout, chrome.scale_factor),
                 screen_tex,
             ));
 
-            // 1c. ONE single continuous subtle translucent white glass hairline
-            //     (`rgba(255, 255, 255, 0.16)`, 1.0pt) ALWAYS tracing the exact outer edge of the
-            //     unified bloom frame across ALL `p in [0.0..=1.0]`:
+            // 1c. THE ONE AND ONLY continuous 1.0pt hairline carrying the current ownership/status
+            //     color (white Idle, green Human, blue AI, amber Reconnecting) ALWAYS tracing the
+            //     exact outer edge of the unified bloom frame across ALL `p in [0.0..=1.0]`:
             //     - At idle (`p == 0.0`): hugs `screen_rect` tightly with exact `screen_radii`!
-            //     - On hover (`p: 0.0 -> 1.0`): expands seamlessly outward with the dark border!
+            //     - On hover (`p: 0.0 -> 1.0`): that exact same single hairline expands seamlessly
+            //       outward with the dark border — ZERO inner second border ever!
             if chrome.layout.bezel_rect.w > 1.0 && chrome.layout.bezel_rect.h > 1.0 {
                 draws.push((
                     build_hover_frame_hairline_uniform(
                         logical_w,
                         logical_h,
                         chrome,
+                        &tile.owner,
+                        tile.reconnecting,
                         self.surface_is_srgb,
                     ),
                     TexKind::Dummy,
@@ -1259,11 +1253,17 @@ pub fn should_render_approval_pill(tile: &TileSnapshot, now: u64) -> bool {
         .is_some_and(|p| is_pending_approval_active(p, now))
 }
 
-/// Resolves the optional razor-thin focus edge accent RGBA color and logical stroke width
-/// drawn strictly on the rounded phone screen edge:
-/// - Idle: `([0, 0, 0, 0], 0.0)` — ZERO border, pure floating rounded glass phone display!
-/// - Human-focused / AI-controlled / Reconnecting: razor-thin `1.0pt` translucent edge accent
-///   on the screen edge only (NEVER a thick black bezel).
+/// Resolves THE ONE AND ONLY 1.0pt continuous hairline RGBA color and logical stroke width
+/// traced around the single unified bloom-on-hover frame (`unified_bezel_at(p)`) across ALL
+/// `hover_progress in [0.0..=1.0]`:
+/// - Reconnecting: `rgba(245, 176, 65, 0.62)` (amber)
+/// - AI-controlled (`ControlOwner::Ai`): `rgba(96, 184, 244, 0.58)` (AI blue)
+/// - Human-focused (`ControlOwner::Human`): `rgba(52, 199, 138, 0.58)` (Human green)
+/// - Idle (`ControlOwner::Idle`): `rgba(255, 255, 255, 0.16)` (subtle translucent white glass)
+///
+/// At idle (`p == 0.0`) this single hairline hugs `screen_rect` tightly with exact hardware
+/// `screen_radii`; on hover (`p: 0.0 -> 1.0`) the exact same hairline expands smoothly outward
+/// along the dark frame perimeter while `screen_rect` NEVER draws an inner border of its own.
 pub fn resolve_bezel_rim_style(
     owner: &ControlOwner,
     reconnecting: bool,
@@ -1274,13 +1274,16 @@ pub fn resolve_bezel_rim_style(
     };
 
     if reconnecting {
-        return (color(245, 176, 65, 0.62), 1.0);
+        return (color(245, 176, 65, 0.62), HOVER_FRAME_BORDER_WIDTH);
     }
 
     match owner {
-        ControlOwner::Idle => ([0.0, 0.0, 0.0, 0.0], 0.0),
-        ControlOwner::Ai { .. } => (color(96, 184, 244, 0.58), 1.0),
-        ControlOwner::Human { .. } => (color(52, 199, 138, 0.58), 1.0),
+        ControlOwner::Idle => (
+            color(255, 255, 255, HOVER_FRAME_BORDER_ALPHA),
+            HOVER_FRAME_BORDER_WIDTH,
+        ),
+        ControlOwner::Ai { .. } => (color(96, 184, 244, 0.58), HOVER_FRAME_BORDER_WIDTH),
+        ControlOwner::Human { .. } => (color(52, 199, 138, 0.58), HOVER_FRAME_BORDER_WIDTH),
     }
 }
 
@@ -1342,16 +1345,19 @@ fn build_top_hover_hit_floor_uniform(
 }
 
 /// Builds the canonical Mode 3 single bloom-on-hover dark obsidian frame uniform for a live phone
-/// window with ONE continuous subtle white hairline across ALL `p in [0.0..=1.0]`:
-/// - `progress == 0.0`: `fill_color.a == 0.0` (ZERO black border!), `border_color.a == 0.16`
-///   (subtle translucent white glass edge), `rect == screen_rect`, `corner_radii == screen_radii`!
-/// - `progress == 1.0`: `fill_color.a == 0.94`, `border_color.a == 0.16` (the EXACT SAME hairline
-///   expanded outward), `rect == (0, 0, window_w, window_h)`, `top_r == 12.0`,
+/// window with ONE continuous 1.0pt state-colored hairline across ALL `p in [0.0..=1.0]`:
+/// - `progress == 0.0`: `fill_color.a == 0.0` (ZERO black border!), `border_color` carries the
+///   exact current ownership/status color (white Idle `0.16`, green Human `0.58`, blue AI `0.58`,
+///   amber Reconnecting `0.62`), `rect == screen_rect`, `corner_radii == screen_radii`!
+/// - `progress == 1.0`: `fill_color.a == 0.94`, `border_color` is THE EXACT SAME state-colored
+///   hairline expanded outward, `rect == (0, 0, window_w, window_h)`, `top_r == 12.0`,
 ///   `bottom_r == screen_bottom_r + 6.0`.
 fn build_hover_frame_uniform(
     logical_w: f32,
     logical_h: f32,
     chrome: OuterChromeRenderState<'_>,
+    owner: &ControlOwner,
+    reconnecting: bool,
     surface_is_srgb: bool,
 ) -> QuadUniform {
     let progress = chrome.alpha.clamp(0.0, 1.0);
@@ -1360,45 +1366,61 @@ fn build_hover_frame_uniform(
         HOVER_FRAME_FILL_ALPHA * progress,
         surface_is_srgb,
     );
-    let border = srgb_rgba_for_surface([255, 255, 255], HOVER_FRAME_BORDER_ALPHA, surface_is_srgb);
+    let (border, border_w) = resolve_bezel_rim_style(owner, reconnecting, surface_is_srgb);
     build_unified_bezel_uniform(
         logical_w,
         logical_h,
         chrome,
         fill,
         border,
-        HOVER_FRAME_BORDER_WIDTH,
+        border_w,
         surface_is_srgb,
     )
 }
 
 /// Body-only pass of the single bloom-on-hover frame drawn behind `screen_rect` when `p > 0.0`
-/// (with `border_color.a == 0.0` so the single continuous white hairline is rendered cleanly once
-/// on top by [`build_hover_frame_hairline_uniform`]).
+/// (with `border_color.a == 0.0` and `border_width == 0.0` so the single continuous state-colored
+/// hairline is rendered cleanly once on top by [`build_hover_frame_hairline_uniform`]).
 fn build_hover_frame_body_uniform(
     logical_w: f32,
     logical_h: f32,
     chrome: OuterChromeRenderState<'_>,
     surface_is_srgb: bool,
 ) -> QuadUniform {
-    let mut u = build_hover_frame_uniform(logical_w, logical_h, chrome, surface_is_srgb);
+    let mut u = build_hover_frame_uniform(
+        logical_w,
+        logical_h,
+        chrome,
+        &ControlOwner::Idle,
+        false,
+        surface_is_srgb,
+    );
     u.border_color = [0.0; 4];
     u.viewport[2] = 0.0;
     u
 }
 
-/// Single continuous 1.0pt translucent white glass hairline (`rgba(255, 255, 255, 0.16)`) tracing
-/// the exact outer edge of `unified_bezel_at(p)` at ALL `p in [0.0..=1.0]` (`fill_color.a == 0.0`,
-/// zero traffic-light overdraw). Drawn after the video screen so at `p == 0.0..0.17` the hairline
-/// tightly hugs `screen_rect` without being occluded and expands seamlessly outward with the dark
-/// bloom frame.
+/// THE ONE AND ONLY continuous 1.0pt hairline carrying the current ownership/status color
+/// (white Idle, green Human, blue AI, amber Reconnecting) tracing the exact outer edge of
+/// `unified_bezel_at(p)` at ALL `p in [0.0..=1.0]` (`fill_color.a == 0.0`, zero traffic-light
+/// overdraw). Drawn after the borderless video screen so at `p == 0.0` the hairline tightly hugs
+/// `screen_rect` without being occluded and expands seamlessly outward with the dark bloom frame.
 fn build_hover_frame_hairline_uniform(
     logical_w: f32,
     logical_h: f32,
     chrome: OuterChromeRenderState<'_>,
+    owner: &ControlOwner,
+    reconnecting: bool,
     surface_is_srgb: bool,
 ) -> QuadUniform {
-    let mut u = build_hover_frame_uniform(logical_w, logical_h, chrome, surface_is_srgb);
+    let mut u = build_hover_frame_uniform(
+        logical_w,
+        logical_h,
+        chrome,
+        owner,
+        reconnecting,
+        surface_is_srgb,
+    );
     u.fill_color = [0.0; 4];
     // Suppress duplicate traffic-light draw in the hairline pass (body pass draws traffic lights).
     u.params[2] = 0.0;
@@ -1407,12 +1429,14 @@ fn build_hover_frame_hairline_uniform(
     u
 }
 
+/// Stationary live phone video screen quad (Mode 1). ALWAYS emits `border_color = [0.0; 4]` and
+/// `border_w = 0.0` so `screen_rect` NEVER draws an inner border of its own — ownership/status
+/// color is carried exclusively by the single continuous hairline in
+/// [`build_hover_frame_hairline_uniform`].
 fn build_screen_quad_uniform(
     logical_w: f32,
     logical_h: f32,
     tile_layout: &TileLayout,
-    rim_color: [f32; 4],
-    rim_width: f32,
     scale_factor: f32,
 ) -> QuadUniform {
     QuadUniform {
@@ -1421,10 +1445,10 @@ fn build_screen_quad_uniform(
             logical_w,
             logical_h,
             tile_layout.screen_radii.max_radius(),
-            rim_width.max(0.0),
+            0.0,
         ],
         fill_color: [0.0, 0.0, 0.0, 1.0],
-        border_color: rim_color,
+        border_color: [0.0; 4],
         params: [1.0, 0.0, 1.0, 0.0],
         extra: [scale_factor.max(1.0), 0.0, 0.0, 0.0],
         corner_radii: tile_layout.screen_radii.to_wgsl_vec4(),
@@ -1742,38 +1766,56 @@ mod tests {
 
     #[test]
     fn bezel_rim_style_distinguishes_idle_ai_human_and_reconnecting() {
-        let idle = resolve_bezel_rim_style(&ControlOwner::Idle, false, true);
-        let ai = resolve_bezel_rim_style(
-            &ControlOwner::Ai {
-                lease_id: Uuid::new_v4(),
-                actor: "agent".to_string(),
-                acquired_at_ms: 1,
-            },
-            false,
-            true,
-        );
-        let human = resolve_bezel_rim_style(
-            &ControlOwner::Human {
-                reason: "tap".to_string(),
-                since_ms: 2,
-            },
-            false,
-            true,
-        );
-        let reconnecting = resolve_bezel_rim_style(&ControlOwner::Idle, true, true);
-        assert_eq!(idle.1, 0.0, "idle state must have zero border stroke");
-        assert_eq!(idle.0[3], 0.0, "idle state must have zero border alpha");
-        assert_eq!(ai.1, 1.0);
-        assert_eq!(human.1, 1.0);
-        assert_eq!(reconnecting.1, 1.0);
-        assert!(ai.0[3] <= 0.65, "AI rim must stay translucent and minimal");
-        assert!(
-            human.0[3] <= 0.65,
-            "Human rim must stay translucent and minimal"
-        );
+        let idle = resolve_bezel_rim_style(&ControlOwner::Idle, false, false);
+        let ai_owner = ControlOwner::Ai {
+            lease_id: Uuid::new_v4(),
+            actor: "agent".to_string(),
+            acquired_at_ms: 1,
+        };
+        let human_owner = ControlOwner::Human {
+            reason: "tap".to_string(),
+            since_ms: 2,
+        };
+        let ai = resolve_bezel_rim_style(&ai_owner, false, false);
+        let human = resolve_bezel_rim_style(&human_owner, false, false);
+        let reconnecting_idle = resolve_bezel_rim_style(&ControlOwner::Idle, true, false);
+        let reconnecting_human = resolve_bezel_rim_style(&human_owner, true, false);
+        let reconnecting_ai = resolve_bezel_rim_style(&ai_owner, true, false);
+
+        assert_eq!(idle.1, HOVER_FRAME_BORDER_WIDTH);
+        assert_eq!(ai.1, HOVER_FRAME_BORDER_WIDTH);
+        assert_eq!(human.1, HOVER_FRAME_BORDER_WIDTH);
+        assert_eq!(reconnecting_idle.1, HOVER_FRAME_BORDER_WIDTH);
+
+        // Idle: translucent white glass hairline rgba(255, 255, 255, 0.16)
+        assert!((idle.0[0] - 1.0).abs() < 1e-5);
+        assert!((idle.0[1] - 1.0).abs() < 1e-5);
+        assert!((idle.0[2] - 1.0).abs() < 1e-5);
+        assert!((idle.0[3] - HOVER_FRAME_BORDER_ALPHA).abs() < 1e-5);
+
+        // AI: blue rgba(96, 184, 244, 0.58)
+        assert!((ai.0[0] - 96.0 / 255.0).abs() < 1e-5);
+        assert!((ai.0[1] - 184.0 / 255.0).abs() < 1e-5);
+        assert!((ai.0[2] - 244.0 / 255.0).abs() < 1e-5);
+        assert!((ai.0[3] - 0.58).abs() < 1e-5);
+
+        // Human: green rgba(52, 199, 138, 0.58)
+        assert!((human.0[0] - 52.0 / 255.0).abs() < 1e-5);
+        assert!((human.0[1] - 199.0 / 255.0).abs() < 1e-5);
+        assert!((human.0[2] - 138.0 / 255.0).abs() < 1e-5);
+        assert!((human.0[3] - 0.58).abs() < 1e-5);
+
+        // Reconnecting overrides owner: amber rgba(245, 176, 65, 0.62)
+        assert!((reconnecting_idle.0[0] - 245.0 / 255.0).abs() < 1e-5);
+        assert!((reconnecting_idle.0[1] - 176.0 / 255.0).abs() < 1e-5);
+        assert!((reconnecting_idle.0[2] - 65.0 / 255.0).abs() < 1e-5);
+        assert!((reconnecting_idle.0[3] - 0.62).abs() < 1e-5);
+        assert_eq!(reconnecting_idle, reconnecting_human);
+        assert_eq!(reconnecting_idle, reconnecting_ai);
+
         assert_ne!(idle.0, ai.0);
         assert_ne!(ai.0, human.0);
-        assert_ne!(human.0, reconnecting.0);
+        assert_ne!(human.0, reconnecting_idle.0);
     }
 
     #[test]
@@ -1881,9 +1923,9 @@ mod tests {
                     .intersects(tile.screen_rect)
             );
 
-            // Stationary live video screen quad: exact (6, 36, vw-12, vh-42), exact 4-corner WGSL radii!
-            let (idle_rim, idle_rim_w) = resolve_bezel_rim_style(&ControlOwner::Idle, false, false);
-            let u_screen = build_screen_quad_uniform(vw, vh, tile, idle_rim, idle_rim_w, 2.0);
+            // Stationary live video screen quad: exact (6, 36, vw-12, vh-42), exact 4-corner WGSL radii,
+            // ALWAYS borderless (`viewport[3] == 0.0`, `border_color == [0.0; 4]`)!
+            let u_screen = build_screen_quad_uniform(vw, vh, tile, 2.0);
             assert_eq!(u_screen.params[0], 1.0);
             assert!((u_screen.rect[0] - FRAME_PAD).abs() < 1e-4);
             assert!((u_screen.rect[1] - OUTER_HEADER_HEIGHT).abs() < 1e-4);
@@ -1891,7 +1933,7 @@ mod tests {
             assert!((u_screen.rect[3] - (vh - OUTER_HEADER_HEIGHT - FRAME_PAD)).abs() < 1e-4);
             assert_eq!(u_screen.corner_radii, tile.screen_radii.to_wgsl_vec4());
             assert_eq!(u_screen.viewport[3], 0.0);
-            assert_eq!(u_screen.border_color[3], 0.0);
+            assert_eq!(u_screen.border_color, [0.0; 4]);
 
             // 1. Idle (`progress == 0.0`): ZERO dark border (`fill_color.a == 0.0`), while ONE
             //    continuous subtle translucent white hairline (`rgba(255, 255, 255, 0.16)`) hugs
@@ -1904,7 +1946,8 @@ mod tests {
                 pinned: false,
                 hovered_nav_button: None,
             };
-            let u_idle = build_hover_frame_uniform(vw, vh, idle_state, false);
+            let u_idle =
+                build_hover_frame_uniform(vw, vh, idle_state, &ControlOwner::Idle, false, false);
             assert_eq!(u_idle.params, [3.0, 0.0, 0.0, 0.0]);
             assert_eq!(u_idle.fill_color[3], 0.0);
             assert!((u_idle.border_color[0] - 1.0).abs() < 1e-5);
@@ -1917,7 +1960,14 @@ mod tests {
             assert_eq!(u_idle.viewport[2], HOVER_FRAME_BORDER_WIDTH);
             assert_eq!(u_idle.viewport[3], 2.0);
 
-            let u_idle_hairline = build_hover_frame_hairline_uniform(vw, vh, idle_state, false);
+            let u_idle_hairline = build_hover_frame_hairline_uniform(
+                vw,
+                vh,
+                idle_state,
+                &ControlOwner::Idle,
+                false,
+                false,
+            );
             assert_eq!(u_idle_hairline.fill_color[3], 0.0);
             assert!((u_idle_hairline.border_color[3] - HOVER_FRAME_BORDER_ALPHA).abs() < 1e-5);
             assert_eq!(u_idle_hairline.rect, u_screen.rect);
@@ -1937,7 +1987,8 @@ mod tests {
                 pinned: false,
                 hovered_nav_button: None,
             };
-            let u_mid = build_hover_frame_uniform(vw, vh, mid_state, false);
+            let u_mid =
+                build_hover_frame_uniform(vw, vh, mid_state, &ControlOwner::Idle, false, false);
             assert!((u_mid.fill_color[3] - HOVER_FRAME_FILL_ALPHA * 0.5).abs() < 1e-5);
             assert!((u_mid.border_color[3] - HOVER_FRAME_BORDER_ALPHA).abs() < 1e-5);
             assert!((u_mid.rect[0] - FRAME_PAD * 0.5).abs() < 1e-4);
@@ -1973,7 +2024,8 @@ mod tests {
                 pinned: false,
                 hovered_nav_button: None,
             };
-            let u_full = build_hover_frame_uniform(vw, vh, full_state, false);
+            let u_full =
+                build_hover_frame_uniform(vw, vh, full_state, &ControlOwner::Idle, false, false);
             assert_eq!(u_full.params, [3.0, 0.0, 1.0, 1.0]);
             assert!((u_full.fill_color[3] - HOVER_FRAME_FILL_ALPHA).abs() < 1e-5);
             assert!((u_full.border_color[3] - HOVER_FRAME_BORDER_ALPHA).abs() < 1e-5);
@@ -2090,7 +2142,7 @@ mod tests {
                 pinned,
                 hovered_nav_button: None,
             };
-            let u = build_hover_frame_uniform(vw, vh, state, true);
+            let u = build_hover_frame_uniform(vw, vh, state, &ControlOwner::Idle, false, true);
             assert_eq!(u.params[0], 3.0);
             assert_eq!(u.params[3], expected_flag);
         }
@@ -2140,5 +2192,145 @@ mod tests {
             hovered_nav_button: None,
         };
         assert!(build_top_nav_buttons_uniform(vw, vh, placeholder_state, true).is_none());
+    }
+
+    #[test]
+    fn unified_single_border_carries_ownership_color_with_zero_inner_screen_border() {
+        let spec = TileSpec {
+            device_id: "ios:12pro".to_string(),
+            device_width: 1170,
+            device_height: 2532,
+            platform: Some(Platform::Ios),
+            is_desktop: false,
+            display_corner_radii_px: Some([142.0; 4]),
+        };
+        let (vw, vh) = compute_ideal_window_size(Some(&spec), 1440.0, 900.0);
+        let wl = compute_window_layout(vw, vh, Some(&spec));
+        let tile = wl.tile.as_ref().expect("phone tile");
+
+        let cases = [
+            (
+                "idle",
+                ControlOwner::Idle,
+                false,
+                [1.0, 1.0, 1.0, HOVER_FRAME_BORDER_ALPHA],
+            ),
+            (
+                "human",
+                ControlOwner::Human {
+                    reason: "tap".to_string(),
+                    since_ms: 100,
+                },
+                false,
+                [52.0 / 255.0, 199.0 / 255.0, 138.0 / 255.0, 0.58],
+            ),
+            (
+                "ai",
+                ControlOwner::Ai {
+                    lease_id: Uuid::new_v4(),
+                    actor: "agent".to_string(),
+                    acquired_at_ms: 200,
+                },
+                false,
+                [96.0 / 255.0, 184.0 / 255.0, 244.0 / 255.0, 0.58],
+            ),
+            (
+                "reconnecting",
+                ControlOwner::Human {
+                    reason: "tap".to_string(),
+                    since_ms: 300,
+                },
+                true,
+                [245.0 / 255.0, 176.0 / 255.0, 65.0 / 255.0, 0.62],
+            ),
+        ];
+
+        for (label, owner, reconnecting, expected_rgba) in cases {
+            // 1. Live video screen quad ALWAYS has zero border (no inner status rim ever!).
+            let u_screen = build_screen_quad_uniform(vw, vh, tile, 2.0);
+            assert_eq!(
+                u_screen.viewport[3], 0.0,
+                "{label}: screen quad must always have border_w == 0.0"
+            );
+            assert_eq!(
+                u_screen.border_color, [0.0; 4],
+                "{label}: screen quad must always have transparent border_color"
+            );
+
+            // 2. Single continuous hairline at idle (p == 0.0, hugging screen_rect) and expanded
+            //    hover (p == 1.0, outer frame) carries the EXACT SAME ownership/status color.
+            let idle_chrome = OuterChromeRenderState {
+                layout: &wl.chrome,
+                alpha: 0.0,
+                scale_factor: 2.0,
+                hovering_traffic_lights: false,
+                pinned: false,
+                hovered_nav_button: None,
+            };
+            let hover_chrome = OuterChromeRenderState {
+                layout: &wl.chrome,
+                alpha: 1.0,
+                scale_factor: 2.0,
+                hovering_traffic_lights: true,
+                pinned: false,
+                hovered_nav_button: None,
+            };
+
+            let u_body = build_hover_frame_body_uniform(vw, vh, hover_chrome, false);
+            assert_eq!(
+                u_body.viewport[2], 0.0,
+                "{label}: frame body pass must suppress border width"
+            );
+            assert_eq!(
+                u_body.border_color, [0.0; 4],
+                "{label}: frame body pass must suppress border color"
+            );
+
+            let u_idle_hairline = build_hover_frame_hairline_uniform(
+                vw,
+                vh,
+                idle_chrome,
+                &owner,
+                reconnecting,
+                false,
+            );
+            let u_hover_hairline = build_hover_frame_hairline_uniform(
+                vw,
+                vh,
+                hover_chrome,
+                &owner,
+                reconnecting,
+                false,
+            );
+
+            for (phase, u) in [("p=0.0", u_idle_hairline), ("p=1.0", u_hover_hairline)] {
+                assert_eq!(
+                    u.fill_color, [0.0; 4],
+                    "{label} {phase}: hairline pass must have zero fill"
+                );
+                assert_eq!(
+                    u.viewport[2], HOVER_FRAME_BORDER_WIDTH,
+                    "{label} {phase}: hairline width must be 1.0pt"
+                );
+                for (ch, (&got, &expected)) in
+                    u.border_color.iter().zip(expected_rgba.iter()).enumerate()
+                {
+                    assert!(
+                        (got - expected).abs() < 1e-5,
+                        "{label} {phase}: channel {ch} got {got} expected {expected}"
+                    );
+                }
+            }
+
+            // Geometry: hugs screen_rect at p == 0.0, expands to full outer frame at p == 1.0,
+            // with IDENTICAL border_color across the entire bloom transition.
+            assert_eq!(u_idle_hairline.rect, u_screen.rect);
+            assert_eq!(
+                u_idle_hairline.corner_radii,
+                tile.screen_radii.to_wgsl_vec4()
+            );
+            assert_eq!(u_hover_hairline.rect, [0.0, 0.0, vw, vh]);
+            assert_eq!(u_idle_hairline.border_color, u_hover_hairline.border_color);
+        }
     }
 }
