@@ -52,6 +52,9 @@ pub const DEFAULT_IOS_SELF_PORT: u16 = 8187;
 pub const DEFAULT_HARMONY_SELF_PORT: u16 = 17333;
 /// Maximum JSON-line frame size accepted from a local mobile self-control bridge (16 MiB).
 pub const MAX_MOBILE_BRIDGE_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Bounded I/O timeout for real on-device screenshot, UI tree, and action bridge calls
+/// (real Android 12 `screencap -p` can exceed 3s on mid-range SoCs).
+const MOBILE_BRIDGE_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Newline-delimited JSON request sent over loopback to Android / HarmonyOS on-device bridges.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -335,7 +338,7 @@ impl AndroidSelfBackend {
         let resp = send_json_line_request(
             addr,
             &MobileBridgeRequest::Screenshot,
-            Duration::from_secs(3),
+            MOBILE_BRIDGE_IO_TIMEOUT,
         )
         .await
         .map_err(|e| match e {
@@ -466,7 +469,7 @@ impl ControlBackend for AndroidSelfBackend {
         }
         let addr = self.require_endpoint()?;
         let resp =
-            send_json_line_request(addr, &MobileBridgeRequest::UiTree, Duration::from_secs(3))
+            send_json_line_request(addr, &MobileBridgeRequest::UiTree, MOBILE_BRIDGE_IO_TIMEOUT)
                 .await
                 .map_err(|e| match e {
                     BridgeIoError::PreSend(m) | BridgeIoError::PostSend(m) => {
@@ -532,7 +535,7 @@ impl ControlBackend for AndroidSelfBackend {
             &MobileBridgeRequest::Action {
                 action: action.clone(),
             },
-            Duration::from_secs(5),
+            MOBILE_BRIDGE_IO_TIMEOUT,
         )
         .await
         {
@@ -936,7 +939,7 @@ impl HarmonySelfBackend {
         let resp = send_json_line_request(
             addr,
             &MobileBridgeRequest::Screenshot,
-            Duration::from_secs(3),
+            MOBILE_BRIDGE_IO_TIMEOUT,
         )
         .await
         .map_err(|e| match e {
@@ -1066,7 +1069,7 @@ impl ControlBackend for HarmonySelfBackend {
         }
         let addr = self.require_endpoint()?;
         let resp =
-            send_json_line_request(addr, &MobileBridgeRequest::UiTree, Duration::from_secs(3))
+            send_json_line_request(addr, &MobileBridgeRequest::UiTree, MOBILE_BRIDGE_IO_TIMEOUT)
                 .await
                 .map_err(|e| match e {
                     BridgeIoError::PreSend(m) | BridgeIoError::PostSend(m) => {
@@ -1132,7 +1135,7 @@ impl ControlBackend for HarmonySelfBackend {
             &MobileBridgeRequest::Action {
                 action: action.clone(),
             },
-            Duration::from_secs(5),
+            MOBILE_BRIDGE_IO_TIMEOUT,
         )
         .await
         {
