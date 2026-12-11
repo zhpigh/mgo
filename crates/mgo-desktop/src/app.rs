@@ -10,10 +10,12 @@
 //! - Every `WindowEvent` (`CursorMoved`, `CursorLeft`, `MouseInput`, `MouseWheel`, `KeyboardInput`,
 //!   `ModifiersChanged`, `Focused`, `Resized`, `ScaleFactorChanged`, `RedrawRequested`,
 //!   `CloseRequested`) routes strictly by `WindowId` to `windows.get_mut(&window_id)`.
-//! - Hovering Window A's top 36pt header band or 5pt top bezel lip smoothly extends ONLY Window A's
-//!   single phone bezel upward from `y = 36.0` to `y = 0.0` while fading in macOS traffic lights
-//!   (`160ms` ease-out cubic reveal, `180ms` ease-in-out hide, zero idle redraws once settled,
-//!   ZERO second outer wrapper layer); Window B remains completely idle (`hover_progress == 0.0`).
+//! - Hovering Window A's top 36pt header strip (`y < 36.0`, strictly above `screen_rect`)
+//!   smoothly blooms ONLY Window A's single unified dark obsidian frame outward (`+6pt` sides &
+//!   bottom, `+36pt` top) from the stationary zero-bezel phone display while fading in macOS
+//!   traffic lights (`160ms` ease-out cubic reveal, `180ms` ease-in-out hide, zero idle redraws
+//!   once settled, ZERO black border in idle, ZERO nested second frame!); Window B remains
+//!   completely idle (`hover_progress == 0.0`).
 //! - Clicking Red close (or `CloseRequested` / `Cmd+W`) closes ONLY that phone window, detaches
 //!   its session, suppresses hotplug reopening while still plugged in (reopening cleanly after
 //!   physical unplug + replug), leaves all other phone windows untouched, and exits the app cleanly
@@ -291,10 +293,10 @@ pub enum PointerPressOutcome {
 }
 
 /// Routes a left-button press cleanly within ONE phone window with strict priority:
-/// 1. External top outer header (`header_rect` — strictly above the phone bezel, ZERO screen overlap)
+/// 1. External top outer header (`header_rect` — strictly `y < 36.0`, ZERO screen overlap)
 /// 2. On-demand bottom high-risk approval pill (only when THIS phone has an active unexpired approval)
-/// 3. Live phone screen (`screen_rect`, including the very top status-bar pixel `y == screen_rect.y`)
-/// 4. Metallic bezel rim or revealed outer shell margin -> smooth window drag
+/// 3. Live phone screen (`screen_rect`, including the very top status-bar pixel `y == 36.0`)
+/// 4. Revealed bloom-on-hover 6pt outer frame margin (or placeholder body) -> smooth window drag
 /// 5. Idle transparent exterior -> ignore
 pub fn route_pointer_press(
     tile_snap: Option<&TileSnapshot>,
@@ -306,7 +308,7 @@ pub fn route_pointer_press(
 ) -> PointerPressOutcome {
     let (lx, ly) = physical_to_logical(cursor_phys.0, cursor_phys.1, scale_factor);
 
-    // 1. Strictly external top outer header (traffic lights + drag handle).
+    // 1. Strictly external top outer header (traffic lights + drag handle, `y < 36.0`).
     if let Some(action) = layout.chrome.hit_test_header(lx, ly) {
         return match action {
             HeaderAction::CloseWindow => PointerPressOutcome::CloseWindow,
@@ -339,10 +341,16 @@ pub fn route_pointer_press(
                 device_y: hit.device_y,
             };
         }
-        return PointerPressOutcome::DragWindow;
+        if layout
+            .tile
+            .as_ref()
+            .is_some_and(|t| t.contains_rounded_bezel(lx, ly))
+        {
+            return PointerPressOutcome::DragWindow;
+        }
     }
 
-    // 4. Revealed outer shell margin around the phone (or placeholder body) -> drag window cleanly.
+    // 4. Revealed bloom-on-hover 6pt outer frame margin (or placeholder body) -> drag window cleanly.
     if layout.tile.is_none() && layout.chrome.contains_rounded_shell(lx, ly) {
         return PointerPressOutcome::DragWindow;
     }
@@ -1860,8 +1868,8 @@ impl MirrorApp {
         let (_, _, sf) = pw.logical_viewport();
         let (lx, ly) = physical_to_logical(phys_x, phys_y, sf);
 
-        // Reveal ONLY THIS window's external macOS outer hover chrome shell when hovering
-        // THIS window's top 36pt outer header or <=5pt top bezel trigger lip!
+        // Reveal ONLY THIS window's single bloom-on-hover obsidian frame when hovering
+        // THIS window's top 36pt header strip (`y < 36.0`, strictly above `screen_rect`)!
         if pw
             .input
             .sync_hover_chrome(&pw.layout.chrome, pw.cursor_phys, sf, Instant::now())
@@ -3501,20 +3509,28 @@ mod tests {
     }
 
     #[test]
-    fn top_lip_and_header_hover_drives_single_bezel_upward_extend_and_retract_cleanly() {
-        use crate::layout::{OUTER_HEADER_HEIGHT, OUTER_SHELL_MARGIN, OUTER_SHELL_TOP_RADIUS};
+    fn top_header_hover_drives_single_frame_bloom_and_retract_with_zero_idle_bezel() {
+        use crate::layout::{
+            BEZEL_PAD, FRAME_PAD, OUTER_HEADER_HEIGHT, OUTER_SHELL_MARGIN, OUTER_SHELL_TOP_RADIUS,
+        };
 
-        assert_eq!(OUTER_SHELL_MARGIN, 0.0);
+        assert_eq!(BEZEL_PAD, 0.0);
+        assert_eq!(FRAME_PAD, 6.0);
+        assert_eq!(OUTER_SHELL_MARGIN, 6.0);
         let t0 = Instant::now();
+        let now = 15_000_000u64;
         let (vw, vh, wl) = single_phone_layout("ios:15pro", 1179, 2556);
         let tile = wl.tile.as_ref().expect("phone tile");
+        let tile_snap = make_tile_snapshot("ios:15pro", None);
         let chrome = &wl.chrome;
 
-        // Single-bezel layout invariants: zero side/bottom outer margin!
-        assert_eq!(tile.bezel_rect.x, 0.0);
-        assert!((tile.bezel_rect.w - vw).abs() < 1e-4);
-        assert!((tile.bezel_rect.y - OUTER_HEADER_HEIGHT).abs() < 1e-4);
-        assert!((tile.bezel_rect.bottom() - vh).abs() < 1e-4);
+        // Stationary zero-bezel screen geometry: (6, 36, vw - 12, vh - 42), bezel_rect == screen_rect!
+        assert!((tile.screen_rect.x - FRAME_PAD).abs() < 1e-4);
+        assert!((tile.screen_rect.y - OUTER_HEADER_HEIGHT).abs() < 1e-4);
+        assert!((tile.screen_rect.w - (vw - FRAME_PAD * 2.0)).abs() < 1e-4);
+        assert!((tile.screen_rect.h - (vh - OUTER_HEADER_HEIGHT - FRAME_PAD)).abs() < 1e-4);
+        assert_eq!(tile.bezel_rect, tile.screen_rect);
+        assert_eq!(tile.bezel_radius, tile.screen_radius);
 
         let mut st = InteractionState {
             window_focused: true,
@@ -3522,29 +3538,38 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Idle -> unified bezel sits flush at bezel_rect (y == 36, uniform bezel_radius).
+        // 1. Idle (p == 0.0) -> frame collapses flush into screen_rect with alpha == 0.0 (zero black border!).
+        assert_eq!(st.hover_chrome().alpha(), 0.0);
         let idle = chrome.unified_bezel_at(st.hover_chrome().alpha());
-        assert_eq!(idle.rect, tile.bezel_rect);
-        assert_eq!(idle.radii.top_left, tile.bezel_radius);
-        assert_eq!(idle.radii.bottom_left, tile.bezel_radius);
+        assert_eq!(idle.rect, tile.screen_rect);
+        assert_eq!(idle.radii.top_left, tile.screen_radius);
+        assert_eq!(idle.radii.bottom_left, tile.screen_radius);
 
-        // 2. Hover the 5pt top-bezel hysteresis lip (strictly above screen_rect.y) -> triggers
-        //    upward extension without overlapping any phone screen pixel!
-        let lip_pt = (
-            (tile.bezel_rect.x + tile.bezel_rect.w * 0.5) as f64 * 2.0,
-            (tile.bezel_rect.y + 2.0) as f64 * 2.0,
+        // Clicking idle transparent 6pt left margin MUST be ignored (zero dark border in idle!).
+        let left_margin_pt = (2.0_f64 * 2.0, (tile.screen_rect.y + 100.0) as f64 * 2.0);
+        assert_eq!(
+            route_pointer_press(Some(&tile_snap), &wl, 0.0, left_margin_pt, 2.0, now),
+            PointerPressOutcome::Ignore
         );
-        assert!(st.sync_hover_chrome(chrome, lip_pt, 2.0, t0));
+
+        // 2. Hover strictly inside top 36pt header strip (`y = 35.0 < 36.0`) -> triggers smooth
+        //    outward & upward single-frame bloom without touching any phone screen pixel!
+        let header_edge_pt = (
+            (tile.screen_rect.x + tile.screen_rect.w * 0.5) as f64 * 2.0,
+            (OUTER_HEADER_HEIGHT - 1.0) as f64 * 2.0,
+        );
+        assert!(st.sync_hover_chrome(chrome, header_edge_pt, 2.0, t0));
         let (p_mid, anim_mid) = st.hover_chrome.advance(t0 + Duration::from_millis(40));
         assert!(anim_mid && p_mid > 0.0 && p_mid < 1.0);
         let mid = chrome.unified_bezel_at(p_mid);
-        assert_eq!(mid.rect.x, 0.0);
-        assert!((mid.rect.w - vw).abs() < 1e-4);
-        assert!((mid.rect.bottom() - vh).abs() < 1e-4);
+        assert!(mid.rect.x > 0.0 && mid.rect.x < FRAME_PAD);
         assert!(mid.rect.y > 0.0 && mid.rect.y < OUTER_HEADER_HEIGHT);
-        assert!((mid.radii.bottom_left - tile.bezel_radius).abs() < 1e-4);
+        assert!(mid.rect.right() > tile.screen_rect.right() && mid.rect.right() < vw);
+        assert!(mid.rect.bottom() > tile.screen_rect.bottom() && mid.rect.bottom() < vh);
+        assert!((mid.radii.bottom_left - (tile.screen_radius + FRAME_PAD * p_mid)).abs() < 1e-4);
 
-        // 3. Settled at 160ms+ -> single bezel extends all the way to y == 0.0 with 12pt top corners!
+        // 3. Settled at 160ms+ -> single unified frame spans exact (0, 0, vw, vh) with 12pt top
+        //    corners and concentric `screen_radius + 6.0pt` bottom corners!
         let (p_full, anim_full) = st.hover_chrome.advance(t0 + Duration::from_millis(200));
         assert_eq!(p_full, 1.0);
         assert!(!anim_full);
@@ -3554,21 +3579,40 @@ mod tests {
         assert!((full.rect.w - vw).abs() < 1e-4);
         assert!((full.rect.h - vh).abs() < 1e-4);
         assert!((full.radii.top_left - OUTER_SHELL_TOP_RADIUS).abs() < 1e-4);
-        assert!((full.radii.bottom_left - tile.bezel_radius).abs() < 1e-4);
+        assert!((full.radii.bottom_left - (tile.screen_radius + FRAME_PAD)).abs() < 1e-4);
 
-        // 4. Moving pointer down onto the topmost pixel of screen_rect smoothly retracts back to
-        //    the exact bare phone bezel!
+        // Clicking revealed 6pt bloom frame drags the window cleanly!
+        assert_eq!(
+            route_pointer_press(Some(&tile_snap), &wl, 1.0, left_margin_pt, 2.0, now),
+            PointerPressOutcome::DragWindow
+        );
+
+        // 4. Moving pointer down onto the exact topmost pixel of screen_rect (`y == 36.0`) smoothly
+        //    retracts the bloom frame back to `p == 0.0`, restores the Retina SDF touch circle,
+        //    AND clicking `y == 36.0` ALWAYS dispatches PhoneTouch!
         let top_screen_pt = (
             (tile.screen_rect.x + tile.screen_rect.w * 0.5) as f64 * 2.0,
             tile.screen_rect.y as f64 * 2.0,
         );
+        assert_eq!(
+            route_pointer_press(Some(&tile_snap), &wl, 1.0, top_screen_pt, 2.0, now),
+            PointerPressOutcome::PhoneTouch {
+                device_id: "ios:15pro".to_string(),
+                device_x: 589,
+                device_y: 0,
+            }
+        );
         assert!(st.sync_hover_chrome(chrome, top_screen_pt, 2.0, t0 + Duration::from_millis(210)));
+        let _eff = st.sync_tile_and_cursor(Some(&tile_snap), &wl, top_screen_pt, 2.0, now);
+        assert!(!st.os_cursor_visible);
+        assert!(st.active_sdf_cursor(top_screen_pt, 2.0).is_some());
+
         let (p_retracted, anim_ret) = st.hover_chrome.advance(t0 + Duration::from_millis(420));
         assert_eq!(p_retracted, 0.0);
         assert!(!anim_ret);
         let retracted = chrome.unified_bezel_at(p_retracted);
-        assert_eq!(retracted.rect, tile.bezel_rect);
-        assert_eq!(retracted.radii.top_left, tile.bezel_radius);
-        assert_eq!(retracted.radii.bottom_left, tile.bezel_radius);
+        assert_eq!(retracted.rect, tile.screen_rect);
+        assert_eq!(retracted.radii.top_left, tile.screen_radius);
+        assert_eq!(retracted.radii.bottom_left, tile.screen_radius);
     }
 }

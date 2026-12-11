@@ -535,11 +535,13 @@ mod tests {
             assert!(!outside.state.uses_gpu_sdf());
             assert_eq!(outside.state.os_cursor_icon(), CursorIcon::Default);
 
-            // 2. Center AND very top pixel (status bar / Dynamic Island) of this independent
-            //    phone window both resolve to TouchHover (zero in-screen chrome interference!).
+            // 2. Center AND very top pixel (`y == screen_rect.y == 36.0`, status bar / Dynamic
+            //    Island) of this independent phone window both resolve to TouchHover (zero
+            //    in-screen chrome interference!).
             let cx = tile.screen_rect.x + tile.screen_rect.w * 0.5;
             for cy in [
                 tile.screen_rect.y,
+                tile.screen_rect.y + 2.0,
                 tile.screen_rect.y + tile.screen_rect.h * 0.5,
             ] {
                 let resolved = resolve_cursor_target_with_context(
@@ -606,8 +608,8 @@ mod tests {
             assert!(drag_off.touch_device_id.is_none());
             assert!(!drag_off.state.uses_gpu_sdf());
 
-            // 5. Hovering external top header, red/yellow/grey traffic lights, and top bezel rim ->
-            //    ALWAYS normal OS arrow cursor (CursorIcon::Default) & GPU SDF hidden!
+            // 5. Hovering external top header (`y < 36.0`), red/yellow/grey traffic lights, and
+            //    outer 6pt bloom margin -> ALWAYS normal OS arrow cursor & GPU SDF hidden!
             let header_points = [
                 (chrome.close_button.cx, chrome.close_button.cy),
                 (chrome.minimize_button.cx, chrome.minimize_button.cy),
@@ -617,9 +619,10 @@ mod tests {
                     chrome.header_rect.y + chrome.header_rect.h * 0.5,
                 ),
                 (
-                    tile.bezel_rect.x + tile.bezel_rect.w * 0.5,
-                    tile.bezel_rect.y + 2.0,
+                    chrome.header_rect.x + chrome.header_rect.w * 0.5,
+                    chrome.header_rect.bottom() - 0.5,
                 ),
+                (2.0, tile.screen_rect.y + tile.screen_rect.h * 0.5),
             ];
             for (hx, hy) in header_points {
                 let res = resolve_cursor_target_with_context(

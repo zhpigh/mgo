@@ -9,21 +9,25 @@
 //!   (`wgpu::Surface<'static>`, `SurfaceConfiguration`, 4 KB uniform ring buffer, and a single
 //!   RGBA video texture for that phone), so `1..=15` independent phone windows share ONE GPU
 //!   device with minimal VRAM and zero cross-window coupling.
-//! - Renders a SINGLE seamless unified dark titanium phone bezel over a fully transparent
-//!   `(0.0, 0.0, 0.0, 0.0)` surface (ZERO double-layered outer wrapper box!):
-//!   - Idle (`hover_progress == 0.0`): ONE single sleek dark titanium phone bezel (`x=0, y=36,
-//!     w=window_w, h=window_h-36`, uniform platform-accurate `bezel_radius`) hugging the rounded
-//!     phone screen cleanly, with ZERO visible top bar, ZERO traffic lights, and ZERO side/bottom
-//!     outer shell. A microscopic invisible alpha floor (`0.004 ≈ 1/255`, Mode 6) is emitted ONLY
-//!     inside the top 36pt transparent header band so macOS AppKit reliably delivers `CursorMoved`
-//!     above the phone while keeping sides/bottom strictly `alpha = 0.0`.
-//!   - Hover-extended (`hover_progress: 0.0 -> 1.0`): the EXACT SAME SINGLE BEZEL smoothly extends
-//!     upward from `y = 36.0` to `y = 0.0` (left, right, bottom edges & bottom corners NEVER move!),
-//!     its top corners smoothly interpolate from `bezel_radius` to a crisp `12.0pt` macOS rounded
-//!     square, ONE continuous `1.0pt` (or `1.25pt` focus accent) outer hairline traces the unified
-//!     bezel (ZERO double-border lines!), and the 3 Retina SDF macOS traffic lights (`#FF5F57`
-//!     close, `#FEBC2E` minimize, `#4A4A4D` disabled-zoom, with `"x"` / `"-"` hover glyphs) fade in
-//!     cleanly strictly inside the newly extended 36pt top cap while `screen_rect` stays rock-solid.
+//! - Renders a ZERO-bezel floating rounded phone display in idle state and ONE single unified
+//!   bloom-on-hover obsidian frame (authentic Apple iPhone Mirroring style) over a fully
+//!   transparent `(0.0, 0.0, 0.0, 0.0)` surface (ZERO double-layered nested box!):
+//!   - Idle (`hover_progress == 0.0`): ZERO black bezel/frame around the phone display! Only the
+//!     pure rounded live phone screen (`x=6, y=36, w=window_w-12, h=window_h-42`, platform-accurate
+//!     `screen_radius`) floats cleanly on the desktop, with ZERO visible top bar, ZERO traffic
+//!     lights, and ZERO dark border. A microscopic invisible alpha floor (`0.004 ≈ 1/255`, Mode 6)
+//!     is emitted ONLY inside the top 36pt transparent header strip (`y < 36.0`) so macOS AppKit
+//!     reliably delivers `CursorMoved` above the phone while keeping left/right/bottom 6pt margins
+//!     strictly `alpha = 0.0`.
+//!   - Hover-revealed (`hover_progress: 0.0 -> 1.0`): ONE single unified dark obsidian frame
+//!     (`fill alpha = 0.94 * p`, single subtle `1.0pt` outer hairline `alpha = 0.14 * p`, ZERO
+//!     nested inner box!) smoothly blooms outward (`+6pt` left/right/bottom) & upward (`+36pt` top)
+//!     from `screen_rect` to `(0, 0, window_w, window_h)` while its top corners interpolate from
+//!     `screen_radius` to a crisp `12.0pt` macOS rounded square, its bottom corners expand
+//!     concentrically (`screen_radius + 6.0 * p`), and the 3 Retina SDF macOS traffic lights
+//!     (`#FF5F57` close, `#FEBC2E` minimize, `#4A4A4D` disabled-zoom, with `"x"` / `"-"` hover
+//!     glyphs) fade in cleanly with `alpha = p` strictly inside the revealed 36pt top bar (`y < 36`)
+//!     while `screen_rect` stays 100% stationary.
 //!   - On-demand high-risk approval pending on THIS phone window: renders a sleek translucent
 //!     rounded-glass bottom SDF vector pill with a crisp green check button (Approve) and subtle X
 //!     button (Dismiss).
@@ -44,8 +48,15 @@ const MAX_QUADS_PER_WINDOW: usize = 16;
 const UNIFORM_STRIDE: usize = 256;
 
 /// Microscopic invisible alpha floor (`~1/255`) emitted strictly inside the idle top outer header
-/// trigger band so macOS WindowServer delivers `CursorMoved` over the transparent top gutter.
+/// trigger band (`y < 36.0`) so macOS WindowServer delivers `CursorMoved` over the transparent
+/// top gutter while keeping left/right/bottom 6pt margins strictly `alpha = 0.0`.
 pub const IDLE_TOP_TRIGGER_ALPHA: f32 = 0.004;
+/// Maximum obsidian fill opacity of the single hover-bloom frame at `hover_progress == 1.0`.
+pub const HOVER_FRAME_FILL_ALPHA: f32 = 0.94;
+/// Maximum outer 1.0pt hairline opacity of the single hover-bloom frame at `hover_progress == 1.0`.
+pub const HOVER_FRAME_BORDER_ALPHA: f32 = 0.14;
+/// Subtle outer hairline width in logical points on the single hover-bloom frame.
+pub const HOVER_FRAME_BORDER_WIDTH: f32 = 1.0;
 
 const QUAD_WGSL: &str = r#"
 struct QuadUniform {
@@ -129,11 +140,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dist = sd_rounded_box_4r(local, half_size, radii);
 
     if (mode > 2.5 && mode < 3.5) {
-        // Mode 3: Single unified dark metallic phone bezel that smoothly extends upward into
-        // the 36pt top cap on hover (`hover_progress`: 0.0 -> 1.0), traced by ONE continuous
-        // outer hairline (ZERO double-border lines!) with Retina SDF macOS traffic lights
-        // (Red #FF5F57, Yellow #FEBC2E, Muted Grey #4A4A4D) fading in strictly inside the
-        // extended top cap (never overlapping any phone video pixel).
+        // Mode 3: Single unified dark obsidian frame that smoothly blooms outward & upward from
+        // `screen_rect` on top hover (`hover_progress`: 0.0 -> 1.0), traced by ONE subtle 1.0pt
+        // outer hairline (ZERO double-border lines or nested inner box!) with Retina SDF macOS
+        // traffic lights (Red #FF5F57, Yellow #FEBC2E, Muted Grey #4A4A4D) fading in with
+        // `alpha = hover_progress` strictly inside the revealed 36pt top bar (`y < 36.0`).
         let sf = max(u.viewport.w, 1.0);
         let px_aa = 0.5 / sf;
         let aa = 1.0 - smoothstep(-px_aa, px_aa, dist);
@@ -147,7 +158,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let border_w = max(u.viewport.z, 0.0);
         let cap_h = u.extra.x;
 
-        // ONE continuous subtle outer hairline tracing this single unified bezel smoothly.
+        // ONE continuous subtle outer hairline tracing this single unified frame smoothly.
         let border_cov = select(
             0.0,
             smoothstep(-border_w - px_aa, -border_w + px_aa, dist),
@@ -156,15 +167,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let sheen = (1.0 - in.uv.y) * 0.004;
         let body_rgb = u.fill_color.rgb + vec3<f32>(sheen, sheen, sheen);
         var rgb = mix(body_rgb, u.border_color.rgb, border_cov * u.border_color.a);
-        let alpha = max(u.fill_color.a, border_cov * u.border_color.a) * aa;
+        var alpha = max(u.fill_color.a, border_cov * u.border_color.a);
 
-        // External macOS traffic lights fade in cleanly (alpha = hover_progress) strictly inside
-        // the newly extended top cap (`pos.y <= cap_h`, strictly above `bezel_rect.y`).
+        // External macOS traffic lights fade in cleanly (`alpha = hover_progress`) strictly inside
+        // the newly revealed top bar (`pos.y <= cap_h`, strictly above `screen_rect.y`).
         if (chrome_a > 0.001 && cap_h > 0.5 && pos.y <= cap_h) {
             let tl_r = 6.0;
             let red_c = vec2<f32>(u.extra.y, u.extra.z);
             let yel_c = vec2<f32>(u.extra.y + u.extra.w, u.extra.z);
             let gry_c = vec2<f32>(u.extra.y + u.extra.w * 2.0, u.extra.z);
+            let tl_rgb_blend = clamp(chrome_a / max(alpha, 0.001), 0.0, 1.0);
 
             // 1. Red Close button (#FF5F57) + subtle darker rim + SDF "x" on traffic-light hover
             let p_red = pos - red_c;
@@ -198,7 +210,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     );
                     dot_rgb = mix(dot_rgb, glyph_col, x_cov * 0.80);
                 }
-                rgb = mix(rgb, dot_rgb, red_cov * chrome_a);
+                rgb = mix(rgb, dot_rgb, red_cov * tl_rgb_blend);
+                alpha = max(alpha, red_cov * chrome_a);
             }
 
             // 2. Yellow Minimize button (#FEBC2E) + subtle darker rim + SDF "-" on traffic-light hover
@@ -228,7 +241,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     );
                     dot_rgb = mix(dot_rgb, glyph_col, minus_cov * 0.80);
                 }
-                rgb = mix(rgb, dot_rgb, yel_cov * chrome_a);
+                rgb = mix(rgb, dot_rgb, yel_cov * tl_rgb_blend);
+                alpha = max(alpha, yel_cov * chrome_a);
             }
 
             // 3. Muted Grey disabled-zoom dot (#4A4A4D)
@@ -243,11 +257,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 );
                 let rim_t = smoothstep(-0.65 - px_aa, -0.65 + px_aa, d_gry);
                 let dot_rgb = mix(gry_fill, vec3<f32>(1.0, 1.0, 1.0), rim_t * 0.08);
-                rgb = mix(rgb, dot_rgb, gry_cov * chrome_a);
+                rgb = mix(rgb, dot_rgb, gry_cov * tl_rgb_blend);
+                alpha = max(alpha, gry_cov * chrome_a);
             }
         }
 
-        return vec4<f32>(rgb, alpha);
+        let final_alpha = alpha * aa;
+        if (final_alpha <= 0.001) {
+            discard;
+        }
+        return vec4<f32>(rgb, final_alpha);
     }
 
     if (mode > 5.5) {
@@ -395,7 +414,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (screen_aa <= 0.001) {
             discard;
         }
-        return vec4<f32>(texel.rgb, texel.a * screen_aa * u.params.z);
+        // Optional razor-thin 1.0pt translucent edge accent on active Human/AI/reconnecting
+        // control states (`0.0` in idle -> pure floating glass display with ZERO border!).
+        let rim_w = max(u.viewport.w, 0.0);
+        let rim_cov = select(
+            0.0,
+            smoothstep(-rim_w - px_aa, -rim_w + px_aa, dist),
+            rim_w > 0.01
+        );
+        let rgb = mix(texel.rgb, u.border_color.rgb, rim_cov * u.border_color.a);
+        return vec4<f32>(rgb, texel.a * screen_aa * u.params.z);
     }
 
     // Mode 0: Sleek dark metallic phone bezel with crisp Retina-AA hairline outer rim (1.0pt idle,
@@ -862,46 +890,42 @@ impl SurfaceRenderer {
             ));
         }
 
-        // 1. Single unified phone bezel smoothly extending upward on top hover + rock-solid live video screen.
+        // 1. Zero-bezel idle phone screen + single unified bloom-on-hover dark obsidian frame.
         if let (Some(tile), Some(tile_layout)) = (tile, layout.tile.as_ref()) {
             let (rim, border_w) =
                 resolve_bezel_rim_style(&tile.owner, tile.reconnecting, self.surface_is_srgb);
 
-            // ONE single unified dark metallic titanium bezel (#16171c) traced by ONE continuous
-            // outer hairline — grows smoothly upward from y=36 to y=0 on top hover with fading
-            // macOS traffic lights strictly inside the extended 36pt top cap.
-            if chrome.layout.bezel_rect.w > 1.0 && chrome.layout.bezel_rect.h > 1.0 {
+            // When idle (`hover_progress == 0.0`), emit ZERO dark bezel/frame around `screen_rect`!
+            // When hovered (`hover_progress > 0.0`), ONE single unified dark obsidian frame
+            // (`fill alpha = 0.94 * p`, single `1.0pt` outer hairline `alpha = 0.14 * p`) smoothly
+            // blooms outward (+6pt sides/bottom) & upward (+36pt top) with fading macOS traffic
+            // lights strictly in `y < 36.0`.
+            if chrome_alpha > 0.001
+                && chrome.layout.shell_rect.w > 1.0
+                && chrome.layout.shell_rect.h > 1.0
+            {
                 draws.push((
-                    build_unified_bezel_uniform(
-                        logical_w,
-                        logical_h,
-                        chrome,
-                        self.color(22, 23, 28, 1.0),
-                        rim,
-                        border_w,
-                        self.surface_is_srgb,
-                    ),
+                    build_hover_frame_uniform(logical_w, logical_h, chrome, self.surface_is_srgb),
                     TexKind::Dummy,
                 ));
             }
 
-            // Inner 100% unobstructed live video screen with platform-accurate rounded corners
-            // (stays rock-solid in place with ZERO pixel shift during hover extension!).
+            // Stationary 100% unobstructed live video screen with platform-accurate rounded corners
+            // (`x = 6, y = 36, w = window_w - 12, h = window_h - 42`; NEVER moves a single pixel!).
             let screen_tex = if self.video_texture.is_some() {
                 TexKind::Video
             } else {
                 TexKind::Dummy
             };
             draws.push((
-                QuadUniform {
-                    rect: rect_arr(tile_layout.screen_rect),
-                    viewport: [logical_w, logical_h, tile_layout.screen_radius, 0.0],
-                    fill_color: [0.0, 0.0, 0.0, 1.0],
-                    border_color: [0.0, 0.0, 0.0, 0.0],
-                    params: [1.0, 0.0, 1.0, 0.0],
-                    extra: [chrome.scale_factor.max(1.0), 0.0, 0.0, 0.0],
-                    corner_radii: [tile_layout.screen_radius; 4],
-                },
+                build_screen_quad_uniform(
+                    logical_w,
+                    logical_h,
+                    tile_layout,
+                    rim,
+                    border_w,
+                    chrome.scale_factor,
+                ),
                 screen_tex,
             ));
 
@@ -1052,12 +1076,11 @@ pub fn should_render_approval_pill(tile: &TileSnapshot, now: u64) -> bool {
         .is_some_and(|p| is_pending_approval_active(p, now))
 }
 
-/// Resolves the bezel rim RGBA color and logical stroke width for an independent phone window.
-///
-/// Follows Apple minimalist polish:
-/// - Idle: refined `1.0pt` subtle anodized titanium hairline with zero distracting chrome.
-/// - Human-focused / AI-controlled / Reconnecting: crisp, thin `1.25pt` tasteful accent ring
-///   rather than a thick garish neon band.
+/// Resolves the optional razor-thin focus edge accent RGBA color and logical stroke width
+/// drawn strictly on the rounded phone screen edge:
+/// - Idle: `([0, 0, 0, 0], 0.0)` — ZERO border, pure floating rounded glass phone display!
+/// - Human-focused / AI-controlled / Reconnecting: razor-thin `1.0pt` translucent edge accent
+///   on the screen edge only (NEVER a thick black bezel).
 pub fn resolve_bezel_rim_style(
     owner: &ControlOwner,
     reconnecting: bool,
@@ -1068,13 +1091,13 @@ pub fn resolve_bezel_rim_style(
     };
 
     if reconnecting {
-        return (color(245, 176, 65, 0.68), 1.25);
+        return (color(245, 176, 65, 0.62), 1.0);
     }
 
     match owner {
-        ControlOwner::Idle => (color(120, 124, 134, 0.36), 1.0),
-        ControlOwner::Ai { .. } => (color(96, 184, 244, 0.62), 1.25),
-        ControlOwner::Human { .. } => (color(52, 199, 138, 0.62), 1.25),
+        ControlOwner::Idle => ([0.0, 0.0, 0.0, 0.0], 0.0),
+        ControlOwner::Ai { .. } => (color(96, 184, 244, 0.58), 1.0),
+        ControlOwner::Human { .. } => (color(52, 199, 138, 0.58), 1.0),
     }
 }
 
@@ -1132,6 +1155,63 @@ fn build_top_hover_hit_floor_uniform(
         extra: [0.0; 4],
         // Match the extended cap's crisp top corners; square bottom flush with bezel_rect.y.
         corner_radii: [top_r, 0.0, top_r, 0.0],
+    }
+}
+
+/// Builds the Mode 3 single bloom-on-hover dark obsidian frame uniform for a live phone window:
+/// - `progress == 0.0`: `fill_color.a == 0.0`, `border_color.a == 0.0`, `rect == screen_rect`
+///   (completely invisible — ZERO black border in idle!).
+/// - `progress == 1.0`: `fill_color.a == 0.94`, `1.0pt` hairline `border_color.a == 0.14`,
+///   `rect == (0, 0, window_w, window_h)`, `top_r == 12.0`, `bottom_r == screen_radius + 6.0`.
+fn build_hover_frame_uniform(
+    logical_w: f32,
+    logical_h: f32,
+    chrome: OuterChromeRenderState<'_>,
+    surface_is_srgb: bool,
+) -> QuadUniform {
+    let progress = chrome.alpha.clamp(0.0, 1.0);
+    let fill = srgb_rgba_for_surface(
+        [22, 23, 28],
+        HOVER_FRAME_FILL_ALPHA * progress,
+        surface_is_srgb,
+    );
+    let border = srgb_rgba_for_surface(
+        [255, 255, 255],
+        HOVER_FRAME_BORDER_ALPHA * progress,
+        surface_is_srgb,
+    );
+    build_unified_bezel_uniform(
+        logical_w,
+        logical_h,
+        chrome,
+        fill,
+        border,
+        HOVER_FRAME_BORDER_WIDTH,
+        surface_is_srgb,
+    )
+}
+
+fn build_screen_quad_uniform(
+    logical_w: f32,
+    logical_h: f32,
+    tile_layout: &TileLayout,
+    rim_color: [f32; 4],
+    rim_width: f32,
+    scale_factor: f32,
+) -> QuadUniform {
+    QuadUniform {
+        rect: rect_arr(tile_layout.screen_rect),
+        viewport: [
+            logical_w,
+            logical_h,
+            tile_layout.screen_radius,
+            rim_width.max(0.0),
+        ],
+        fill_color: [0.0, 0.0, 0.0, 1.0],
+        border_color: rim_color,
+        params: [1.0, 0.0, 1.0, 0.0],
+        extra: [scale_factor.max(1.0), 0.0, 0.0, 0.0],
+        corner_radii: [tile_layout.screen_radius; 4],
     }
 }
 
@@ -1293,16 +1373,17 @@ fn upload_rgba(queue: &wgpu::Queue, texture: &wgpu::Texture, width: u32, height:
 #[cfg(test)]
 mod tests {
     use super::{
+        HOVER_FRAME_BORDER_ALPHA, HOVER_FRAME_BORDER_WIDTH, HOVER_FRAME_FILL_ALPHA,
         IDLE_TOP_TRIGGER_ALPHA, OuterChromeRenderState, QUAD_WGSL, QuadUniform, UNIFORM_STRIDE,
-        build_sdf_cursor_uniform, build_top_hover_hit_floor_uniform, build_unified_bezel_uniform,
-        resolve_bezel_rim_style, select_transparent_alpha_mode, should_render_approval_pill,
-        srgb_rgba_for_surface,
+        build_hover_frame_uniform, build_screen_quad_uniform, build_sdf_cursor_uniform,
+        build_top_hover_hit_floor_uniform, resolve_bezel_rim_style, select_transparent_alpha_mode,
+        should_render_approval_pill,
     };
     use crate::client::TileSnapshot;
     use crate::cursor::{SdfTouchCursor, TouchCursorStyle};
     use crate::layout::{
-        OUTER_HEADER_HEIGHT, OUTER_SHELL_MARGIN, OUTER_SHELL_TOP_RADIUS, TRAFFIC_LIGHT_SPACING,
-        TileSpec, compute_ideal_window_size, compute_window_layout,
+        BEZEL_PAD, FRAME_PAD, OUTER_HEADER_HEIGHT, OUTER_SHELL_MARGIN, OUTER_SHELL_TOP_RADIUS,
+        TRAFFIC_LIGHT_SPACING, TileSpec, compute_ideal_window_size, compute_window_layout,
     };
     use mgo_core::{
         ConnectionState, ControlOwner, DeviceCapabilities, DeviceDescriptor, LatencyStats,
@@ -1417,15 +1498,15 @@ mod tests {
             true,
         );
         let reconnecting = resolve_bezel_rim_style(&ControlOwner::Idle, true, true);
-        assert_eq!(idle.1, 1.0);
-        assert_eq!(ai.1, 1.25);
-        assert_eq!(human.1, 1.25);
-        assert_eq!(reconnecting.1, 1.25);
-        assert!(idle.0[3] <= 0.45, "idle hairline must stay subtle");
-        assert!(ai.0[3] <= 0.72, "AI ring must stay tasteful, not neon");
+        assert_eq!(idle.1, 0.0, "idle state must have zero border stroke");
+        assert_eq!(idle.0[3], 0.0, "idle state must have zero border alpha");
+        assert_eq!(ai.1, 1.0);
+        assert_eq!(human.1, 1.0);
+        assert_eq!(reconnecting.1, 1.0);
+        assert!(ai.0[3] <= 0.65, "AI rim must stay translucent and minimal");
         assert!(
-            human.0[3] <= 0.72,
-            "Human ring must stay tasteful, not neon"
+            human.0[3] <= 0.65,
+            "Human rim must stay translucent and minimal"
         );
         assert_ne!(idle.0, ai.0);
         assert_ne!(ai.0, human.0);
@@ -1481,8 +1562,10 @@ mod tests {
     }
 
     #[test]
-    fn unified_bezel_uniform_extends_upward_smoothly_without_double_outer_layer() {
-        assert_eq!(OUTER_SHELL_MARGIN, 0.0);
+    fn single_hover_frame_is_zero_alpha_at_idle_and_blooms_outward_to_full_window_on_hover() {
+        assert_eq!(BEZEL_PAD, 0.0);
+        assert_eq!(FRAME_PAD, 6.0);
+        assert_eq!(OUTER_SHELL_MARGIN, 6.0);
         for (spec, expected_screen_range) in [
             (
                 TileSpec {
@@ -1516,62 +1599,75 @@ mod tests {
                     .intersects(tile.screen_rect)
             );
 
-            let fill = srgb_rgba_for_surface([22, 23, 28], 1.0, false);
-            let (rim, border_w) = resolve_bezel_rim_style(&ControlOwner::Idle, false, false);
+            // Stationary live video screen quad: exact (6, 36, vw-12, vh-42), zero border in idle!
+            let (idle_rim, idle_rim_w) = resolve_bezel_rim_style(&ControlOwner::Idle, false, false);
+            let u_screen = build_screen_quad_uniform(vw, vh, tile, idle_rim, idle_rim_w, 2.0);
+            assert_eq!(u_screen.params[0], 1.0);
+            assert!((u_screen.rect[0] - FRAME_PAD).abs() < 1e-4);
+            assert!((u_screen.rect[1] - OUTER_HEADER_HEIGHT).abs() < 1e-4);
+            assert!((u_screen.rect[2] - (vw - FRAME_PAD * 2.0)).abs() < 1e-4);
+            assert!((u_screen.rect[3] - (vh - OUTER_HEADER_HEIGHT - FRAME_PAD)).abs() < 1e-4);
+            assert_eq!(u_screen.corner_radii, [tile.screen_radius; 4]);
+            assert_eq!(u_screen.viewport[3], 0.0);
+            assert_eq!(u_screen.border_color[3], 0.0);
 
-            // 1. Idle (`progress == 0.0`): bare phone bezel at y == 36 with uniform bezel_radius
-            //    on all 4 corners, zero extended cap, exact window width & bottom!
+            // 1. Idle (`progress == 0.0`): ZERO black border! Frame alpha == 0.0, border alpha == 0.0,
+            //    and frame rect == screen_rect with uniform screen_radius!
             let idle_state = OuterChromeRenderState {
                 layout: &wl.chrome,
                 alpha: 0.0,
                 scale_factor: 2.0,
                 hovering_traffic_lights: false,
             };
-            let u_idle =
-                build_unified_bezel_uniform(vw, vh, idle_state, fill, rim, border_w, false);
+            let u_idle = build_hover_frame_uniform(vw, vh, idle_state, false);
             assert_eq!(u_idle.params, [3.0, 0.0, 0.0, 0.0]);
-            assert_eq!(u_idle.rect[0], 0.0);
-            assert!((u_idle.rect[1] - OUTER_HEADER_HEIGHT).abs() < 1e-4);
-            assert!((u_idle.rect[2] - vw).abs() < 1e-4);
-            assert!(((u_idle.rect[1] + u_idle.rect[3]) - vh).abs() < 1e-4);
+            assert_eq!(u_idle.fill_color[3], 0.0);
+            assert_eq!(u_idle.border_color[3], 0.0);
+            assert_eq!(u_idle.rect, u_screen.rect);
             assert_eq!(u_idle.extra[0], 0.0);
-            assert_eq!(u_idle.corner_radii, [tile.bezel_radius; 4]);
-            assert_eq!(u_idle.viewport[2], border_w);
+            assert_eq!(u_idle.corner_radii, [tile.screen_radius; 4]);
+            assert_eq!(u_idle.viewport[2], HOVER_FRAME_BORDER_WIDTH);
             assert_eq!(u_idle.viewport[3], 2.0);
 
-            // 2. Mid-extension (`progress == 0.5`): top rises halfway to y == 18, top corners
-            //    interpolate smoothly toward 12pt, while x/w/bottom & bottom corners stay FIXED!
+            // 2. Mid-bloom (`progress == 0.5`): smoothly expands halfway outward (+3pt sides/bottom,
+            //    +18pt top), top corners interpolate toward 12pt, bottom corners to screen_radius + 3pt,
+            //    fill alpha = 0.47, hairline alpha = 0.07!
             let mid_state = OuterChromeRenderState {
                 layout: &wl.chrome,
                 alpha: 0.5,
                 scale_factor: 2.0,
                 hovering_traffic_lights: false,
             };
-            let u_mid = build_unified_bezel_uniform(vw, vh, mid_state, fill, rim, border_w, false);
-            assert_eq!(u_mid.rect[0], 0.0);
+            let u_mid = build_hover_frame_uniform(vw, vh, mid_state, false);
+            assert!((u_mid.fill_color[3] - HOVER_FRAME_FILL_ALPHA * 0.5).abs() < 1e-5);
+            assert!((u_mid.border_color[3] - HOVER_FRAME_BORDER_ALPHA * 0.5).abs() < 1e-5);
+            assert!((u_mid.rect[0] - FRAME_PAD * 0.5).abs() < 1e-4);
             assert!((u_mid.rect[1] - OUTER_HEADER_HEIGHT * 0.5).abs() < 1e-4);
-            assert!((u_mid.rect[2] - vw).abs() < 1e-4);
-            assert!(((u_mid.rect[1] + u_mid.rect[3]) - vh).abs() < 1e-4);
+            assert!((u_mid.rect[2] - (vw - FRAME_PAD)).abs() < 1e-4);
+            assert!(((u_mid.rect[1] + u_mid.rect[3]) - (vh - FRAME_PAD * 0.5)).abs() < 1e-4);
             assert!((u_mid.extra[0] - OUTER_HEADER_HEIGHT * 0.5).abs() < 1e-4);
-            let expected_mid_top_r = (tile.bezel_radius + OUTER_SHELL_TOP_RADIUS) * 0.5;
+            let expected_mid_top_r = (tile.screen_radius + OUTER_SHELL_TOP_RADIUS) * 0.5;
+            let expected_mid_bottom_r = tile.screen_radius + FRAME_PAD * 0.5;
             let [mid_tr, mid_br, mid_tl, mid_bl] = u_mid.corner_radii;
             assert!((mid_tl - expected_mid_top_r).abs() < 1e-4);
             assert!((mid_tr - expected_mid_top_r).abs() < 1e-4);
-            assert!((mid_bl - tile.bezel_radius).abs() < 1e-4);
-            assert!((mid_br - tile.bezel_radius).abs() < 1e-4);
+            assert!((mid_bl - expected_mid_bottom_r).abs() < 1e-4);
+            assert!((mid_br - expected_mid_bottom_r).abs() < 1e-4);
 
-            // 3. Fully extended (`progress == 1.0`): top reaches y == 0 with crisp 12.0pt top
-            //    corners, bottom stays exact bezel_radius, and traffic lights sit centered in the
-            //    36pt top cap with generous clearance!
+            // 3. Fully bloomed (`progress == 1.0`): ONE single unified frame spanning (0, 0, vw, vh)
+            //    with crisp 12.0pt top corners, concentric `screen_radius + 6.0pt` bottom corners,
+            //    fill alpha = 0.94, 1.0pt outer hairline alpha = 0.14, and traffic lights centered
+            //    at (19/39/59, 18) strictly above screen_rect!
             let full_state = OuterChromeRenderState {
                 layout: &wl.chrome,
                 alpha: 1.0,
                 scale_factor: 2.0,
                 hovering_traffic_lights: true,
             };
-            let u_full =
-                build_unified_bezel_uniform(vw, vh, full_state, fill, rim, border_w, false);
+            let u_full = build_hover_frame_uniform(vw, vh, full_state, false);
             assert_eq!(u_full.params, [3.0, 0.0, 1.0, 1.0]);
+            assert!((u_full.fill_color[3] - HOVER_FRAME_FILL_ALPHA).abs() < 1e-5);
+            assert!((u_full.border_color[3] - HOVER_FRAME_BORDER_ALPHA).abs() < 1e-5);
             assert_eq!(u_full.rect[0], 0.0);
             assert_eq!(u_full.rect[1], 0.0);
             assert!((u_full.rect[2] - vw).abs() < 1e-4);
@@ -1583,10 +1679,11 @@ mod tests {
             let [tr, br, tl, bl] = u_full.corner_radii;
             assert!((tl - OUTER_SHELL_TOP_RADIUS).abs() < 1e-4);
             assert!((tr - OUTER_SHELL_TOP_RADIUS).abs() < 1e-4);
-            assert!((bl - tile.bezel_radius).abs() < 1e-4);
-            assert!((br - tile.bezel_radius).abs() < 1e-4);
+            assert!((bl - (tile.screen_radius + FRAME_PAD)).abs() < 1e-4);
+            assert!((br - (tile.screen_radius + FRAME_PAD)).abs() < 1e-4);
 
-            // 4. Invisible top hover hit floor (Mode 6) covers ONLY the top 36pt header band!
+            // 4. Invisible top hover hit floor (Mode 6) covers ONLY the top 36pt header strip
+            //    (`y in [0.0, 36.0)`); left/right/bottom 6pt margins stay strictly alpha = 0.0!
             let u_floor = build_top_hover_hit_floor_uniform(vw, vh, idle_state);
             assert_eq!(u_floor.params, [6.0, 0.0, IDLE_TOP_TRIGGER_ALPHA, 0.0]);
             assert_eq!(u_floor.rect, [0.0, 0.0, vw, OUTER_HEADER_HEIGHT]);
