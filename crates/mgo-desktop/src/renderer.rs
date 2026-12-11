@@ -34,7 +34,9 @@
 
 use crate::client::{TileSnapshot, is_pending_approval_active};
 use crate::cursor::SdfTouchCursor;
-use crate::layout::{OuterChromeLayout, Rect, TRAFFIC_LIGHT_SPACING, TileLayout, WindowLayout};
+use crate::layout::{
+    OuterChromeLayout, Rect, TRAFFIC_LIGHT_SPACING, TileLayout, TopNavButton, WindowLayout,
+};
 use bytemuck::{Pod, Zeroable};
 use mgo_core::{ControlOwner, now_ms};
 use std::collections::HashMap;
@@ -67,7 +69,7 @@ struct QuadUniform {
     viewport: vec4<f32>,     // vw, vh, radius, border_width_or_scale
     fill_color: vec4<f32>,   // linear/srgb rgba
     border_color: vec4<f32>, // linear/srgb rgba (mode 4: amber alert; mode 5: cursor rim)
-    params: vec4<f32>,       // mode (0=rounded_quad, 1=textured, 2=backdrop, 3=unified_bezel, 4=approval_pill, 5=sdf_cursor, 6=top_hover_hit_floor), ...
+    params: vec4<f32>,       // mode (0=rounded_quad, 1=textured, 2=backdrop, 3=unified_bezel, 4=approval_pill, 5=sdf_cursor, 6=top_hover_hit_floor, 7=top_nav_buttons), ...
     extra: vec4<f32>,        // mode-specific parameters
     corner_radii: vec4<f32>, // per-corner logical radii: (top_right, bottom_right, top_left, bottom_left)
 };
@@ -125,6 +127,18 @@ fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     return length(pa - ba * h);
 }
 
+// Analytical Retina SDF pushpin angled 45 degrees (head up-right, needle down-left) sized cleanly
+// inside the 12pt 3rd macOS traffic-light circle.
+fn sd_pushpin(p: vec2<f32>) -> f32 {
+    let k = 0.70710678;
+    let q = vec2<f32>((p.x + p.y) * k, (p.x - p.y) * k);
+    let d_cap = sd_segment(q, vec2<f32>(-1.10, 2.20), vec2<f32>(1.10, 2.20)) - 0.42;
+    let d_body = sd_rounded_box(q - vec2<f32>(0.0, 1.25), vec2<f32>(0.72, 0.90), 0.22);
+    let d_flange = sd_segment(q, vec2<f32>(-1.55, 0.25), vec2<f32>(1.55, 0.25)) - 0.44;
+    let d_needle = sd_segment(q, vec2<f32>(0.0, 0.10), vec2<f32>(0.0, -2.70)) - 0.36;
+    return min(min(d_cap, d_body), min(d_flange, d_needle));
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let mode = u.params.x;
@@ -157,7 +171,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
         let is_srgb = u.params.y > 0.5;
         let chrome_a = clamp(u.params.z, 0.0, 1.0);
-        let hover_tl = u.params.w > 0.5;
+        let flags = u.params.w;
+        let is_pinned = flags >= 1.5;
+        let hover_tl = (flags - select(0.0, 2.0, is_pinned)) > 0.5;
         let border_w = max(u.viewport.z, 0.0);
         let cap_h = u.extra.x;
 
@@ -254,20 +270,55 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 alpha = max(alpha, yel_cov * chrome_a);
             }
 
-            // 3. Muted Grey disabled-zoom dot (#4A4A4D)
-            let p_gry = pos - gry_c;
-            let d_gry = length(p_gry) - tl_r;
-            let gry_cov = 1.0 - smoothstep(-px_aa, px_aa, d_gry);
-            if (gry_cov > 0.001) {
-                let gry_fill = select(
-                    vec3<f32>(0.2902, 0.2902, 0.3020),
-                    vec3<f32>(0.0685, 0.0685, 0.0742),
-                    is_srgb
-                );
-                let rim_t = smoothstep(-0.65 - px_aa, -0.65 + px_aa, d_gry);
-                let dot_rgb = mix(gry_fill, vec3<f32>(1.0, 1.0, 1.0), rim_t * 0.08);
-                rgb = mix(rgb, dot_rgb, gry_cov * tl_rgb_blend);
-                alpha = max(alpha, gry_cov * chrome_a);
+            // 3. Per-window Always-on-Top Pin toggle dot:
+            //    - Unpinned: muted grey (#4A4A4D) with subtle Retina SDF pushpin on hover
+            //    - Pinned: vibrant macOS green (#28C840) with always-visible Retina SDF pushpin
+            let p_pin = pos - gry_c;
+            let d_pin_dot = length(p_pin) - tl_r;
+            let pin_cov = 1.0 - smoothstep(-px_aa, px_aa, d_pin_dot);
+            if (pin_cov > 0.001) {
+                let rim_t = smoothstep(-0.65 - px_aa, -0.65 + px_aa, d_pin_dot);
+                var dot_rgb: vec3<f32>;
+                if (is_pinned) {
+                    let grn_fill = select(
+                        vec3<f32>(0.1569, 0.7843, 0.2510),
+                        vec3<f32>(0.0212, 0.5776, 0.0513),
+                        is_srgb
+                    );
+                    let grn_rim = select(
+                        vec3<f32>(0.1176, 0.6588, 0.2039),
+                        vec3<f32>(0.0130, 0.3916, 0.0343),
+                        is_srgb
+                    );
+                    dot_rgb = mix(grn_fill, grn_rim, rim_t * 0.55);
+                } else {
+                    let gry_fill = select(
+                        vec3<f32>(0.2902, 0.2902, 0.3020),
+                        vec3<f32>(0.0685, 0.0685, 0.0742),
+                        is_srgb
+                    );
+                    dot_rgb = mix(gry_fill, vec3<f32>(1.0, 1.0, 1.0), rim_t * 0.08);
+                }
+                if (is_pinned || hover_tl) {
+                    let d_glyph = sd_pushpin(p_pin);
+                    let glyph_cov = 1.0 - smoothstep(-px_aa, px_aa, d_glyph);
+                    let glyph_col = select(
+                        select(
+                            vec3<f32>(0.84, 0.86, 0.90),
+                            vec3<f32>(0.672, 0.710, 0.787),
+                            is_srgb
+                        ),
+                        select(
+                            vec3<f32>(0.0, 0.32, 0.06),
+                            vec3<f32>(0.0, 0.084, 0.005),
+                            is_srgb
+                        ),
+                        is_pinned
+                    );
+                    dot_rgb = mix(dot_rgb, glyph_col, glyph_cov * 0.85);
+                }
+                rgb = mix(rgb, dot_rgb, pin_cov * tl_rgb_blend);
+                alpha = max(alpha, pin_cov * chrome_a);
             }
         }
 
@@ -278,7 +329,98 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(rgb, final_alpha);
     }
 
-    if (mode > 5.5) {
+    if (mode > 6.5) {
+        // Mode 7: Retina analytical WGSL SDF top-right navigation buttons strictly inside the
+        // revealed 36pt top hover header bar (right-to-left: AppSwitch, Home, Back).
+        let sf = max(u.viewport.w, 1.0);
+        let px_aa = 0.5 / sf;
+        let clip_aa = 1.0 - smoothstep(-px_aa, px_aa, dist);
+        let chrome_a = clamp(u.params.z, 0.0, 1.0);
+        if (clip_aa <= 0.001 || chrome_a <= 0.001) {
+            discard;
+        }
+
+        let hovered_idx = u.params.w;
+        let back_c = vec2<f32>(u.extra.x, u.extra.w);
+        let home_c = vec2<f32>(u.extra.y, u.extra.w);
+        let app_c = vec2<f32>(u.extra.z, u.extra.w);
+        let pill_half = vec2<f32>(11.0, 11.0);
+        let pill_r = 6.0;
+
+        var pill_a = 0.0;
+        var glyph_a = 0.0;
+
+        // 1. Back (<) — 3rd from right
+        if (u.extra.x > 0.5) {
+            let p_back = pos - back_c;
+            let is_hov = hovered_idx > 0.5 && hovered_idx < 1.5;
+            if (is_hov) {
+                let d_pill = sd_rounded_box(p_back, pill_half, pill_r);
+                pill_a = max(pill_a, (1.0 - smoothstep(-px_aa, px_aa, d_pill)) * 0.12);
+            }
+            let d_chev = min(
+                sd_segment(p_back, vec2<f32>(2.1, -4.6), vec2<f32>(-2.5, 0.0)),
+                sd_segment(p_back, vec2<f32>(-2.5, 0.0), vec2<f32>(2.1, 4.6))
+            ) - 0.78;
+            let cov = 1.0 - smoothstep(-px_aa, px_aa, d_chev);
+            let intensity = select(0.72, 0.98, is_hov);
+            glyph_a = max(glyph_a, cov * intensity);
+        }
+
+        // 2. Home (3x3 rounded-square app grid, matching Apple iPhone Mirroring) — 2nd from right
+        if (u.extra.y > 0.5) {
+            let p_home = pos - home_c;
+            let is_hov = hovered_idx > 1.5 && hovered_idx < 2.5;
+            if (is_hov) {
+                let d_pill = sd_rounded_box(p_home, pill_half, pill_r);
+                pill_a = max(pill_a, (1.0 - smoothstep(-px_aa, px_aa, d_pill)) * 0.12);
+            }
+            let cell = round(clamp(p_home / 4.0, vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0)));
+            let q_home = p_home - cell * 4.0;
+            let d_grid = sd_rounded_box(q_home, vec2<f32>(1.15, 1.15), 0.50);
+            let cov = 1.0 - smoothstep(-px_aa, px_aa, d_grid);
+            let intensity = select(0.72, 0.98, is_hov);
+            glyph_a = max(glyph_a, cov * intensity);
+        }
+
+        // 3. App Switcher (layered rounded cards, matching Apple iPhone Mirroring) — rightmost
+        if (u.extra.z > 0.5) {
+            let p_app = pos - app_c;
+            let is_hov = hovered_idx > 2.5 && hovered_idx < 3.5;
+            if (is_hov) {
+                let d_pill = sd_rounded_box(p_app, pill_half, pill_r);
+                pill_a = max(pill_a, (1.0 - smoothstep(-px_aa, px_aa, d_pill)) * 0.12);
+            }
+            // Front rounded card outline (rightmost card)
+            let d_front_fill = sd_rounded_box(p_app - vec2<f32>(2.1, 0.0), vec2<f32>(3.3, 4.9), 1.35);
+            let d_front_stroke = abs(d_front_fill) - 0.62;
+            let cov_front = 1.0 - smoothstep(-px_aa, px_aa, d_front_stroke);
+
+            // Mid rear card frame peeking to the left, cleanly occluded behind front card
+            let d_mid_fill = sd_rounded_box(p_app - vec2<f32>(-0.9, 0.0), vec2<f32>(3.1, 4.1), 1.15);
+            let d_mid_stroke = abs(d_mid_fill) - 0.58;
+            let mask_out_front = smoothstep(0.55 - px_aa, 0.55 + px_aa, d_front_fill);
+            let cov_mid = (1.0 - smoothstep(-px_aa, px_aa, d_mid_stroke)) * mask_out_front;
+
+            // Far rear card frame peeking further left, cleanly occluded behind mid & front cards
+            let d_far_fill = sd_rounded_box(p_app - vec2<f32>(-3.4, 0.0), vec2<f32>(2.3, 3.2), 0.95);
+            let d_far_stroke = abs(d_far_fill) - 0.52;
+            let mask_out_mid = smoothstep(0.55 - px_aa, 0.55 + px_aa, d_mid_fill);
+            let cov_far = (1.0 - smoothstep(-px_aa, px_aa, d_far_stroke)) * mask_out_mid * mask_out_front;
+
+            let cov = max(cov_front, max(cov_mid * 0.88, cov_far * 0.72));
+            let intensity = select(0.72, 0.98, is_hov);
+            glyph_a = max(glyph_a, cov * intensity);
+        }
+
+        let out_a = (glyph_a + pill_a * (1.0 - glyph_a)) * chrome_a * clip_aa;
+        if (out_a <= 0.001) {
+            discard;
+        }
+        return vec4<f32>(1.0, 1.0, 1.0, out_a);
+    }
+
+    if (mode > 5.5 && mode < 6.5) {
         // Mode 6: Microscopic invisible alpha hit floor (~1/255) strictly inside the top 36pt
         // transparent header band so macOS AppKit reliably delivers hover events above the idle
         // phone bezel while keeping sides, bottom, and exterior corners strictly alpha = 0.0.
@@ -490,6 +632,8 @@ pub struct OuterChromeRenderState<'a> {
     pub alpha: f32,
     pub scale_factor: f32,
     pub hovering_traffic_lights: bool,
+    pub pinned: bool,
+    pub hovered_nav_button: Option<TopNavButton>,
 }
 
 struct GpuTextureEntry {
@@ -921,6 +1065,14 @@ impl SurfaceRenderer {
                     ),
                     TexKind::Dummy,
                 ));
+                if let Some(nav_uniform) = build_top_nav_buttons_uniform(
+                    logical_w,
+                    logical_h,
+                    chrome,
+                    self.surface_is_srgb,
+                ) {
+                    draws.push((nav_uniform, TexKind::Dummy));
+                }
             }
 
             // 1b. Stationary 100% unobstructed live video screen clipped to hardware-exact 4-corner
@@ -1292,11 +1444,11 @@ fn build_unified_bezel_uniform(
     let progress = chrome.alpha.clamp(0.0, 1.0);
     let unified = c.unified_bezel_at(progress);
     let srgb_flag = if surface_is_srgb { 1.0 } else { 0.0 };
-    let hover_tl_flag = if chrome.hovering_traffic_lights {
+    let tl_flags = (if chrome.hovering_traffic_lights {
         1.0
     } else {
         0.0
-    };
+    }) + (if chrome.pinned { 2.0 } else { 0.0 });
     let close_cx_local = c.close_button.cx - unified.rect.x;
     let close_cy_local = c.close_button.cy - unified.rect.y;
     QuadUniform {
@@ -1309,7 +1461,7 @@ fn build_unified_bezel_uniform(
         ],
         fill_color,
         border_color,
-        params: [3.0, srgb_flag, progress, hover_tl_flag],
+        params: [3.0, srgb_flag, progress, tl_flags],
         extra: [
             unified.extended_cap_h,
             close_cx_local,
@@ -1318,6 +1470,50 @@ fn build_unified_bezel_uniform(
         ],
         corner_radii: unified.radii.to_wgsl_vec4(),
     }
+}
+
+/// Builds the Mode 7 Retina analytical SDF uniform for the 3 top-right navigation buttons
+/// (`Back`, `Home`, `AppSwitch`) strictly inside the revealed 36pt top hover header cap.
+fn build_top_nav_buttons_uniform(
+    logical_w: f32,
+    logical_h: f32,
+    chrome: OuterChromeRenderState<'_>,
+    surface_is_srgb: bool,
+) -> Option<QuadUniform> {
+    let c = chrome.layout;
+    let progress = chrome.alpha.clamp(0.0, 1.0);
+    if progress <= 0.001 || c.app_switch_button.w <= 0.0 || c.app_switch_button.h <= 0.0 {
+        return None;
+    }
+    let unified = c.unified_bezel_at(progress);
+    if unified.extended_cap_h <= 0.5 || unified.rect.w <= 1.0 {
+        return None;
+    }
+    let srgb_flag = if surface_is_srgb { 1.0 } else { 0.0 };
+    let hovered_idx = chrome
+        .hovered_nav_button
+        .map(TopNavButton::wgsl_index)
+        .unwrap_or(0.0);
+
+    let back_cx_local = (c.back_button.x + c.back_button.w * 0.5) - unified.rect.x;
+    let home_cx_local = (c.home_button.x + c.home_button.w * 0.5) - unified.rect.x;
+    let app_cx_local = (c.app_switch_button.x + c.app_switch_button.w * 0.5) - unified.rect.x;
+    let nav_cy_local = (c.app_switch_button.y + c.app_switch_button.h * 0.5) - unified.rect.y;
+
+    Some(QuadUniform {
+        rect: [
+            unified.rect.x,
+            unified.rect.y,
+            unified.rect.w,
+            unified.extended_cap_h,
+        ],
+        viewport: [logical_w, logical_h, 0.0, chrome.scale_factor.max(1.0)],
+        fill_color: [c.app_switch_button.w, c.app_switch_button.h, 0.0, 0.0],
+        border_color: [0.0; 4],
+        params: [7.0, srgb_flag, progress, hovered_idx],
+        extra: [back_cx_local, home_cx_local, app_cx_local, nav_cy_local],
+        corner_radii: [unified.radii.top_right, 0.0, unified.radii.top_left, 0.0],
+    })
 }
 
 fn build_sdf_cursor_uniform(
@@ -1441,14 +1637,15 @@ mod tests {
         IDLE_TOP_TRIGGER_ALPHA, OuterChromeRenderState, QUAD_WGSL, QuadUniform, UNIFORM_STRIDE,
         build_hover_frame_body_uniform, build_hover_frame_hairline_uniform,
         build_hover_frame_uniform, build_screen_quad_uniform, build_sdf_cursor_uniform,
-        build_top_hover_hit_floor_uniform, resolve_bezel_rim_style, select_transparent_alpha_mode,
-        should_render_approval_pill,
+        build_top_hover_hit_floor_uniform, build_top_nav_buttons_uniform, resolve_bezel_rim_style,
+        select_transparent_alpha_mode, should_render_approval_pill,
     };
     use crate::client::TileSnapshot;
     use crate::cursor::{SdfTouchCursor, TouchCursorStyle};
     use crate::layout::{
         BEZEL_PAD, FRAME_PAD, OUTER_HEADER_HEIGHT, OUTER_SHELL_MARGIN, OUTER_SHELL_TOP_RADIUS,
-        TRAFFIC_LIGHT_SPACING, TileSpec, compute_ideal_window_size, compute_window_layout,
+        TRAFFIC_LIGHT_SPACING, TileSpec, TopNavButton, compute_ideal_window_size,
+        compute_window_layout,
     };
     use mgo_core::{
         ConnectionState, ControlOwner, DeviceCapabilities, DeviceDescriptor, LatencyStats,
@@ -1704,6 +1901,8 @@ mod tests {
                 alpha: 0.0,
                 scale_factor: 2.0,
                 hovering_traffic_lights: false,
+                pinned: false,
+                hovered_nav_button: None,
             };
             let u_idle = build_hover_frame_uniform(vw, vh, idle_state, false);
             assert_eq!(u_idle.params, [3.0, 0.0, 0.0, 0.0]);
@@ -1735,6 +1934,8 @@ mod tests {
                 alpha: 0.5,
                 scale_factor: 2.0,
                 hovering_traffic_lights: false,
+                pinned: false,
+                hovered_nav_button: None,
             };
             let u_mid = build_hover_frame_uniform(vw, vh, mid_state, false);
             assert!((u_mid.fill_color[3] - HOVER_FRAME_FILL_ALPHA * 0.5).abs() < 1e-5);
@@ -1769,6 +1970,8 @@ mod tests {
                 alpha: 1.0,
                 scale_factor: 2.0,
                 hovering_traffic_lights: true,
+                pinned: false,
+                hovered_nav_button: None,
             };
             let u_full = build_hover_frame_uniform(vw, vh, full_state, false);
             assert_eq!(u_full.params, [3.0, 0.0, 1.0, 1.0]);
@@ -1857,5 +2060,85 @@ mod tests {
         assert!((u_busy.border_color[2] - 61.0 / 255.0).abs() < 1e-4);
         assert!((u_busy.border_color[3] - 0.92).abs() < 1e-6);
         assert!((u_busy.fill_color[3] - 0.20).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pin_toggle_and_top_nav_buttons_uniforms_encode_exact_gpu_state() {
+        let spec = TileSpec {
+            device_id: "ios:12pro".to_string(),
+            device_width: 1170,
+            device_height: 2532,
+            platform: Some(Platform::Ios),
+            is_desktop: false,
+            display_corner_radii_px: Some([142.0; 4]),
+        };
+        let (vw, vh) = compute_ideal_window_size(Some(&spec), 1440.0, 900.0);
+        let wl = compute_window_layout(vw, vh, Some(&spec));
+
+        // 1. Mode 3 encodes `(hover_tl, pinned)` cleanly in `params[3]` as bit flags (0, 1, 2, 3).
+        for (hover_tl, pinned, expected_flag) in [
+            (false, false, 0.0_f32),
+            (true, false, 1.0_f32),
+            (false, true, 2.0_f32),
+            (true, true, 3.0_f32),
+        ] {
+            let state = OuterChromeRenderState {
+                layout: &wl.chrome,
+                alpha: 1.0,
+                scale_factor: 2.0,
+                hovering_traffic_lights: hover_tl,
+                pinned,
+                hovered_nav_button: None,
+            };
+            let u = build_hover_frame_uniform(vw, vh, state, true);
+            assert_eq!(u.params[0], 3.0);
+            assert_eq!(u.params[3], expected_flag);
+        }
+
+        // 2. Mode 7 top-right nav buttons: None at idle, Some strictly in `y < 36.0` on reveal.
+        let idle = OuterChromeRenderState {
+            layout: &wl.chrome,
+            alpha: 0.0,
+            scale_factor: 2.0,
+            hovering_traffic_lights: false,
+            pinned: false,
+            hovered_nav_button: None,
+        };
+        assert!(build_top_nav_buttons_uniform(vw, vh, idle, true).is_none());
+
+        for (hovered, expected_idx) in [
+            (None, 0.0_f32),
+            (Some(TopNavButton::Back), 1.0_f32),
+            (Some(TopNavButton::Home), 2.0_f32),
+            (Some(TopNavButton::AppSwitch), 3.0_f32),
+        ] {
+            let state = OuterChromeRenderState {
+                layout: &wl.chrome,
+                alpha: 1.0,
+                scale_factor: 2.0,
+                hovering_traffic_lights: false,
+                pinned: true,
+                hovered_nav_button: hovered,
+            };
+            let u_nav = build_top_nav_buttons_uniform(vw, vh, state, true)
+                .expect("revealed phone header must emit Mode 7 top-right nav uniform");
+            assert_eq!(u_nav.params, [7.0, 1.0, 1.0, expected_idx]);
+            assert_eq!(u_nav.rect, [0.0, 0.0, vw, OUTER_HEADER_HEIGHT]);
+            // Left-to-right local X order: Back < Home < AppSwitch, all vertically centered at 18pt.
+            assert!(u_nav.extra[0] < u_nav.extra[1] && u_nav.extra[1] < u_nav.extra[2]);
+            assert!((u_nav.extra[3] - 18.0).abs() < 1e-4);
+        }
+
+        // 3. Waiting placeholder (no connected phone) emits NO Mode 7 top-right nav draw.
+        let placeholder = compute_window_layout(vw, vh, None);
+        let placeholder_state = OuterChromeRenderState {
+            layout: &placeholder.chrome,
+            alpha: 1.0,
+            scale_factor: 2.0,
+            hovering_traffic_lights: false,
+            pinned: false,
+            hovered_nav_button: None,
+        };
+        assert!(build_top_nav_buttons_uniform(vw, vh, placeholder_state, true).is_none());
     }
 }

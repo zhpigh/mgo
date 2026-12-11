@@ -406,9 +406,9 @@ pub fn validate_harmony_key(key: &str) -> Result<String, BackendError> {
 
     let lower = trimmed.to_ascii_lowercase();
     let mapped = match lower.as_str() {
-        "home" => Some("Home"),
-        "back" => Some("Back"),
-        "power" => Some("Power"),
+        "home" | "keycode_home" => Some("Home"),
+        "back" | "keycode_back" => Some("Back"),
+        "power" | "keycode_power" => Some("Power"),
         "enter" | "return" => Some("2054"),
         "tab" => Some("2049"),
         "space" => Some("2050"),
@@ -421,7 +421,8 @@ pub fn validate_harmony_key(key: &str) -> Result<String, BackendError> {
         "down" | "arrowdown" | "dpad_down" => Some("2013"),
         "left" | "arrowleft" | "dpad_left" => Some("2014"),
         "right" | "arrowright" | "dpad_right" => Some("2015"),
-        "menu" | "recent" | "app_switch" => Some("2078"),
+        "menu" | "recent" | "recents" | "recentapps" | "recent_apps" | "app_switch"
+        | "appswitch" | "app_switcher" | "appswitcher" | "keycode_app_switch" => Some("2078"),
         "camera" => Some("19"),
         "play_pause" | "media_play_pause" => Some("10"),
         "brightnessup" | "brightness_up" => Some("40"),
@@ -1980,6 +1981,11 @@ bad;injected\tUSB\tConnected\tlocalhost
     fn harmony_key_allowlist_blocks_shell_injection_and_unknown_tokens() {
         assert_eq!(validate_harmony_key("Home").unwrap(), "Home");
         assert_eq!(validate_harmony_key("Back").unwrap(), "Back");
+        assert_eq!(validate_harmony_key("AppSwitch").unwrap(), "2078");
+        assert_eq!(validate_harmony_key("AppSwitcher").unwrap(), "2078");
+        assert_eq!(validate_harmony_key("Recents").unwrap(), "2078");
+        assert_eq!(validate_harmony_key("RecentApps").unwrap(), "2078");
+        assert_eq!(validate_harmony_key("app_switch").unwrap(), "2078");
         assert_eq!(validate_harmony_key("Power").unwrap(), "Power");
         assert_eq!(validate_harmony_key("Enter").unwrap(), "2054");
         assert_eq!(validate_harmony_key("VolumeUp").unwrap(), "16");
@@ -2077,6 +2083,21 @@ bad;injected\tUSB\tConnected\tlocalhost
             })
             .unwrap(),
             vec!["uitest", "uiInput", "keyEvent", "16"]
+        );
+        assert_eq!(
+            build_harmony_action_args(&Action::Key {
+                key: "AppSwitch".into()
+            })
+            .unwrap(),
+            vec!["uitest", "uiInput", "keyEvent", "2078"]
+        );
+        assert_eq!(
+            build_harmony_action_args(&Action::Key { key: "Home".into() }).unwrap(),
+            vec!["uitest", "uiInput", "keyEvent", "Home"]
+        );
+        assert_eq!(
+            build_harmony_action_args(&Action::Key { key: "Back".into() }).unwrap(),
+            vec!["uitest", "uiInput", "keyEvent", "Back"]
         );
         assert_eq!(
             build_harmony_action_args(&Action::Text {

@@ -616,7 +616,7 @@ mod tests {
             let header_points = [
                 (chrome.close_button.cx, chrome.close_button.cy),
                 (chrome.minimize_button.cx, chrome.minimize_button.cy),
-                (chrome.zoom_button.cx, chrome.zoom_button.cy),
+                (chrome.pin_button.cx, chrome.pin_button.cy),
                 (
                     chrome.header_rect.x + chrome.header_rect.w * 0.5,
                     chrome.header_rect.y + chrome.header_rect.h * 0.5,

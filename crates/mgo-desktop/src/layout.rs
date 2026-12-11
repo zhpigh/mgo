@@ -84,6 +84,14 @@ pub const TRAFFIC_LIGHT_DIAMETER: f32 = 12.0;
 pub const TRAFFIC_LIGHT_RADIUS: f32 = TRAFFIC_LIGHT_DIAMETER * 0.5;
 /// Center-to-center spacing between adjacent macOS traffic lights (`20.0pt`).
 pub const TRAFFIC_LIGHT_SPACING: f32 = 20.0;
+/// Top-right navigation button logical hit-box width & height (`24.0 x 24.0pt`), vertically
+/// centered inside the 36pt top hover header bar (`y = 18.0pt`).
+pub const TOP_NAV_BUTTON_SIZE: f32 = 24.0;
+/// Center-to-center spacing between adjacent top-right navigation buttons (`28.0pt`).
+pub const TOP_NAV_BUTTON_SPACING: f32 = 28.0;
+/// Rightmost top-right navigation button (`AppSwitch`) horizontal center inset from the outer
+/// shell right edge (`20.0pt`).
+pub const TOP_NAV_RIGHT_INSET: f32 = 20.0;
 /// Clean horizontal gap between adjacent independent floating phone windows in logical points.
 pub const WINDOW_HORIZONTAL_GAP: f32 = 20.0;
 /// Horizontal cascade step when spawning additional windows after a row overflows monitor width.
@@ -200,14 +208,48 @@ impl CircleButton {
     }
 }
 
+/// Interactive top-right navigation buttons inside the 36pt top hover header bar,
+/// ordered strictly FROM RIGHT TO LEFT:
+/// 1. Rightmost: [`TopNavButton::AppSwitch`] (切换多任务, layered cards icon) -> `"AppSwitch"`
+/// 2. 2nd from right: [`TopNavButton::Home`] (回到主屏幕, 3x3 app grid icon) -> `"Home"`
+/// 3. 3rd from right: [`TopNavButton::Back`] (返回, minimalist left chevron `<` icon) -> `"Back"`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TopNavButton {
+    Back,
+    Home,
+    AppSwitch,
+}
+
+impl TopNavButton {
+    /// Canonical key name dispatched via `Action::Key` / `HumanInputEvent::KeyPress`.
+    pub const fn action_key(self) -> &'static str {
+        match self {
+            Self::Back => "Back",
+            Self::Home => "Home",
+            Self::AppSwitch => "AppSwitch",
+        }
+    }
+
+    /// Encodes the hovered top-right nav button index for `QUAD_WGSL` Mode 7 (`0.0` = none).
+    pub const fn wgsl_index(self) -> f32 {
+        match self {
+            Self::Back => 1.0,
+            Self::Home => 2.0,
+            Self::AppSwitch => 3.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderAction {
     /// Red macOS traffic light: closes ONLY this phone window.
     CloseWindow,
     /// Yellow macOS traffic light: minimizes ONLY this phone window.
     MinimizeWindow,
-    /// Authentic Apple iPhone Mirroring muted grey disabled-zoom dot (non-interactive).
-    DisabledZoom,
+    /// 3rd macOS traffic light: toggles per-window Always-on-Top pin state.
+    TogglePin,
+    /// Top-right navigation button (right-to-left: AppSwitch, Home, Back).
+    NavButton(TopNavButton),
     /// Remaining top outer header drag handle (`window.drag_window()`).
     DragWindow,
 }
@@ -249,8 +291,14 @@ pub struct OuterChromeLayout {
     pub top_trigger_lip: Rect,
     pub close_button: CircleButton,
     pub minimize_button: CircleButton,
-    pub zoom_button: CircleButton,
+    pub pin_button: CircleButton,
     pub traffic_light_cluster_rect: Rect,
+    /// 3rd-from-right top header button: Back (`<`) at `cx = shell_right - 76pt`.
+    pub back_button: Rect,
+    /// 2nd-from-right top header button: Home (`3x3` app grid) at `cx = shell_right - 48pt`.
+    pub home_button: Rect,
+    /// Rightmost top header button: App Switcher (layered cards) at `cx = shell_right - 20pt`.
+    pub app_switch_button: Rect,
 }
 
 impl OuterChromeLayout {
@@ -334,9 +382,41 @@ impl OuterChromeLayout {
     }
 
     /// Returns `true` iff `(lx, ly)` hovers the top-left traffic-light button cluster (to display
-    /// macOS SDF `"x"` and `"-"` hover glyphs inside active buttons).
+    /// macOS SDF `"x"`, `"-"`, and pushpin hover glyphs inside the 3 dots).
     pub fn is_hovering_traffic_lights(&self, lx: f32, ly: f32) -> bool {
         self.traffic_light_cluster_rect.contains(lx, ly) && self.contains_rounded_shell(lx, ly)
+    }
+
+    /// Returns the logical hit-box rectangle for a top-right navigation button.
+    pub fn nav_button_rect(&self, button: TopNavButton) -> Rect {
+        match button {
+            TopNavButton::Back => self.back_button,
+            TopNavButton::Home => self.home_button,
+            TopNavButton::AppSwitch => self.app_switch_button,
+        }
+    }
+
+    /// Hit-tests the 3 top-right navigation buttons strictly inside the 36pt top header bar
+    /// (right-to-left: `AppSwitch`, `Home`, `Back`).
+    pub fn hit_test_nav_button(&self, lx: f32, ly: f32) -> Option<TopNavButton> {
+        if !self.contains_header(lx, ly) {
+            return None;
+        }
+        if self.app_switch_button.w > 0.0
+            && self.app_switch_button.h > 0.0
+            && self.app_switch_button.contains(lx, ly)
+        {
+            return Some(TopNavButton::AppSwitch);
+        }
+        if self.home_button.w > 0.0 && self.home_button.h > 0.0 && self.home_button.contains(lx, ly)
+        {
+            return Some(TopNavButton::Home);
+        }
+        if self.back_button.w > 0.0 && self.back_button.h > 0.0 && self.back_button.contains(lx, ly)
+        {
+            return Some(TopNavButton::Back);
+        }
+        None
     }
 
     /// Hit-tests the external top outer header strip. Returns `None` for any coordinate outside
@@ -358,10 +438,13 @@ impl OuterChromeLayout {
             return Some(HeaderAction::MinimizeWindow);
         }
         if self
-            .zoom_button
+            .pin_button
             .contains_with_slop(lx, ly, TRAFFIC_LIGHT_HIT_SLOP)
         {
-            return Some(HeaderAction::DisabledZoom);
+            return Some(HeaderAction::TogglePin);
+        }
+        if let Some(nav) = self.hit_test_nav_button(lx, ly) {
+            return Some(HeaderAction::NavButton(nav));
         }
         Some(HeaderAction::DragWindow)
     }
@@ -946,8 +1029,14 @@ fn build_empty_outer_chrome(viewport_w: f32, viewport_h: f32) -> OuterChromeLayo
         w: placeholder_rect.w,
         h: OUTER_TOP_TRIGGER_LIP.min(placeholder_rect.h * 0.2),
     };
-    let (close_button, minimize_button, zoom_button, traffic_light_cluster_rect) =
+    let (close_button, minimize_button, pin_button, traffic_light_cluster_rect) =
         compute_traffic_lights(shell_rect, shell_radii.top_left, header_rect);
+    let zero = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+    };
 
     OuterChromeLayout {
         shell_rect,
@@ -958,8 +1047,11 @@ fn build_empty_outer_chrome(viewport_w: f32, viewport_h: f32) -> OuterChromeLayo
         top_trigger_lip,
         close_button,
         minimize_button,
-        zoom_button,
+        pin_button,
         traffic_light_cluster_rect,
+        back_button: zero,
+        home_button: zero,
+        app_switch_button: zero,
     }
 }
 
@@ -1006,8 +1098,10 @@ fn build_outer_chrome_for_tile(
         h: safe_lip_h,
     };
 
-    let (close_button, minimize_button, zoom_button, traffic_light_cluster_rect) =
+    let (close_button, minimize_button, pin_button, traffic_light_cluster_rect) =
         compute_traffic_lights(shell_rect, shell_radii.top_left, header_rect);
+    let (back_button, home_button, app_switch_button) =
+        compute_top_nav_buttons(shell_rect, header_rect, traffic_light_cluster_rect);
 
     OuterChromeLayout {
         shell_rect,
@@ -1018,8 +1112,11 @@ fn build_outer_chrome_for_tile(
         top_trigger_lip,
         close_button,
         minimize_button,
-        zoom_button,
+        pin_button,
         traffic_light_cluster_rect,
+        back_button,
+        home_button,
+        app_switch_button,
     }
 }
 
@@ -1083,7 +1180,7 @@ fn compute_traffic_lights(
         cy,
         radius: TRAFFIC_LIGHT_RADIUS,
     };
-    let zoom_button = CircleButton {
+    let pin_button = CircleButton {
         cx: red_cx + TRAFFIC_LIGHT_SPACING * 2.0,
         cy,
         radius: TRAFFIC_LIGHT_RADIUS,
@@ -1095,12 +1192,64 @@ fn compute_traffic_lights(
     let cluster = Rect {
         x: (close_button.cx - TRAFFIC_LIGHT_RADIUS - pad).max(shell_rect.x),
         y: cluster_y,
-        w: (zoom_button.cx + TRAFFIC_LIGHT_RADIUS + pad)
+        w: (pin_button.cx + TRAFFIC_LIGHT_RADIUS + pad)
             - (close_button.cx - TRAFFIC_LIGHT_RADIUS - pad).max(shell_rect.x),
         h: (cluster_b - cluster_y).max(0.0),
     };
 
-    (close_button, minimize_button, zoom_button, cluster)
+    (close_button, minimize_button, pin_button, cluster)
+}
+
+/// Computes the 3 top-right navigation button hit-boxes strictly inside the 36pt top hover header
+/// bar (`y < 36.0`), ordered FROM RIGHT TO LEFT:
+/// 1. `app_switch_button`: `cx = shell_right - 20pt` (rightmost)
+/// 2. `home_button`: `cx = shell_right - 48pt` (2nd from right)
+/// 3. `back_button`: `cx = shell_right - 76pt` (3rd from right)
+///
+/// Guarantees ZERO overlap with `traffic_light_cluster_rect` and `screen_rect`.
+fn compute_top_nav_buttons(
+    shell_rect: Rect,
+    header_rect: Rect,
+    traffic_light_cluster_rect: Rect,
+) -> (Rect, Rect, Rect) {
+    let zero = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+    };
+    if header_rect.h < 8.0 || shell_rect.w < 160.0 {
+        return (zero, zero, zero);
+    }
+
+    let btn_w = TOP_NAV_BUTTON_SIZE;
+    let btn_h = TOP_NAV_BUTTON_SIZE.min(header_rect.h);
+    let half_w = btn_w * 0.5;
+    let half_h = btn_h * 0.5;
+    let cy = header_rect.y + header_rect.h * 0.5;
+    let y = (cy - half_h).max(header_rect.y);
+
+    let app_switch_cx = shell_rect.right() - TOP_NAV_RIGHT_INSET;
+    let home_cx = app_switch_cx - TOP_NAV_BUTTON_SPACING;
+    let back_cx = home_cx - TOP_NAV_BUTTON_SPACING;
+
+    // Fail closed if an extremely degenerate window width would crowd the left traffic lights.
+    if back_cx - half_w <= traffic_light_cluster_rect.right() + 4.0 {
+        return (zero, zero, zero);
+    }
+
+    let make_rect = |cx: f32| Rect {
+        x: cx - half_w,
+        y,
+        w: btn_w,
+        h: btn_h,
+    };
+
+    (
+        make_rect(back_cx),
+        make_rect(home_cx),
+        make_rect(app_switch_cx),
+    )
 }
 
 fn fit_aspect(max_w: f32, max_h: f32, src_w: f32, src_h: f32) -> (f32, f32) {
@@ -1259,26 +1408,26 @@ mod tests {
                 // Exact macOS traffic-light geometry (12pt diameter, 20pt spacing, centered in 36pt header).
                 assert_eq!(chrome.close_button.radius * 2.0, TRAFFIC_LIGHT_DIAMETER);
                 assert_eq!(chrome.minimize_button.radius * 2.0, TRAFFIC_LIGHT_DIAMETER);
-                assert_eq!(chrome.zoom_button.radius * 2.0, TRAFFIC_LIGHT_DIAMETER);
+                assert_eq!(chrome.pin_button.radius * 2.0, TRAFFIC_LIGHT_DIAMETER);
                 assert!(
                     ((chrome.minimize_button.cx - chrome.close_button.cx) - TRAFFIC_LIGHT_SPACING)
                         .abs()
                         < 1e-4
                 );
                 assert!(
-                    ((chrome.zoom_button.cx - chrome.minimize_button.cx) - TRAFFIC_LIGHT_SPACING)
+                    ((chrome.pin_button.cx - chrome.minimize_button.cx) - TRAFFIC_LIGHT_SPACING)
                         .abs()
                         < 1e-4
                 );
                 let expected_cy = chrome.header_rect.y + chrome.header_rect.h * 0.5;
                 assert!((chrome.close_button.cy - expected_cy).abs() < 1e-4);
                 assert!((chrome.minimize_button.cy - expected_cy).abs() < 1e-4);
-                assert!((chrome.zoom_button.cy - expected_cy).abs() < 1e-4);
+                assert!((chrome.pin_button.cy - expected_cy).abs() < 1e-4);
 
                 for btn in [
                     chrome.close_button,
                     chrome.minimize_button,
-                    chrome.zoom_button,
+                    chrome.pin_button,
                 ] {
                     assert!(chrome.contains_rounded_shell(btn.cx, btn.cy));
                     assert!(
@@ -1338,16 +1487,17 @@ mod tests {
             Some(HeaderAction::MinimizeWindow)
         );
         assert_eq!(
-            chrome.hit_test_header(chrome.zoom_button.cx, chrome.zoom_button.cy),
-            Some(HeaderAction::DisabledZoom)
+            chrome.hit_test_header(chrome.pin_button.cx, chrome.pin_button.cy),
+            Some(HeaderAction::TogglePin)
         );
         assert!(chrome.is_hovering_traffic_lights(chrome.close_button.cx, chrome.close_button.cy));
         assert!(
             chrome.is_hovering_traffic_lights(chrome.minimize_button.cx, chrome.minimize_button.cy)
         );
+        assert!(chrome.is_hovering_traffic_lights(chrome.pin_button.cx, chrome.pin_button.cy));
 
-        // Open header drag space to the right of traffic lights -> DragWindow.
-        let drag_x = chrome.zoom_button.cx + 40.0;
+        // Open header drag space between left traffic lights and right nav buttons -> DragWindow.
+        let drag_x = (chrome.traffic_light_cluster_rect.right() + chrome.back_button.x) * 0.5;
         let drag_y = chrome.header_rect.y + chrome.header_rect.h * 0.5;
         assert_eq!(
             chrome.hit_test_header(drag_x, drag_y),
@@ -1355,9 +1505,34 @@ mod tests {
         );
         assert!(!chrome.is_hovering_traffic_lights(drag_x, drag_y));
 
-        // Empty waiting placeholder still provides valid traffic lights & drag handle.
+        // Top-right nav buttons hit-test strictly RIGHT-TO-LEFT: AppSwitch -> Home -> Back.
+        for (btn, rect, key) in [
+            (
+                TopNavButton::AppSwitch,
+                chrome.app_switch_button,
+                "AppSwitch",
+            ),
+            (TopNavButton::Home, chrome.home_button, "Home"),
+            (TopNavButton::Back, chrome.back_button, "Back"),
+        ] {
+            let cx = rect.x + rect.w * 0.5;
+            let cy = rect.y + rect.h * 0.5;
+            assert_eq!(btn.action_key(), key);
+            assert_eq!(chrome.hit_test_nav_button(cx, cy), Some(btn));
+            assert_eq!(
+                chrome.hit_test_header(cx, cy),
+                Some(HeaderAction::NavButton(btn))
+            );
+        }
+
+        // Empty waiting placeholder still provides valid traffic lights & drag handle (no dead right buttons).
         let empty = compute_window_layout(340.0, 720.0, None);
         assert!(empty.tile.is_none());
+        assert_eq!(empty.chrome.app_switch_button.w, 0.0);
+        assert_eq!(
+            empty.chrome.hit_test_header(340.0 - 20.0, 18.0),
+            Some(HeaderAction::DragWindow)
+        );
         assert_eq!(
             empty
                 .chrome
@@ -1371,6 +1546,81 @@ mod tests {
             ),
             Some(HeaderAction::MinimizeWindow)
         );
+        assert_eq!(
+            empty
+                .chrome
+                .hit_test_header(empty.chrome.pin_button.cx, empty.chrome.pin_button.cy),
+            Some(HeaderAction::TogglePin)
+        );
+    }
+
+    #[test]
+    fn top_right_nav_buttons_order_non_overlap_and_narrow_window_safety() {
+        let iphone = sample_phone("ios:narrow", 1170, 2532);
+        for &(vw, vh) in &[
+            (220.0_f32, 480.0_f32),
+            (240.0, 520.0),
+            (340.0, 720.0),
+            (640.0, 360.0),
+        ] {
+            let wl = compute_window_layout(vw, vh, Some(&iphone));
+            let tile = wl.tile.as_ref().expect("phone tile");
+            let chrome = &wl.chrome;
+
+            // Exact centers from right to left: w-20 (AppSwitch), w-48 (Home), w-76 (Back), y=18.
+            let center_of = |r: Rect| (r.x + r.w * 0.5, r.y + r.h * 0.5);
+            let (app_cx, app_cy) = center_of(chrome.app_switch_button);
+            let (home_cx, home_cy) = center_of(chrome.home_button);
+            let (back_cx, back_cy) = center_of(chrome.back_button);
+
+            assert!((app_cx - (vw - TOP_NAV_RIGHT_INSET)).abs() < 1e-4);
+            assert!((home_cx - (vw - TOP_NAV_RIGHT_INSET - TOP_NAV_BUTTON_SPACING)).abs() < 1e-4);
+            assert!(
+                (back_cx - (vw - TOP_NAV_RIGHT_INSET - TOP_NAV_BUTTON_SPACING * 2.0)).abs() < 1e-4
+            );
+            assert!((app_cy - 18.0).abs() < 1e-4);
+            assert!((home_cy - 18.0).abs() < 1e-4);
+            assert!((back_cy - 18.0).abs() < 1e-4);
+
+            // Strict right-to-left ordering: AppSwitch > Home > Back.
+            assert!(app_cx > home_cx && home_cx > back_cx);
+
+            // Strictly non-overlapping with left traffic lights, with each other, and with screen_rect.
+            assert!(
+                !chrome
+                    .traffic_light_cluster_rect
+                    .intersects(chrome.back_button)
+            );
+            assert!(!chrome.back_button.intersects(chrome.home_button));
+            assert!(!chrome.home_button.intersects(chrome.app_switch_button));
+            assert!(
+                chrome.back_button.x > chrome.traffic_light_cluster_rect.right() + 30.0,
+                "narrow window {vw}pt must keep generous middle drag handle between left dots and right nav"
+            );
+
+            for nav_rect in [
+                chrome.back_button,
+                chrome.home_button,
+                chrome.app_switch_button,
+            ] {
+                assert_eq!(nav_rect.w, TOP_NAV_BUTTON_SIZE);
+                assert_eq!(nav_rect.h, TOP_NAV_BUTTON_SIZE);
+                assert!(nav_rect.bottom() < tile.screen_rect.y);
+                assert!(!nav_rect.intersects(tile.screen_rect));
+                assert!(chrome.contains_rounded_shell(
+                    nav_rect.x + nav_rect.w * 0.5,
+                    nav_rect.y + nav_rect.h * 0.5
+                ));
+            }
+
+            // Middle empty space between left 3 dots and right 3 nav buttons acts as DragWindow.
+            let mid_drag_x =
+                (chrome.traffic_light_cluster_rect.right() + chrome.back_button.x) * 0.5;
+            assert_eq!(
+                chrome.hit_test_header(mid_drag_x, 18.0),
+                Some(HeaderAction::DragWindow)
+            );
+        }
     }
 
     #[test]
