@@ -32,9 +32,9 @@ use crate::cursor::{
     resolve_cursor_target_with_context, sanitize_scale_factor,
 };
 use crate::layout::{
-    ApprovalPillAction, HeaderAction, OuterChromeLayout, Rect, TileLayout, TileSpec, WindowLayout,
-    WindowPlacementPlanner, compute_ideal_window_size, compute_window_layout, hit_test_physical,
-    map_logical_to_device, monitor_work_area_bounds, physical_to_logical,
+    ApprovalPillAction, HeaderAction, OuterChromeLayout, Rect, TileLayout, TileSpec, TopNavButton,
+    WindowLayout, WindowPlacementPlanner, compute_ideal_window_size, compute_window_layout,
+    hit_test_physical, map_logical_to_device, monitor_work_area_bounds, physical_to_logical,
 };
 use crate::renderer::{GpuContext, OuterChromeRenderState, SurfaceRenderer};
 use mgo_core::{ControlOwner, HumanInputEvent, now_ms};
@@ -58,7 +58,7 @@ use winit::platform::macos::WindowAttributesExtMacOS;
 use winit::platform::windows::WindowAttributesExtWindows;
 #[cfg(target_os = "linux")]
 use winit::platform::x11::WindowAttributesExtX11;
-use winit::window::{Cursor, CursorIcon, Window, WindowAttributes, WindowId};
+use winit::window::{Cursor, CursorIcon, Window, WindowAttributes, WindowId, WindowLevel};
 
 /// Canonical lowercase product & window display name across all platforms.
 pub const APP_DISPLAY_NAME: &str = "mgo";
@@ -281,7 +281,13 @@ pub enum PointerPressOutcome {
     CloseWindow,
     /// Minimize ONLY this phone window.
     MinimizeWindow,
-    DisabledZoom,
+    /// 3rd macOS traffic light: toggle per-window Always-on-Top pin state.
+    TogglePin,
+    /// Top-right navigation button: dispatch key action via 0ms human control.
+    NavButton {
+        device_id: String,
+        button: TopNavButton,
+    },
     DragWindow,
     Approval(ApprovalClickOutcome),
     PhoneTouch {
@@ -308,12 +314,19 @@ pub fn route_pointer_press(
 ) -> PointerPressOutcome {
     let (lx, ly) = physical_to_logical(cursor_phys.0, cursor_phys.1, scale_factor);
 
-    // 1. Strictly external top outer header (traffic lights + drag handle, `y < 36.0`).
+    // 1. Strictly external top outer header (traffic lights + top-right nav + drag handle, `y < 36.0`).
     if let Some(action) = layout.chrome.hit_test_header(lx, ly) {
         return match action {
             HeaderAction::CloseWindow => PointerPressOutcome::CloseWindow,
             HeaderAction::MinimizeWindow => PointerPressOutcome::MinimizeWindow,
-            HeaderAction::DisabledZoom => PointerPressOutcome::DisabledZoom,
+            HeaderAction::TogglePin => PointerPressOutcome::TogglePin,
+            HeaderAction::NavButton(button) => match layout.tile.as_ref() {
+                Some(tile) => PointerPressOutcome::NavButton {
+                    device_id: tile.device_id.clone(),
+                    button,
+                },
+                None => PointerPressOutcome::DragWindow,
+            },
             HeaderAction::DragWindow => PointerPressOutcome::DragWindow,
         };
     }
@@ -814,6 +827,8 @@ pub struct InteractionState {
     last_sdf_cursor_phys: Option<(f64, f64)>,
     hover_chrome: HoverChromeAnimation,
     hovering_traffic_lights: bool,
+    hovered_nav_button: Option<TopNavButton>,
+    pinned: bool,
     dragging: bool,
     last_sent_move: Option<(i32, i32)>,
     has_active_approval: bool,
@@ -834,6 +849,8 @@ impl Default for InteractionState {
             last_sdf_cursor_phys: None,
             hover_chrome: HoverChromeAnimation::default(),
             hovering_traffic_lights: false,
+            hovered_nav_button: None,
+            pinned: false,
             dragging: false,
             last_sent_move: None,
             has_active_approval: false,
@@ -867,6 +884,28 @@ impl InteractionState {
         &self.hover_chrome
     }
 
+    /// Returns whether THIS independent phone window is currently pinned Always-on-Top.
+    pub fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+
+    /// Toggles THIS independent phone window's Always-on-Top pin state and returns the new value.
+    pub fn toggle_pinned(&mut self) -> bool {
+        self.pinned = !self.pinned;
+        self.pinned
+    }
+
+    /// Returns the currently hovered top-right navigation button on THIS window, if any.
+    pub fn hovered_nav_button(&self) -> Option<TopNavButton> {
+        self.hovered_nav_button
+    }
+
+    /// Clears transient top-right nav hover state on window geometry/DPI changes (`Resized` /
+    /// `ScaleFactorChanged`). Returns `true` iff hover state actually changed.
+    pub fn on_geometry_changed(&mut self) -> bool {
+        self.hovered_nav_button.take().is_some()
+    }
+
     pub fn reset_for_placeholder(&mut self, now: Instant) -> CursorSyncEffects {
         self.dragging = false;
         self.last_sent_move = None;
@@ -875,6 +914,8 @@ impl InteractionState {
         self.trackpad.reset();
         self.hover_chrome.reset_hidden(now);
         self.hovering_traffic_lights = false;
+        self.hovered_nav_button = None;
+        self.pinned = false;
         self.apply_resolved_cursor(ResolvedCursorTarget::os(CursorState::Outside), (0.0, 0.0))
     }
 
@@ -1023,8 +1064,10 @@ impl InteractionState {
         let had_hover = self.hover_chrome.set_target(false, now)
             || self.hover_chrome.alpha() > 0.001
             || self.hover_chrome.is_animating()
-            || self.hovering_traffic_lights;
+            || self.hovering_traffic_lights
+            || self.hovered_nav_button.is_some();
         self.hovering_traffic_lights = false;
+        self.hovered_nav_button = None;
         self.modifiers = Modifiers::default();
         self.trackpad.reset();
         self.window_focused = false;
@@ -1046,8 +1089,10 @@ impl InteractionState {
         let had_hover = self.hover_chrome.set_target(false, now)
             || self.hover_chrome.alpha() > 0.001
             || self.hover_chrome.is_animating()
-            || self.hovering_traffic_lights;
+            || self.hovering_traffic_lights
+            || self.hovered_nav_button.is_some();
         self.hovering_traffic_lights = false;
+        self.hovered_nav_button = None;
         let effects =
             self.apply_resolved_cursor(ResolvedCursorTarget::os(CursorState::Outside), cursor_phys);
         (had_hover, effects)
@@ -1062,6 +1107,7 @@ impl InteractionState {
         self.last_sent_move = None;
         self.hover_chrome.reset_hidden(Instant::now());
         self.hovering_traffic_lights = false;
+        self.hovered_nav_button = None;
         self.trackpad.reset();
         self.apply_resolved_cursor(ResolvedCursorTarget::os(CursorState::Outside), cursor_phys)
     }
@@ -1078,22 +1124,26 @@ impl InteractionState {
         now: Instant,
     ) -> bool {
         let active_pointer = self.cursor_inside_window && !self.dragging;
-        let (wants_reveal, hover_tl) = if active_pointer {
+        let (wants_reveal, hover_tl, hover_nav) = if active_pointer {
             let (lx, ly) = physical_to_logical(cursor_phys.0, cursor_phys.1, scale_factor);
             (
                 chrome.is_in_reveal_trigger(lx, ly),
                 chrome.is_hovering_traffic_lights(lx, ly),
+                chrome.hit_test_nav_button(lx, ly),
             )
         } else {
-            (false, false)
+            (false, false, None)
         };
 
         let chrome_target_changed = self.hover_chrome.set_target(wants_reveal, now);
         let hover_glyph_changed = hover_tl != self.hovering_traffic_lights;
+        let hover_nav_changed = hover_nav != self.hovered_nav_button;
         self.hovering_traffic_lights = hover_tl;
+        self.hovered_nav_button = hover_nav;
 
         chrome_target_changed
-            || (hover_glyph_changed && (wants_reveal || self.hover_chrome.alpha() > 0.001))
+            || ((hover_glyph_changed || hover_nav_changed)
+                && (wants_reveal || self.hover_chrome.alpha() > 0.001))
     }
 
     /// Atomically updates THIS window's active approval/AI-busy state and resynchronizes OS cursor
@@ -1343,6 +1393,7 @@ impl PhoneWindow {
         }
         let (vw, vh, _) = self.logical_viewport();
         self.layout = compute_window_layout(vw, vh, spec);
+        let _ = self.input.on_geometry_changed();
         self.last_logical_rect.w = ideal_w;
         self.last_logical_rect.h = ideal_h;
         self.needs_redraw = true;
@@ -1638,6 +1689,7 @@ impl MirrorApp {
             pw.last_device_dims = None;
             pw.optimistically_cleared_approval = None;
             let effects = pw.input.reset_for_placeholder(Instant::now());
+            pw.window.set_window_level(WindowLevel::Normal);
             pw.apply_cursor_effects(effects);
             pw.resize_to_ideal(gpu, None);
             pw.last_rendered_sig = None;
@@ -1780,11 +1832,32 @@ impl MirrorApp {
                     PointerPressOutcome::MinimizeWindow => {
                         pw.input.hover_chrome.reset_hidden(Instant::now());
                         pw.input.hovering_traffic_lights = false;
+                        pw.input.hovered_nav_button = None;
                         pw.window.set_minimized(true);
                         pw.needs_redraw = true;
                         pw.request_redraw_if_visible();
                     }
-                    PointerPressOutcome::DisabledZoom | PointerPressOutcome::Ignore => {}
+                    PointerPressOutcome::TogglePin => {
+                        let pinned = pw.input.toggle_pinned();
+                        pw.window.set_window_level(if pinned {
+                            WindowLevel::AlwaysOnTop
+                        } else {
+                            WindowLevel::Normal
+                        });
+                        pw.needs_redraw = true;
+                        pw.request_redraw_if_visible();
+                    }
+                    PointerPressOutcome::NavButton { device_id, button } => {
+                        let _ = self.client.send_input(
+                            &device_id,
+                            HumanInputEvent::KeyPress {
+                                key: button.action_key().to_string(),
+                            },
+                        );
+                        pw.needs_redraw = true;
+                        pw.request_redraw_if_visible();
+                    }
+                    PointerPressOutcome::Ignore => {}
                     PointerPressOutcome::DragWindow => {
                         let _ = pw.window.drag_window();
                     }
@@ -2183,6 +2256,7 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                                 Instant::now(),
                             );
                         }
+                        let _ = pw.input.on_geometry_changed();
                         let effects = pw.input.sync_tile_and_cursor(
                             snap,
                             &pw.layout,
@@ -2233,6 +2307,7 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                             Instant::now(),
                         );
                     }
+                    let _ = pw.input.on_geometry_changed();
                     let effects =
                         pw.input
                             .sync_tile_and_cursor(snap, &pw.layout, pw.cursor_phys, sf, now);
@@ -2346,6 +2421,8 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                     alpha: chrome_alpha,
                     scale_factor: sf as f32,
                     hovering_traffic_lights: pw.input.hovering_traffic_lights,
+                    pinned: pw.input.pinned,
+                    hovered_nav_button: pw.input.hovered_nav_button,
                 };
 
                 match pw.surface_renderer.render(
@@ -2406,7 +2483,7 @@ mod tests {
     use crate::client::TileSnapshot;
     use crate::cursor::{CursorState, TouchCursorStyle, resolve_cursor_state_with_approvals};
     use crate::layout::{
-        TileSpec, compute_ideal_window_size, compute_window_layout, hit_test_physical,
+        TileSpec, TopNavButton, compute_ideal_window_size, compute_window_layout, hit_test_physical,
     };
     use mgo_core::{
         ConnectionState, ControlOwner, DeviceCapabilities, DeviceDescriptor, HumanInputEvent,
@@ -2815,15 +2892,15 @@ mod tests {
                 &wl,
                 1.0,
                 (
-                    chrome.zoom_button.cx as f64 * 2.0,
-                    chrome.zoom_button.cy as f64 * 2.0
+                    chrome.pin_button.cx as f64 * 2.0,
+                    chrome.pin_button.cy as f64 * 2.0
                 ),
                 2.0,
                 now
             ),
-            PointerPressOutcome::DisabledZoom
+            PointerPressOutcome::TogglePin
         );
-        let drag_x = chrome.zoom_button.cx + 42.0;
+        let drag_x = (chrome.traffic_light_cluster_rect.right() + chrome.back_button.x) * 0.5;
         let drag_y = chrome.header_rect.y + chrome.header_rect.h * 0.5;
         assert_eq!(
             route_pointer_press(
@@ -2836,6 +2913,23 @@ mod tests {
             ),
             PointerPressOutcome::DragWindow
         );
+
+        // Top-right nav buttons route right-to-left: AppSwitch -> Home -> Back (NEVER DragWindow!).
+        for (rect, expected_btn) in [
+            (chrome.app_switch_button, TopNavButton::AppSwitch),
+            (chrome.home_button, TopNavButton::Home),
+            (chrome.back_button, TopNavButton::Back),
+        ] {
+            let cx = (rect.x + rect.w * 0.5) as f64 * 2.0;
+            let cy = (rect.y + rect.h * 0.5) as f64 * 2.0;
+            assert_eq!(
+                route_pointer_press(Some(&tile_snap), &wl, 1.0, (cx, cy), 2.0, now),
+                PointerPressOutcome::NavButton {
+                    device_id: "ios:phone-1".to_string(),
+                    button: expected_btn,
+                }
+            );
+        }
 
         // 3. Hovering top outer header restores OS arrow cursor and hides GPU SDF touch circle!
         let mut st = InteractionState {
@@ -2953,6 +3047,7 @@ mod tests {
             sdf_cursor_style: Some(TouchCursorStyle::Pressed),
             hover_chrome,
             hovering_traffic_lights: true,
+            hovered_nav_button: Some(TopNavButton::Home),
             dragging: true,
             last_sent_move: Some((500, 1200)),
             ..Default::default()
@@ -2977,6 +3072,7 @@ mod tests {
         assert!(st.last_sent_move.is_none());
         assert!(!st.hover_chrome.target_revealed());
         assert!(!st.hovering_traffic_lights);
+        assert_eq!(st.hovered_nav_button(), None);
         assert_eq!(st.cursor_state, CursorState::Outside);
         assert!(st.os_cursor_visible);
         assert_eq!(st.os_cursor_icon, CursorIcon::Default);
@@ -3698,5 +3794,150 @@ mod tests {
         assert!(!anim_end);
         assert_eq!(HOVER_FRAME_FILL_ALPHA * p_end, 0.0);
         assert_eq!(chrome.unified_bezel_at(p_end).rect, tile.screen_rect);
+    }
+
+    #[test]
+    fn per_window_pin_toggle_state_machine_is_strictly_independent() {
+        let mut coord: MultiWindowCoordinator<u32> = MultiWindowCoordinator::default();
+        coord.open_placeholder(1);
+        let mut next_id = 2u32;
+        coord.reconcile(&["ios:phone-a", "android:phone-b"], || {
+            let id = next_id;
+            next_id += 1;
+            id
+        });
+        assert_eq!(coord.windows.len(), 2);
+
+        // Both windows start unpinned (WindowLevel::Normal).
+        assert!(!coord.windows[&1].input.is_pinned());
+        assert!(!coord.windows[&2].input.is_pinned());
+
+        // Toggle Window 1 -> pinned; Window 2 remains completely unaffected!
+        assert!(coord.windows.get_mut(&1).unwrap().input.toggle_pinned());
+        assert!(coord.windows[&1].input.is_pinned());
+        assert!(!coord.windows[&2].input.is_pinned());
+
+        // Toggle Window 1 again -> unpinned; Window 2 still unpinned.
+        assert!(!coord.windows.get_mut(&1).unwrap().input.toggle_pinned());
+        assert!(!coord.windows[&1].input.is_pinned());
+        assert!(!coord.windows[&2].input.is_pinned());
+    }
+
+    #[test]
+    fn reset_for_placeholder_clears_pinned_state_and_does_not_leak_to_next_phone() {
+        let now = Instant::now();
+        let mut st = InteractionState::default();
+        assert!(st.toggle_pinned());
+        assert!(st.is_pinned());
+        let _ = st.reset_for_placeholder(now);
+        assert!(
+            !st.is_pinned(),
+            "reset_for_placeholder MUST clear pinned=false"
+        );
+
+        // End-to-end coordinator check: pin phone A, unplug all phones -> placeholder clears pin,
+        // then plug in phone B -> newly bound window starts unpinned.
+        let mut coord: MultiWindowCoordinator<u32> = MultiWindowCoordinator::default();
+        coord.open_placeholder(1);
+        let mut next_id = 2u32;
+        coord.reconcile(&["ios:phone-a"], || {
+            let id = next_id;
+            next_id += 1;
+            id
+        });
+        assert!(coord.windows.get_mut(&1).unwrap().input.toggle_pinned());
+        assert!(coord.windows[&1].input.is_pinned());
+
+        let unplug_plan = coord.reconcile(&[], || {
+            let id = next_id;
+            next_id += 1;
+            id
+        });
+        assert_eq!(unplug_plan.reset_to_placeholder, Some(1));
+        assert_eq!(coord.windows[&1].device_id, None);
+        assert!(
+            !coord.windows[&1].input.is_pinned(),
+            "unplugging all phones must not leak AlwaysOnTop pin to placeholder"
+        );
+
+        let replug_plan = coord.reconcile(&["android:phone-b"], || {
+            let id = next_id;
+            next_id += 1;
+            id
+        });
+        assert_eq!(
+            replug_plan.bind_placeholder,
+            Some((1, "android:phone-b".to_string()))
+        );
+        assert!(
+            !coord.windows[&1].input.is_pinned(),
+            "next newly bound phone must not inherit previous phone's pin state"
+        );
+    }
+
+    #[test]
+    fn top_right_nav_hover_updates_only_on_change_and_clears_on_leave_blur_and_resize() {
+        let t0 = Instant::now();
+        let (_vw, _vh, wl) = single_phone_layout("ios:12pro", 1170, 2532);
+        let chrome = &wl.chrome;
+        let center_phys = |r: crate::layout::Rect| {
+            (
+                (r.x + r.w * 0.5) as f64 * 2.0,
+                (r.y + r.h * 0.5) as f64 * 2.0,
+            )
+        };
+
+        let mut st = InteractionState {
+            window_focused: true,
+            cursor_inside_window: true,
+            ..Default::default()
+        };
+
+        // 1. Enter AppSwitch button -> reveals header + sets hovered_nav_button = Some(AppSwitch).
+        let app_pt = center_phys(chrome.app_switch_button);
+        assert!(st.sync_hover_chrome(chrome, app_pt, 2.0, t0));
+        assert_eq!(st.hovered_nav_button(), Some(TopNavButton::AppSwitch));
+        let _ = st.hover_chrome.advance(t0 + Duration::from_millis(200));
+
+        // Moving slightly within the SAME AppSwitch button triggers ZERO redundant redraw!
+        let app_pt_nudged = (app_pt.0 + 2.0, app_pt.1 - 2.0);
+        assert!(!st.sync_hover_chrome(chrome, app_pt_nudged, 2.0, t0 + Duration::from_millis(210)));
+        assert_eq!(st.hovered_nav_button(), Some(TopNavButton::AppSwitch));
+
+        // Moving to Home -> triggers redraw and updates hovered_nav_button.
+        let home_pt = center_phys(chrome.home_button);
+        assert!(st.sync_hover_chrome(chrome, home_pt, 2.0, t0 + Duration::from_millis(220)));
+        assert_eq!(st.hovered_nav_button(), Some(TopNavButton::Home));
+
+        // Moving to Back -> triggers redraw and updates hovered_nav_button.
+        let back_pt = center_phys(chrome.back_button);
+        assert!(st.sync_hover_chrome(chrome, back_pt, 2.0, t0 + Duration::from_millis(230)));
+        assert_eq!(st.hovered_nav_button(), Some(TopNavButton::Back));
+
+        // Resized / ScaleFactorChanged -> clears hovered_nav_button cleanly.
+        assert!(st.on_geometry_changed());
+        assert_eq!(st.hovered_nav_button(), None);
+        assert!(!st.on_geometry_changed());
+
+        // Hover again then CursorLeft -> clears hovered_nav_button & schedules chrome redraw.
+        assert!(st.sync_hover_chrome(chrome, home_pt, 2.0, t0 + Duration::from_millis(240)));
+        assert_eq!(st.hovered_nav_button(), Some(TopNavButton::Home));
+        let (needs_redraw, _effects) = st.on_cursor_left(home_pt, t0 + Duration::from_millis(250));
+        assert!(needs_redraw);
+        assert_eq!(st.hovered_nav_button(), None);
+
+        // Hover again then Focused(false) -> clears hovered_nav_button cleanly.
+        st.cursor_inside_window = true;
+        st.window_focused = true;
+        assert!(st.sync_hover_chrome(chrome, app_pt, 2.0, t0 + Duration::from_millis(260)));
+        assert_eq!(st.hovered_nav_button(), Some(TopNavButton::AppSwitch));
+        let (_up, had_hover, _eff) = st.on_focus_lost(
+            wl.tile.as_ref(),
+            app_pt,
+            2.0,
+            t0 + Duration::from_millis(270),
+        );
+        assert!(had_hover);
+        assert_eq!(st.hovered_nav_button(), None);
     }
 }

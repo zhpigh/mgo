@@ -202,7 +202,10 @@ fn map_android_keycode(key: &str) -> Result<&'static str, String> {
         "escape" | "esc" | "keycode_escape" => Ok("KEYCODE_ESCAPE"),
         "delete" | "backspace" | "keycode_del" => Ok("KEYCODE_DEL"),
         "menu" | "keycode_menu" => Ok("KEYCODE_MENU"),
-        "app_switch" | "recents" | "keycode_app_switch" => Ok("KEYCODE_APP_SWITCH"),
+        "app_switch" | "appswitch" | "app_switcher" | "appswitcher" | "recent" | "recents"
+        | "recentapps" | "recent_apps" | "overview" | "multitask" | "keycode_app_switch" => {
+            Ok("KEYCODE_APP_SWITCH")
+        }
         "wakeup" | "keycode_wakeup" => Ok("KEYCODE_WAKEUP"),
         "volume_up" | "keycode_volume_up" => Ok("KEYCODE_VOLUME_UP"),
         "volume_down" | "keycode_volume_down" => Ok("KEYCODE_VOLUME_DOWN"),

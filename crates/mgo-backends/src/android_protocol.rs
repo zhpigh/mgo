@@ -304,7 +304,8 @@ pub fn map_key_to_android_keycode(key: &str) -> u32 {
         "move_home" => 122,
         "end" | "move_end" => 123,
         "mute" | "volume_mute" | "volumemute" => 164,
-        "recent" | "recents" | "app_switch" | "appswitch" => 187,
+        "recent" | "recents" | "recentapps" | "recent_apps" | "app_switch" | "appswitch"
+        | "app_switcher" | "appswitcher" | "overview" | "multitask" => 187,
         "sleep" => 223,
         "wake" | "wakeup" | "wake_up" => 224,
         other => other

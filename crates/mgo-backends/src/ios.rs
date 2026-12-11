@@ -1142,6 +1142,22 @@ fn extract_plist_key_integer(xml: &str, key: &str) -> Option<i64> {
         .ok()
 }
 
+/// Normalizes cross-platform key names (case-insensitive) into canonical `MgoRunnerServer`
+/// `/key` tokens: `"home"`, `"back"`, `"appswitch"`, `"volume_up"`, `"volume_down"`.
+pub fn normalize_ios_key_name(key: &str) -> String {
+    let normalized = key.trim().to_ascii_lowercase();
+    let k = normalized.strip_prefix("keycode_").unwrap_or(&normalized);
+    match k {
+        "home" => "home".to_string(),
+        "back" | "escape" | "esc" => "back".to_string(),
+        "appswitch" | "app_switch" | "appswitcher" | "app_switcher" | "recents" | "recent"
+        | "recentapps" | "recent_apps" | "overview" | "multitask" => "appswitch".to_string(),
+        "volumeup" | "volume_up" | "vol_up" => "volume_up".to_string(),
+        "volumedown" | "volume_down" | "vol_down" => "volume_down".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// Returns `true` if `udid` (case-insensitive, hyphen-tolerant) is present in the set of
 /// normalized USB serial numbers returned by `usbmuxd` (`ConnectionType == "USB"`).
 pub fn resolve_usbmux_usb_attachment(udid: &str, usb_udids: &HashSet<String>) -> bool {
@@ -3352,7 +3368,8 @@ impl ControlBackend for IosBackend {
                     Ok(())
                 }
                 HumanInputEvent::KeyPress { key } => {
-                    let body = serde_json::to_vec(&serde_json::json!({ "key": key }))
+                    let normalized = normalize_ios_key_name(key);
+                    let body = serde_json::to_vec(&serde_json::json!({ "key": normalized }))
                         .map_err(|e| BackendError::Internal(e.to_string()))?;
                     let (status, _) = self
                         .runner_http_request(
@@ -3447,11 +3464,14 @@ impl ControlBackend for IosBackend {
                     serde_json::json!({ "key": "back" }),
                     "xcuitest_key(back)".to_string(),
                 ),
-                Action::Key { key } => (
-                    "/key",
-                    serde_json::json!({ "key": key }),
-                    format!("xcuitest_key({key})"),
-                ),
+                Action::Key { key } => {
+                    let normalized = normalize_ios_key_name(key);
+                    (
+                        "/key",
+                        serde_json::json!({ "key": normalized }),
+                        format!("xcuitest_key({normalized})"),
+                    )
+                }
                 Action::Text { text } => (
                     "/text",
                     serde_json::json!({ "text": text }),
@@ -5478,5 +5498,37 @@ mod tests {
             resolve_ios_display_corner_radii_px(None, Some(&runner_pt_only)),
             Some([186.0; 4])
         );
+    }
+
+    #[test]
+    fn ios_key_normalization_maps_app_switch_home_and_back_consistently() {
+        for (input, expected) in [
+            ("AppSwitch", "appswitch"),
+            ("appswitch", "appswitch"),
+            ("app_switch", "appswitch"),
+            ("AppSwitcher", "appswitch"),
+            ("app_switcher", "appswitch"),
+            ("Recents", "appswitch"),
+            ("RecentApps", "appswitch"),
+            ("recent_apps", "appswitch"),
+            ("Overview", "appswitch"),
+            ("overview", "appswitch"),
+            ("Multitask", "appswitch"),
+            ("KEYCODE_APP_SWITCH", "appswitch"),
+            ("Home", "home"),
+            ("home", "home"),
+            ("KEYCODE_HOME", "home"),
+            ("Back", "back"),
+            ("Escape", "back"),
+            ("Esc", "back"),
+            ("VolumeUp", "volume_up"),
+            ("VolumeDown", "volume_down"),
+        ] {
+            assert_eq!(
+                normalize_ios_key_name(input),
+                expected,
+                "iOS key {input:?} should normalize to {expected:?}"
+            );
+        }
     }
 }

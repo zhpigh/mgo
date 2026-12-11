@@ -3201,6 +3201,19 @@ mod tests {
             ("Wake", 224),
             ("WakeUp", 224),
             ("KEYCODE_ENTER", 66),
+            ("AppSwitch", 187),
+            ("appswitch", 187),
+            ("app_switch", 187),
+            ("KEYCODE_APP_SWITCH", 187),
+            ("AppSwitcher", 187),
+            ("app_switcher", 187),
+            ("Recents", 187),
+            ("recents", 187),
+            ("RecentApps", 187),
+            ("recent_apps", 187),
+            ("Overview", 187),
+            ("overview", 187),
+            ("Multitask", 187),
             ("187", 187),
         ];
         for (name, code) in expected_mappings {
@@ -3411,6 +3424,7 @@ mod tests {
             "Delete",
             "VolumeUp",
             "Wake",
+            "AppSwitch",
         ] {
             let res = backend
                 .execute_action(&dev_id, &Action::Key { key: key.into() }, false)
@@ -3430,6 +3444,15 @@ mod tests {
             .execute_action(&dev_id, &Action::Back, false)
             .await
             .expect("back ok");
+        backend
+            .inject_human_input(
+                &dev_id,
+                &HumanInputEvent::KeyPress {
+                    key: "RecentApps".into(),
+                },
+            )
+            .await
+            .expect("human RecentApps key press ok");
 
         // 6. Scroll -> INJECT_SCROLL_EVENT (21B) using live 1080x2400 stream size
         backend
@@ -3450,7 +3473,7 @@ mod tests {
         assert!(matches!(oversized, Err(BackendError::InvalidInput(_))));
 
         // Wait briefly for loopback TCP reader to record all frames
-        let expected_frame_count = 1 + 1 + 1 + 1 + (8 * 2) + 1; // 4 text/clip + 8 key taps (16 frames) + 1 scroll = 21
+        let expected_frame_count = 1 + 1 + 1 + 1 + (10 * 2) + 1; // 4 text/clip + 10 key taps (20 frames) + 1 scroll = 25
         let mut frames = Vec::new();
         for _ in 0..40 {
             let spawns = runner.spawns.lock().await;
@@ -3474,7 +3497,7 @@ mod tests {
         assert_eq!(frames[2], encode_inject_text("hello scrcpy"));
         assert_eq!(frames[3], encode_set_clipboard(3, true, &long_ascii));
 
-        let expected_keycodes = [66u32, 67, 21, 112, 24, 224, 3, 4];
+        let expected_keycodes = [66u32, 67, 21, 112, 24, 224, 187, 3, 4, 187];
         for (idx, code) in expected_keycodes.iter().enumerate() {
             let base = 4 + idx * 2;
             assert_eq!(
@@ -3487,7 +3510,7 @@ mod tests {
             );
         }
         assert_eq!(
-            frames[20],
+            frames[24],
             encode_inject_scroll_event(540, 1200, 1080, 2400, 0.5, -1.5, 0)
         );
 
@@ -4379,5 +4402,57 @@ __MGO_PROP__ro.oplus.display.rc.size=102,102,102,102
                 "shell probe command missing OEM property {key}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn android_app_switch_home_back_work_over_adb_keyevent_fallback() {
+        let adb = Arc::new(MockAdbRunner::new(vec!["ANDROID_KEY_TEST".to_string()]));
+        let backend = AndroidBackend::with_adb_runner(
+            "node-key-test",
+            Arc::clone(&adb) as Arc<dyn AdbRunner>,
+            None,
+        );
+        let dev_id = "android:ANDROID_KEY_TEST";
+
+        for (key, expected_code) in [
+            ("AppSwitch", "187"),
+            ("AppSwitcher", "187"),
+            ("Recents", "187"),
+            ("RecentApps", "187"),
+            ("Overview", "187"),
+            ("Multitask", "187"),
+            ("Home", "3"),
+            ("Back", "4"),
+        ] {
+            let res = backend
+                .execute_action(
+                    dev_id,
+                    &Action::Key {
+                        key: key.to_string(),
+                    },
+                    false,
+                )
+                .await
+                .expect("android key action must succeed via adb fallback");
+            assert!(!res.unknown_outcome);
+            assert!(
+                res.detail.contains(expected_code),
+                "expected keycode {expected_code} for {key}, got {}",
+                res.detail
+            );
+        }
+
+        let calls = adb.shell_commands.lock().await;
+        let keyevent_codes: Vec<&str> = calls
+            .iter()
+            .filter_map(|args| {
+                let pos = args.iter().position(|a| a == "keyevent")?;
+                args.get(pos + 1).map(String::as_str)
+            })
+            .collect();
+        assert_eq!(
+            keyevent_codes,
+            vec!["187", "187", "187", "187", "187", "187", "3", "4"]
+        );
     }
 }

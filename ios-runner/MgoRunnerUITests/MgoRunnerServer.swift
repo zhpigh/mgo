@@ -571,7 +571,8 @@ final class MgoRunnerServerTests: XCTestCase {
         start: CGPoint,
         end: CGPoint?,
         durationSec: Double,
-        orientationRaw: Int
+        orientationRaw: Int,
+        holdSec: Double = 0.035
     ) -> Bool {
         guard
             let recordCls = NSClassFromString("XCSynthesizedEventRecord") as? NSObject.Type,
@@ -637,12 +638,12 @@ final class MgoRunnerServerTests: XCTestCase {
             return false
         }
 
+        var totalEventSec = max(0.015, durationSec)
         if let endPt = end {
-            // Smooth multi-step path + 35ms settle-hold at endPt before liftUp to cancel
-            // SpringBoard's multi-page ballistic fling inertia (flips cleanly 1 page at a time).
+            // Smooth multi-step path + optional settle/app-switcher hold at endPt before liftUp.
             let dur = max(0.08, durationSec)
-            let holdSec = 0.035
-            let steps = 6
+            let clampedHold = max(0.0, holdSec)
+            let steps = clampedHold >= 0.10 ? 10 : 6
             for s in 1...steps {
                 let frac = Double(s) / Double(steps)
                 let pt = CGPoint(
@@ -651,10 +652,13 @@ final class MgoRunnerServerTests: XCTestCase {
                 )
                 moveTouch(pathObj, moveSel, pt, 0.004 + dur * frac)
             }
-            moveTouch(pathObj, moveSel, endPt, 0.004 + dur + holdSec)
-            liftTouch(pathObj, liftSel, 0.004 + dur + holdSec)
+            totalEventSec = 0.004 + dur + clampedHold
+            if clampedHold > 0.0 {
+                moveTouch(pathObj, moveSel, endPt, totalEventSec)
+            }
+            liftTouch(pathObj, liftSel, totalEventSec)
         } else {
-            liftTouch(pathObj, liftSel, max(0.015, durationSec))
+            liftTouch(pathObj, liftSel, totalEventSec)
         }
 
         let rawRecord = allocRecord(recordCls, allocSel)
@@ -668,7 +672,7 @@ final class MgoRunnerServerTests: XCTestCase {
             sema.signal()
         }
         _ = execEvent(synthObj, execSel, recordObj, block)
-        let waitSec = max(1.5, durationSec + 1.5)
+        let waitSec = max(1.5, totalEventSec + 1.5)
         return sema.wait(timeout: .now() + waitSec) == .success
     }
 
@@ -844,22 +848,44 @@ final class MgoRunnerServerTests: XCTestCase {
             case "volume_down":
                 XCUIDevice.shared.press(.volumeDown)
                 return jsonResponse(status: "200 OK", object: ["ok": true, "key": "volume_down"])
-            case "back":
+            case "back", "escape", "esc":
                 let m = screenMetrics()
                 let orient = currentInterfaceOrientation(frameWidth: nil, frameHeight: nil)
+                let startPt = CGPoint(x: max(4.0, m.widthPt * 0.02), y: m.heightPt * 0.50)
+                let endPt = CGPoint(x: m.widthPt * 0.65, y: m.heightPt * 0.50)
                 let fast = synthesizeFastTouchPath(
                     name: "mgo-back",
-                    start: CGPoint(x: 6.0, y: m.heightPt * 0.5),
-                    end: CGPoint(x: m.widthPt * 0.65, y: m.heightPt * 0.5),
+                    start: startPt,
+                    end: endPt,
                     durationSec: 0.12,
-                    orientationRaw: orient
+                    orientationRaw: orient,
+                    holdSec: 0.0
                 )
                 if !fast {
-                    let start = springboardOrigin.withOffset(CGVector(dx: 6.0, dy: m.heightPt * 0.5))
-                    let end = springboardOrigin.withOffset(CGVector(dx: m.widthPt * 0.65, dy: m.heightPt * 0.5))
+                    let start = springboardOrigin.withOffset(CGVector(dx: startPt.x, dy: startPt.y))
+                    let end = springboardOrigin.withOffset(CGVector(dx: endPt.x, dy: endPt.y))
                     start.press(forDuration: 0.005, thenDragTo: end, withVelocity: XCUIGestureVelocity(1400.0), thenHoldForDuration: 0.0)
                 }
                 return jsonResponse(status: "200 OK", object: ["ok": true, "key": "back", "fast_synth": fast])
+            case "appswitch", "app_switch", "appswitcher", "app_switcher", "recents", "recent", "recentapps", "recent_apps", "overview", "multitask":
+                let m = screenMetrics()
+                let orient = currentInterfaceOrientation(frameWidth: nil, frameHeight: nil)
+                let startPt = CGPoint(x: m.widthPt * 0.50, y: m.heightPt * 0.98)
+                let endPt = CGPoint(x: m.widthPt * 0.50, y: m.heightPt * 0.55)
+                let fast = synthesizeFastTouchPath(
+                    name: "mgo-appswitch",
+                    start: startPt,
+                    end: endPt,
+                    durationSec: 0.24,
+                    orientationRaw: orient,
+                    holdSec: 0.28
+                )
+                if !fast {
+                    let start = springboardOrigin.withOffset(CGVector(dx: startPt.x, dy: startPt.y))
+                    let end = springboardOrigin.withOffset(CGVector(dx: endPt.x, dy: endPt.y))
+                    start.press(forDuration: 0.005, thenDragTo: end, withVelocity: XCUIGestureVelocity(650.0), thenHoldForDuration: 0.28)
+                }
+                return jsonResponse(status: "200 OK", object: ["ok": true, "key": "appswitch", "fast_synth": fast])
             default:
                 return jsonResponse(status: "400 Bad Request", object: ["ok": false, "error": "unsupported_key"])
             }
