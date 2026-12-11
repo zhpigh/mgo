@@ -7,12 +7,17 @@
 //! displays AppKit upscales that 1x bitmap onto 2x/3x physical pixels, introducing unmistakable
 //! blur and stair-step aliasing.
 //!
-//! Instead, when the window is focused and the pointer is inside an interactive phone video
-//! viewport (and not over the top hover pill or bottom approval bar), we hide the OS cursor via
-//! `Window::set_cursor_visible(false)` and render a mathematically exact analytical SDF touch
-//! circle directly in `renderer.rs` (`QUAD_WGSL` mode 5) at native physical framebuffer DPI
-//! (e.g. 40px physical diameter at 2x Retina / 60px at 3x Retina for a 20pt logical circle, with
-//! 1.0 physical-pixel `smoothstep` anti-aliasing -> zero blur, zero jagged edges).
+//! Instead, when the window is focused and the pointer is strictly inside an interactive phone
+//! video viewport (and NOT over the external outer hover chrome shell / top header / traffic lights
+//! or an active bottom approval bar), we hide the OS cursor via `Window::set_cursor_visible(false)`
+//! and render a mathematically exact analytical SDF touch circle directly in `renderer.rs`
+//! (`QUAD_WGSL` mode 5) at native physical framebuffer DPI (e.g. 40px physical diameter at 2x
+//! Retina / 60px at 3x Retina for a 20pt logical circle, with 1.0 physical-pixel `smoothstep`
+//! anti-aliasing -> zero blur, zero jagged edges).
+//!
+//! Whenever the pointer is anywhere in the outer hover shell, top header strip, traffic lights,
+//! or metallic bezel rim, `os_cursor_visible` is ALWAYS `true` (normal OS arrow cursor) and the
+//! GPU SDF touch circle is hidden.
 //!
 //! ## Verified `winit 0.30.13` `Window::set_cursor_visible` cross-OS semantics
 //!
@@ -33,7 +38,7 @@
 //! `app.rs` tracks `os_cursor_visible: bool` and ONLY invokes `window.set_cursor_visible(next)` on
 //! actual state transitions.
 
-use crate::layout::{ApprovalPillAction, PillAction, TileLayout};
+use crate::layout::{ApprovalPillAction, OuterChromeLayout, TileLayout};
 use winit::window::CursorIcon;
 
 /// Logical outer diameter (pt) for the idle/hover touch circle.
@@ -193,21 +198,25 @@ impl SdfTouchCursor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorState {
     Outside,
-    TopChromeHover,
-    TopPillButton,
+    /// Pointer is over the external outer hover shell, top header strip, traffic lights,
+    /// per-tile close dot, or metallic phone bezel rim -> normal OS arrow cursor visible,
+    /// GPU SDF touch circle hidden.
+    OuterChromeHover,
+    /// Pointer is over an active on-demand bottom approval pill Approve / Dismiss button.
+    ApprovalButton,
     TouchHover,
     TouchPressed,
     TouchBusy,
 }
 
 impl CursorState {
-    /// Returns the GPU SDF touch circle style when the pointer is over an active phone screen.
+    /// Returns the GPU SDF touch circle style when the pointer is strictly inside an active phone screen.
     pub const fn touch_style(self) -> Option<TouchCursorStyle> {
         match self {
             Self::TouchHover => Some(TouchCursorStyle::Hover),
             Self::TouchPressed => Some(TouchCursorStyle::Pressed),
             Self::TouchBusy => Some(TouchCursorStyle::Busy),
-            Self::Outside | Self::TopChromeHover | Self::TopPillButton => None,
+            Self::Outside | Self::OuterChromeHover | Self::ApprovalButton => None,
         }
     }
 
@@ -217,13 +226,18 @@ impl CursorState {
     }
 
     /// Returns the native OS cursor icon to apply whenever the OS cursor is visible.
+    ///
+    /// Authentic macOS iPhone Mirroring keeps the normal OS arrow (`CursorIcon::Default`)
+    /// across the outer hover shell, top header strip, and traffic lights; only the on-demand
+    /// bottom approval action buttons use `CursorIcon::Pointer`.
     pub const fn os_cursor_icon(self) -> CursorIcon {
         match self {
-            Self::TopChromeHover => CursorIcon::Grab,
-            Self::TopPillButton => CursorIcon::Pointer,
-            Self::Outside | Self::TouchHover | Self::TouchPressed | Self::TouchBusy => {
-                CursorIcon::Default
-            }
+            Self::ApprovalButton => CursorIcon::Pointer,
+            Self::Outside
+            | Self::OuterChromeHover
+            | Self::TouchHover
+            | Self::TouchPressed
+            | Self::TouchBusy => CursorIcon::Default,
         }
     }
 }
@@ -252,23 +266,15 @@ impl ResolvedCursorTarget {
 }
 
 /// Resolves the active cursor state from logical pointer position, tile layouts,
-/// hover-zone state, and active touch drag state.
+/// optional outer chrome geometry, and active touch drag state.
 pub fn resolve_cursor_state(
     layouts: &[TileLayout],
-    hovered_top_device: Option<&str>,
+    chrome: Option<&OuterChromeLayout>,
     dragging_device: Option<&str>,
     lx: f32,
     ly: f32,
 ) -> CursorState {
-    resolve_cursor_state_with_context(
-        layouts,
-        hovered_top_device,
-        dragging_device,
-        &[],
-        &[],
-        lx,
-        ly,
-    )
+    resolve_cursor_state_with_context(layouts, chrome, dragging_device, &[], &[], lx, ly)
 }
 
 /// Resolves the active cursor state, also accounting for any tiles currently displaying
@@ -276,7 +282,7 @@ pub fn resolve_cursor_state(
 /// and the pill body never previews a phone touch cursor.
 pub fn resolve_cursor_state_with_approvals(
     layouts: &[TileLayout],
-    hovered_top_device: Option<&str>,
+    chrome: Option<&OuterChromeLayout>,
     dragging_device: Option<&str>,
     approval_device_ids: &[&str],
     lx: f32,
@@ -284,7 +290,7 @@ pub fn resolve_cursor_state_with_approvals(
 ) -> CursorState {
     resolve_cursor_state_with_context(
         layouts,
-        hovered_top_device,
+        chrome,
         dragging_device,
         approval_device_ids,
         &[],
@@ -293,11 +299,11 @@ pub fn resolve_cursor_state_with_approvals(
     )
 }
 
-/// Resolves the active cursor state, accounting for top hover pills, on-demand bottom approval
+/// Resolves the active cursor state, accounting for external outer chrome, on-demand bottom approval
 /// pills, active drag/press state, and AI-controlled (busy) tiles.
 pub fn resolve_cursor_state_with_context(
     layouts: &[TileLayout],
-    hovered_top_device: Option<&str>,
+    chrome: Option<&OuterChromeLayout>,
     dragging_device: Option<&str>,
     approval_device_ids: &[&str],
     busy_device_ids: &[&str],
@@ -306,7 +312,7 @@ pub fn resolve_cursor_state_with_context(
 ) -> CursorState {
     resolve_cursor_target_with_context(
         layouts,
-        hovered_top_device,
+        chrome,
         dragging_device,
         approval_device_ids,
         busy_device_ids,
@@ -321,12 +327,12 @@ pub fn resolve_cursor_state_with_context(
 ///
 /// Guarantees that a GPU SDF touch state (`TouchHover`, `TouchPressed`, `TouchBusy`) is returned
 /// **only** when `(lx, ly)` lies strictly inside an active tile's rounded video screen AND not
-/// over the top hover pill/band AND not over an active bottom approval pill. If a drag extends
-/// outside the active tile's rounded screen, falls back to a visible OS cursor so the pointer
-/// never disappears off-screen.
+/// over the external outer header/traffic-lights/bezel AND not over an active bottom approval pill.
+/// Clicking or hovering even the very top pixel (`y == screen_rect.y`) of a phone screen ALWAYS
+/// resolves to a phone touch state because the outer header sits strictly above all bezels.
 pub fn resolve_cursor_target_with_context(
     layouts: &[TileLayout],
-    hovered_top_device: Option<&str>,
+    chrome: Option<&OuterChromeLayout>,
     dragging_device: Option<&str>,
     approval_device_ids: &[&str],
     busy_device_ids: &[&str],
@@ -340,7 +346,7 @@ pub fn resolve_cursor_target_with_context(
             {
                 return ResolvedCursorTarget::os(match action {
                     ApprovalPillAction::Approve | ApprovalPillAction::Dismiss => {
-                        CursorState::TopPillButton
+                        CursorState::ApprovalButton
                     }
                     ApprovalPillAction::ConsumeOnly => CursorState::Outside,
                 });
@@ -352,41 +358,35 @@ pub fn resolve_cursor_target_with_context(
                 );
             }
             if tile.contains_rounded_bezel(lx, ly) {
-                return ResolvedCursorTarget::os(CursorState::TopChromeHover);
+                return ResolvedCursorTarget::os(CursorState::OuterChromeHover);
             }
         }
         return ResolvedCursorTarget::os(CursorState::Outside);
     }
 
-    if let Some(hov_id) = hovered_top_device
-        && let Some(tile) = layouts.iter().find(|l| l.device_id == hov_id)
+    // External outer top header strip & traffic lights (strictly above all phone bezels).
+    if let Some(outer) = chrome
+        && outer.contains_header(lx, ly)
     {
-        if let Some(action) = tile.hit_test_pill(lx, ly) {
-            return ResolvedCursorTarget::os(match action {
-                PillAction::DragWindow => CursorState::TopChromeHover,
-                PillAction::Close | PillAction::ToggleControl | PillAction::Home => {
-                    CursorState::TopPillButton
-                }
-            });
-        }
-        if tile.hover_zone.contains(lx, ly) && tile.contains_rounded_bezel(lx, ly) {
-            return ResolvedCursorTarget::os(CursorState::TopChromeHover);
-        }
+        return ResolvedCursorTarget::os(CursorState::OuterChromeHover);
     }
 
+    // On-demand bottom approval pills take precedence over underlying phone screen pixels.
     for tile in layouts {
         if approval_device_ids.contains(&tile.device_id.as_str())
             && let Some(action) = tile.hit_test_approval_pill(lx, ly)
         {
             return ResolvedCursorTarget::os(match action {
                 ApprovalPillAction::Approve | ApprovalPillAction::Dismiss => {
-                    CursorState::TopPillButton
+                    CursorState::ApprovalButton
                 }
                 ApprovalPillAction::ConsumeOnly => CursorState::Outside,
             });
         }
     }
 
+    // Strictly inside a tile's rounded phone screen -> GPU SDF touch circle;
+    // metallic bezel rim outside screen -> normal OS arrow cursor.
     for tile in layouts {
         if tile.contains_rounded_screen(lx, ly) {
             let state = if busy_device_ids.contains(&tile.device_id.as_str()) {
@@ -397,8 +397,15 @@ pub fn resolve_cursor_target_with_context(
             return ResolvedCursorTarget::touch(state, tile.device_id.clone());
         }
         if tile.contains_rounded_bezel(lx, ly) {
-            return ResolvedCursorTarget::os(CursorState::TopChromeHover);
+            return ResolvedCursorTarget::os(CursorState::OuterChromeHover);
         }
+    }
+
+    // Outer shell margins (left/right/bottom 8pt gutter) -> normal OS arrow cursor.
+    if let Some(outer) = chrome
+        && outer.contains_rounded_shell(lx, ly)
+    {
+        return ResolvedCursorTarget::os(CursorState::OuterChromeHover);
     }
 
     ResolvedCursorTarget::os(CursorState::Outside)
@@ -407,7 +414,7 @@ pub fn resolve_cursor_target_with_context(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{TileSpec, compute_grid_layout, compute_ideal_window_size};
+    use crate::layout::{TileSpec, compute_ideal_window_size, compute_window_layout};
 
     #[test]
     fn sanitize_scale_factor_handles_invalid_and_extreme_values() {
@@ -487,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_state_transitions_outside_touch_pressed_busy_and_top_chrome() {
+    fn cursor_state_transitions_outside_touch_pressed_busy_and_outer_chrome() {
         let specs = vec![
             TileSpec {
                 device_id: "ios:test".to_string(),
@@ -509,30 +516,45 @@ mod tests {
             },
         ];
         let (vw, vh) = compute_ideal_window_size(&specs, 1440.0, 900.0);
-        let layouts = compute_grid_layout(vw, vh, &specs);
+        let wl = compute_window_layout(vw, vh, &specs);
+        let layouts = &wl.tiles;
+        let chrome = &wl.chrome;
         let ios_tile = &layouts[0];
         let android_tile = &layouts[1];
         let harmony_tile = &layouts[2];
 
-        // 1. Transparent outer corner outside rounded bezel -> Outside (OS Default visible)
-        let outside = resolve_cursor_target_with_context(&layouts, None, None, &[], &[], 0.5, 0.5);
+        // 1. Transparent corner outside rounded outer shell -> Outside (OS Default visible)
+        let outside =
+            resolve_cursor_target_with_context(layouts, Some(chrome), None, &[], &[], 0.5, 0.5);
         assert_eq!(outside.state, CursorState::Outside);
         assert!(outside.touch_device_id.is_none());
         assert!(!outside.state.uses_gpu_sdf());
         assert_eq!(outside.state.os_cursor_icon(), CursorIcon::Default);
 
-        // 2. Center of iOS, Android, and HarmonyOS tiles all unify to TouchHover with tile ID.
+        // 2. Center AND very top pixel (status bar / Dynamic Island) of iOS, Android, and HarmonyOS
+        //    tiles all resolve to TouchHover with tile ID (zero in-screen chrome interference!).
         for tile in [ios_tile, android_tile, harmony_tile] {
             let cx = tile.screen_rect.x + tile.screen_rect.w * 0.5;
-            let cy = tile.screen_rect.y + tile.screen_rect.h * 0.5;
-            let resolved =
-                resolve_cursor_target_with_context(&layouts, None, None, &[], &[], cx, cy);
-            assert_eq!(resolved.state, CursorState::TouchHover);
-            assert_eq!(
-                resolved.touch_device_id.as_deref(),
-                Some(tile.device_id.as_str())
-            );
-            assert!(resolved.state.uses_gpu_sdf());
+            for cy in [
+                tile.screen_rect.y,
+                tile.screen_rect.y + tile.screen_rect.h * 0.5,
+            ] {
+                let resolved = resolve_cursor_target_with_context(
+                    layouts,
+                    Some(chrome),
+                    None,
+                    &[],
+                    &[],
+                    cx,
+                    cy,
+                );
+                assert_eq!(resolved.state, CursorState::TouchHover);
+                assert_eq!(
+                    resolved.touch_device_id.as_deref(),
+                    Some(tile.device_id.as_str())
+                );
+                assert!(resolved.state.uses_gpu_sdf());
+            }
         }
 
         // 3. Hovering an AI-controlled (busy) Android tile -> TouchBusy; idle iOS tile stays TouchHover.
@@ -541,8 +563,8 @@ mod tests {
         let ix = ios_tile.screen_rect.x + ios_tile.screen_rect.w * 0.5;
         let iy = ios_tile.screen_rect.y + ios_tile.screen_rect.h * 0.5;
         let busy = resolve_cursor_target_with_context(
-            &layouts,
-            None,
+            layouts,
+            Some(chrome),
             None,
             &[],
             &["android:test"],
@@ -553,14 +575,22 @@ mod tests {
         assert_eq!(busy.touch_device_id.as_deref(), Some("android:test"));
 
         assert_eq!(
-            resolve_cursor_state_with_context(&layouts, None, None, &[], &["android:test"], ix, iy),
+            resolve_cursor_state_with_context(
+                layouts,
+                Some(chrome),
+                None,
+                &[],
+                &["android:test"],
+                ix,
+                iy
+            ),
             CursorState::TouchHover
         );
 
         // 4. Active pointer press/drag inside tile screen transitions to TouchPressed (even when preempting Busy).
         let pressed = resolve_cursor_target_with_context(
-            &layouts,
-            None,
+            layouts,
+            Some(chrome),
             Some("android:test"),
             &[],
             &["android:test"],
@@ -573,8 +603,8 @@ mod tests {
         // 4b. Dragging outside the active tile's rounded screen restores a visible OS cursor
         //     instead of leaving the pointer invisible outside the clipped screen viewport.
         let drag_off = resolve_cursor_target_with_context(
-            &layouts,
-            None,
+            layouts,
+            Some(chrome),
             Some("android:test"),
             &[],
             &[],
@@ -585,32 +615,28 @@ mod tests {
         assert!(drag_off.touch_device_id.is_none());
         assert!(!drag_off.state.uses_gpu_sdf());
 
-        // 5. Hovering top 28pt chrome zone (pill close button vs pill drag handle)
-        let close_x = ios_tile.pill_rect.x + ios_tile.pill_rect.h * 0.5;
-        let pill_y = ios_tile.pill_rect.y + ios_tile.pill_rect.h * 0.5;
-        assert_eq!(
-            resolve_cursor_state(&layouts, Some("ios:test"), None, close_x, pill_y),
-            CursorState::TopPillButton
-        );
-        assert_eq!(
-            CursorState::TopPillButton.os_cursor_icon(),
-            CursorIcon::Pointer
-        );
-
-        let home_x = ios_tile.pill_rect.right() - ios_tile.pill_rect.h * 0.5;
-        assert_eq!(
-            resolve_cursor_state(&layouts, Some("ios:test"), None, home_x, pill_y),
-            CursorState::TopPillButton
-        );
-
-        let handle_x = ios_tile.pill_rect.x + ios_tile.pill_rect.w * 0.56;
-        assert_eq!(
-            resolve_cursor_state(&layouts, Some("ios:test"), None, handle_x, pill_y),
-            CursorState::TopChromeHover
-        );
-        assert_eq!(
-            CursorState::TopChromeHover.os_cursor_icon(),
-            CursorIcon::Grab
-        );
+        // 5. Hovering external top header, red/yellow/grey traffic lights, and top bezel rim ->
+        //    ALWAYS normal OS arrow cursor (CursorIcon::Default) & GPU SDF hidden!
+        let header_points = [
+            (chrome.close_button.cx, chrome.close_button.cy),
+            (chrome.minimize_button.cx, chrome.minimize_button.cy),
+            (chrome.zoom_button.cx, chrome.zoom_button.cy),
+            (
+                chrome.header_rect.x + chrome.header_rect.w * 0.5,
+                chrome.header_rect.y + chrome.header_rect.h * 0.5,
+            ),
+            (
+                ios_tile.bezel_rect.x + ios_tile.bezel_rect.w * 0.5,
+                ios_tile.bezel_rect.y + 2.0,
+            ),
+        ];
+        for (hx, hy) in header_points {
+            let res =
+                resolve_cursor_target_with_context(layouts, Some(chrome), None, &[], &[], hx, hy);
+            assert_eq!(res.state, CursorState::OuterChromeHover);
+            assert!(res.touch_device_id.is_none());
+            assert!(!res.state.uses_gpu_sdf());
+            assert_eq!(res.state.os_cursor_icon(), CursorIcon::Default);
+        }
     }
 }
