@@ -464,6 +464,8 @@ write_info_plist() {
 	<string>13.0</string>
 	<key>NSCameraUsageDescription</key>
 	<string>mgo uses macOS CoreMediaIO video capture to mirror USB-connected iPhone and iPad screens locally.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>mgo forwards USB-captured iOS device audio to your Mac speakers during mirroring.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
