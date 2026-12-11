@@ -20,7 +20,7 @@ const MAX_PENDING_APPROVALS: usize = 64;
 
 /// Daemon-issued, HMAC-SHA256 signed, single-use human approval token bound to
 /// `(device_id, app_id, action_kind, payload_digest, nonce, expires_at_ms)`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalToken {
     #[serde(default)]
     pub device_id: String,
@@ -41,6 +41,36 @@ pub struct ApprovalToken {
     /// Hex-encoded HMAC-SHA256 signature computed with the daemon's ephemeral secret key.
     #[serde(default)]
     pub signature: String,
+}
+
+impl fmt::Debug for ApprovalToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApprovalToken")
+            .field("device_id", &self.device_id)
+            .field("app_id", &self.app_id)
+            .field("action_kind", &self.action_kind)
+            .field("payload_digest", &self.payload_digest)
+            .field("nonce", &"[REDACTED]")
+            .field("approver", &self.approver)
+            .field("issued_at_ms", &self.issued_at_ms)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("signature", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Redacted structured metadata returned when a daemon requires human approval
+/// for a high-risk action (local or cross-peer).
+/// Never stores raw free-text payloads, token signatures, or nonces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRequiredInfo {
+    pub approval_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node_id: Option<String>,
+    pub target_device_id: String,
+    pub action_kind: String,
+    pub payload_digest: String,
+    pub expires_at_ms: u64,
 }
 
 /// Redacted pending high-risk approval prompt surfaced to the human operator / Mirror UI.
@@ -532,6 +562,26 @@ impl HighRiskPolicy {
         Ok(map.remove(&pending_id).expect("checked present"))
     }
 
+    /// Atomically takes an active (non-expired) pending approval by its `pending_id`,
+    /// covering both local sessions and remote-peer-originated target pending approvals.
+    pub fn take_pending_by_id(
+        &self,
+        pending_id: Uuid,
+    ) -> Result<PendingApproval, (ErrorCode, String)> {
+        let now = now_ms();
+        let mut map = self
+            .pending_approvals
+            .lock()
+            .expect("pending approvals lock");
+        map.retain(|_, p| p.expires_at_ms > now);
+        map.remove(&pending_id).ok_or_else(|| {
+            (
+                ErrorCode::NotFound,
+                "pending approval prompt not found or expired".to_string(),
+            )
+        })
+    }
+
     pub fn dismiss_pending(&self, pending_id: Uuid) -> bool {
         let mut map = self
             .pending_approvals
@@ -727,6 +777,40 @@ mod tests {
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("171, 171"));
         assert!(!dbg.contains(&hex_encode(&secret)));
+
+        let tok = policy.issue_token(
+            "mock-android-01",
+            None,
+            &Action::LaunchApp {
+                app_id: "com.android.settings".into(),
+            },
+            "owner",
+            None,
+        );
+        let tok_dbg = format!("{tok:?}");
+        assert!(tok_dbg.contains("[REDACTED]"));
+        assert!(!tok_dbg.contains(&tok.signature));
+        assert!(!tok_dbg.contains(&tok.nonce));
+    }
+
+    #[test]
+    fn take_pending_by_id_consumes_once_and_supports_remote_nil_session() {
+        let policy = HighRiskPolicy::new();
+        let action = Action::LaunchApp {
+            app_id: "com.apple.settings".into(),
+        };
+        let p = policy.record_pending(Uuid::nil(), "mock-android-01", None, &action);
+        assert_eq!(policy.pending_count(), 1);
+        let taken = policy
+            .take_pending_by_id(p.pending_id)
+            .expect("must take active pending approval");
+        assert_eq!(taken.pending_id, p.pending_id);
+        assert_eq!(taken.device_id, "mock-android-01");
+        assert_eq!(policy.pending_count(), 0);
+        let (code, _) = policy
+            .take_pending_by_id(p.pending_id)
+            .expect_err("second take must fail NotFound");
+        assert_eq!(code, ErrorCode::NotFound);
     }
 
     #[test]

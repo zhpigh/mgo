@@ -1,3 +1,4 @@
+use crate::approval::{ApprovalRequiredInfo, ApprovalToken};
 use crate::domain::{
     Action, DeviceDescriptor, ErrorCode, FramePacket, HumanInputEvent, LatencyStats, RgbaFrame,
     UiNode, VideoCodecKind,
@@ -20,6 +21,11 @@ pub enum BackendError {
     InvalidInput(String),
     #[error("peer error ({0:?}): {1}")]
     Peer(ErrorCode, String),
+    #[error("approval required: {reason}")]
+    ApprovalRequired {
+        reason: String,
+        approval: Option<Box<ApprovalRequiredInfo>>,
+    },
     #[error("internal backend error: {0}")]
     Internal(String),
 }
@@ -32,7 +38,15 @@ impl BackendError {
             Self::Unavailable(_) => ErrorCode::DeviceUnavailable,
             Self::InvalidInput(_) => ErrorCode::InvalidInput,
             Self::Peer(c, _) => *c,
+            Self::ApprovalRequired { .. } => ErrorCode::ApprovalRequired,
             Self::Internal(_) => ErrorCode::Internal,
+        }
+    }
+
+    pub fn approval_info(&self) -> Option<&ApprovalRequiredInfo> {
+        match self {
+            Self::ApprovalRequired { approval, .. } => approval.as_deref(),
+            _ => None,
         }
     }
 }
@@ -122,6 +136,22 @@ pub trait ControlBackend: Send + Sync {
         simulate_unknown: bool,
     ) -> Result<ActionExecResult, BackendError>;
 
+    /// Executes an action with optional high-risk `app_id` context and a caller-supplied
+    /// [`ApprovalToken`]. Remote peer backends forward these inside the ChaCha20-Poly1305 AEAD
+    /// encrypted peer RPC body so the target node remains the sole approval authority.
+    async fn execute_action_with_approval(
+        &self,
+        device_id: &str,
+        action: &Action,
+        app_id: Option<&str>,
+        approval_token: Option<&ApprovalToken>,
+        simulate_unknown: bool,
+    ) -> Result<ActionExecResult, BackendError> {
+        let _ = (app_id, approval_token);
+        self.execute_action(device_id, action, simulate_unknown)
+            .await
+    }
+
     async fn latency_stats(&self, device_id: &str) -> LatencyStats;
 }
 
@@ -192,6 +222,13 @@ impl CompositeBackend {
     pub async fn get_device(&self, device_id: &str) -> Option<DeviceDescriptor> {
         let all = self.discover_all().await;
         all.into_iter().find(|d| d.id == device_id)
+    }
+
+    /// Returns `true` if `device_id` routes to a remote peer backend (`ControlBackend::is_remote`).
+    pub async fn is_remote_device(&self, device_id: &str) -> bool {
+        self.resolve(device_id)
+            .await
+            .is_ok_and(|backend| backend.is_remote())
     }
 
     async fn resolve(&self, device_id: &str) -> Result<Arc<dyn ControlBackend>, BackendError> {
@@ -281,6 +318,26 @@ impl ControlBackend for CompositeBackend {
         self.resolve(device_id)
             .await?
             .execute_action(device_id, action, simulate_unknown)
+            .await
+    }
+
+    async fn execute_action_with_approval(
+        &self,
+        device_id: &str,
+        action: &Action,
+        app_id: Option<&str>,
+        approval_token: Option<&ApprovalToken>,
+        simulate_unknown: bool,
+    ) -> Result<ActionExecResult, BackendError> {
+        self.resolve(device_id)
+            .await?
+            .execute_action_with_approval(
+                device_id,
+                action,
+                app_id,
+                approval_token,
+                simulate_unknown,
+            )
             .await
     }
 
