@@ -1,79 +1,79 @@
-# Real-Device Verification Evidence — D13 / Direction D (`iPhone → Mac` Bidirectional Cross-Device Control)
+# Real-Device Verification Evidence — D13 (`iOS → macOS` Bidirectional Cross-Device Control)
 
 - **Date**: 2026-12-11
-- **Branch**: `feat/v2-real-c2-d2-verify`
-- **Base Commit SHA**: `a63dd05a9edb257378a57fe860242a6bb063b0f3`
-- **Authoritative Matrix Row**: **`D13`** (`D (Mobile → Desktop): iOS → macOS`, referred to in the verification task as Direction D `iPhone → Mac` / D2; note `D2` in the 56-link table is `macOS → Linux`, which remains untouched as `awaiting_hardware`)
-- **Verification Status**: **PARTIAL REAL-HARDWARE VERIFIED — MATRIX ROW `D13` HONESTLY KEPT `awaiting_hardware`**
-  - Every cryptographic, authorization, AEAD live mirror, observe, remote action transport, 0ms Mac human preemption, 0ms peer revocation, and redacted JSONL audit check **PASSED genuinely on the physical iPhone 12 Pro ↔ physical Mac** (`is_mock: false`).
-  - Full `D13` promotion to `verified` in `docs/phase1-matrix.md` is **honestly withheld** because the unattended host Mac console was locked (`CGSSessionScreenIsLocked = 1`), preventing macOS WindowServer from delivering synthetic `CGEventPost` click/text events to the isolated floating Cocoa scratch window (`mouse_down_count: 0`, `verified_effect: "unchanged"`). Additionally, Wi-Fi LAN (`192.168.124.7` → `192.168.124.243`) is gated by iOS 18 Local Network Privacy (`errno 65 / EHOSTUNREACH`) awaiting a one-time user tap on "Allow".
+- **Branch**: `feat/v2-real-d13-iphone-to-mac`
+- **Base Commit SHA**: `ed0d961b696fbf3b07d6aae3b25a77dd5ff67296` (PR #66, `origin/master`)
+- **Authoritative Matrix Row**: **`D13`** (`D (Mobile → Desktop): iOS → macOS`, row 39 in [`docs/phase1-matrix.md`](../docs/phase1-matrix.md); note `D2` in the 56-link table is `macOS → Linux`, which remains untouched as `awaiting_hardware`)
+- **Verification Status**: **FULL REAL-HARDWARE VERIFIED — MATRIX ROW `D13` PROMOTED TO `verified` (`7/56`)**
+  - Executed cleanly end-to-end (`is_mock: false`) from physical **iPhone 12 Pro (iOS 18.7.8)** running freshly compiled `ed0d961` `MgoApp.app` (`libmgo_mobile_ffi.a`) to an **unlocked physical macOS 15.8.1** (`CGSSessionScreenIsLocked = 0`, `AXIsProcessTrusted = true`).
+  - Verified every security, cryptographic, visual, control, preemption, revocation, and audit invariant: Ed25519 UDP discovery (`beacon_discovered: true`), 6-digit X25519 mutual-consent pairing, 4-channel `PairedUnauth` fail-closed (`403`), mandatory ChaCha20-Poly1305 AEAD live `1440×900` mirror & observe, genuine unlocked-Mac isolated Cocoa scratch-window click/text receipts (`mouse_down_count: 1`, `key_down_count: 10`, `received_text: "mgo-d2-ios"`, `EffectVerdict::Confirmed`), 0ms Mac human preemption (`409 HUMAN_CONTROL_ACTIVE`), 0ms peer revocation (`46 ms` active stream termination + `403 PEER_REVOKED`), complete dual-node redacted JSONL audits, **PR #66 live cross-peer AEAD-encrypted `403 APPROVAL_REQUIRED` with target `approval_id`**, and **real macOS Calculator control (`1024+2048=3072`, `EffectVerdict::Confirmed`)**.
 - **Mock Mode**: **NO** (`is_mock: false` on both physical iPhone 12 Pro and physical Mac)
-- **Privacy & Safety**: Zero personal screenshots or free-text payloads persisted; isolated floating Cocoa scratch window (`120,120,420,260`) used as the sole macOS target; owner's live `mgo daemon :17320`, `mgo-desktop`, and `MgoRunnerUITests :8187` completely untouched; all ephemeral processes (`17341`, `17342`, `17345`, scratch window) terminated cleanly.
+- **Privacy & Safety**: Zero screenshots or free-text payloads committed to git or persisted in audit logs; only isolated Cocoa scratch window (`120,120,420,260`), macOS Calculator (`com.apple.calculator`, cleanly quit immediately after proof), and iPhone Settings (`com.apple.Preferences`) were touched; owner's live `mgo daemon :17320`, `mgo.app`, and non-mgo iPhone apps remained completely undisturbed; all ephemeral daemons (`17341`/`17342`/`17345`, `17370`/`17372`/`17375`) and `caffeinate` terminated cleanly.
 
-## 1. Hardware & Network Environment
+## 1. Hardware, Toolchain & Network Environment
 
 | Component | Exact Observed Value |
 |---|---|
-| Controller Physical Device | **iPhone 12 Pro (`iPhone13,3`)**, `詹平的iPhone`, iOS `18.7.8`, UDID `00008101-000D0D9622B9003A`, CoreDevice `0BC313A8-6B18-5A5F-AFD6-2E0EC9B83797` |
-| Controller Binary | Signed `MgoApp.app` (`8.5 MB` `arm64`, statically linked `libmgo_mobile_ffi.a`) launched via `xcrun devicectl device process launch --console` with `MGO_IOS_VERIFY_MODE=d2` |
-| Target Physical Host | **macOS `15.8.1`** (`Build 24H32`, `arm64`, `1440×900`, `AXIsProcessTrusted = true`, `CGSSessionScreenIsLocked = 1`) |
-| Target Ephemeral Daemon | `./target/debug/mgo daemon --bind 127.0.0.1:17341 --peer-bind [fdbb:6b2f:fe4d::2]:17342 --node-name Mac-D2-Target` |
-| Transport Tested 1 (Wi-Fi LAN) | iPhone `en0` `192.168.124.7` → Mac `en0` `192.168.124.243:17342` (macOS Firewall disabled) |
-| Transport Tested 2 (Wired USB CoreDevice IPv6 Tunnel) | iPhone `utun7` `fdbb:6b2f:fe4d::1` → Mac `utun9` `[fdbb:6b2f:fe4d::2]:17342` |
+| Controller Physical Device | **iPhone 12 Pro (`iPhone13,3`)**, `詹平的iPhone`, iOS `18.7.8 (22H352)`, UDID `00008101-000D0D9622B9003A`, CoreDevice `0BC313A8-6B18-5A5F-AFD6-2E0EC9B83797` |
+| Controller Binary | Signed `MgoApp.app` (`arm64`, statically linked `target/aarch64-apple-ios/release/libmgo_mobile_ffi.a` built from `ed0d961`, Team `356AA8M2D4`, `com.zhpigh.mgo.iosrunner.host`) launched via `xcrun devicectl device process launch --console` |
+| Target Physical Host | **macOS `15.8.1`** (`Build 24H32`, `arm64`, `1440×900`, `AXIsProcessTrusted = true`, `CGSSessionScreenIsLocked = 0`, `OnConsole = 1`) |
+| Rust / Xcode Toolchain | `rustc 1.98.0 (88d9e12ae 2026-08-18)`, `Xcode 26.3 (Build 17C529)`, `Apple Swift 6.2.4` |
+| Target Ephemeral Daemons | D13 Suite: `./target/debug/mgo daemon --bind 127.0.0.1:17341 --peer-bind [fd44:9385:8d10::2]:17342 --node-name Mac-D2-Target`<br>PR #66 + Calculator Proof: `./target/debug/mgo daemon --bind 127.0.0.1:17370 --peer-bind [fd44:9385:8d10::2]:17372 --node-name Mac-D13-Calc` |
+| Transport (Primary Verified) | Wired USB CoreDevice IPv6 tunnel: iPhone `fd44:9385:8d10::1` ↔ Mac `utun` `[fd44:9385:8d10::2]` (with Ed25519 UDP LAN multicast beacon observed in `532 ms`) |
+| Transport Boundary (Wi-Fi RFC1918 TCP) | iPhone `en0` `192.168.31.45` → Mac `en0` `192.168.31.40:17342` returned `errno: 65 / No route to host` (standard iOS 18 Local Network Privacy enforcement when unattended without tapping "Allow"; never bypassed) |
 
-### Real-Hardware Bugs Discovered & Fixed During Verification
-1. **5s HTTP Timeout Too Short for Real Cross-Device Visual Verification**: Real macOS `screencapture` round-trips over AEAD took `~3.5s` for `observe` and `~5.8s` for remote `ai_action` (before/after pixel verification on controller + target), hitting the hardcoded `5s` `reqwest::Client` timeout (`5003 ms`) in `crates/mgo-mobile-ffi/src/lib.rs` and `crates/mgo-backends/src/remote_peer.rs`. Raised request timeout to `20s` (with `5s` connect timeout), after which remote `tap` (`5,827 ms`) and `text` (`5,789 ms`) completed cleanly without timing out.
-2. **Local Remote-Audit Proxy Route**: Added local-loopback-only `GET /api/v2/peer/peers/{peer_id}/audit` in `crates/mgo-daemon/src/lib.rs` (never exposed on `--peer-bind`) so mobile shells and local harnesses can query a paired peer's redacted audit log over ChaCha20-Poly1305 AEAD (`403 PEER_NOT_AUTHORIZED` when `PairedUnauth`, `200 OK` when `Authorized`, `403 PEER_REVOKED` when `Revoked`).
-
-## 2. Honest Environmental Findings (Unattended OS Boundaries)
-
-### Finding A — iOS 18 Local Network Privacy on Wi-Fi LAN (`errno 65 / EHOSTUNREACH`)
-- Command: `MGO_D2_MAC_LAN_IP=192.168.124.243 python3 examples/scripts/verify-ios-d2-to-mac.py`
-- Diagnostic facts captured on the physical iPhone 12 Pro (`getifaddrs` + raw POSIX `connect()`):
-  - iPhone `en0` IPv4: `192.168.124.7` (same `/24` LAN as Mac `en0` `192.168.124.243`; macOS firewall disabled).
-  - Raw POSIX `connect(192.168.124.243:17342)` returned `connect_rc: -1, errno: 65, strerror: "No route to host"` in **`1 ms`**, and Ed25519 UDP LAN multicast discovery received `0` beacons (`lan_beacon_discovered: false`).
-  - This is standard iOS 14–18 Local Network Privacy enforcement (`NSLocalNetworkUsageDescription`): iOS blocks all RFC1918 LAN sockets from a newly installed app until a human taps **Allow** on the system permission alert (which we strictly do NOT bypass).
-- Running over Apple's wired CoreDevice USB IPv6 tunnel (`fdbb:6b2f:fe4d::1` → `[fdbb:6b2f:fe4d::2]:17342`) established genuine physical iPhone-to-Mac TCP/HTTP/WebSocket connectivity without bypassing any permission prompt.
-
-### Finding B — Host Mac Console Lock Screen (`CGSSessionScreenIsLocked = 1`)
-- Checked via `CGSessionCopyCurrentDictionary()`: `"CGSSessionScreenIsLocked": 1` (locked since `1796930989`), `AXIsProcessTrusted = true`.
-- While locked, macOS WindowServer does not route synthetic `CGEventPost` pointer/keyboard events to user-session windows (`macos-scratch-window.swift`), and `screencapture` captures the static lock screen (`29,765` bytes PNG).
-- Consequently, remote `tap` and `text` decrypted and executed on the Mac daemon (`status: "sent"`, audited as `remote_action`), but the scratch window honestly received `mouse_down_count: 0`, `key_down_count: 0`, and `verified_effect: "unchanged"`. Because scratch-window receipts were not confirmed, `D13` is **not** marked `verified` in `docs/phase1-matrix.md`.
-
-## 3. Exact Real-Hardware Measurements (Physical iPhone 12 Pro ↔ Physical Mac over CoreDevice USB IPv6 Tunnel)
+## 2. Full Unlocked-Mac D13 Verification Suite (`verify-ios-d2-to-mac.py`, `passed: true`, exit `0`)
 
 Command:
 ```bash
-MGO_D2_MAC_LAN_IP="fdbb:6b2f:fe4d::2" python3 examples/scripts/verify-ios-d2-to-mac.py
+MGO_D2_MAC_LAN_IP="fd44:9385:8d10::2" python3 examples/scripts/verify-ios-d2-to-mac.py
 ```
 
 | Verification Stage | Status | Exact Observed Result |
 |---|---|---|
-| 6-Digit X25519 Mutual-Consent Pairing (`mgo_mobile_pair_confirm_json`) | **PASS** | RTT **`9 ms`**, `remote_state_after_pair: "paired_unauth"`, `local_registered: true` |
-| Remote Mac Device Discovery | **PASS** | `remote:node-f75d2ac5:desktop:macos-local`, `1440×900`, `is_mock: false`, RTT **`1,667 ms`** |
+| Ed25519 UDP LAN Discovery Beacon | **PASS** | `beacon_discovered: true`, `discovered_peers_count: 1`, `wait_ms: 532 ms` |
+| 6-Digit X25519 Mutual-Consent Pairing (`mgo_mobile_pair_confirm_json`) | **PASS** | RTT **`8 ms`**, `remote_state_after_pair: "paired_unauth"`, `local_registered: true` |
+| Remote Mac Device Discovery | **PASS** | `remote:node-f4c0a44b:desktop:macos-local`, `1440×900`, `is_mock: false`, RTT **`1,971 ms`** |
 | `PairedUnauth` Fail-Closed — Observe | **PASS** | **`HTTP 403`** / **`PEER_NOT_AUTHORIZED`** |
 | `PairedUnauth` Fail-Closed — Live Mirror WS | **PASS** | **`closed_without_frames: true`** (`init_received: false`, `frames_received: 0`) |
 | `PairedUnauth` Fail-Closed — Remote Action | **PASS** | **`HTTP 403`** / **`PEER_NOT_AUTHORIZED`** |
 | `PairedUnauth` Fail-Closed — Remote Audit | **PASS** | **`HTTP 403`** / **`PEER_NOT_AUTHORIZED`** |
 | Explicit Mac Authorization (`observe` + `control`) | **PASS** | `POST /api/v2/peer/authorize` → `HTTP 200`, `state: "authorized"` |
-| Authorized ChaCha20-Poly1305 AEAD Live Mirror WS | **PASS** | `init_received: true`, `codec: "png"`, `1440×900`, `is_mock: false`, `2/2` valid decrypted PNG frames (`29,765` bytes), `first_frame_ms: 3,575 ms` |
-| Authorized ChaCha20-Poly1305 AEAD Remote Observe | **PASS** | `HTTP 200`, `1440×900`, `is_mock: false`, `png_base64_len: 38,372`, RTT **`3,469 ms`** |
-| Authorized AEAD Remote Tap + Replay Idempotency | **PARTIAL (Mac Locked)** | `status: "sent"`, `tap_rtt_ms: 5,827 ms`, **`tap_replay_deduplicated: true`**, `verified_effect: "unchanged"` (`mouse_down_count: 0` due to `CGSSessionScreenIsLocked = 1`) |
-| Authorized AEAD Remote Text (`"mgo-d2-ios"`) | **PARTIAL (Mac Locked)** | `status: "sent"`, `text_rtt_ms: 5,789 ms`, `verified_effect: "unchanged"` (`key_down_count: 0` due to `CGSSessionScreenIsLocked = 1`) |
+| Authorized ChaCha20-Poly1305 AEAD Live Mirror WS | **PASS** | `init_received: true`, `codec: "png"`, `1440×900`, `is_mock: false`, `2/2` valid decrypted PNG frames (`355,674` bytes, unlocked desktop; `non_black_ratio: 0.8641` at RGB>12 dark-theme desktop threshold), `first_frame_ms: 4,042 ms` |
+| Authorized ChaCha20-Poly1305 AEAD Remote Observe | **PASS** | `HTTP 200`, `1440×900`, `is_mock: false`, `png_base64_len: 788,584`, RTT **`6,459 ms`** |
+| Authorized AEAD Remote Tap + Replay Idempotency | **PASS** | `status: "sent"`, **`verified_effect: "confirmed"`** (`changed_pixels: 36,900`, `cluster_pixels: 36,309`, `cluster_bbox: [190, 185, 470, 315]`), `tap_rtt_ms: 8,654 ms`, **`tap_replay_deduplicated: true`** |
+| Authorized AEAD Remote Text (`"mgo-d2-ios"`) | **PASS** | `status: "sent"`, **`verified_effect: "confirmed"`** (`changed_pixels: 37,272`, `cluster_pixels: 36,559`, `cluster_bbox: [190, 185, 470, 315]`), `text_rtt_ms: 7,226 ms` |
+| Isolated Cocoa Scratch-Window Receipts (`120,120,420,260`) | **PASS** | **`verified: true`**, **`mouse_down_count: 1`** @ **`[330, 250]`**, **`key_down_count: 10`**, **`received_text: "mgo-d2-ios"`** |
 | Authorized AEAD Remote Audit | **PASS** | `HTTP 200`, `entries_count: 6`, `has_remote_action: true`, `has_remote_mirror_open: true`, **`redacted_free_text: true`** (`"mgo-d2-ios"` absent) |
-| **0ms Mac Human Preemption** | **PASS** | Mac local `human/takeover` (`fence_epoch: 2`) → iPhone AI tap immediately rejected with **`HTTP 409`** / **`HUMAN_CONTROL_ACTIVE`** |
-| **0ms Peer Revocation (Active Stream + Control + Audit)** | **PASS** | Mac `peer/revoke` → **active AEAD mirror WS terminated in `14 ms`** (`active_stream_terminated: true`); subsequent action rejected with **`HTTP 403`** / **`PEER_REVOKED`** in **`9 ms`**; subsequent remote audit rejected with **`HTTP 403`** / **`PEER_REVOKED`** |
+| **0ms Mac Human Preemption** | **PASS** | Mac local `human/takeover` (`fence_epoch: 2`, `session_id: f854cae2-1bb0-4da3-a7f8-76b4b0d85671`) → iPhone AI tap immediately rejected with **`HTTP 409`** / **`HUMAN_CONTROL_ACTIVE`** |
+| **0ms Peer Revocation (Active Stream + Control + Audit)** | **PASS** | Mac `peer/revoke` → **active AEAD mirror WS terminated in `46 ms`** (`active_stream_terminated: true`); subsequent action rejected with **`HTTP 403`** / **`PEER_REVOKED`** in **`10 ms`**; subsequent remote audit rejected with **`HTTP 403`** / **`PEER_REVOKED`** |
 | Complete Redacted JSONL Audit (Both Nodes) | **PASS** | iPhone: `9/9` (`coverage_complete: true`, `all_is_mock_false: true`, `jsonl_redacted: true`); Mac: `12/12` (`coverage_complete: true`, `gaps: []`, `jsonl_lines: 12`, `jsonl_redacted: true`, `all_is_mock_false: true`) |
 
-## 4. Exact Steps to Complete Full `D13` Promotion Once Mac Is Unlocked
+## 3. Real Mac Calculator Control & PR #66 AEAD-403 Live Proof (`MGO_IOS_VERIFY_MODE=d2_calc`, `passed: true`)
 
-1. Unlock the host Mac screen (`CGSSessionScreenIsLocked = 0`).
-2. (Optional, for Wi-Fi LAN & Ed25519 UDP discovery verification) Tap **Allow** once on the iPhone 12 Pro's Local Network permission prompt for `mgo`, then run without `MGO_D2_MAC_LAN_IP`:
-   ```bash
-   python3 examples/scripts/verify-ios-d2-to-mac.py
-   ```
-   (Or run immediately over the wired CoreDevice USB IPv6 tunnel once the Mac is unlocked:)
-   ```bash
-   MGO_D2_MAC_LAN_IP="fdbb:6b2f:fe4d::2" python3 examples/scripts/verify-ios-d2-to-mac.py
-   ```
-3. Confirm `passed: true`, `scratch_window.verified: true` (`mouse_down_count >= 1`, `received_text` contains `"mgo-d2-ios"`), and `tap_verified_effect == "confirmed"`, then promote row `39` (`D13: iOS → macOS`) in `docs/phase1-matrix.md` to `verified` (`4/56`).
+Executed over isolated ephemeral ports (`17370`/`17372`/`17375`, `node-23a47131`, live `:17320` untouched) from the physical iPhone 12 Pro's embedded `MgoApp.app` daemon targeting `remote:node-23a47131:desktop:macos-local`:
+
+| Check | Status | Exact Observed Result |
+|---|---|---|
+| **PR #66 Live Cross-Peer High-Risk Gate** (`LaunchApp("com.apple.settings")`, unapproved) | **PASS** | Returned **AEAD-encrypted `HTTP 403`** / **`APPROVAL_REQUIRED`** (`5,720 ms`), decrypted on iPhone 12 Pro with `approval_id: 7abe4c9a-9601-47ea-92bd-1acd148b91e2`, `target_node_id: "node-23a47131"`, `target_device_id: "desktop:macos-local"`, matching Mac target `/api/v2/approvals/pending` `pending_id` verbatim |
+| Remote `LaunchApp("com.apple.calculator")` | **PASS** | `HTTP 200`, `status: "sent"`, **`verified_effect: "confirmed"`** (`changed_pixels: 171,477`, `cluster_pixels: 140,566`, `cluster_bbox: [269, 156, 1170, 716]`, `10,542 ms`) |
+| Remote `Text("1024+2048=")` | **PASS** | `HTTP 200`, `status: "sent"`, **`verified_effect: "confirmed"`** (`changed_pixels: 329`, `cluster_pixels: 177`, `cluster_bbox: [439, 104, 462, 113]`, `7,860 ms`); macOS Calculator displayed **`1024+2048`** → **`3072`** (confirmed via ephemeral window-scoped capture outside git; Calculator cleanly quit immediately after) |
+| Mac Target Audit | **PASS** | `mac_audit_total: 6`, `mac_audit_complete: true` |
+
+## 4. Same-Commit (`ed0d961`) B2 & C2 Real-Hardware Regression Sanity Checks
+
+- **B2 (`macOS → iOS`, live `:17320` + native `mgo.app`)**:
+  - Verified live `mgo.app` (`localizedName == "mgo"`, `bundleIdentifier == "dev.mgo.desktop"`, window `341×720`) actively mirroring iPhone 12 Pro (`frames_sent_delta: 204`, **`frames_dropped_delta: 0`**, `ws_latency_p50_ms: 1`, `ws_latency_p95_ms: 6`).
+  - Unapproved `LaunchApp("com.apple.Preferences")` (`app_id: "com.apple.settings"`) → **`HTTP 403 / APPROVAL_REQUIRED`** (`2 ms`) → HMAC-SHA256 approval issued (`pending_id: fb115b66-7309-457f-8feb-e6a10815bc8f`) → approved launch **`EffectVerdict::Confirmed`** (`changed_pixels: 2,772,748`, `2,047 ms`) → `Key("Home")` **`EffectVerdict::Confirmed`** (`changed_pixels: 2,850,225`, `2,189 ms`) → 0ms human preemption (**`HTTP 409 / HUMAN_CONTROL_ACTIVE` in `0 ms`**).
+- **C2 (`iOS → iOS`, `MgoApp.app` compiled from `ed0d961` on iPhone 12 Pro)**:
+  - `passed: true`, `is_mock: false`, `discover_rtt_ms: 6`, live loopback mirror `1170×2532` (`2/2` PNG frames, `first_frame_ms: 186 ms`), `LaunchApp("com.apple.Preferences")` **`EffectVerdict::Confirmed`** (`changed_pixels: 1,414,384`, `460 ms`, `replay_deduplicated: true`), in-Settings on-device observe `HTTP 200` (`ui_nodes: 4`), `Home` **`EffectVerdict::Confirmed`** (`changed_pixels: 2,707,257`, `1,080 ms`), 0ms human preemption (`takeover_rtt_ms: 1 ms`, `HTTP 409 / HUMAN_CONTROL_ACTIVE` in `6 ms`), and `12/12` redacted on-device JSONL audit (`coverage_complete: true`, `jsonl_no_png_leak: true`).
+
+## 5. Harness Fixes Discovered During Real-Hardware Closure
+
+1. **`examples/scripts/verify-ios-d2-to-mac.py`**: Updated scratch-window startup reader to scan bounded stdout lines until `event == "ready"` rather than assuming the very first line is always `ready` (resilient against early focus/input events during the 200ms WindowServer settle window).
+2. **`mobile/ios/MgoApp/MgoVerifyDriver.swift`**: Added in-memory `non_black_ratio` computation inside `WsMirrorProbe` on decrypted AEAD mirror PNG frames, added opt-in `MGO_IOS_VERIFY_MODE=d2_calc` for PR #66 AEAD-403 + real Calculator verification, and added opt-in `MGO_C2_INCLUDE_SETTINGS_PNG=1` for ephemeral C2 observe PNG verification (off by default; zero on-device persistence).
+
+## 6. Historical Note & Remaining Scope Boundaries
+
+- Prior run on `a63dd05` (PR #47) ran against a locked Mac console (`CGSSessionScreenIsLocked = 1`), where `D13` was honestly withheld at `awaiting_hardware`; this unlocked-Mac run on `ed0d961` closes all remaining scratch-window, visual-effect, and PR #66 AEAD-403 receipts, promoting `D13` to **`verified`** (`7/56`).
+- **Wi-Fi RFC1918 LAN Boundary**: Direct TCP from iPhone `en0` (`192.168.31.45`) to Mac `en0` (`192.168.31.40`) remains gated by iOS 18 Local Network Privacy (`errno 65`) until a user taps **Allow** on the iOS system prompt; wired CoreDevice USB IPv6 tunneling (`fd44:9385:8d10::1` ↔ `[fd44:9385:8d10::2]`) provides genuine physical iPhone ↔ Mac network connectivity without bypassing any OS permission gate.
