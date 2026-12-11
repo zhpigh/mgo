@@ -30,6 +30,8 @@ targets:
         CFBundleVersion: "1"
         LSRequiresIPhoneOS: true
         NSLocalNetworkUsageDescription: mgo uses the local network to auto-discover and pair with your own Mac, PC, or mobile devices over LAN.
+        NSBonjourServices:
+          - _mgo._tcp
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         UILaunchScreen: {}
@@ -53,6 +55,7 @@ targets:
     dependencies:
       - sdk: AVFoundation.framework
       - sdk: CoreMedia.framework
+      - sdk: Network.framework
       - sdk: VideoToolbox.framework
       - sdk: Security.framework
 schemes:

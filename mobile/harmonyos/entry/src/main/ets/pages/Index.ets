@@ -14,8 +14,17 @@
 // - Real loopback session lifecycle (POST / DELETE /api/v2/sessions)
 // - Direction C3 MgoSelfBridgeExtension loopback toggle (127.0.0.1:17333)
 
+import common from '@ohos.app.ability.common';
 import http from '@ohos.net.http';
 import pasteboard from '@ohos.pasteboard';
+import {
+  DeviceReadinessReport,
+  evaluateHarmonyReadiness,
+  openHarmonySettings,
+  ReadinessStatusBadge,
+  ReadinessStep,
+  ReadinessWizardCard,
+} from '../components/ReadinessWizard';
 import {
   approvalRemainingSeconds,
   DeviceDescriptor,
@@ -102,6 +111,21 @@ struct Index {
   @State isDesktopLayout: boolean = false;
   @State mouseDragging: boolean = false;
 
+  // Step-by-step Green-Light Readiness Onboarding state
+  @State showReadinessWizard: boolean = true;
+  @State devModeConfirmed: boolean = false;
+  @State hdcConfirmed: boolean = false;
+  @State accessibilityBridgeReady: boolean = false;
+  @State localCoreHealthy: boolean = false;
+  @State readinessReport: DeviceReadinessReport = evaluateHarmonyReadiness({
+    deviceName: 'HarmonyOS',
+    developerModeEnabled: false,
+    usbHdcDebuggingEnabled: false,
+    accessibilityPermissionEnabled: false,
+    requireAccessibility: true,
+    localBridgeReady: false,
+  });
+
   aboutToAppear(): void {
     this.disposed = false;
     const ok = this.bridge.start('HarmonyOS', this.selfBridgeEnabled);
@@ -111,6 +135,14 @@ struct Index {
       : 'Failed to start libmgo_mobile_ffi.so';
     if (ok) {
       this.refreshDiscovery();
+    }
+    this.refreshReadiness();
+  }
+
+  onPageShow(): void {
+    if (!this.disposed) {
+      this.refreshDiscovery();
+      this.refreshReadiness();
     }
   }
 
@@ -132,6 +164,47 @@ struct Index {
     } else {
       this.statusText = snap.error ?? snap.code ?? 'discover failed';
     }
+    this.rebuildReadinessReport();
+  }
+
+  private rebuildReadinessReport(): void {
+    const hasReadySelfDevice = this.devices.some(
+      (d: DeviceDescriptor) => d.target_kind === 'local_mobile' && d.state === 'ready',
+    );
+    const accessibilityReady = this.accessibilityBridgeReady || hasReadySelfDevice;
+    this.readinessReport = evaluateHarmonyReadiness({
+      deviceName: this.isDesktopLayout ? 'HarmonyOS PC' : 'HarmonyOS',
+      developerModeEnabled: this.devModeConfirmed,
+      usbHdcDebuggingEnabled: this.hdcConfirmed,
+      accessibilityPermissionEnabled: accessibilityReady,
+      requireAccessibility: this.selfBridgeEnabled,
+      localBridgeReady: this.localCoreHealthy && this.baseUrl.length > 0,
+    });
+  }
+
+  private refreshReadiness(): void {
+    this.rebuildReadinessReport();
+    this.bridge.probeLoopbackHealth().then((coreOk: boolean) => {
+      if (this.disposed) {
+        return;
+      }
+      this.localCoreHealthy = coreOk;
+      this.rebuildReadinessReport();
+    });
+    this.bridge.probeSelfBridgeHealth().then((c3Ok: boolean) => {
+      if (this.disposed) {
+        return;
+      }
+      this.accessibilityBridgeReady = c3Ok;
+      this.rebuildReadinessReport();
+    });
+  }
+
+  private nextReadinessHint(): string {
+    const next = this.readinessReport.steps.find(
+      (s: ReadinessStep) => s.required && s.light !== 'green',
+    );
+    return next !== undefined ? `下一步：Step ${next.step_number} ${next.title}` : '';
   }
 
   private ensureApprovalTimersRunning(): void {
@@ -833,9 +906,54 @@ struct Index {
         .fontColor('#9AA4B2')
         .width('100%')
 
+      // Live "All Green Lights" readiness badge + collapsible onboarding wizard
+      ReadinessStatusBadge({
+        allGreen: this.readinessReport.all_green,
+        greenCount: this.readinessReport.required_green_count,
+        totalCount: this.readinessReport.required_total_count,
+        nextStepText: this.nextReadinessHint(),
+        expanded: this.showReadinessWizard,
+        onToggleExpand: () => {
+          this.showReadinessWizard = !this.showReadinessWizard;
+          if (this.showReadinessWizard) {
+            this.refreshReadiness();
+          }
+        },
+      })
+
+      if (this.showReadinessWizard) {
+        ReadinessWizardCard({
+          report: this.readinessReport,
+          devModeConfirmed: this.devModeConfirmed,
+          hdcConfirmed: this.hdcConfirmed,
+          onToggleDevMode: () => {
+            this.devModeConfirmed = !this.devModeConfirmed;
+            this.rebuildReadinessReport();
+          },
+          onToggleHdc: () => {
+            this.hdcConfirmed = !this.hdcConfirmed;
+            this.rebuildReadinessReport();
+          },
+          onOpenSettings: (uri: string) => {
+            const ctx = getContext(this) as common.UIAbilityContext;
+            openHarmonySettings(ctx, uri);
+          },
+          onRefresh: () => {
+            this.refreshDiscovery();
+            this.refreshReadiness();
+          },
+          onDismiss: () => {
+            this.showReadinessWizard = false;
+          },
+        })
+      }
+
       Row({ space: 10 }) {
         Button('Refresh')
-          .onClick(() => this.refreshDiscovery())
+          .onClick(() => {
+            this.refreshDiscovery();
+            this.refreshReadiness();
+          })
 
         Toggle({ type: ToggleType.Switch, isOn: this.selfBridgeEnabled })
           .onChange((isOn: boolean) => {
@@ -845,6 +963,7 @@ struct Index {
             this.bridge.start('HarmonyOS', isOn);
             this.baseUrl = this.bridge.baseUrl();
             this.refreshDiscovery();
+            this.refreshReadiness();
           })
         Text('C3 Self-Bridge')
           .fontSize(12)

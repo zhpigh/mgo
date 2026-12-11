@@ -6,6 +6,11 @@ import SwiftUI
 
 struct ContentView: View {
     @ObservedObject var engine: MgoMobileEngine
+    @StateObject private var readinessMonitor = IosReadinessMonitor()
+    @AppStorage("mgo_ios_onboarding_seen") private var onboardingSeen: Bool = false
+    @Environment(\.scenePhase) private var scenePhase
+
+    @State private var showReadinessWizard: Bool = false
     @State private var pairingPeer: DiscoveredPeerModel? = nil
     @State private var activeSession: SessionViewModel? = nil
     @State private var activeDevice: DeviceDescriptorModel? = nil
@@ -13,6 +18,13 @@ struct ContentView: View {
     var body: some View {
         NavigationView {
             List {
+                // Step-by-step Green-Light Readiness Badge
+                Section(header: Text("连接前检查")) {
+                    ReadinessBannerRow(monitor: readinessMonitor) {
+                        showReadinessWizard = true
+                    }
+                }
+
                 // Loopback Engine + Local C2 Self-Control Section
                 Section(header: Text("Local Engine")) {
                     HStack {
@@ -111,10 +123,33 @@ struct ContentView: View {
             .listStyle(.insetGrouped)
             .navigationTitle("mgo")
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button(action: { showReadinessWizard = true }) {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(readinessMonitor.report.allGreen ? Color.green : Color.orange)
+                                .frame(width: 8, height: 8)
+                            Text(readinessMonitor.report.allGreen ? "已就绪" : "\(readinessMonitor.report.requiredGreenCount)/\(readinessMonitor.report.requiredTotalCount)")
+                                .font(.caption.weight(.semibold))
+                        }
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button(action: { engine.refreshDiscovery() }) {
+                    Button(action: {
+                        engine.refreshDiscovery()
+                        readinessMonitor.refresh(engine: engine)
+                    }) {
                         Image(systemName: "arrow.clockwise")
                     }
+                }
+            }
+            .sheet(isPresented: $showReadinessWizard, onDismiss: {
+                onboardingSeen = true
+                readinessMonitor.refresh(engine: engine)
+            }) {
+                IosReadinessWizardSheet(engine: engine, monitor: readinessMonitor) {
+                    onboardingSeen = true
+                    showReadinessWizard = false
                 }
             }
             .sheet(item: $pairingPeer) { peer in
@@ -135,6 +170,23 @@ struct ContentView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .onAppear {
+            readinessMonitor.refresh(engine: engine)
+            if !onboardingSeen && MgoVerifyDriver.requestedMode == nil {
+                showReadinessWizard = true
+            }
+        }
+        .onChange(of: scenePhase) { newPhase in
+            if newPhase == .active {
+                readinessMonitor.refresh(engine: engine)
+            }
+        }
+        .onChange(of: engine.isRunning) { _ in
+            readinessMonitor.refresh(engine: engine)
+        }
+        .onChange(of: engine.iosSelfControlEnabled) { _ in
+            readinessMonitor.refresh(engine: engine)
+        }
     }
 
     private func openMirror(for device: DeviceDescriptorModel) {

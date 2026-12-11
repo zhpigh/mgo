@@ -4,6 +4,7 @@ pub mod backend;
 pub mod domain;
 pub mod metrics;
 pub mod peer;
+pub mod readiness;
 pub mod session;
 pub mod verifier;
 
@@ -33,6 +34,12 @@ pub use peer::{
     PEER_PROTOCOL_VERSION, PairConfirmOptions, PeerAccessScope, PeerChallenge, PeerPublicView,
     PeerRecord, PeerRegistry, PeerTrustState, derive_x25519_shared_key, generate_x25519_keypair,
     open_peer_envelope, random_bytes_32, seal_peer_envelope, sign_peer_request,
+};
+pub use readiness::{
+    AiRemediation, AndroidOemProfile, AndroidReadinessInput, DeviceReadinessReport,
+    HarmonyOsReadinessInput, IosReadinessInput, MacosDesktopReadinessInput,
+    READINESS_SCHEMA_VERSION, ReadinessLight, ReadinessStep, evaluate_android_readiness,
+    evaluate_harmonyos_readiness, evaluate_ios_readiness, evaluate_macos_desktop_readiness,
 };
 pub use session::{ControlOwner, SessionError, SessionManager, SessionView, WS_HUMAN_INPUT_REASON};
 pub use verifier::{

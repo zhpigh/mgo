@@ -7,7 +7,8 @@
 // Invariants:
 // - Strictly loopback-only (`127.0.0.1`); refuses external interfaces.
 // - 0ms human preemption: any physical touch sets `humanActive = true` and rejects AI actions
-//   with `{"ok":false,"code":"HUMAN_CONTROL_ACTIVE"}`.
+//   with `{"ok":false,"code":"HUMAN_CONTROL_ACTIVE"}`; auto-releases after 5s of idle inactivity
+//   or on explicit `{"op":"release"}` so C1 self-control never permanently deadlocks.
 // - Never writes screenshots or typed text to disk.
 
 package dev.mgo.selfbridge
@@ -20,6 +21,7 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Base64
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
@@ -37,18 +39,22 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class MgoSelfBridgeService : AccessibilityService() {
 
     companion object {
         const val DEFAULT_PORT = 17331
         const val ABSTRACT_SOCKET_NAME = "mgo_android_self"
+        const val HUMAN_IDLE_RELEASE_MS = 5_000L
         private const val PROTOCOL_VERSION = "2.0"
         private val APP_ID_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$")
     }
 
     private val running = AtomicBoolean(false)
-    private val humanActive = AtomicBoolean(false)
+    // Monotonic elapsedRealtime() timestamp of last human touch/input, or 0L when idle.
+    // Single AtomicLong eliminates any race between concurrent touch preemption and 5s auto-reset.
+    private val lastHumanTouchElapsedMs = AtomicLong(0L)
     private val executor = Executors.newCachedThreadPool()
     private var serverSocket: ServerSocket? = null
 
@@ -61,10 +67,39 @@ class MgoSelfBridgeService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        // Physical touch interaction immediately preempts AI control in 0ms.
-        if (event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START) {
-            humanActive.set(true)
+        // Physical touch interaction immediately preempts AI control in 0ms and refreshes
+        // the 5s idle auto-release timestamp (both on touch start and touch end).
+        if (event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START ||
+            event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_END
+        ) {
+            markHumanActive()
         }
+    }
+
+    private fun markHumanActive() {
+        val now = SystemClock.elapsedRealtime().coerceAtLeast(1L)
+        lastHumanTouchElapsedMs.set(now)
+    }
+
+    private fun releaseHumanControl() {
+        lastHumanTouchElapsedMs.set(0L)
+    }
+
+    /**
+     * Checks whether human preemption is active, auto-resetting after [HUMAN_IDLE_RELEASE_MS]
+     * (5s) of inactivity via a single linearizable CAS so a concurrent fresh touch is never lost.
+     */
+    private fun isHumanActiveNow(): Boolean {
+        val lastMs = lastHumanTouchElapsedMs.get()
+        if (lastMs == 0L) return false
+        val nowMs = SystemClock.elapsedRealtime()
+        if (nowMs - lastMs >= HUMAN_IDLE_RELEASE_MS) {
+            if (lastHumanTouchElapsedMs.compareAndSet(lastMs, 0L)) {
+                return false
+            }
+            return lastHumanTouchElapsedMs.get() != 0L
+        }
+        return true
     }
 
     override fun onInterrupt() {
@@ -116,16 +151,27 @@ class MgoSelfBridgeService : AccessibilityService() {
                     .put("version", PROTOCOL_VERSION)
                     .put("width", dm.widthPixels)
                     .put("height", dm.heightPixels)
-                    .put("human_active", humanActive.get())
+                    .put("human_active", isHumanActiveNow())
+                    .put("human_idle_release_ms", HUMAN_IDLE_RELEASE_MS)
             }
             "screenshot" -> captureScreenshotJson()
             "ui_tree" -> JSONObject().put("ok", true).put("nodes", dumpUiTree())
             "human_input" -> {
-                humanActive.set(true)
-                JSONObject().put("ok", true).put("detail", "human_preemption_active")
+                markHumanActive()
+                JSONObject()
+                    .put("ok", true)
+                    .put("detail", "human_preemption_active")
+                    .put("human_active", true)
+            }
+            "release", "human_release" -> {
+                releaseHumanControl()
+                JSONObject()
+                    .put("ok", true)
+                    .put("detail", "human_control_released")
+                    .put("human_active", false)
             }
             "action" -> {
-                if (humanActive.get()) {
+                if (isHumanActiveNow()) {
                     JSONObject()
                         .put("ok", false)
                         .put("code", "HUMAN_CONTROL_ACTIVE")
