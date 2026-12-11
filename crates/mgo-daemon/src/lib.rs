@@ -12,14 +12,15 @@ use mgo_backends::{
     build_live_backends, build_mock_backends_with_count,
 };
 use mgo_core::{
-    Action, ActionOutcome, ApprovalToken, AuditJournal, AuditReport, CompositeBackend,
-    ConnectionState, ControlBackend, DEFAULT_DISCOVERY_STALE_TTL_MS, DaemonMetrics,
-    DeviceDescriptor, DiscoveredPeer, EffectEvidence, EffectVerdict, EffectVerifyConfig, ErrorCode,
-    HighRiskPolicy, HumanInputEvent, LAN_DISCOVERY_MULTICAST_ADDR, LAN_DISCOVERY_PORT, MgoNodeInfo,
-    NodeBeacon, ObserveSnapshot, PairConfirmOptions, PeerAccessScope, PeerChallenge,
-    PeerPublicView, PeerRegistry, PendingApproval, Platform, SessionManager, SessionTelemetry,
-    SessionView, TargetKind, encode_rgba_to_png, hex_decode, hex_encode, now_ms,
-    open_peer_envelope, random_bytes_32, seal_peer_envelope, verify_frame_effect,
+    Action, ActionOutcome, ApprovalRequiredInfo, ApprovalToken, AuditJournal, AuditReport,
+    BackendError, CompositeBackend, ConnectionState, ControlBackend,
+    DEFAULT_DISCOVERY_STALE_TTL_MS, DaemonMetrics, DeviceDescriptor, DiscoveredPeer,
+    EffectEvidence, EffectVerdict, EffectVerifyConfig, ErrorCode, HighRiskPolicy, HumanInputEvent,
+    LAN_DISCOVERY_MULTICAST_ADDR, LAN_DISCOVERY_PORT, MgoNodeInfo, NodeBeacon, ObserveSnapshot,
+    PairConfirmOptions, PeerAccessScope, PeerChallenge, PeerPublicView, PeerRegistry,
+    PendingApproval, Platform, SessionManager, SessionTelemetry, SessionView, TargetKind,
+    encode_rgba_to_png, hex_decode, hex_encode, now_ms, open_peer_envelope, random_bytes_32,
+    seal_peer_envelope, verify_frame_effect,
 };
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -619,6 +620,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v2/approvals/pending", get(list_pending_approvals))
         .route(
+            "/api/v2/approvals/{pending_id}/approve",
+            post(approve_pending_approval),
+        )
+        .route(
             "/api/v2/approvals/pending/{pending_id}",
             delete(dismiss_pending_approval),
         )
@@ -656,6 +661,10 @@ pub fn build_router(state: AppState) -> Router {
 struct ApiError {
     code: ErrorCode,
     error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval: Option<ApprovalRequiredInfo>,
 }
 
 fn err_resp(code: ErrorCode, msg: impl Into<String>) -> axum::response::Response {
@@ -664,6 +673,24 @@ fn err_resp(code: ErrorCode, msg: impl Into<String>) -> axum::response::Response
         Json(ApiError {
             code,
             error: msg.into(),
+            approval_id: None,
+            approval: None,
+        }),
+    )
+        .into_response()
+}
+
+fn approval_required_resp(
+    reason: impl Into<String>,
+    approval: Option<ApprovalRequiredInfo>,
+) -> axum::response::Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(ApiError {
+            code: ErrorCode::ApprovalRequired,
+            error: reason.into(),
+            approval_id: approval.as_ref().map(|a| a.approval_id),
+            approval,
         }),
     )
         .into_response()
@@ -697,13 +724,16 @@ fn outcome_tag(o: &ActionOutcome) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_and_verify(
     st: &AppState,
     device_id: &str,
     action: &Action,
+    app_id: Option<&str>,
+    approval_token: Option<&ApprovalToken>,
     simulate_unknown: bool,
     ai_guard: Option<(Uuid, Uuid, u64)>,
-) -> ActionOutcome {
+) -> (ActionOutcome, Option<ApprovalRequiredInfo>) {
     let before = st.backend.latest_rgba(device_id).await.ok();
 
     // Close the TOCTOU window: re-validate control right AFTER awaiting `latest_rgba`
@@ -713,27 +743,36 @@ async fn execute_and_verify(
             .sessions
             .validate_ai_control(session_id, lease_id, expected_fence)
         {
-            return ActionOutcome::NotSent {
-                code: e.code,
-                reason: e.message,
-            };
+            return (
+                ActionOutcome::NotSent {
+                    code: e.code,
+                    reason: e.message,
+                },
+                None,
+            );
         }
     } else if let Err(e) = st.sessions.assert_not_human_controlled(device_id) {
-        return ActionOutcome::NotSent {
-            code: e.code,
-            reason: e.message,
-        };
+        return (
+            ActionOutcome::NotSent {
+                code: e.code,
+                reason: e.message,
+            },
+            None,
+        );
     }
 
     let started_ms = now_ms();
     match st
         .backend
-        .execute_action(device_id, action, simulate_unknown)
+        .execute_action_with_approval(device_id, action, app_id, approval_token, simulate_unknown)
         .await
     {
-        Ok(exec) if exec.unknown_outcome => ActionOutcome::OutcomeUnknown {
-            reason: exec.detail,
-        },
+        Ok(exec) if exec.unknown_outcome => (
+            ActionOutcome::OutcomeUnknown {
+                reason: exec.detail,
+            },
+            None,
+        ),
         Ok(exec) => {
             let after = st
                 .backend
@@ -753,15 +792,24 @@ async fn execute_and_verify(
                     reason: format!("effect verification skipped ({})", exec.detail),
                 },
             };
-            ActionOutcome::Sent {
-                verified_effect: evidence.verdict,
-                evidence,
-            }
+            (
+                ActionOutcome::Sent {
+                    verified_effect: evidence.verdict,
+                    evidence,
+                },
+                None,
+            )
         }
-        Err(err) => ActionOutcome::NotSent {
-            code: err.error_code(),
-            reason: err.to_string(),
-        },
+        Err(err) => {
+            let code = err.error_code();
+            let approval_info = err.approval_info().cloned();
+            let reason = match &err {
+                BackendError::ApprovalRequired { reason, .. } => reason.clone(),
+                BackendError::Peer(_, msg) => msg.clone(),
+                other => other.to_string(),
+            };
+            (ActionOutcome::NotSent { code, reason }, approval_info)
+        }
     }
 }
 
@@ -1043,15 +1091,141 @@ fn default_approver() -> String {
     "human".into()
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ApprovePendingRequest {
+    #[serde(default = "default_approver")]
+    approver: String,
+    #[serde(default)]
+    ttl_ms: Option<u64>,
+}
+
+/// Loopback-only (`127.0.0.1`) human consent endpoint for approving any active pending
+/// high-risk approval (local session OR cross-peer target pending approval) by its `pending_id`.
+/// NEVER exposed on `--peer-bind` (`build_peer_router`).
+async fn approve_pending_approval(
+    State(st): State<AppState>,
+    Path(pending_id): Path<Uuid>,
+    body: Option<Json<ApprovePendingRequest>>,
+) -> axum::response::Response {
+    let req = body.map(|b| b.0).unwrap_or_else(|| ApprovePendingRequest {
+        approver: default_approver(),
+        ttl_ms: None,
+    });
+    let pending = match st.policy.take_pending_by_id(pending_id) {
+        Ok(p) => p,
+        Err((code, msg)) => return err_resp(code, msg),
+    };
+    if RemotePeerBackend::parse_remote_id(&pending.device_id).is_some()
+        || st.backend.is_remote_device(&pending.device_id).await
+    {
+        return err_resp(
+            ErrorCode::PeerNotAuthorized,
+            "cannot self-approve actions for remote peer device; human approval must be granted on the target node",
+        );
+    }
+    let token = match st.policy.issue_token_for_digest(
+        &pending.device_id,
+        pending.app_id.as_deref(),
+        &pending.action_kind,
+        &pending.payload_digest,
+        &req.approver,
+        req.ttl_ms,
+    ) {
+        Ok(tok) => tok,
+        Err((code, msg)) => return err_resp(code, msg),
+    };
+    let (session_id, fence_epoch, is_mock) = if pending.session_id.is_nil() {
+        (None, 0, st.node_info.is_mock)
+    } else if let Ok(v) = st.sessions.get_session(pending.session_id) {
+        (Some(v.session_id), v.fence_epoch, v.is_mock)
+    } else {
+        (Some(pending.session_id), 0, st.node_info.is_mock)
+    };
+    st.audit.record(
+        session_id,
+        &pending.device_id,
+        &token.approver,
+        "human_approve",
+        fence_epoch,
+        None,
+        Some(token.action_kind.clone()),
+        Some(token.payload_digest.clone()),
+        format!(
+            "issued_ttl_ms={}",
+            token.expires_at_ms.saturating_sub(token.issued_at_ms)
+        ),
+        is_mock,
+    );
+    Json(token).into_response()
+}
+
 async fn human_approve(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
     Json(req): Json<HumanApproveRequest>,
 ) -> axum::response::Response {
+    // Support approving remote-peer-originated target pending approvals (whose `session_id`
+    // is `Uuid::nil()`) from local target Mirror UI / mgo-desktop when `pending_id` is supplied.
+    if id.is_nil() {
+        let Some(pending_id) = req.pending_id else {
+            return err_resp(
+                ErrorCode::InvalidInput,
+                "nil-session human/approve requires `pending_id`",
+            );
+        };
+        let pending = match st.policy.take_pending(pending_id, Uuid::nil()) {
+            Ok(p) => p,
+            Err((code, msg)) => return err_resp(code, msg),
+        };
+        if RemotePeerBackend::parse_remote_id(&pending.device_id).is_some()
+            || st.backend.is_remote_device(&pending.device_id).await
+        {
+            return err_resp(
+                ErrorCode::PeerNotAuthorized,
+                "cannot self-approve actions for remote peer device; human approval must be granted on the target node",
+            );
+        }
+        let token = match st.policy.issue_token_for_digest(
+            &pending.device_id,
+            pending.app_id.as_deref(),
+            &pending.action_kind,
+            &pending.payload_digest,
+            &req.approver,
+            req.ttl_ms,
+        ) {
+            Ok(tok) => tok,
+            Err((code, msg)) => return err_resp(code, msg),
+        };
+        st.audit.record(
+            None,
+            &pending.device_id,
+            &token.approver,
+            "human_approve",
+            0,
+            None,
+            Some(token.action_kind.clone()),
+            Some(token.payload_digest.clone()),
+            format!(
+                "issued_ttl_ms={}",
+                token.expires_at_ms.saturating_sub(token.issued_at_ms)
+            ),
+            st.node_info.is_mock,
+        );
+        return Json(token).into_response();
+    }
+
     let view = match st.sessions.get_session(id) {
         Ok(v) => v,
         Err(e) => return err_resp(e.code, e.message),
     };
+    if RemotePeerBackend::parse_remote_id(&view.device_id).is_some()
+        || st.backend.is_remote_device(&view.device_id).await
+    {
+        return err_resp(
+            ErrorCode::PeerNotAuthorized,
+            "cannot self-approve actions for remote peer device; human approval must be granted on the target node",
+        );
+    }
 
     let token = if let Some(pending_id) = req.pending_id {
         let pending = match st.policy.take_pending(pending_id, id) {
@@ -1204,6 +1378,12 @@ pub struct AiActionResponse {
     pub deduplicated: bool,
     pub fence_epoch: u64,
     pub outcome: ActionOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<ErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ApprovalRequiredInfo>,
 }
 
 async fn ai_action(
@@ -1245,11 +1425,18 @@ async fn ai_action(
                 outcome_tag(&cached),
                 view.is_mock,
             );
+            let cached_code = match &cached {
+                ActionOutcome::NotSent { code, .. } => Some(*code),
+                _ => None,
+            };
             return Json(AiActionResponse {
                 operation_id: req.operation_id,
                 deduplicated: true,
                 fence_epoch: view.fence_epoch,
                 outcome: cached,
+                code: cached_code,
+                approval_id: None,
+                approval: None,
             })
             .into_response();
         }
@@ -1257,17 +1444,37 @@ async fn ai_action(
         Err(e) => return err_resp(e.code, e.message),
     }
 
-    if let Err((code, reason)) = st.policy.evaluate(
-        &view.device_id,
-        req.app_id.as_deref(),
-        &req.action,
-        req.approval_token.as_ref(),
-    ) {
+    // For `remote:<peer_id>:<target_device_id>` targets, delegate high-risk policy evaluation,
+    // pending approval creation, and HMAC-SHA256 ApprovalToken verification to the target node
+    // (the sole approval authority). Never reject a target-signed token using the controller's
+    // local HMAC secret, and never double-gate with controller-local pending approvals.
+    let is_remote_target = RemotePeerBackend::parse_remote_id(&view.device_id).is_some()
+        || st.backend.is_remote_device(&view.device_id).await;
+
+    if !is_remote_target
+        && let Err((code, reason)) = st.policy.evaluate(
+            &view.device_id,
+            req.app_id.as_deref(),
+            &req.action,
+            req.approval_token.as_ref(),
+        )
+    {
         st.sessions.cancel_in_flight(id, req.operation_id);
-        if req.approval_token.is_none() {
-            st.policy
-                .record_pending(id, &view.device_id, req.app_id.as_deref(), &req.action);
-        }
+        let approval_info = if req.approval_token.is_none() {
+            let pending =
+                st.policy
+                    .record_pending(id, &view.device_id, req.app_id.as_deref(), &req.action);
+            Some(ApprovalRequiredInfo {
+                approval_id: pending.pending_id,
+                target_node_id: Some(st.node_info.node_id.clone()),
+                target_device_id: pending.device_id,
+                action_kind: pending.action_kind,
+                payload_digest: pending.payload_digest,
+                expires_at_ms: pending.expires_at_ms,
+            })
+        } else {
+            None
+        };
         st.audit_action(
             Some(id),
             &view.device_id,
@@ -1286,15 +1493,25 @@ async fn ai_action(
                 deduplicated: false,
                 fence_epoch: view.fence_epoch,
                 outcome: ActionOutcome::NotSent { code, reason },
+                code: Some(code),
+                approval_id: approval_info.as_ref().map(|a| a.approval_id),
+                approval: approval_info,
             }),
         )
             .into_response();
     }
 
-    let outcome = execute_and_verify(
+    let forwarded_token = if is_remote_target {
+        req.approval_token.as_ref()
+    } else {
+        None
+    };
+    let (outcome, approval_info) = execute_and_verify(
         &st,
         &view.device_id,
         &req.action,
+        req.app_id.as_deref(),
+        forwarded_token,
         req.simulate_unknown_outcome,
         Some((id, req.lease_id, req.expected_fence_epoch)),
     )
@@ -1313,20 +1530,30 @@ async fn ai_action(
         }
     };
 
+    let (audit_event, audit_summary) = match &final_outcome {
+        ActionOutcome::NotSent {
+            code: ErrorCode::ApprovalRequired,
+            ..
+        } => (
+            "ai_action_blocked_high_risk",
+            "not_sent:APPROVAL_REQUIRED".to_string(),
+        ),
+        _ => ("ai_action", outcome_tag(&final_outcome)),
+    };
     st.audit_action(
         Some(id),
         &view.device_id,
         "ai",
-        "ai_action",
+        audit_event,
         view.fence_epoch,
         Some(req.operation_id),
         &req.action,
-        outcome_tag(&final_outcome),
+        audit_summary,
         view.is_mock,
     );
-    let status = match &final_outcome {
-        ActionOutcome::NotSent { code, .. } => code_to_status(*code),
-        _ => StatusCode::OK,
+    let (status, err_code) = match &final_outcome {
+        ActionOutcome::NotSent { code, .. } => (code_to_status(*code), Some(*code)),
+        _ => (StatusCode::OK, None),
     };
     (
         status,
@@ -1335,6 +1562,9 @@ async fn ai_action(
             deduplicated: false,
             fence_epoch: view.fence_epoch,
             outcome: final_outcome,
+            code: err_code,
+            approval_id: approval_info.as_ref().map(|a| a.approval_id),
+            approval: approval_info,
         }),
     )
         .into_response()
@@ -1825,11 +2055,8 @@ async fn peer_remote_action(
 
     let req: RemoteActionPayload = match serde_json::from_slice(&plaintext) {
         Ok(r) => r,
-        Err(e) => {
-            return err_resp(
-                ErrorCode::InvalidInput,
-                format!("invalid remote action JSON: {e}"),
-            );
+        Err(_) => {
+            return err_resp(ErrorCode::InvalidInput, "invalid remote action JSON");
         }
     };
     if let Err(resp) = ensure_local_only_peer_target(&st, &req.device_id).await {
@@ -1850,12 +2077,30 @@ async fn peer_remote_action(
         );
         return err_resp(e.code, e.message);
     }
-    if let Err((code, reason)) = st.policy.evaluate(
+    if let Err((_code, reason)) = st.policy.evaluate(
         &req.device_id,
         req.app_id.as_deref(),
         &req.action,
         req.approval_token.as_ref(),
     ) {
+        let approval_info = if req.approval_token.is_none() {
+            let pending = st.policy.record_pending(
+                Uuid::nil(),
+                &req.device_id,
+                req.app_id.as_deref(),
+                &req.action,
+            );
+            Some(ApprovalRequiredInfo {
+                approval_id: pending.pending_id,
+                target_node_id: Some(st.node_info.node_id.clone()),
+                target_device_id: pending.device_id,
+                action_kind: pending.action_kind,
+                payload_digest: pending.payload_digest,
+                expires_at_ms: pending.expires_at_ms,
+            })
+        } else {
+            None
+        };
         st.audit_action(
             None,
             &req.device_id,
@@ -1867,10 +2112,18 @@ async fn peer_remote_action(
             "not_sent:APPROVAL_REQUIRED",
             st.node_info.is_mock,
         );
-        return err_resp(code, reason);
+        return approval_required_resp(reason, approval_info);
     }
-    let outcome =
-        execute_and_verify(&st, &req.device_id, &req.action, req.simulate_unknown, None).await;
+    let (outcome, _approval_info) = execute_and_verify(
+        &st,
+        &req.device_id,
+        &req.action,
+        req.app_id.as_deref(),
+        None,
+        req.simulate_unknown,
+        None,
+    )
+    .await;
     st.audit_action(
         None,
         &req.device_id,
@@ -1882,19 +2135,14 @@ async fn peer_remote_action(
         outcome_tag(&outcome),
         st.node_info.is_mock,
     );
-    let status = match &outcome {
-        ActionOutcome::NotSent { code, .. } => code_to_status(*code),
-        _ => StatusCode::OK,
-    };
-    if status.is_success() {
-        encrypted_peer_json_response(
-            status,
+    match &outcome {
+        ActionOutcome::NotSent { code, reason } => err_resp(*code, reason.clone()),
+        _ => encrypted_peer_json_response(
+            StatusCode::OK,
             &shared_key,
             PEER_ACTION_RESP_AAD,
             &serde_json::json!({ "outcome": outcome }),
-        )
-    } else {
-        (status, Json(serde_json::json!({ "outcome": outcome }))).into_response()
+        ),
     }
 }
 

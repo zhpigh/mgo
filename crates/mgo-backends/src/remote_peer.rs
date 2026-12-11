@@ -3,11 +3,11 @@ use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use mgo_core::{
-    Action, ActionExecResult, ActionOutcome, AuditReport, BackendError, ControlBackend,
-    DeviceDescriptor, ErrorCode, FramePacket, HumanInputEvent, LatencyStats, ObserveSnapshot,
-    PeerRecord, PeerRegistry, PeerTrustState, RgbaFrame, StreamHandle, TargetKind, UiNode,
-    VideoCodecKind, decode_png_to_rgba, hex_decode, hex_encode, now_ms, open_peer_envelope,
-    random_bytes_32, seal_peer_envelope, sign_peer_request,
+    Action, ActionExecResult, ActionOutcome, ApprovalRequiredInfo, ApprovalToken, AuditReport,
+    BackendError, ControlBackend, DeviceDescriptor, ErrorCode, FramePacket, HumanInputEvent,
+    LatencyStats, ObserveSnapshot, PeerRecord, PeerRegistry, PeerTrustState, RgbaFrame,
+    StreamHandle, TargetKind, UiNode, VideoCodecKind, decode_png_to_rgba, hex_decode, hex_encode,
+    now_ms, open_peer_envelope, random_bytes_32, seal_peer_envelope, sign_peer_request,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -72,6 +72,10 @@ struct RemoteDevicesResponse {
 struct RemoteActionRequest<'a> {
     device_id: &'a str,
     action: &'a Action,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval_token: Option<&'a ApprovalToken>,
     simulate_unknown: bool,
 }
 
@@ -84,6 +88,10 @@ struct RemoteActionResponse {
 struct RemoteErrorBody {
     code: Option<ErrorCode>,
     error: Option<String>,
+    #[serde(default)]
+    approval: Option<ApprovalRequiredInfo>,
+    #[serde(default)]
+    outcome: Option<ActionOutcome>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -307,14 +315,28 @@ impl RemotePeerBackend {
 
     async fn map_error(resp: reqwest::Response) -> BackendError {
         let status = resp.status();
-        if let Ok(err) = resp.json::<RemoteErrorBody>().await
-            && let Some(code) = err.code
-        {
-            return BackendError::Peer(
-                code,
-                err.error
-                    .unwrap_or_else(|| format!("remote peer returned {status}")),
-            );
+        if let Ok(err) = resp.json::<RemoteErrorBody>().await {
+            if let Some(code) = err.code {
+                let msg = err
+                    .error
+                    .unwrap_or_else(|| format!("remote peer returned {status}"));
+                if code == ErrorCode::ApprovalRequired {
+                    return BackendError::ApprovalRequired {
+                        reason: msg,
+                        approval: err.approval.map(Box::new),
+                    };
+                }
+                return BackendError::Peer(code, msg);
+            }
+            if let Some(ActionOutcome::NotSent { code, reason }) = err.outcome {
+                if code == ErrorCode::ApprovalRequired {
+                    return BackendError::ApprovalRequired {
+                        reason,
+                        approval: err.approval.map(Box::new),
+                    };
+                }
+                return BackendError::Peer(code, reason);
+            }
         }
         BackendError::Unavailable(format!("remote peer returned HTTP {status}"))
     }
@@ -1041,10 +1063,24 @@ impl ControlBackend for RemotePeerBackend {
         action: &Action,
         simulate_unknown: bool,
     ) -> Result<ActionExecResult, BackendError> {
+        self.execute_action_with_approval(device_id, action, None, None, simulate_unknown)
+            .await
+    }
+
+    async fn execute_action_with_approval(
+        &self,
+        device_id: &str,
+        action: &Action,
+        app_id: Option<&str>,
+        approval_token: Option<&ApprovalToken>,
+        simulate_unknown: bool,
+    ) -> Result<ActionExecResult, BackendError> {
         let (peer, remote_device_id) = self.resolve_peer(device_id)?;
         let body = serde_json::to_vec(&RemoteActionRequest {
             device_id: &remote_device_id,
             action,
+            app_id,
+            approval_token,
             simulate_unknown,
         })
         .map_err(|e| BackendError::Internal(e.to_string()))?;
@@ -1086,7 +1122,16 @@ impl ControlBackend for RemotePeerBackend {
         match parsed.outcome {
             ActionOutcome::Sent { .. } => Ok(ActionExecResult::ok("remote peer action executed")),
             ActionOutcome::OutcomeUnknown { reason } => Ok(ActionExecResult::unknown(reason)),
-            ActionOutcome::NotSent { code, reason } => Err(BackendError::Peer(code, reason)),
+            ActionOutcome::NotSent { code, reason } => {
+                if code == ErrorCode::ApprovalRequired {
+                    Err(BackendError::ApprovalRequired {
+                        reason,
+                        approval: None,
+                    })
+                } else {
+                    Err(BackendError::Peer(code, reason))
+                }
+            }
         }
     }
 
