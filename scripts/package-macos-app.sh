@@ -321,6 +321,37 @@ write_launcher() {
 
 set -euo pipefail
 
+# Finder, Spotlight, and Dock launches inherit a minimal LaunchServices PATH
+# (/usr/bin:/bin:/usr/sbin:/sbin). Append common Homebrew and Android SDK tool
+# directories if present so the bundled daemon can find ffmpeg, scrcpy, and adb
+# while preserving any user-configured PATH entries first.
+append_path_dir() {
+  local dir="$1"
+  [[ -n "$dir" && -d "$dir" ]] || return 0
+  dir="${dir%/}"
+  if [[ -z "$dir" ]]; then
+    dir="/"
+  fi
+  case ":${PATH:-}:" in
+    *":${dir}:"*|*":${dir}/:"*) ;;
+    *) PATH="${PATH:+${PATH}:}${dir}" ;;
+  esac
+}
+
+append_path_dir "/opt/homebrew/bin"
+append_path_dir "/opt/homebrew/sbin"
+append_path_dir "/usr/local/bin"
+if [[ -n "${ANDROID_HOME:-}" ]]; then
+  append_path_dir "${ANDROID_HOME%/}/platform-tools"
+fi
+if [[ -n "${ANDROID_SDK_ROOT:-}" ]]; then
+  append_path_dir "${ANDROID_SDK_ROOT%/}/platform-tools"
+fi
+if [[ -n "${HOME:-}" ]]; then
+  append_path_dir "${HOME%/}/Library/Android/sdk/platform-tools"
+fi
+export PATH
+
 MACOS_DIR="$(cd "$(dirname "$0")" && pwd)"
 MGO_BIN="$MACOS_DIR/mgo"
 DESKTOP_BIN="$MACOS_DIR/mgo-desktop"
