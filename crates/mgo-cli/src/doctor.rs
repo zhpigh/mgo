@@ -1009,6 +1009,7 @@ async fn probe_macos_ios_toolchain() -> (Option<String>, Option<String>, Option<
 /// Detects whether macOS `iPhone Mirroring.app` is present in `ps -eo comm=` output.
 /// When running, Apple iPhone Mirroring can hold exclusive CoreMediaIO/Continuity camera access
 /// and cause USB iPhone capture to output black frames.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn detect_iphone_mirroring_in_process_list(ps_stdout: &str) -> bool {
     ps_stdout.lines().map(str::trim).any(|line| {
         line == "iPhone Mirroring"
