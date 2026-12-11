@@ -415,6 +415,7 @@ pub fn resolve_cursor_target_with_context(
 mod tests {
     use super::*;
     use crate::layout::{TileSpec, compute_ideal_window_size, compute_window_layout};
+    use mgo_core::Platform;
 
     #[test]
     fn sanitize_scale_factor_handles_invalid_and_extreme_values() {
@@ -500,18 +501,21 @@ mod tests {
                 device_id: "ios:test".to_string(),
                 device_width: 1170,
                 device_height: 2532,
+                platform: Some(Platform::Ios),
                 is_desktop: false,
             },
             TileSpec {
                 device_id: "android:test".to_string(),
                 device_width: 1080,
                 device_height: 2400,
+                platform: Some(Platform::Android),
                 is_desktop: false,
             },
             TileSpec {
                 device_id: "harmony:test".to_string(),
                 device_width: 1260,
                 device_height: 2720,
+                platform: Some(Platform::HarmonyOs),
                 is_desktop: false,
             },
         ];

@@ -105,6 +105,7 @@ pub async fn run_smoke_mock(mock_devices: usize) -> Result<SmokeMetrics, String>
             device_id: snap.descriptor.id.clone(),
             device_width: snap.descriptor.width,
             device_height: snap.descriptor.height,
+            platform: Some(snap.descriptor.platform),
             is_desktop: snap.is_desktop(),
         };
         let (win_w, win_h) = compute_ideal_window_size(Some(&spec), 1440.0, 900.0);

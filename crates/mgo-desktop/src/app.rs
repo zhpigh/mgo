@@ -1263,6 +1263,7 @@ impl PhoneWindow {
             device_id: t.device_id.clone(),
             device_width: t.device_width,
             device_height: t.device_height,
+            platform: t.platform,
             is_desktop: t.is_desktop,
         })
     }
@@ -1404,6 +1405,7 @@ impl MirrorApp {
             device_id: tile.descriptor.id.clone(),
             device_width,
             device_height,
+            platform: Some(tile.descriptor.platform),
             is_desktop: tile.is_desktop(),
         }
     }
@@ -2421,10 +2423,20 @@ mod tests {
     }
 
     fn single_phone_layout(id: &str, w: u32, h: u32) -> (f32, f32, crate::layout::WindowLayout) {
+        let platform = if id.starts_with("ios:") {
+            Some(Platform::Ios)
+        } else if id.starts_with("android:") {
+            Some(Platform::Android)
+        } else if id.starts_with("harmony:") {
+            Some(Platform::HarmonyOs)
+        } else {
+            Some(Platform::Android)
+        };
         let spec = TileSpec {
             device_id: id.to_string(),
             device_width: w,
             device_height: h,
+            platform,
             is_desktop: false,
         };
         let (vw, vh) = compute_ideal_window_size(Some(&spec), 1440.0, 900.0);
