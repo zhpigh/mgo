@@ -13,29 +13,55 @@ use mgo_backends::{
 };
 use mgo_core::{
     Action, ActionOutcome, ApprovalRequiredInfo, ApprovalToken, AuditJournal, AuditReport,
-    BackendError, CompositeBackend, ConnectionState, ControlBackend,
+    BackendError, CompositeBackend, ConnectionState, ControlBackend, ControlOwner,
     DEFAULT_DISCOVERY_STALE_TTL_MS, DaemonMetrics, DeviceDescriptor, DiscoveredPeer,
     EffectEvidence, EffectVerdict, EffectVerifyConfig, ErrorCode, HighRiskPolicy, HumanInputEvent,
     LAN_DISCOVERY_MULTICAST_ADDR, LAN_DISCOVERY_PORT, MgoNodeInfo, NodeBeacon, ObserveSnapshot,
     PairConfirmOptions, PeerAccessScope, PeerChallenge, PeerPublicView, PeerRegistry,
     PendingApproval, Platform, SessionManager, SessionTelemetry, SessionView, TargetKind,
-    encode_rgba_to_png, hex_decode, hex_encode, now_ms, open_peer_envelope, random_bytes_32,
-    seal_peer_envelope, verify_frame_effect,
+    WS_HUMAN_INPUT_REASON, encode_rgba_to_png, hex_decode, hex_encode, now_ms, open_peer_envelope,
+    random_bytes_32, seal_peer_envelope, verify_frame_effect,
 };
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 const MIRROR_UI_HTML: &str = include_str!("../../../apps/mirror-ui/index.html");
+
+/// Env var overriding the transient mirror WS human-input idle auto-release timeout (ms).
+pub const ENV_WS_HUMAN_IDLE_RELEASE_MS: &str = "MGO_WS_HUMAN_IDLE_RELEASE_MS";
+/// Default idle auto-release timeout (5 seconds) after transient mirror WS human input.
+pub const DEFAULT_WS_HUMAN_IDLE_RELEASE_MS: u64 = 5_000;
+/// Lower safety bound for `MGO_WS_HUMAN_IDLE_RELEASE_MS` (50ms).
+pub const MIN_WS_HUMAN_IDLE_RELEASE_MS: u64 = 50;
+/// Upper safety bound for `MGO_WS_HUMAN_IDLE_RELEASE_MS` (5 minutes).
+pub const MAX_WS_HUMAN_IDLE_RELEASE_MS: u64 = 300_000;
+
+/// Parses and clamps an optional `MGO_WS_HUMAN_IDLE_RELEASE_MS` string value.
+pub fn parse_ws_human_idle_release_ms(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|ms| ms.clamp(MIN_WS_HUMAN_IDLE_RELEASE_MS, MAX_WS_HUMAN_IDLE_RELEASE_MS))
+        .unwrap_or(DEFAULT_WS_HUMAN_IDLE_RELEASE_MS)
+}
+
+/// Resolves the mirror WS human-input idle auto-release timeout from `MGO_WS_HUMAN_IDLE_RELEASE_MS`
+/// (clamped to `50ms..=300_000ms`, default `5_000ms`).
+pub fn resolve_ws_human_idle_release_ms() -> u64 {
+    parse_ws_human_idle_release_ms(std::env::var(ENV_WS_HUMAN_IDLE_RELEASE_MS).ok().as_deref())
+}
+
+fn is_ws_human_owned(owner: &ControlOwner) -> bool {
+    matches!(owner, ControlOwner::Human { reason, .. } if reason == WS_HUMAN_INPUT_REASON)
+}
 
 /// Configuration for UDP LAN auto-discovery beacons (`NodeBeacon`).
 #[derive(Debug, Clone)]
@@ -134,23 +160,110 @@ pub struct AppState {
     pub audit: Arc<AuditJournal>,
     pub peers: Arc<PeerRegistry>,
     pub verify_cfg: EffectVerifyConfig,
+    ws_human_idle_release_ms: u64,
     started_at: Instant,
     active_mirror_streams: Arc<AtomicUsize>,
+    active_device_mirror_streams: Arc<Mutex<HashMap<String, usize>>>,
+    state_events_tx: broadcast::Sender<String>,
     shutdown_tx: Arc<watch::Sender<bool>>,
     shutdown_completed: Arc<AtomicBool>,
 }
 
 struct ActiveStreamGuard {
-    counter: Arc<AtomicUsize>,
+    state: AppState,
+    device_id: String,
+    session_id: Uuid,
+}
+
+impl ActiveStreamGuard {
+    fn enter(state: AppState, device_id: String, session_id: Uuid) -> Self {
+        state.active_mirror_streams.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut map = state
+                .active_device_mirror_streams
+                .lock()
+                .expect("device mirror stream map lock");
+            *map.entry(device_id.clone()).or_insert(0) += 1;
+        }
+        Self {
+            state,
+            device_id,
+            session_id,
+        }
+    }
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::SeqCst);
+        self.state
+            .active_mirror_streams
+            .fetch_sub(1, Ordering::SeqCst);
+        let remaining = {
+            let mut map = self
+                .state
+                .active_device_mirror_streams
+                .lock()
+                .expect("device mirror stream map lock");
+            if let Some(count) = map.get_mut(&self.device_id) {
+                *count = count.saturating_sub(1);
+                let rem = *count;
+                if rem == 0 {
+                    map.remove(&self.device_id);
+                }
+                rem
+            } else {
+                0
+            }
+        };
+        if remaining == 0 {
+            if let Some(released) = self
+                .state
+                .sessions
+                .release_device_ws_human_if_idle(&self.device_id, 0)
+            {
+                self.state.audit_simple(
+                    Some(self.session_id),
+                    &self.device_id,
+                    "human",
+                    "ws_human_idle_release",
+                    released.fence_epoch,
+                    "ws_disconnect_released_to_idle",
+                    released.is_mock,
+                );
+                self.state.notify_device_state_changed(&self.device_id);
+            }
+        } else {
+            // Notify surviving mirror WS(s) on this device so they re-arm their idle timer
+            // if this disconnecting socket was the one holding `pointer_down` or the timer.
+            self.state.notify_device_state_changed(&self.device_id);
+        }
     }
 }
 
 impl AppState {
+    /// Overrides the transient WS human-input idle auto-release timeout (clamped to `50..=300_000`ms).
+    /// Useful for deterministic tests without mutating process-wide environment variables.
+    pub fn with_ws_human_idle_release_ms(mut self, ms: u64) -> Self {
+        self.ws_human_idle_release_ms =
+            ms.clamp(MIN_WS_HUMAN_IDLE_RELEASE_MS, MAX_WS_HUMAN_IDLE_RELEASE_MS);
+        self
+    }
+
+    /// Active idle auto-release timeout (ms) for transient mirror WS human input.
+    pub fn ws_human_idle_release_ms(&self) -> u64 {
+        self.ws_human_idle_release_ms
+    }
+
+    /// Subscribes to device-scoped control-owner state change notifications (`device_id`).
+    pub fn subscribe_state_events(&self) -> broadcast::Receiver<String> {
+        self.state_events_tx.subscribe()
+    }
+
+    /// Broadcasts that a control-owner transition occurred on `device_id`.
+    pub fn notify_device_state_changed(&self, device_id: &str) {
+        let _ = self.state_events_tx.send(device_id.to_string());
+    }
+
     /// Number of currently active WebSocket mirror stream connections.
     pub fn active_mirror_streams(&self) -> usize {
         self.active_mirror_streams.load(Ordering::SeqCst)
@@ -268,6 +381,7 @@ impl AppState {
             None => AuditJournal::in_memory(),
         });
         let (shutdown_tx, _) = watch::channel(false);
+        let (state_events_tx, _) = broadcast::channel(256);
         Self {
             node_info: MgoNodeInfo {
                 node_id,
@@ -282,8 +396,11 @@ impl AppState {
             audit,
             peers,
             verify_cfg: EffectVerifyConfig::default(),
+            ws_human_idle_release_ms: resolve_ws_human_idle_release_ms(),
             started_at: Instant::now(),
             active_mirror_streams: Arc::new(AtomicUsize::new(0)),
+            active_device_mirror_streams: Arc::new(Mutex::new(HashMap::new())),
+            state_events_tx,
             shutdown_tx: Arc::new(shutdown_tx),
             shutdown_completed: Arc::new(AtomicBool::new(false)),
         }
@@ -929,9 +1046,15 @@ async fn human_takeover(
     Path(id): Path<Uuid>,
     body: Option<Json<TakeoverRequest>>,
 ) -> axum::response::Response {
-    let reason = body
+    let raw_reason = body
         .and_then(|b| b.0.reason)
         .unwrap_or_else(|| "manual_takeover".into());
+    // Explicit takeover MUST NEVER collide with the transient WS idle-release sentinel reason.
+    let reason = if raw_reason.trim().is_empty() || raw_reason == WS_HUMAN_INPUT_REASON {
+        "manual_takeover".to_string()
+    } else {
+        raw_reason
+    };
     match st.sessions.human_takeover(id, &reason) {
         Ok(v) => {
             st.audit_simple(
@@ -943,6 +1066,7 @@ async fn human_takeover(
                 format!("human_active:{reason}"),
                 v.is_mock,
             );
+            st.notify_device_state_changed(&v.device_id);
             Json(v).into_response()
         }
         Err(e) => err_resp(e.code, e.message),
@@ -964,6 +1088,7 @@ async fn human_release(
                 "released_to_idle",
                 v.is_mock,
             );
+            st.notify_device_state_changed(&v.device_id);
             Json(v).into_response()
         }
         Err(e) => err_resp(e.code, e.message),
@@ -1036,6 +1161,7 @@ async fn human_input(
                 "injected",
                 v.is_mock,
             );
+            st.notify_device_state_changed(&v.device_id);
             Json(v).into_response()
         }
         HumanInputWire::Text(HumanTextWire::Text { text }) => {
@@ -1067,6 +1193,7 @@ async fn human_input(
                 "injected",
                 v.is_mock,
             );
+            st.notify_device_state_changed(&v.device_id);
             Json(v).into_response()
         }
     }
@@ -2357,10 +2484,10 @@ async fn handle_mirror_socket(
     if *shutdown_rx.borrow() {
         return;
     }
-    st.active_mirror_streams.fetch_add(1, Ordering::SeqCst);
-    let _stream_guard = ActiveStreamGuard {
-        counter: Arc::clone(&st.active_mirror_streams),
-    };
+    let mut state_events_rx = st.subscribe_state_events();
+    let view = st.sessions.get_session(view.session_id).unwrap_or(view);
+    let _stream_guard =
+        ActiveStreamGuard::enter(st.clone(), view.device_id.clone(), view.session_id);
     let stream = match st.backend.start_stream(&view.device_id).await {
         Ok(s) => s,
         Err(err) => {
@@ -2417,6 +2544,21 @@ async fn handle_mirror_socket(
         telemetry.record_frame_sent(send_started.elapsed().as_millis() as u64, finished_ms);
     }
     let mut rx = stream.rx;
+    let idle_release_ms = st.ws_human_idle_release_ms();
+    let mut pointer_down = false;
+    let mut last_sent_state = (view.owner.clone(), view.fence_epoch);
+    let mut idle_release_deadline: Option<tokio::time::Instant> = None;
+    let idle_sleep = tokio::time::sleep(Duration::from_secs(86_400));
+    tokio::pin!(idle_sleep);
+    if is_ws_human_owned(&view.owner)
+        && let Ok(Some(remaining_ms)) = st
+            .sessions
+            .ws_human_idle_remaining_ms(view.session_id, idle_release_ms)
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(remaining_ms.max(1));
+        idle_release_deadline = Some(deadline);
+        idle_sleep.as_mut().reset(deadline);
+    }
     loop {
         if *shutdown_rx.borrow() {
             let _ = ws_tx
@@ -2436,6 +2578,147 @@ async fn handle_mirror_socket(
                         reason: "DAEMON_SHUTDOWN".into(),
                     }))).await;
                     break;
+                }
+            }
+            incoming = ws_rx.next() => match incoming {
+                Some(Ok(Message::Text(txt))) => {
+                    if let Ok(wire) = serde_json::from_str::<HumanInputWire>(&txt) {
+                        match wire {
+                            HumanInputWire::Event(event) => {
+                                let is_pointer_down = matches!(event, HumanInputEvent::PointerDown { .. });
+                                let is_pointer_move = matches!(event, HumanInputEvent::PointerMove { .. });
+                                if let Ok((updated, was_ai)) = st.sessions.human_input_preempt(view.session_id, WS_HUMAN_INPUT_REASON) {
+                                    let _ = st.backend.inject_human_input(&view.device_id, &event).await;
+                                    if is_pointer_down {
+                                        pointer_down = true;
+                                        idle_release_deadline = None;
+                                    } else if is_pointer_move {
+                                        if !pointer_down && is_ws_human_owned(&updated.owner) {
+                                            let deadline = tokio::time::Instant::now() + Duration::from_millis(idle_release_ms);
+                                            idle_release_deadline = Some(deadline);
+                                            idle_sleep.as_mut().reset(deadline);
+                                        }
+                                    } else {
+                                        pointer_down = false;
+                                        if is_ws_human_owned(&updated.owner) {
+                                            let deadline = tokio::time::Instant::now() + Duration::from_millis(idle_release_ms);
+                                            idle_release_deadline = Some(deadline);
+                                            idle_sleep.as_mut().reset(deadline);
+                                        } else {
+                                            idle_release_deadline = None;
+                                        }
+                                    }
+                                    let ev = if was_ai { "ws_human_preempt_input" } else { "ws_human_input" };
+                                    st.audit_simple(Some(view.session_id), &view.device_id, "human", ev, updated.fence_epoch, "injected", updated.is_mock);
+                                    last_sent_state = (updated.owner.clone(), updated.fence_epoch);
+                                    st.notify_device_state_changed(&view.device_id);
+                                    let msg = serde_json::json!({ "type": "state", "owner": updated.owner, "fence_epoch": updated.fence_epoch, "is_mock": updated.is_mock });
+                                    if ws_tx.send(Message::Text(msg.to_string().into())).await.is_err() { break; }
+                                }
+                            }
+                            HumanInputWire::Text(HumanTextWire::Text { text }) => {
+                                if validate_human_text(&text).is_ok()
+                                    && let Ok((updated, was_ai)) = st.sessions.human_input_preempt(view.session_id, WS_HUMAN_INPUT_REASON)
+                                {
+                                    let _ = st.backend.execute_action(&view.device_id, &Action::Text { text }, false).await;
+                                    pointer_down = false;
+                                    if is_ws_human_owned(&updated.owner) {
+                                        let deadline = tokio::time::Instant::now() + Duration::from_millis(idle_release_ms);
+                                        idle_release_deadline = Some(deadline);
+                                        idle_sleep.as_mut().reset(deadline);
+                                    } else {
+                                        idle_release_deadline = None;
+                                    }
+                                    let ev = if was_ai { "ws_human_preempt_text" } else { "ws_human_text" };
+                                    st.audit_simple(Some(view.session_id), &view.device_id, "human", ev, updated.fence_epoch, "injected", updated.is_mock);
+                                    last_sent_state = (updated.owner.clone(), updated.fence_epoch);
+                                    st.notify_device_state_changed(&view.device_id);
+                                    let msg = serde_json::json!({ "type": "state", "owner": updated.owner, "fence_epoch": updated.fence_epoch, "is_mock": updated.is_mock });
+                                    if ws_tx.send(Message::Text(msg.to_string().into())).await.is_err() { break; }
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                _ => {}
+            },
+            _ = &mut idle_sleep, if idle_release_deadline.is_some() && !pointer_down => {
+                idle_release_deadline = None;
+                match st.sessions.release_ws_human_if_idle(view.session_id, idle_release_ms) {
+                    Ok(Some(updated)) => {
+                        st.audit_simple(
+                            Some(view.session_id),
+                            &view.device_id,
+                            "human",
+                            "ws_human_idle_release",
+                            updated.fence_epoch,
+                            "released_to_idle",
+                            updated.is_mock,
+                        );
+                        last_sent_state = (updated.owner.clone(), updated.fence_epoch);
+                        st.notify_device_state_changed(&view.device_id);
+                        let msg = serde_json::json!({
+                            "type": "state",
+                            "owner": updated.owner,
+                            "fence_epoch": updated.fence_epoch,
+                            "is_mock": updated.is_mock,
+                        });
+                        if ws_tx.send(Message::Text(msg.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        if let Ok(Some(remaining_ms)) = st
+                            .sessions
+                            .ws_human_idle_remaining_ms(view.session_id, idle_release_ms)
+                        {
+                            let deadline = tokio::time::Instant::now()
+                                + Duration::from_millis(remaining_ms.max(1));
+                            idle_release_deadline = Some(deadline);
+                            idle_sleep.as_mut().reset(deadline);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            ev = state_events_rx.recv() => {
+                let relevant = match ev {
+                    Ok(dev_id) => dev_id == view.device_id,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => false,
+                };
+                if relevant {
+                    match st.sessions.get_session(view.session_id) {
+                        Ok(curr) => {
+                            if !is_ws_human_owned(&curr.owner) {
+                                idle_release_deadline = None;
+                            } else if !pointer_down
+                                && let Ok(Some(remaining_ms)) = st
+                                    .sessions
+                                    .ws_human_idle_remaining_ms(view.session_id, idle_release_ms)
+                            {
+                                let deadline = tokio::time::Instant::now()
+                                    + Duration::from_millis(remaining_ms.max(1));
+                                idle_release_deadline = Some(deadline);
+                                idle_sleep.as_mut().reset(deadline);
+                            }
+                            let state_key = (curr.owner.clone(), curr.fence_epoch);
+                            if state_key != last_sent_state {
+                                last_sent_state = state_key;
+                                let msg = serde_json::json!({
+                                    "type": "state",
+                                    "owner": curr.owner,
+                                    "fence_epoch": curr.fence_epoch,
+                                    "is_mock": curr.is_mock,
+                                });
+                                if ws_tx.send(Message::Text(msg.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
                 }
             }
             frame = rx.recv() => match frame {
@@ -2459,36 +2742,6 @@ async fn handle_mirror_socket(
                 }
                 Err(_) => break,
             },
-            incoming = ws_rx.next() => match incoming {
-                Some(Ok(Message::Text(txt))) => {
-                    if let Ok(wire) = serde_json::from_str::<HumanInputWire>(&txt) {
-                        match wire {
-                            HumanInputWire::Event(event) => {
-                                if let Ok((updated, was_ai)) = st.sessions.human_input_preempt(view.session_id, "ws_human_input") {
-                                    let _ = st.backend.inject_human_input(&view.device_id, &event).await;
-                                    let ev = if was_ai { "ws_human_preempt_input" } else { "ws_human_input" };
-                                    st.audit_simple(Some(view.session_id), &view.device_id, "human", ev, updated.fence_epoch, "injected", updated.is_mock);
-                                    let msg = serde_json::json!({ "type": "state", "owner": updated.owner, "fence_epoch": updated.fence_epoch, "is_mock": updated.is_mock });
-                                    if ws_tx.send(Message::Text(msg.to_string().into())).await.is_err() { break; }
-                                }
-                            }
-                            HumanInputWire::Text(HumanTextWire::Text { text }) => {
-                                if validate_human_text(&text).is_ok()
-                                    && let Ok((updated, was_ai)) = st.sessions.human_input_preempt(view.session_id, "ws_human_text")
-                                {
-                                    let _ = st.backend.execute_action(&view.device_id, &Action::Text { text }, false).await;
-                                    let ev = if was_ai { "ws_human_preempt_text" } else { "ws_human_text" };
-                                    st.audit_simple(Some(view.session_id), &view.device_id, "human", ev, updated.fence_epoch, "injected", updated.is_mock);
-                                    let msg = serde_json::json!({ "type": "state", "owner": updated.owner, "fence_epoch": updated.fence_epoch, "is_mock": updated.is_mock });
-                                    if ws_tx.send(Message::Text(msg.to_string().into())).await.is_err() { break; }
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                _ => {}
-            }
         }
     }
 }
@@ -2884,5 +3137,30 @@ mod tests {
         let _ = ws.close(None).await;
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ws_human_idle_release_ms_parser_applies_default_and_clamps_bounds() {
+        assert_eq!(
+            parse_ws_human_idle_release_ms(None),
+            DEFAULT_WS_HUMAN_IDLE_RELEASE_MS
+        );
+        assert_eq!(
+            parse_ws_human_idle_release_ms(Some("")),
+            DEFAULT_WS_HUMAN_IDLE_RELEASE_MS
+        );
+        assert_eq!(
+            parse_ws_human_idle_release_ms(Some("not-a-number")),
+            DEFAULT_WS_HUMAN_IDLE_RELEASE_MS
+        );
+        assert_eq!(
+            parse_ws_human_idle_release_ms(Some("10")),
+            MIN_WS_HUMAN_IDLE_RELEASE_MS
+        );
+        assert_eq!(
+            parse_ws_human_idle_release_ms(Some("9999999")),
+            MAX_WS_HUMAN_IDLE_RELEASE_MS
+        );
+        assert_eq!(parse_ws_human_idle_release_ms(Some(" 250 ")), 250);
     }
 }

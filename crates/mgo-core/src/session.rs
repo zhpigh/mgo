@@ -5,6 +5,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
+/// Control owner reason assigned by transient mirror WebSocket human input events.
+/// Only sessions whose device-wide human ownership has this exact reason are eligible
+/// for automatic idle release back to [`ControlOwner::Idle`].
+pub const WS_HUMAN_INPUT_REASON: &str = "ws_human_input";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ControlOwner {
@@ -88,17 +93,55 @@ impl SessionManager {
         })
     }
 
+    /// Determines the inherited human owner reason + latest activity timestamp when opening
+    /// a new session on `device_id` while human control is active.
+    ///
+    /// - Returns `None` if no session on `device_id` is Human-owned.
+    /// - Returns `Some(("device_human_active", None))` if ANY session on `device_id` has an
+    ///   explicit human takeover (`reason != WS_HUMAN_INPUT_REASON`), preserving latched behavior.
+    /// - Returns `Some((WS_HUMAN_INPUT_REASON, Some(latest_activity_ms)))` if ALL Human sessions
+    ///   on `device_id` are transient WS human input, so opening a sibling session still blocks
+    ///   AI with `HUMAN_CONTROL_ACTIVE` without poisoning or resetting idle auto-release.
+    fn device_inherited_human(
+        map: &HashMap<Uuid, DeviceSession>,
+        device_id: &str,
+    ) -> Option<(&'static str, Option<u64>)> {
+        let mut saw_ws_human = false;
+        let mut latest_activity_ms = 0u64;
+        for s in map.values() {
+            if s.view.device_id == device_id {
+                latest_activity_ms = latest_activity_ms.max(s.view.last_activity_ms);
+                if let ControlOwner::Human { reason, .. } = &s.view.owner {
+                    if reason != WS_HUMAN_INPUT_REASON {
+                        return Some(("device_human_active", None));
+                    }
+                    saw_ws_human = true;
+                }
+            }
+        }
+        if saw_ws_human {
+            Some((
+                WS_HUMAN_INPUT_REASON,
+                (latest_activity_ms > 0).then_some(latest_activity_ms),
+            ))
+        } else {
+            None
+        }
+    }
+
     pub fn open_session(&self, device_id: impl Into<String>, is_mock: bool) -> SessionView {
         let now = now_ms();
         let device_id = device_id.into();
         let mut map = self.sessions.write().expect("session lock");
-        let owner = if Self::device_has_human(&map, &device_id) {
-            ControlOwner::Human {
-                since_ms: now,
-                reason: "device_human_active".to_string(),
-            }
-        } else {
-            ControlOwner::Idle
+        let (owner, last_activity_ms) = match Self::device_inherited_human(&map, &device_id) {
+            Some((reason, inherited_activity)) => (
+                ControlOwner::Human {
+                    since_ms: now,
+                    reason: reason.to_string(),
+                },
+                inherited_activity.unwrap_or(now),
+            ),
+            None => (ControlOwner::Idle, now),
         };
         let view = SessionView {
             session_id: Uuid::new_v4(),
@@ -107,7 +150,7 @@ impl SessionManager {
             owner,
             fence_epoch: 1,
             created_at_ms: now,
-            last_activity_ms: now,
+            last_activity_ms,
         };
         map.insert(
             view.session_id,
@@ -292,6 +335,135 @@ impl SessionManager {
             }
         }
         Ok(map.get(&session_id).expect("session present").view.clone())
+    }
+
+    fn release_device_ws_human_in_map(
+        map: &mut HashMap<Uuid, DeviceSession>,
+        device_id: &str,
+        idle_ms: u64,
+        now: u64,
+    ) -> bool {
+        let mut has_ws_human = false;
+        let mut latest_activity_ms = 0u64;
+        for s in map.values() {
+            if s.view.device_id == device_id {
+                latest_activity_ms = latest_activity_ms.max(s.view.last_activity_ms);
+                if let ControlOwner::Human { reason, .. } = &s.view.owner {
+                    if reason != WS_HUMAN_INPUT_REASON {
+                        return false;
+                    }
+                    has_ws_human = true;
+                }
+            }
+        }
+        if !has_ws_human || now.saturating_sub(latest_activity_ms) < idle_ms {
+            return false;
+        }
+        for s in map.values_mut() {
+            if s.view.device_id == device_id
+                && matches!(
+                    &s.view.owner,
+                    ControlOwner::Human { reason, .. } if reason == WS_HUMAN_INPUT_REASON
+                )
+            {
+                s.view.owner = ControlOwner::Idle;
+                s.view.fence_epoch += 1;
+                s.view.last_activity_ms = now;
+            }
+        }
+        true
+    }
+
+    /// Auto-releases transient WebSocket human input ownership (`reason == "ws_human_input"`)
+    /// back to [`ControlOwner::Idle`] across all sessions sharing `session_id`'s `device_id`
+    /// once the device has been idle for at least `idle_ms`.
+    ///
+    /// Security invariant (fail-closed):
+    /// - Returns `Ok(None)` without modifying state if ANY session on that `device_id` holds
+    ///   an explicit human takeover (`reason != "ws_human_input"`).
+    /// - Returns `Ok(None)` if no session on that `device_id` holds `"ws_human_input"`.
+    /// - Returns `Ok(None)` if the latest `last_activity_ms` across all sessions on that
+    ///   `device_id` is newer than `idle_ms`.
+    pub fn release_ws_human_if_idle(
+        &self,
+        session_id: Uuid,
+        idle_ms: u64,
+    ) -> Result<Option<SessionView>, SessionError> {
+        self.release_ws_human_if_idle_at(session_id, idle_ms, now_ms())
+    }
+
+    /// Deterministic-clock variant of [`Self::release_ws_human_if_idle`].
+    pub fn release_ws_human_if_idle_at(
+        &self,
+        session_id: Uuid,
+        idle_ms: u64,
+        now: u64,
+    ) -> Result<Option<SessionView>, SessionError> {
+        let mut map = self.sessions.write().expect("session lock");
+        let device_id = map
+            .get(&session_id)
+            .ok_or_else(|| SessionError::new(ErrorCode::NotFound, "session not found"))?
+            .view
+            .device_id
+            .clone();
+        if !Self::release_device_ws_human_in_map(&mut map, &device_id, idle_ms, now) {
+            return Ok(None);
+        }
+        Ok(Some(
+            map.get(&session_id).expect("session present").view.clone(),
+        ))
+    }
+
+    /// Releases transient `"ws_human_input"` ownership across all remaining sessions on `device_id`
+    /// once idle for at least `idle_ms`, even if the originating mirror session was already closed.
+    /// Never releases if any session on `device_id` holds an explicit takeover (`reason != "ws_human_input"`).
+    pub fn release_device_ws_human_if_idle(
+        &self,
+        device_id: &str,
+        idle_ms: u64,
+    ) -> Option<SessionView> {
+        let mut map = self.sessions.write().expect("session lock");
+        let now = now_ms();
+        if !Self::release_device_ws_human_in_map(&mut map, device_id, idle_ms, now) {
+            return None;
+        }
+        map.values()
+            .find(|s| s.view.device_id == device_id)
+            .map(|s| s.view.clone())
+    }
+
+    /// Returns remaining milliseconds until `session_id`'s device becomes eligible for transient
+    /// `"ws_human_input"` idle release, or `Ok(None)` if the device is not purely owned by
+    /// `"ws_human_input"` (e.g. Idle, AI, or explicit human takeover).
+    pub fn ws_human_idle_remaining_ms(
+        &self,
+        session_id: Uuid,
+        idle_ms: u64,
+    ) -> Result<Option<u64>, SessionError> {
+        let map = self.sessions.read().expect("session lock");
+        let device_id = &map
+            .get(&session_id)
+            .ok_or_else(|| SessionError::new(ErrorCode::NotFound, "session not found"))?
+            .view
+            .device_id;
+        let mut has_ws_human = false;
+        let mut latest_activity_ms = 0u64;
+        for s in map.values() {
+            if s.view.device_id == *device_id {
+                latest_activity_ms = latest_activity_ms.max(s.view.last_activity_ms);
+                if let ControlOwner::Human { reason, .. } = &s.view.owner {
+                    if reason != WS_HUMAN_INPUT_REASON {
+                        return Ok(None);
+                    }
+                    has_ws_human = true;
+                }
+            }
+        }
+        if !has_ws_human {
+            return Ok(None);
+        }
+        let elapsed = now_ms().saturating_sub(latest_activity_ms);
+        Ok(Some(idle_ms.saturating_sub(elapsed)))
     }
 
     /// AI control acquisition. Fails closed with `HUMAN_CONTROL_ACTIVE` if ANY session
@@ -599,6 +771,199 @@ mod tests {
         assert_eq!(
             mgr.lookup_operation(s.session_id, op).unwrap(),
             Some(unknown)
+        );
+    }
+
+    #[test]
+    fn ws_human_input_auto_releases_after_idle_and_bumps_fence() {
+        let mgr = SessionManager::new();
+        let s1 = mgr.open_session("mock-android-01", true);
+        let s2 = mgr.open_session("mock-android-01", true);
+
+        let (preempted, was_ai) = mgr
+            .human_input_preempt(s1.session_id, WS_HUMAN_INPUT_REASON)
+            .unwrap();
+        assert!(!was_ai);
+        assert_eq!(preempted.fence_epoch, 2);
+        assert!(matches!(
+            preempted.owner,
+            ControlOwner::Human { ref reason, .. } if reason == WS_HUMAN_INPUT_REASON
+        ));
+
+        // Before idle_ms elapses -> does NOT release.
+        let before = preempted.last_activity_ms + 4_999;
+        assert_eq!(
+            mgr.release_ws_human_if_idle_at(s1.session_id, 5_000, before)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            mgr.ai_acquire(s2.session_id, "ai-1").unwrap_err().code,
+            ErrorCode::HumanControlActive
+        );
+
+        // At idle_ms -> transitions all ws_human_input sessions on device to Idle & bumps fence.
+        let after = preempted.last_activity_ms + 5_000;
+        let released = mgr
+            .release_ws_human_if_idle_at(s1.session_id, 5_000, after)
+            .unwrap()
+            .expect("should release after idle_ms");
+        assert_eq!(released.owner, ControlOwner::Idle);
+        assert_eq!(released.fence_epoch, 3);
+        assert_eq!(released.last_activity_ms, after);
+
+        let s2_after = mgr.get_session(s2.session_id).unwrap();
+        assert_eq!(s2_after.owner, ControlOwner::Idle);
+        assert_eq!(s2_after.fence_epoch, 3);
+
+        // AI can acquire lease again cleanly without 409.
+        let acquired = mgr.ai_acquire(s2.session_id, "ai-1").unwrap();
+        assert!(matches!(acquired.owner, ControlOwner::Ai { .. }));
+    }
+
+    #[test]
+    fn explicit_human_takeover_never_auto_releases() {
+        let mgr = SessionManager::new();
+        let s1 = mgr.open_session("mock-android-01", true);
+        let s2 = mgr.open_session("mock-android-01", true);
+
+        for explicit_reason in ["manual", "user_button", "desktop_shortcut_takeover"] {
+            let taken = mgr.human_takeover(s1.session_id, explicit_reason).unwrap();
+            assert!(matches!(
+                taken.owner,
+                ControlOwner::Human { ref reason, .. } if reason == explicit_reason
+            ));
+
+            // Subsequent WS input MUST NOT overwrite explicit takeover reason or unlock auto-release.
+            let (after_ws, _) = mgr
+                .human_input_preempt(s1.session_id, WS_HUMAN_INPUT_REASON)
+                .unwrap();
+            assert!(matches!(
+                after_ws.owner,
+                ControlOwner::Human { ref reason, .. } if reason == explicit_reason
+            ));
+
+            let far_future = after_ws.last_activity_ms + 3_600_000;
+            assert_eq!(
+                mgr.release_ws_human_if_idle_at(s1.session_id, 5_000, far_future)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                mgr.release_device_ws_human_if_idle("mock-android-01", 0),
+                None
+            );
+            assert_eq!(
+                mgr.ws_human_idle_remaining_ms(s1.session_id, 5_000)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                mgr.ai_acquire(s2.session_id, "ai-1").unwrap_err().code,
+                ErrorCode::HumanControlActive
+            );
+
+            // Explicit human_release still works cleanly.
+            let released = mgr.human_release(s1.session_id).unwrap();
+            assert_eq!(released.owner, ControlOwner::Idle);
+        }
+    }
+
+    #[test]
+    fn recent_input_updates_last_activity_and_prevents_premature_release() {
+        let mgr = SessionManager::new();
+        let s1 = mgr.open_session("mock-android-01", true);
+        let s2 = mgr.open_session("mock-android-01", true);
+
+        let (first, _) = mgr
+            .human_input_preempt(s1.session_id, WS_HUMAN_INPUT_REASON)
+            .unwrap();
+        // Ensure a newer millisecond for the follow-up input on sibling session s2.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let (second, _) = mgr
+            .human_input_preempt(s2.session_id, WS_HUMAN_INPUT_REASON)
+            .unwrap();
+        assert!(
+            second.last_activity_ms > first.last_activity_ms,
+            "human_input_preempt must update last_activity_ms even when already Human"
+        );
+        // Fence epoch must NOT spuriously bump when already Human.
+        assert_eq!(second.fence_epoch, first.fence_epoch);
+
+        // At first.last_activity_ms + 5000, s2's newer input is still within idle_ms!
+        assert_eq!(
+            mgr.release_ws_human_if_idle_at(s1.session_id, 5_000, first.last_activity_ms + 5_000)
+                .unwrap(),
+            None
+        );
+
+        // Once 5000ms elapses after the second input, release succeeds.
+        let released = mgr
+            .release_ws_human_if_idle_at(s1.session_id, 5_000, second.last_activity_ms + 5_000)
+            .unwrap()
+            .expect("should release after latest activity + idle_ms");
+        assert_eq!(released.owner, ControlOwner::Idle);
+    }
+
+    #[test]
+    fn ws_human_idle_release_is_strictly_device_isolated() {
+        let mgr = SessionManager::new();
+        let dev_a = mgr.open_session("mock-android-01", true);
+        let dev_b = mgr.open_session("mock-android-02", true);
+
+        let (a_human, _) = mgr
+            .human_input_preempt(dev_a.session_id, WS_HUMAN_INPUT_REASON)
+            .unwrap();
+        let (b_human, _) = mgr
+            .human_input_preempt(dev_b.session_id, WS_HUMAN_INPUT_REASON)
+            .unwrap();
+
+        let far_future = a_human.last_activity_ms.max(b_human.last_activity_ms) + 10_000;
+        let released_a = mgr
+            .release_ws_human_if_idle_at(dev_a.session_id, 5_000, far_future)
+            .unwrap()
+            .expect("device A should release");
+        assert_eq!(released_a.owner, ControlOwner::Idle);
+
+        // Device B MUST remain Human until Device B itself is released!
+        let b_still = mgr.get_session(dev_b.session_id).unwrap();
+        assert!(matches!(
+            b_still.owner,
+            ControlOwner::Human { ref reason, .. } if reason == WS_HUMAN_INPUT_REASON
+        ));
+        assert_eq!(b_still.fence_epoch, b_human.fence_epoch);
+    }
+
+    #[test]
+    fn sibling_session_opened_during_ws_human_input_preserves_auto_release() {
+        let mgr = SessionManager::new();
+        let s1 = mgr.open_session("mock-android-01", true);
+        let (h1, _) = mgr
+            .human_input_preempt(s1.session_id, WS_HUMAN_INPUT_REASON)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+
+        // Opening a sibling session while ws_human_input is active MUST still block AI,
+        // AND must NOT poison the device into non-auto-releasable state or reset idle timer.
+        let s2 = mgr.open_session("mock-android-01", true);
+        assert!(matches!(
+            s2.owner,
+            ControlOwner::Human { ref reason, .. } if reason == WS_HUMAN_INPUT_REASON
+        ));
+        assert_eq!(s2.last_activity_ms, h1.last_activity_ms);
+        assert_eq!(
+            mgr.ai_acquire(s2.session_id, "ai-2").unwrap_err().code,
+            ErrorCode::HumanControlActive
+        );
+
+        let released = mgr
+            .release_ws_human_if_idle_at(s1.session_id, 5_000, h1.last_activity_ms + 5_000)
+            .unwrap()
+            .expect("device should still auto-release cleanly");
+        assert_eq!(released.owner, ControlOwner::Idle);
+        assert_eq!(
+            mgr.get_session(s2.session_id).unwrap().owner,
+            ControlOwner::Idle
         );
     }
 }
