@@ -178,6 +178,92 @@ pub fn clamp_touch_point(x: i32, y: i32, width: u32, height: u32) -> (i32, i32) 
     (cx, cy)
 }
 
+/// Computes scrcpy 5.0.1's target video stream `(width, height)` for physical display
+/// `(phys_w, phys_h)` and `max_size` (matching scrcpy's 8-pixel alignment rounding).
+pub fn compute_scrcpy_target_dimensions(phys_w: u32, phys_h: u32, max_size: u32) -> (u32, u32) {
+    if max_size == 0 || phys_w == 0 || phys_h == 0 || phys_w.max(phys_h) <= max_size {
+        return (phys_w, phys_h);
+    }
+    let aligned_max = (max_size & !7).max(8);
+    if phys_h >= phys_w {
+        let h = aligned_max;
+        let scaled_w = ((phys_w as f64) * (h as f64) / (phys_h as f64)).round() as u32;
+        let w = (scaled_w & !7).max(8);
+        (w, h)
+    } else {
+        let w = aligned_max;
+        let scaled_h = ((phys_h as f64) * (w as f64) / (phys_w as f64)).round() as u32;
+        let h = (scaled_h & !7).max(8);
+        (w, h)
+    }
+}
+
+/// Scales physical display corner radii `[tl, tr, br, bl]` proportionally from physical pixels
+/// `(phys_w, phys_h)` into stream coordinates `(stream_w, stream_h)` so `radii_px / stream_w`
+/// matches `physical_radii_px / phys_w` with zero corner-radius bloat.
+pub fn scale_corner_radii_for_stream(
+    radii_px: [f32; 4],
+    phys_w: u32,
+    phys_h: u32,
+    stream_w: u32,
+    stream_h: u32,
+) -> [f32; 4] {
+    if phys_w == 0 || phys_h == 0 || stream_w == 0 || stream_h == 0 {
+        return radii_px;
+    }
+    let oriented_phys_w = if (stream_w > stream_h) != (phys_w > phys_h) {
+        phys_h
+    } else {
+        phys_w
+    };
+    if oriented_phys_w == 0 || stream_w == oriented_phys_w {
+        return radii_px;
+    }
+    let scale = (stream_w as f32) / (oriented_phys_w as f32);
+    [
+        radii_px[0] * scale,
+        radii_px[1] * scale,
+        radii_px[2] * scale,
+        radii_px[3] * scale,
+    ]
+}
+
+/// Scales `uiautomator dump` physical node bounds `[x1, y1, x2, y2]` from `(phys_w, phys_h)` into
+/// the active canonical coordinate space `(target_w, target_h)` (orientation-aware).
+pub fn scale_ui_nodes_to_space(
+    mut nodes: Vec<UiNode>,
+    phys_w: u32,
+    phys_h: u32,
+    target_w: u32,
+    target_h: u32,
+) -> Vec<UiNode> {
+    if phys_w == 0 || phys_h == 0 || target_w == 0 || target_h == 0 {
+        return nodes;
+    }
+    let (src_w, src_h) = if (target_w > target_h) != (phys_w > phys_h) {
+        (phys_h, phys_w)
+    } else {
+        (phys_w, phys_h)
+    };
+    if src_w == target_w && src_h == target_h {
+        return nodes;
+    }
+    let max_x = target_w.min(i32::MAX as u32) as i32;
+    let max_y = target_h.min(i32::MAX as u32) as i32;
+    let sx = (target_w as f64) / (src_w as f64);
+    let sy = (target_h as f64) / (src_h as f64);
+    for node in &mut nodes {
+        let [x1, y1, x2, y2] = node.bounds;
+        node.bounds = [
+            ((x1 as f64) * sx).round().clamp(0.0, max_x as f64) as i32,
+            ((y1 as f64) * sy).round().clamp(0.0, max_y as f64) as i32,
+            ((x2 as f64) * sx).round().clamp(0.0, max_x as f64) as i32,
+            ((y2 as f64) * sy).round().clamp(0.0, max_y as f64) as i32,
+        ];
+    }
+    nodes
+}
+
 /// Scales a coordinate in video stream space (`stream_w x stream_h`, e.g. `576x1280` when
 /// `max_size=1280`) into physical display pixels (`phys_w x phys_h`, e.g. `1080x2400`) for
 /// `adb shell input tap` / `swipe` fallback, preserving landscape/portrait orientation.
@@ -688,5 +774,43 @@ R5CW10ABCD             unauthorized usb:1-1 transport_id:2
         assert!(!detect_scrcpy_inject_permission_denied(
             "[server] DEBUG: Display: using SurfaceControl API"
         ));
+
+        // Scrcpy target dimensions + corner-radius & UI-tree coordinate-space scaling
+        assert_eq!(
+            compute_scrcpy_target_dimensions(1080, 2400, 1280),
+            (576, 1280)
+        );
+        assert_eq!(
+            compute_scrcpy_target_dimensions(1080, 2160, 1280),
+            (640, 1280)
+        );
+        assert_eq!(
+            compute_scrcpy_target_dimensions(1080, 2400, 0),
+            (1080, 2400)
+        );
+        assert_eq!(
+            compute_scrcpy_target_dimensions(2400, 1080, 1280),
+            (1280, 576)
+        );
+
+        let scaled_radii = scale_corner_radii_for_stream([102.0; 4], 1080, 2400, 576, 1280);
+        for r in scaled_radii {
+            assert!(
+                ((r / 576.0) - (102.0 / 1080.0)).abs() < 1e-5,
+                "scaled corner radius ratio must match physical ratio exactly: got {r}"
+            );
+        }
+
+        let nodes = vec![UiNode {
+            id: "com.demo:id/center".into(),
+            text: "Center".into(),
+            class_name: "android.widget.Button".into(),
+            bounds: [440, 1100, 640, 1300],
+            clickable: true,
+        }];
+        let scaled_nodes = scale_ui_nodes_to_space(nodes, 1080, 2400, 576, 1280);
+        let [x1, y1, x2, y2] = scaled_nodes[0].bounds;
+        assert_eq!((x1 + x2) / 2, 288);
+        assert_eq!((y1 + y2) / 2, 640);
     }
 }

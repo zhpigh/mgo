@@ -258,9 +258,31 @@ pub fn resolve_bundled_capture_binary(
     sibling.is_file().then_some(sibling)
 }
 
+#[cfg(unix)]
+fn current_effective_uid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid()` is a standard POSIX syscall with no preconditions or memory side effects.
+    unsafe { geteuid() }
+}
+
 /// Returns persistent cache directory candidates for compiling `mgo-ios-capture` so deleted
 /// subshell `TMPDIR` paths can never break iOS capture permanently.
 pub fn resolve_capture_cache_dirs(home: Option<&str>) -> Vec<std::path::PathBuf> {
+    #[cfg(unix)]
+    let uid = Some(current_effective_uid());
+    #[cfg(not(unix))]
+    let uid = None;
+    resolve_capture_cache_dirs_with_uid(home, uid)
+}
+
+/// Pure helper for [`resolve_capture_cache_dirs`] with an explicit optional POSIX UID so the
+/// `/tmp` fallback is scoped per-user (`/tmp/mgo-cache-{uid}`).
+pub fn resolve_capture_cache_dirs_with_uid(
+    home: Option<&str>,
+    uid: Option<u32>,
+) -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
     if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
         dirs.push(
@@ -272,10 +294,15 @@ pub fn resolve_capture_cache_dirs(home: Option<&str>) -> Vec<std::path::PathBuf>
     }
     #[cfg(unix)]
     {
-        dirs.push(std::path::PathBuf::from("/tmp/mgo-cache"));
+        let fallback = match uid {
+            Some(u) => format!("/tmp/mgo-cache-{u}"),
+            None => "/tmp/mgo-cache".to_string(),
+        };
+        dirs.push(std::path::PathBuf::from(fallback));
     }
     #[cfg(not(unix))]
     {
+        let _ = uid;
         dirs.push(std::env::temp_dir().join("mgo-cache"));
     }
     dirs
@@ -5825,14 +5852,28 @@ mod tests {
             Some(bundled_helper.clone())
         );
 
-        // 2. Persistent cache dir resolution prefers $HOME/Library/Caches/mgo and falls back.
+        // 2. Persistent cache dir resolution prefers $HOME/Library/Caches/mgo and falls back
+        //    to a per-UID `/tmp/mgo-cache-{uid}` path on Unix.
         let fake_home = base.join("home");
-        let dirs = resolve_capture_cache_dirs(Some(fake_home.to_str().unwrap()));
+        let dirs =
+            resolve_capture_cache_dirs_with_uid(Some(fake_home.to_str().unwrap()), Some(501));
         assert_eq!(
             dirs[0],
             fake_home.join("Library").join("Caches").join("mgo")
         );
         assert!(dirs.len() >= 2);
+        #[cfg(unix)]
+        assert_eq!(dirs[1], std::path::PathBuf::from("/tmp/mgo-cache-501"));
+        let default_dirs = resolve_capture_cache_dirs(Some(fake_home.to_str().unwrap()));
+        assert!(default_dirs.len() >= 2);
+        #[cfg(unix)]
+        assert!(
+            default_dirs[1]
+                .to_string_lossy()
+                .starts_with("/tmp/mgo-cache-"),
+            "Unix fallback must be UID-scoped, got {:?}",
+            default_dirs[1]
+        );
 
         // 3. prepare_capture_cache_dir creates missing directories and falls back when first fails.
         let file_blocker = base.join("not-a-dir");

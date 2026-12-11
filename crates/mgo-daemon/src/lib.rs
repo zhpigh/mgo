@@ -164,6 +164,7 @@ pub struct AppState {
     started_at: Instant,
     active_mirror_streams: Arc<AtomicUsize>,
     active_device_mirror_streams: Arc<Mutex<HashMap<String, usize>>>,
+    device_descriptors: Arc<Mutex<HashMap<String, (Instant, DeviceDescriptor)>>>,
     state_events_tx: broadcast::Sender<String>,
     shutdown_tx: Arc<watch::Sender<bool>>,
     shutdown_completed: Arc<AtomicBool>,
@@ -267,6 +268,46 @@ impl AppState {
     /// Number of currently active WebSocket mirror stream connections.
     pub fn active_mirror_streams(&self) -> usize {
         self.active_mirror_streams.load(Ordering::SeqCst)
+    }
+
+    fn has_active_device_mirror_stream(&self, device_id: &str) -> bool {
+        self.active_device_mirror_streams
+            .lock()
+            .expect("device mirror stream map lock")
+            .get(device_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    fn cache_device_descriptor(&self, dev: &DeviceDescriptor) {
+        let mut cache = self
+            .device_descriptors
+            .lock()
+            .expect("device descriptor cache lock");
+        cache.insert(dev.id.clone(), (Instant::now(), dev.clone()));
+    }
+
+    fn cache_device_descriptors(&self, devices: &[DeviceDescriptor]) {
+        let now = Instant::now();
+        let mut cache = self
+            .device_descriptors
+            .lock()
+            .expect("device descriptor cache lock");
+        for dev in devices {
+            cache.insert(dev.id.clone(), (now, dev.clone()));
+        }
+    }
+
+    fn cached_device_descriptor(&self, device_id: &str) -> Option<DeviceDescriptor> {
+        const DEVICE_CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(5);
+        let cache = self
+            .device_descriptors
+            .lock()
+            .expect("device descriptor cache lock");
+        cache.get(device_id).and_then(|(seen_at, dev)| {
+            (seen_at.elapsed() <= DEVICE_CAPABILITY_CACHE_TTL).then(|| dev.clone())
+        })
     }
 
     /// Collects a real-time, redacted observability snapshot of daemon uptime, audit stats,
@@ -400,6 +441,7 @@ impl AppState {
             started_at: Instant::now(),
             active_mirror_streams: Arc::new(AtomicUsize::new(0)),
             active_device_mirror_streams: Arc::new(Mutex::new(HashMap::new())),
+            device_descriptors: Arc::new(Mutex::new(HashMap::new())),
             state_events_tx,
             shutdown_tx: Arc::new(shutdown_tx),
             shutdown_completed: Arc::new(AtomicBool::new(false)),
@@ -1028,9 +1070,11 @@ pub struct DevicesResponse {
 }
 
 async fn list_devices(State(st): State<AppState>) -> Json<DevicesResponse> {
+    let devices = st.backend.discover_all().await;
+    st.cache_device_descriptors(&devices);
     Json(DevicesResponse {
         node: st.node_info.clone(),
-        devices: st.backend.discover_all().await,
+        devices,
     })
 }
 
@@ -1049,6 +1093,7 @@ async fn create_session(
             format!("device {} not found", req.device_id),
         );
     };
+    st.cache_device_descriptor(&dev);
     if dev.state == ConnectionState::Unauthorized {
         return err_resp(
             ErrorCode::DeviceUnauthorized,
@@ -1206,6 +1251,105 @@ fn validate_human_text(text: &str) -> Result<(), (ErrorCode, String)> {
     Ok(())
 }
 
+fn check_human_input_capability(
+    dev: &DeviceDescriptor,
+    payload: &HumanInputWire,
+) -> Result<(), (ErrorCode, String)> {
+    if dev.state == ConnectionState::Unauthorized {
+        return Err((
+            ErrorCode::DeviceUnauthorized,
+            dev.detail
+                .clone()
+                .unwrap_or_else(|| "device is unauthorized".into()),
+        ));
+    }
+    if dev.state != ConnectionState::Ready {
+        return Err((
+            ErrorCode::DeviceUnavailable,
+            dev.detail
+                .clone()
+                .unwrap_or_else(|| format!("device is not ready (state={:?})", dev.state)),
+        ));
+    }
+    let supported = match payload {
+        HumanInputWire::Event(
+            HumanInputEvent::PointerDown { .. }
+            | HumanInputEvent::PointerMove { .. }
+            | HumanInputEvent::PointerUp { .. },
+        ) => dev.capabilities.touch || dev.capabilities.pointer,
+        HumanInputWire::Event(HumanInputEvent::KeyPress { .. }) => {
+            dev.capabilities.keyboard || dev.capabilities.touch
+        }
+        HumanInputWire::Text(_) => dev.capabilities.text_input || dev.capabilities.keyboard,
+    };
+    if supported {
+        return Ok(());
+    }
+    let msg = if let Some(detail) = dev.detail.as_deref().filter(|d| !d.trim().is_empty()) {
+        detail.to_string()
+    } else if dev.platform == Platform::Ios {
+        format!(
+            "iOS XCUITest runner is not active on {} (input capabilities disabled)",
+            dev.id
+        )
+    } else {
+        format!(
+            "device {} does not currently support this human input capability",
+            dev.id
+        )
+    };
+    Err((ErrorCode::DeviceUnavailable, msg))
+}
+
+fn spawn_transient_human_idle_release(st: AppState, session_id: Uuid, device_id: String) {
+    let idle_release_ms = st.ws_human_idle_release_ms();
+    let mut shutdown_rx = st.subscribe_shutdown();
+    tokio::spawn(async move {
+        let mut wait_ms = idle_release_ms;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            // If a mirror WebSocket is open for this device, its `pointer_down`-aware idle loop
+            // owns the auto-release countdown so we never release mid-drag.
+            if st.has_active_device_mirror_stream(&device_id) {
+                return;
+            }
+            if let Some(released) = st
+                .sessions
+                .release_device_ws_human_if_idle(&device_id, idle_release_ms)
+            {
+                st.audit_simple(
+                    Some(session_id),
+                    &device_id,
+                    "human",
+                    "rest_human_idle_release",
+                    released.fence_epoch,
+                    "released_to_idle",
+                    released.is_mock,
+                );
+                st.notify_device_state_changed(&device_id);
+                return;
+            }
+            match st
+                .sessions
+                .ws_human_idle_remaining_ms(session_id, idle_release_ms)
+            {
+                Ok(Some(rem)) if rem > 0 => {
+                    wait_ms = rem;
+                }
+                _ => return,
+            }
+        }
+    });
+}
+
 async fn human_input(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
@@ -1215,34 +1359,63 @@ async fn human_input(
         Ok(v) => v,
         Err(e) => return err_resp(e.code, e.message),
     };
+    if let HumanInputWire::Text(HumanTextWire::Text { text }) = &payload
+        && let Err((code, msg)) = validate_human_text(text)
+    {
+        return err_resp(code, msg);
+    }
+    // Fail fast on known capability/readiness mismatches (0ms in-memory lookup, no I/O)
+    // BEFORE preempting so touchless/runner-offline devices never hijack AI control.
+    if let Some(dev) = st.cached_device_descriptor(&existing.device_id)
+        && let Err((code, msg)) = check_human_input_capability(&dev, &payload)
+    {
+        let audit_ev = match &payload {
+            HumanInputWire::Event(_) => "human_input",
+            HumanInputWire::Text(_) => "human_text",
+        };
+        st.audit_simple(
+            Some(existing.session_id),
+            &existing.device_id,
+            "human",
+            audit_ev,
+            existing.fence_epoch,
+            format!("failed:{}", error_code_str(code)),
+            existing.is_mock,
+        );
+        return err_resp(code, msg);
+    }
+
+    // 0ms human preemption BEFORE awaiting backend injection, using the transient
+    // `WS_HUMAN_INPUT_REASON` sentinel + idle auto-release timer so AI is fenced immediately
+    // during slow backend calls yet NEVER permanently locked out after idle timeout.
+    // Explicit `POST /human/takeover` continues to use `"manual_takeover"` and stays latched.
+    let (v, was_ai) = match st.sessions.human_input_preempt(id, WS_HUMAN_INPUT_REASON) {
+        Ok(res) => res,
+        Err(e) => return err_resp(e.code, e.message),
+    };
+    st.notify_device_state_changed(&v.device_id);
+    spawn_transient_human_idle_release(st.clone(), v.session_id, v.device_id.clone());
+
     match payload {
         HumanInputWire::Event(event) => {
-            if let Err(e) = st
-                .backend
-                .inject_human_input(&existing.device_id, &event)
-                .await
-            {
-                let code = e.error_code();
-                st.audit_simple(
-                    Some(existing.session_id),
-                    &existing.device_id,
-                    "human",
-                    "human_input",
-                    existing.fence_epoch,
-                    format!("failed:{}", error_code_str(code)),
-                    existing.is_mock,
-                );
-                return err_resp(code, e.to_string());
-            }
-            let (v, was_ai) = match st.sessions.human_input_preempt(id, "rest_human_input") {
-                Ok(res) => res,
-                Err(e) => return err_resp(e.code, e.message),
-            };
             let ev = if was_ai {
                 "human_preempt_input"
             } else {
                 "human_input"
             };
+            if let Err(e) = st.backend.inject_human_input(&v.device_id, &event).await {
+                let code = e.error_code();
+                st.audit_simple(
+                    Some(v.session_id),
+                    &v.device_id,
+                    "human",
+                    ev,
+                    v.fence_epoch,
+                    format!("failed:{}", error_code_str(code)),
+                    v.is_mock,
+                );
+                return err_resp(code, e.to_string());
+            }
             st.audit_simple(
                 Some(v.session_id),
                 &v.device_id,
@@ -1252,39 +1425,31 @@ async fn human_input(
                 "injected",
                 v.is_mock,
             );
-            st.notify_device_state_changed(&v.device_id);
             Json(v).into_response()
         }
         HumanInputWire::Text(HumanTextWire::Text { text }) => {
-            if let Err((code, msg)) = validate_human_text(&text) {
-                return err_resp(code, msg);
-            }
-            if let Err(e) = st
-                .backend
-                .execute_action(&existing.device_id, &Action::Text { text }, false)
-                .await
-            {
-                let code = e.error_code();
-                st.audit_simple(
-                    Some(existing.session_id),
-                    &existing.device_id,
-                    "human",
-                    "human_text",
-                    existing.fence_epoch,
-                    format!("failed:{}", error_code_str(code)),
-                    existing.is_mock,
-                );
-                return err_resp(code, e.to_string());
-            }
-            let (v, was_ai) = match st.sessions.human_input_preempt(id, "rest_human_text") {
-                Ok(res) => res,
-                Err(e) => return err_resp(e.code, e.message),
-            };
             let ev = if was_ai {
                 "human_preempt_text"
             } else {
                 "human_text"
             };
+            if let Err(e) = st
+                .backend
+                .execute_action(&v.device_id, &Action::Text { text }, false)
+                .await
+            {
+                let code = e.error_code();
+                st.audit_simple(
+                    Some(v.session_id),
+                    &v.device_id,
+                    "human",
+                    ev,
+                    v.fence_epoch,
+                    format!("failed:{}", error_code_str(code)),
+                    v.is_mock,
+                );
+                return err_resp(code, e.to_string());
+            }
             st.audit_simple(
                 Some(v.session_id),
                 &v.device_id,
@@ -1294,7 +1459,6 @@ async fn human_input(
                 "injected",
                 v.is_mock,
             );
-            st.notify_device_state_changed(&v.device_id);
             Json(v).into_response()
         }
     }
@@ -2813,14 +2977,8 @@ async fn handle_mirror_socket(
                                     };
                                     if is_pointer_move {
                                         let _ = input_tx.try_send(task);
-                                    } else if let Err(
-                                        tokio::sync::mpsc::error::TrySendError::Full(task),
-                                    ) = input_tx.try_send(task)
-                                    {
-                                        let tx_bg = input_tx.clone();
-                                        tokio::spawn(async move {
-                                            let _ = tx_bg.send(task).await;
-                                        });
+                                    } else if input_tx.send(task).await.is_err() {
+                                        break;
                                     }
                                     if is_pointer_down {
                                         reader_pointer_down = true;
@@ -2855,13 +3013,8 @@ async fn handle_mirror_socket(
                                         is_mock: updated.is_mock,
                                         audit_event: ev,
                                     };
-                                    if let Err(tokio::sync::mpsc::error::TrySendError::Full(task)) =
-                                        input_tx.try_send(task)
-                                    {
-                                        let tx_bg = input_tx.clone();
-                                        tokio::spawn(async move {
-                                            let _ = tx_bg.send(task).await;
-                                        });
+                                    if input_tx.send(task).await.is_err() {
+                                        break;
                                     }
                                     reader_pointer_down = false;
                                     reader_st.notify_device_state_changed(&reader_device_id);
@@ -3908,5 +4061,423 @@ mod tests {
 
         let _ = ws.close(None).await;
         daemon.shutdown().await;
+    }
+
+    struct SlowOrderedInputBackend {
+        device: DeviceDescriptor,
+        inject_delay: Duration,
+        tx: broadcast::Sender<mgo_core::FramePacket>,
+        recorded: Arc<std::sync::Mutex<Vec<HumanInputEvent>>>,
+    }
+
+    impl mgo_core::ControlBackend for SlowOrderedInputBackend {
+        fn name(&self) -> &'static str {
+            "slow-ordered-test"
+        }
+
+        fn discover<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Vec<DeviceDescriptor>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let dev = self.device.clone();
+            Box::pin(async move { vec![dev] })
+        }
+
+        fn start_stream<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _device_id: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<mgo_core::StreamHandle, BackendError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let rx = self.tx.subscribe();
+            let (w, h) = (self.device.width, self.device.height);
+            Box::pin(async move {
+                Ok(mgo_core::StreamHandle {
+                    rx,
+                    width: w,
+                    height: h,
+                    codec: mgo_core::VideoCodecKind::Png,
+                    initial_config: None,
+                    initial_keyframe: None,
+                })
+            })
+        }
+
+        fn stop_stream<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _device_id: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BackendError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn latest_rgba<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _device_id: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<mgo_core::RgbaFrame, BackendError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let (w, h) = (self.device.width, self.device.height);
+            Box::pin(async move {
+                Ok(mgo_core::RgbaFrame {
+                    width: w,
+                    height: h,
+                    rgba: vec![0u8; (w * h * 4) as usize],
+                    captured_at_ms: now_ms(),
+                })
+            })
+        }
+
+        fn ui_tree<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _device_id: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<mgo_core::UiNode>, BackendError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok(vec![]) })
+        }
+
+        fn inject_human_input<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _device_id: &'life1 str,
+            event: &'life2 HumanInputEvent,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BackendError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            let delay = self.inject_delay;
+            let ev = event.clone();
+            let rec = Arc::clone(&self.recorded);
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                rec.lock().expect("recorded lock").push(ev);
+                Ok(())
+            })
+        }
+
+        fn execute_action<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _device_id: &'life1 str,
+            _action: &'life2 Action,
+            _simulate_unknown: bool,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<mgo_core::ActionExecResult, BackendError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                Ok(mgo_core::ActionExecResult {
+                    unknown_outcome: false,
+                    detail: "ok".into(),
+                })
+            })
+        }
+
+        fn latency_stats<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _device_id: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = mgo_core::LatencyStats> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { mgo_core::LatencyStats::default() })
+        }
+    }
+
+    #[tokio::test]
+    async fn rest_human_input_preempts_at_0ms_and_auto_releases_and_ws_preserves_strict_fifo() {
+        let (frame_tx, _) = broadcast::channel::<mgo_core::FramePacket>(32);
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<HumanInputEvent>::new()));
+        let device = DeviceDescriptor {
+            id: "android:TEST-FIFO-01".into(),
+            name: "Test Android".into(),
+            platform: Platform::Android,
+            target_kind: TargetKind::AttachedPhone,
+            state: ConnectionState::Ready,
+            is_mock: false,
+            width: 576,
+            height: 1280,
+            node_id: "node-fifo-test".into(),
+            remote_peer_id: None,
+            capabilities: mgo_core::DeviceCapabilities {
+                video_stream: true,
+                screenshot_rgba: true,
+                ui_tree: true,
+                touch: true,
+                pointer: true,
+                keyboard: true,
+                text_input: true,
+                launch_app: true,
+                clipboard_readback: false,
+                human_preemption: true,
+            },
+            detail: None,
+            display_corner_radii_px: Some([54.4; 4]),
+        };
+
+        // Part A: 0ms REST preemption during a 250ms slow inject_human_input + automatic idle
+        // release back to Idle (while explicit POST /human/takeover remains latched).
+        let backend_slow = Arc::new(CompositeBackend::new(vec![Arc::new(
+            SlowOrderedInputBackend {
+                device: device.clone(),
+                inject_delay: Duration::from_millis(250),
+                tx: frame_tx.clone(),
+                recorded: Arc::clone(&recorded),
+            },
+        )]));
+        let cfg = DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            mock: false,
+            node_id: Some("node-fifo-test".into()),
+            node_name: "fifo-test".into(),
+            audit_path: None,
+            ..Default::default()
+        };
+        let mut state = AppState::from_config(&cfg).with_ws_human_idle_release_ms(180);
+        state.backend = backend_slow;
+        let daemon = start_daemon_with_state(cfg.clone(), state)
+            .await
+            .expect("start daemon for preemption test");
+        let base = daemon.base_url();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let sess: SessionView = http
+            .post(format!("{base}/api/v2/sessions"))
+            .json(&serde_json::json!({ "device_id": "android:TEST-FIFO-01" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let acq: SessionView = http
+            .post(format!(
+                "{base}/api/v2/sessions/{}/ai/acquire",
+                sess.session_id
+            ))
+            .json(&serde_json::json!({ "actor": "ai-preempt-test" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let lease_id = match acq.owner {
+            ControlOwner::Ai { lease_id, .. } => lease_id,
+            other => panic!("expected AI owner, got {other:?}"),
+        };
+
+        // Fire slow REST human_input in background (takes 250ms in backend).
+        let http_bg = http.clone();
+        let input_url = format!("{base}/api/v2/sessions/{}/human/input", sess.session_id);
+        let rest_task = tokio::spawn(async move {
+            http_bg
+                .post(input_url)
+                .json(&serde_json::json!({ "type": "pointer_down", "x": 100, "y": 200 }))
+                .send()
+                .await
+                .unwrap()
+        });
+
+        // After only 35ms (while backend inject_human_input is STILL in flight), an AI action
+        // MUST already be preempted with 409 HUMAN_CONTROL_ACTIVE (0ms preemption!).
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let ai_resp = http
+            .post(format!(
+                "{base}/api/v2/sessions/{}/ai/action",
+                sess.session_id
+            ))
+            .json(&serde_json::json!({
+                "lease_id": lease_id,
+                "expected_fence_epoch": acq.fence_epoch,
+                "operation_id": Uuid::new_v4(),
+                "action": Action::Home,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            ai_resp.status(),
+            reqwest::StatusCode::CONFLICT,
+            "AI action must be fenced immediately at 0ms while slow REST human_input is in flight"
+        );
+        let rest_res = rest_task.await.unwrap();
+        assert_eq!(rest_res.status(), reqwest::StatusCode::OK);
+
+        // Wait past the 180ms transient idle release timeout and verify ownership auto-decays to Idle!
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        let after_idle: SessionView = http
+            .get(format!("{base}/api/v2/sessions/{}", sess.session_id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            after_idle.owner,
+            ControlOwner::Idle,
+            "transient REST human input must auto-release to Idle instead of permanently locking AI"
+        );
+
+        // Contrast with explicit POST /human/takeover: must stay latched past 180ms!
+        let took: SessionView = http
+            .post(format!(
+                "{base}/api/v2/sessions/{}/human/takeover",
+                sess.session_id
+            ))
+            .json(&serde_json::json!({ "reason": "manual_takeover" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(matches!(took.owner, ControlOwner::Human { .. }));
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        let still_taken: SessionView = http
+            .get(format!("{base}/api/v2/sessions/{}", sess.session_id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            matches!(still_taken.owner, ControlOwner::Human { .. }),
+            "explicit POST /human/takeover must remain permanently latched"
+        );
+        daemon.shutdown().await;
+
+        // Part B: Bursting > WS_INPUT_QUEUE_CAPACITY (76 alternating Down/Up events) over WS
+        // must preserve 100% strict FIFO ordering with zero dropped or reordered events!
+        let fifo_recorded = Arc::new(std::sync::Mutex::new(Vec::<HumanInputEvent>::new()));
+        let backend_fifo = Arc::new(CompositeBackend::new(vec![Arc::new(
+            SlowOrderedInputBackend {
+                device: device.clone(),
+                inject_delay: Duration::from_millis(2),
+                tx: frame_tx.clone(),
+                recorded: Arc::clone(&fifo_recorded),
+            },
+        )]));
+        let mut fifo_state = AppState::from_config(&cfg);
+        fifo_state.backend = backend_fifo;
+        let fifo_daemon = start_daemon_with_state(cfg, fifo_state)
+            .await
+            .expect("start daemon for FIFO test");
+        let fifo_base = fifo_daemon.base_url();
+        let fifo_sess: SessionView = http
+            .post(format!("{fifo_base}/api/v2/sessions"))
+            .json(&serde_json::json!({ "device_id": "android:TEST-FIFO-01" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ws_url = format!(
+            "ws://{}/ws/v2/sessions/{}/mirror",
+            fifo_daemon.addr, fifo_sess.session_id
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("connect FIFO WS");
+        let _ = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap();
+
+        // Send 38 Down+Up pairs (76 events > WS_INPUT_QUEUE_CAPACITY=64).
+        let pairs = 38i32;
+        let mut expected = Vec::with_capacity((pairs * 2) as usize);
+        for i in 0..pairs {
+            let down = HumanInputEvent::PointerDown { x: i, y: i * 10 };
+            let up = HumanInputEvent::PointerUp { x: i, y: i * 10 };
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::to_string(&down).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::to_string(&up).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+            expected.push(down);
+            expected.push(up);
+        }
+
+        // Wait for the ordered worker to drain all 76 events.
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < wait_deadline {
+            if fifo_recorded.lock().unwrap().len() >= expected.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let actual = fifo_recorded.lock().unwrap().clone();
+        assert_eq!(
+            actual, expected,
+            "WS non-move events beyond WS_INPUT_QUEUE_CAPACITY must preserve strict FIFO ordering"
+        );
+
+        let _ = ws.close(None).await;
+        fifo_daemon.shutdown().await;
     }
 }

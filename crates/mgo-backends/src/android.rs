@@ -5,9 +5,11 @@ use crate::android_protocol::{
     DEV_MSG_TYPE_UHID_OUTPUT, DEVICE_NAME_FIELD_LENGTH, INJECT_TEXT_MAX_LENGTH,
     POINTER_ID_GENERIC_FINGER, SAFE_CLIPBOARD_TEXT_MAX_BYTES, SCRCPY_REMOTE_JAR_PATH,
     VideoHeaderPacket, build_scrcpy_server_args, clamp_touch_point,
-    detect_scrcpy_inject_permission_denied, map_key_to_android_keycode, parse_adb_devices_output,
-    parse_android_max_fps, parse_android_max_size, parse_device_meta_name, parse_uiautomator_xml,
-    parse_video_packet_header, scale_stream_to_physical_point,
+    compute_scrcpy_target_dimensions, detect_scrcpy_inject_permission_denied,
+    map_key_to_android_keycode, parse_adb_devices_output, parse_android_max_fps,
+    parse_android_max_size, parse_device_meta_name, parse_uiautomator_xml,
+    parse_video_packet_header, scale_corner_radii_for_stream, scale_stream_to_physical_point,
+    scale_ui_nodes_to_space,
 };
 /// Verified `scrcpy 5.0.1` binary control wire encoders (verified against
 /// `/opt/homebrew/share/scrcpy/scrcpy-server` `ControlMessageReader` + `Binary`):
@@ -394,6 +396,54 @@ pub fn parse_android_display_dimensions_px(dumpsys_output: &str) -> Option<(u32,
         }
     }
     None
+}
+
+/// Nearest-neighbor downscales an `RgbaFrame` into `(target_w, target_h)` (matching orientation)
+/// so pre-stream `adb screencap` observations share the exact same canonical coordinate space as
+/// active scrcpy H.264 streams, `ui_tree()`, `discover()`, and `Action::Tap`/`Swipe`.
+fn resize_rgba_frame(frame: RgbaFrame, target_w: u32, target_h: u32) -> RgbaFrame {
+    if target_w == 0 || target_h == 0 || frame.width == 0 || frame.height == 0 {
+        return frame;
+    }
+    let (dst_w, dst_h) = if (frame.width > frame.height) != (target_w > target_h) {
+        (target_h, target_w)
+    } else {
+        (target_w, target_h)
+    };
+    if frame.width == dst_w && frame.height == dst_h {
+        return frame;
+    }
+    let expected_src = (frame.width as usize)
+        .saturating_mul(frame.height as usize)
+        .saturating_mul(4);
+    let expected_dst = (dst_w as usize)
+        .saturating_mul(dst_h as usize)
+        .saturating_mul(4);
+    if frame.rgba.len() < expected_src || expected_dst == 0 {
+        return frame;
+    }
+    let mut out = vec![0u8; expected_dst];
+    let sw = frame.width as usize;
+    let sh = frame.height as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    for dy in 0..dh {
+        let sy = ((dy * sh) / dh).min(sh - 1);
+        let src_row = sy * sw * 4;
+        let dst_row = dy * dw * 4;
+        for dx in 0..dw {
+            let sx = ((dx * sw) / dw).min(sw - 1);
+            let s_off = src_row + sx * 4;
+            let d_off = dst_row + dx * 4;
+            out[d_off..d_off + 4].copy_from_slice(&frame.rgba[s_off..s_off + 4]);
+        }
+    }
+    RgbaFrame {
+        width: dst_w,
+        height: dst_h,
+        captured_at_ms: frame.captured_at_ms,
+        rgba: out,
+    }
 }
 
 /// Returns `true` iff `text` is safe for scrcpy 5.0.1 `TYPE_INJECT_TEXT`:
@@ -1410,6 +1460,33 @@ impl AndroidBackend {
             || detect_scrcpy_inject_permission_denied(&stdout)
     }
 
+    fn configured_max_size() -> u32 {
+        parse_android_max_size(std::env::var("MGO_ANDROID_MAX_SIZE").ok().as_deref())
+    }
+
+    fn configured_max_fps() -> u32 {
+        parse_android_max_fps(std::env::var("MGO_ANDROID_MAX_FPS").ok().as_deref())
+    }
+
+    /// Resolves the single canonical coordinate space `(width, height)` for `serial`:
+    /// - If a scrcpy stream is active, uses its live `SessionMeta` video dimensions.
+    /// - Otherwise, if `scrcpy_jar` is available and `max_size > 0`, computes the exact target
+    ///   stream dimensions (`compute_scrcpy_target_dimensions`) that `ensure_stream` will produce.
+    /// - Otherwise (no scrcpy jar or `max_size == 0`), uses physical `(phys_w, phys_h)`.
+    async fn canonical_space_dims(&self, serial: &str, phys_w: u32, phys_h: u32) -> (u32, u32) {
+        if let Some(stream) = self.active_stream(serial).await {
+            let sw = *stream.width.read().await;
+            let sh = *stream.height.read().await;
+            if sw > 0 && sh > 0 {
+                return (sw, sh);
+            }
+        }
+        if self.scrcpy_jar.is_some() {
+            return compute_scrcpy_target_dimensions(phys_w, phys_h, Self::configured_max_size());
+        }
+        (phys_w, phys_h)
+    }
+
     async fn stream_to_physical_coords(
         &self,
         serial: &str,
@@ -1417,15 +1494,24 @@ impl AndroidBackend {
         y: i32,
         stream_dims: Option<(u32, u32)>,
     ) -> (i32, i32) {
-        let Some((sw, sh)) = stream_dims.filter(|&(w, h)| w > 0 && h > 0) else {
-            return (x.max(0), y.max(0));
-        };
         let meta = self.probe_display_meta_cached(serial).await;
-        match (meta.width, meta.height) {
-            (Some(pw), Some(ph)) if pw > 0 && ph > 0 => {
+        let phys = match (meta.width, meta.height) {
+            (Some(pw), Some(ph)) if pw > 0 && ph > 0 => Some((pw, ph)),
+            _ => None,
+        };
+        let space = match stream_dims.filter(|&(w, h)| w > 0 && h > 0) {
+            Some(s) => Some(s),
+            None => match phys {
+                Some((pw, ph)) => Some(self.canonical_space_dims(serial, pw, ph).await),
+                None => None,
+            },
+        };
+        match (space, phys) {
+            (Some((sw, sh)), Some((pw, ph))) => {
                 scale_stream_to_physical_point(x, y, sw, sh, pw, ph)
             }
-            _ => clamp_touch_point(x, y, sw, sh),
+            (Some((sw, sh)), None) => clamp_touch_point(x, y, sw, sh),
+            _ => (x.max(0), y.max(0)),
         }
     }
 
@@ -1558,11 +1644,8 @@ impl AndroidBackend {
             encoded,
         ];
         let out = self.adb.run_adb(&args).await?;
-        if !out.success {
-            return Err(BackendError::Unavailable(format!(
-                "adb input text failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
+        if !out.success || Self::adb_output_denied(&out) {
+            return Err(Self::format_adb_input_error("input text", &out));
         }
         Ok(())
     }
@@ -1687,9 +1770,8 @@ impl AndroidBackend {
         let local_port = allocation.local_port;
         let mut fwd_guard = ForwardGuard::new(Arc::clone(&self.adb), serial.clone(), local_port);
 
-        let max_size =
-            parse_android_max_size(std::env::var("MGO_ANDROID_MAX_SIZE").ok().as_deref());
-        let max_fps = parse_android_max_fps(std::env::var("MGO_ANDROID_MAX_FPS").ok().as_deref());
+        let max_size = Self::configured_max_size();
+        let max_fps = Self::configured_max_fps();
         let server_args = build_scrcpy_server_args(scid, max_size, max_fps);
         let mut child = match self
             .adb
@@ -2235,7 +2317,12 @@ impl AndroidBackend {
         if !out.success || out.stdout.is_empty() {
             return Err(BackendError::Unavailable("adb screencap empty".into()));
         }
-        decode_png_to_rgba(&out.stdout, now_ms()).map_err(BackendError::Internal)
+        let raw_frame =
+            decode_png_to_rgba(&out.stdout, now_ms()).map_err(BackendError::Internal)?;
+        let (target_w, target_h) = self
+            .canonical_space_dims(serial, raw_frame.width, raw_frame.height)
+            .await;
+        Ok(resize_rgba_frame(raw_frame, target_w, target_h))
     }
 
     async fn capture_rgba_internal(
@@ -2413,9 +2500,16 @@ impl ControlBackend for AndroidBackend {
             } else {
                 None
             };
-            let width = meta.and_then(|m| m.width).unwrap_or(1080);
-            let height = meta.and_then(|m| m.height).unwrap_or(2400);
-            let display_corner_radii_px = meta.map(|m| m.corner_radii_px);
+            let phys_w = meta.and_then(|m| m.width).unwrap_or(1080);
+            let phys_h = meta.and_then(|m| m.height).unwrap_or(2400);
+            let (width, height) = if ready {
+                self.canonical_space_dims(&d.serial, phys_w, phys_h).await
+            } else {
+                (phys_w, phys_h)
+            };
+            let display_corner_radii_px = meta.map(|m| {
+                scale_corner_radii_for_stream(m.corner_radii_px, phys_w, phys_h, width, height)
+            });
             DeviceDescriptor {
                 id: format!("android:{}", d.serial),
                 name: d.model,
@@ -2532,7 +2626,15 @@ impl ControlBackend for AndroidBackend {
             "/dev/tty".to_string(),
         ];
         let out = self.adb.run_adb(&args).await?;
-        Ok(parse_uiautomator_xml(&String::from_utf8_lossy(&out.stdout)))
+        let nodes = parse_uiautomator_xml(&String::from_utf8_lossy(&out.stdout));
+        let meta = self.probe_display_meta_cached(serial).await;
+        if let (Some(phys_w), Some(phys_h)) = (meta.width, meta.height) {
+            let (target_w, target_h) = self.canonical_space_dims(serial, phys_w, phys_h).await;
+            return Ok(scale_ui_nodes_to_space(
+                nodes, phys_w, phys_h, target_w, target_h,
+            ));
+        }
+        Ok(nodes)
     }
 
     async fn inject_human_input(
@@ -2756,7 +2858,19 @@ impl ControlBackend for AndroidBackend {
                 }
                 let needs_scrcpy_clipboard =
                     !is_scrcpy_injectable_ascii(text) || text.contains("%s");
-                let stream_opt = match self.active_stream(serial).await {
+                let active = self.active_stream(serial).await;
+                if let Some(ref s) = active
+                    && s.inject_events_denied.load(Ordering::Acquire)
+                {
+                    if needs_scrcpy_clipboard {
+                        return Err(BackendError::Unavailable(
+                            ANDROID_OEM_PERMISSION_HINT.to_string(),
+                        ));
+                    }
+                    self.adb_input_text(serial, text).await?;
+                    return Ok(ActionExecResult::ok("adb shell ascii text injected"));
+                }
+                let stream_opt = match active {
                     Some(s) if s.is_control_usable() => Some(s),
                     _ if needs_scrcpy_clipboard => {
                         // P0-9 fix: auto-start scrcpy stream for non-ASCII/Chinese/multiline text
@@ -5143,6 +5257,185 @@ __MGO_PROP__ro.oplus.display.rc.size=102,102,102,102
             "expected scaled adb swipe 540 1800 -> 540 600 fallback, got {cmds:?}"
         );
 
+        backend.stop_stream(&dev_id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unified_coordinate_space_scales_discover_radii_ui_tree_screencap_and_tap_without_drift()
+     {
+        struct CoordSpaceAdbRunner {
+            serial: String,
+            png_bytes: Vec<u8>,
+            shell_cmds: Mutex<Vec<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl AdbRunner for CoordSpaceAdbRunner {
+            fn is_available(&self) -> bool {
+                true
+            }
+
+            async fn run_adb(&self, args: &[String]) -> Result<AdbOutput, BackendError> {
+                if args.first().map(String::as_str) == Some("devices") {
+                    let out = format!(
+                        "List of devices attached\n{}\tdevice product:PDYM20 model:PDYM20 transport_id:1\n",
+                        self.serial
+                    );
+                    return Ok(AdbOutput {
+                        success: true,
+                        stdout: out.into_bytes(),
+                        stderr: Vec::new(),
+                    });
+                }
+                if args.len() >= 4 && args[2] == "shell" && args[3].contains("dumpsys window") {
+                    let out = "init=1080x2400 cur=1080x2400\n__MGO_PROP__ro.oplus.display.rc.size=102,102,102,102\n";
+                    return Ok(AdbOutput {
+                        success: true,
+                        stdout: out.as_bytes().to_vec(),
+                        stderr: Vec::new(),
+                    });
+                }
+                if args.len() >= 4 && args[2] == "exec-out" && args[3] == "uiautomator" {
+                    let xml = r#"<hierarchy><node index="0" text="CenterBtn" content-desc="" resource-id="id/center" class="android.widget.Button" clickable="true" bounds="[440,1100][640,1300]" /></hierarchy>"#;
+                    return Ok(AdbOutput {
+                        success: true,
+                        stdout: xml.as_bytes().to_vec(),
+                        stderr: Vec::new(),
+                    });
+                }
+                if args.len() >= 4 && args[2] == "exec-out" && args[3] == "screencap" {
+                    return Ok(AdbOutput {
+                        success: true,
+                        stdout: self.png_bytes.clone(),
+                        stderr: Vec::new(),
+                    });
+                }
+                if args.len() >= 3 && args[2] == "shell" {
+                    self.shell_cmds.lock().await.push(args.to_vec());
+                    return Ok(AdbOutput {
+                        success: true,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    });
+                }
+                Ok(AdbOutput {
+                    success: false,
+                    stdout: Vec::new(),
+                    stderr: b"unsupported".to_vec(),
+                })
+            }
+
+            async fn spawn_scrcpy_server(
+                &self,
+                _serial: &str,
+                _scid: u32,
+                _local_port: u16,
+                _server_args: &[String],
+            ) -> Result<Box<dyn ScrcpyProcess>, BackendError> {
+                Err(BackendError::Unavailable(
+                    "scrcpy unavailable in test".into(),
+                ))
+            }
+
+            fn remove_forward_sync(&self, _serial: &str, _local_port: u16) {}
+        }
+
+        // Synthesize a valid 1080x2400 physical PNG screencap frame (uniform blue).
+        let phys_rgba = mgo_core::RgbaFrame {
+            width: 1080,
+            height: 2400,
+            captured_at_ms: 1_000,
+            rgba: vec![0x20u8; 1080 * 2400 * 4],
+        };
+        let png_bytes = mgo_core::encode_rgba_to_png(&phys_rgba).expect("encode test png");
+
+        let serial = "OPPO-COORD-01".to_string();
+        let dev_id = format!("android:{serial}");
+        let runner = Arc::new(CoordSpaceAdbRunner {
+            serial: serial.clone(),
+            png_bytes,
+            shell_cmds: Mutex::new(Vec::new()),
+        });
+        let backend = AndroidBackend::with_adb_runner(
+            "node-coord-test",
+            Arc::clone(&runner) as Arc<dyn AdbRunner>,
+            Some(PathBuf::from("/fake/scrcpy-server")),
+        );
+
+        // 1. discover() reports canonical 576x1280 stream space + proportionally scaled corner radii
+        //    so `radii / width == 102 / 1080` with ZERO 1.875x corner bloat!
+        let devs = backend.discover().await;
+        let desc = devs.iter().find(|d| d.id == dev_id).expect("device found");
+        assert_eq!((desc.width, desc.height), (576, 1280));
+        let radii = desc.display_corner_radii_px.expect("corner radii");
+        for r in radii {
+            assert!(
+                ((r / desc.width as f32) - (102.0 / 1080.0)).abs() < 1e-4,
+                "corner radius ratio mismatch: {r} / {} != 102 / 1080",
+                desc.width
+            );
+        }
+
+        // 2. Pre-stream latest_rgba() (adb screencap fallback) also returns 576x1280!
+        let frame = backend.latest_rgba(&dev_id).await.expect("latest_rgba ok");
+        assert_eq!((frame.width, frame.height), (576, 1280));
+
+        // 3. ui_tree() scales physical [440,1100][640,1300] (center 540,1200) -> center (288,640)!
+        let nodes = backend.ui_tree(&dev_id).await.expect("ui_tree ok");
+        assert_eq!(nodes.len(), 1);
+        let [x1, y1, x2, y2] = nodes[0].bounds;
+        let cx = (x1 + x2) / 2;
+        let cy = (y1 + y2) / 2;
+        assert_eq!((cx, cy), (288, 640));
+
+        // 4. Action::Tap at canonical center (288,640) maps back to exact physical (540,1200) on
+        //    adb fallback with ZERO 1.875x drift!
+        let tap = backend
+            .execute_action(&dev_id, &Action::Tap { x: cx, y: cy }, false)
+            .await
+            .expect("tap fallback ok");
+        assert_eq!(tap.detail, "adb tap injected");
+        let cmds = runner.shell_cmds.lock().await.clone();
+        assert!(
+            cmds.iter().any(|c| c.ends_with(&[
+                "input".into(),
+                "tap".into(),
+                "540".into(),
+                "1200".into()
+            ])),
+            "expected exact physical center tap 540 1200, got {cmds:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn text_action_fails_fast_with_oem_hint_when_inject_events_denied() {
+        let serial = "ANDROID-TEXT-DENY-01".to_string();
+        let dev_id = format!("android:{serial}");
+        let runner = Arc::new(MockAdbRunner::new(vec![serial.clone()]));
+        let backend = AndroidBackend::with_adb_runner(
+            "node-text-deny",
+            Arc::clone(&runner) as Arc<dyn AdbRunner>,
+            Some(PathBuf::from("/fake/scrcpy-server")),
+        );
+        let _handle = backend.start_stream(&dev_id).await.expect("start stream");
+        {
+            let st = backend.active_stream(&serial).await.expect("active stream");
+            st.inject_events_denied.store(true, Ordering::SeqCst);
+        }
+        let err = backend
+            .execute_action(
+                &dev_id,
+                &Action::Text {
+                    text: "你好世界".into(),
+                },
+                false,
+            )
+            .await
+            .expect_err("non-ASCII text must fail fast when INJECT_EVENTS denied");
+        assert!(
+            err.to_string().contains("INJECT_EVENTS"),
+            "expected OEM permission hint, got {err}"
+        );
         backend.stop_stream(&dev_id).await.unwrap();
     }
 }
