@@ -42,6 +42,8 @@ final class MgoVerifyDriver {
                 result = self.runC2()
             case "d2":
                 result = self.runD2()
+            case "d2_calc":
+                result = self.runD2Calc()
             default:
                 result = [
                     "passed": false,
@@ -245,6 +247,8 @@ final class MgoVerifyDriver {
             body: nil
         )
         let obsPrefsNodes = (obsPrefsJson?["ui_nodes"] as? [[String: Any]])?.count ?? 0
+        let includeSettingsPng = env["MGO_C2_INCLUDE_SETTINGS_PNG"] == "1"
+        let obsPrefsPngB64 = includeSettingsPng ? (obsPrefsJson?["png_base64"] as? String) : nil
 
         // 7. Return cleanly to Home Screen via C-ABI shorthand Action JSON
         let homeT0 = nowMs()
@@ -385,6 +389,7 @@ final class MgoVerifyDriver {
                 "replay_deduplicated": launchDupDedup,
                 "in_preferences_observe_http": obsPrefsCode,
                 "in_preferences_ui_nodes": obsPrefsNodes,
+                "in_preferences_png_base64": obsPrefsPngB64 ?? NSNull(),
             ],
             "return_home": [
                 "rtt_ms": homeRttMs,
@@ -883,6 +888,208 @@ final class MgoVerifyDriver {
         ]
     }
 
+    // MARK: - Direction D / D13 Real Mac Calculator & PR #66 AEAD-403 Proof
+
+    private func runD2Calc() -> [String: Any] {
+        let env = ProcessInfo.processInfo.environment
+        guard let macPeerUrl = env["MGO_D2_MAC_PEER_URL"], !macPeerUrl.isEmpty,
+              let coordUrl = env["MGO_D2_COORD_URL"], !coordUrl.isEmpty,
+              let macNodeId = env["MGO_D2_MAC_NODE_ID"], !macNodeId.isEmpty,
+              let pairingId = env["MGO_D2_PAIRING_ID"], !pairingId.isEmpty,
+              let pairingCode = env["MGO_D2_PAIRING_CODE"], !pairingCode.isEmpty,
+              let macX25519Pub = env["MGO_D2_MAC_X25519_PUB"], !macX25519Pub.isEmpty
+        else {
+            return ["passed": false, "mode": "d2_calc", "error": "Missing required MGO_D2_* environment variables"]
+        }
+        let macNodeName = env["MGO_D2_MAC_NODE_NAME"] ?? "Mac-D13-Calc"
+        let iphoneNodeId = env["MGO_D2_IPHONE_NODE_ID"] ?? "iphone-d13-calc"
+        let deviceName = DispatchQueue.main.sync { UIDevice.current.name }
+        let auditPath = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("mgo-d2-calc-audit-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(atPath: auditPath) }
+
+        let cfg: [String: Any] = [
+            "bind_addr": "127.0.0.1:0",
+            "mock": false,
+            "node_id": iphoneNodeId,
+            "node_name": deviceName,
+            "platform": "ios",
+            "enable_lan_discovery": false,
+            "audit_path": auditPath,
+        ]
+        guard let handle = startFfi(cfg: cfg) else {
+            return ["passed": false, "mode": "d2_calc", "error": "mgo_mobile_start returned NULL"]
+        }
+        defer { mgo_mobile_stop(handle) }
+        guard let baseUrl = takeCString(mgo_mobile_base_url(handle)), !baseUrl.isEmpty else {
+            return ["passed": false, "mode": "d2_calc", "error": "mgo_mobile_base_url returned NULL/empty"]
+        }
+
+        let pairPayloadObj: [String: Any] = [
+            "pairing_id": pairingId,
+            "code": pairingCode,
+            "ephemeral_x25519_pubkey_hex": macX25519Pub,
+            "peer_id": macNodeId,
+            "peer_name": macNodeName,
+            "platform": "macos",
+            "authorize_local": true,
+        ]
+        guard let pairPayloadData = try? JSONSerialization.data(withJSONObject: pairPayloadObj),
+              let pairPayloadStr = String(data: pairPayloadData, encoding: .utf8)
+        else {
+            return ["passed": false, "mode": "d2_calc", "error": "failed to encode pair payload"]
+        }
+
+        let pairRaw = macPeerUrl.withCString { uPtr in
+            pairPayloadStr.withCString { cPtr in
+                takeCString(mgo_mobile_pair_confirm_json(handle, uPtr, cPtr))
+            }
+        }
+        guard let pairJson = pairRaw.flatMap({ parseJsonDict($0) }),
+              (pairJson["ok"] as? Bool) == true
+        else {
+            return ["passed": false, "mode": "d2_calc", "error": "pair_confirm failed", "pair_response": pairRaw ?? "nil"]
+        }
+
+        let (authCode, authJson) = httpJson(
+            method: "POST",
+            url: "\(coordUrl)/phase",
+            body: ["phase": "authorize", "peer_id": iphoneNodeId]
+        )
+        guard authCode == 200, (authJson?["state"] as? String) == "authorized" else {
+            return ["passed": false, "mode": "d2_calc", "error": "authorize failed (HTTP \(authCode))"]
+        }
+
+        // Discover remote Mac device
+        _ = takeCString(mgo_mobile_discover_peers_json(handle))
+        let remoteId = "remote:\(macNodeId):desktop:macos-local"
+        let (openCode, openJson) = httpJson(
+            method: "POST",
+            url: "\(baseUrl)/api/v2/sessions",
+            body: ["device_id": remoteId]
+        )
+        guard (200..<300).contains(openCode),
+              let sessionId = openJson?["session_id"] as? String
+        else {
+            return ["passed": false, "mode": "d2_calc", "error": "open session failed (HTTP \(openCode)): \(String(describing: openJson))"]
+        }
+        defer { _ = httpJson(method: "DELETE", url: "\(baseUrl)/api/v2/sessions/\(sessionId)", body: nil) }
+
+        let (acqCode, acqJson) = httpJson(
+            method: "POST",
+            url: "\(baseUrl)/api/v2/sessions/\(sessionId)/ai/acquire",
+            body: ["actor": "iphone-d13-calc-verifier"]
+        )
+        guard acqCode == 200,
+              let ownerObj = acqJson?["owner"] as? [String: Any],
+              let leaseId = ownerObj["lease_id"] as? String,
+              let fenceEpoch = acqJson?["fence_epoch"] as? Int
+        else {
+            return ["passed": false, "mode": "d2_calc", "error": "ai/acquire failed (HTTP \(acqCode))"]
+        }
+
+        // 1. PR #66 live proof: unapproved high-risk LaunchApp("com.apple.settings") -> AEAD-encrypted 403 APPROVAL_REQUIRED with target approval_id
+        let gateT0 = nowMs()
+        let (gateCode, gateJson) = httpJson(
+            method: "POST",
+            url: "\(baseUrl)/api/v2/sessions/\(sessionId)/ai/action",
+            body: [
+                "lease_id": leaseId,
+                "expected_fence_epoch": fenceEpoch,
+                "operation_id": UUID().uuidString.lowercased(),
+                "action": ["kind": "launch_app", "app_id": "com.apple.settings"],
+            ]
+        )
+        let gateRttMs = nowMs() - gateT0
+        let gateErrCode = (gateJson?["code"] as? String) ?? ""
+        let gateApprovalId = (gateJson?["approval_id"] as? String) ?? ""
+        let gateApprovalObj = gateJson?["approval"] as? [String: Any]
+        let gateTargetNodeId = (gateApprovalObj?["target_node_id"] as? String) ?? ""
+        let gateOk = (gateCode == 403 && gateErrCode == "APPROVAL_REQUIRED" && !gateApprovalId.isEmpty && gateTargetNodeId == macNodeId)
+
+        // 2. LaunchApp("com.apple.calculator") -> verify EffectVerdict::Confirmed
+        let calcT0 = nowMs()
+        let (calcCode, calcJson) = httpJson(
+            method: "POST",
+            url: "\(baseUrl)/api/v2/sessions/\(sessionId)/ai/action",
+            body: [
+                "lease_id": leaseId,
+                "expected_fence_epoch": fenceEpoch,
+                "operation_id": UUID().uuidString.lowercased(),
+                "action": ["kind": "launch_app", "app_id": "com.apple.calculator"],
+            ]
+        )
+        let calcRttMs = nowMs() - calcT0
+        let calcOutcome = calcJson?["outcome"] as? [String: Any]
+        let calcStatus = (calcOutcome?["status"] as? String) ?? ""
+        let calcEffect = (calcOutcome?["verified_effect"] as? String) ?? ""
+
+        // Allow Calculator window to settle & become key before typing expression
+        Thread.sleep(forTimeInterval: 0.9)
+
+        // 3. Text("1024+2048=") -> verify EffectVerdict::Confirmed (computes 3072)
+        let exprT0 = nowMs()
+        let (exprCode, exprJson) = httpJson(
+            method: "POST",
+            url: "\(baseUrl)/api/v2/sessions/\(sessionId)/ai/action",
+            body: [
+                "lease_id": leaseId,
+                "expected_fence_epoch": fenceEpoch,
+                "operation_id": UUID().uuidString.lowercased(),
+                "action": ["kind": "text", "text": "1024+2048="],
+            ]
+        )
+        let exprRttMs = nowMs() - exprT0
+        let exprOutcome = exprJson?["outcome"] as? [String: Any]
+        let exprStatus = (exprOutcome?["status"] as? String) ?? ""
+        let exprEffect = (exprOutcome?["verified_effect"] as? String) ?? ""
+
+        Thread.sleep(forTimeInterval: 0.5)
+
+        // 4. Signal coordinator to capture window-scoped Calculator screenshot before quitting
+        let (shotCode, shotJson) = httpJson(
+            method: "POST",
+            url: "\(coordUrl)/phase",
+            body: ["phase": "capture_calculator", "peer_id": iphoneNodeId]
+        )
+
+        let passed = gateOk
+            && (calcCode == 200 && calcStatus == "sent" && calcEffect == "confirmed")
+            && (exprCode == 200 && exprStatus == "sent" && exprEffect == "confirmed")
+            && (shotCode == 200 && (shotJson?["captured"] as? Bool) == true)
+
+        return [
+            "passed": passed,
+            "mode": "d2_calc",
+            "is_mock": false,
+            "remote_device_id": remoteId,
+            "pr66_approval_gate": [
+                "http": gateCode,
+                "code": gateErrCode,
+                "approval_id": gateApprovalId,
+                "target_node_id": gateTargetNodeId,
+                "target_device_id": gateApprovalObj?["target_device_id"] ?? "",
+                "rtt_ms": gateRttMs,
+                "passed": gateOk,
+            ],
+            "launch_calculator": [
+                "http": calcCode,
+                "status": calcStatus,
+                "verified_effect": calcEffect,
+                "evidence": calcOutcome?["evidence"] ?? NSNull(),
+                "rtt_ms": calcRttMs,
+            ],
+            "text_1024_plus_2048": [
+                "http": exprCode,
+                "status": exprStatus,
+                "verified_effect": exprEffect,
+                "evidence": exprOutcome?["evidence"] ?? NSNull(),
+                "rtt_ms": exprRttMs,
+            ],
+            "screenshot": shotJson ?? [:],
+        ]
+    }
+
     // MARK: - Helpers
 
     private func startFfi(cfg: [String: Any]) -> OpaquePointer? {
@@ -1028,6 +1235,7 @@ private final class WsMirrorProbe {
     private var frameCount = 0
     private var validPngCount = 0
     private var lastFrameBytes = 0
+    private var lastNonBlackRatio: Double = 0.0
     private var firstFrameRttMs: UInt64 = 0
     private var connectMs: UInt64 = 0
     private var closed = false
@@ -1081,10 +1289,14 @@ private final class WsMirrorProbe {
                     let isPng = kind == 4 && payload.count >= 4
                         && payload[0] == 0x89 && payload[1] == 0x50
                         && payload[2] == 0x4E && payload[3] == 0x47
+                    let nonBlackRatio = isPng ? Self.computeNonBlackRatio(pngData: payload) : 0.0
                     let now = UInt64(Date().timeIntervalSince1970 * 1000.0)
                     self.lock.lock()
                     self.frameCount += 1
-                    if isPng { self.validPngCount += 1 }
+                    if isPng {
+                        self.validPngCount += 1
+                        self.lastNonBlackRatio = nonBlackRatio
+                    }
                     self.lastFrameBytes = payload.count
                     if self.firstFrameRttMs == 0 && now >= self.connectMs {
                         self.firstFrameRttMs = now - self.connectMs
@@ -1126,9 +1338,38 @@ private final class WsMirrorProbe {
             "frames_received": frameCount,
             "valid_png_frames": validPngCount,
             "last_frame_bytes": lastFrameBytes,
+            "non_black_ratio": (lastNonBlackRatio * 10000.0).rounded() / 10000.0,
             "first_frame_ms": firstFrameRttMs,
             "closed": closed,
         ]
+    }
+
+    private static func computeNonBlackRatio(pngData: Data) -> Double {
+        guard let img = UIImage(data: pngData)?.cgImage else { return 0.0 }
+        let sw = 160
+        let sh = 100
+        var rgba = [UInt8](repeating: 0, count: sw * sh * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &rgba,
+            width: sw,
+            height: sh,
+            bitsPerComponent: 8,
+            bytesPerRow: sw * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return 0.0 }
+        ctx.interpolationQuality = .low
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: sw, height: sh))
+        var nonBlack = 0
+        let total = sw * sh
+        for i in 0..<total {
+            let off = i * 4
+            if rgba[off] > 12 || rgba[off + 1] > 12 || rgba[off + 2] > 12 {
+                nonBlack += 1
+            }
+        }
+        return Double(nonBlack) / Double(total)
     }
 
     func waitForCloseOrFrame(timeoutSec: TimeInterval) -> [String: Any] {

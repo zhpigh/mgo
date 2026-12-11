@@ -154,11 +154,20 @@ def main() -> int:
                 text=True,
             )
             assert scratch_proc.stdin is not None and scratch_proc.stdout is not None
-            ready = json.loads(scratch_proc.stdout.readline())
-            assert ready["event"] == "ready"
+            ready = None
+            scratch_events = []
+            for _ in range(20):
+                raw_line = scratch_proc.stdout.readline()
+                if not raw_line:
+                    break
+                evt = json.loads(raw_line)
+                scratch_events.append(evt)
+                if evt.get("event") == "ready":
+                    ready = evt
+                    break
+            if ready is None:
+                raise RuntimeError(f"scratch window never emitted ready (saw: {scratch_events})")
             cx, cy = ready["center"]
-
-            scratch_events = [ready]
             events_lock = threading.Lock()
 
             def read_scratch():
