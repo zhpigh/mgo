@@ -1688,9 +1688,9 @@ where
 }
 
 #[cfg(target_os = "macos")]
-type UsbmuxTransport = UnixStream;
+pub(crate) type UsbmuxTransport = UnixStream;
 #[cfg(target_os = "windows")]
-type UsbmuxTransport = TcpStream;
+pub(crate) type UsbmuxTransport = TcpStream;
 
 pub type RunnerConnSlot<S> = Arc<tokio::sync::Mutex<Option<PooledKeepAliveConn<S>>>>;
 
@@ -1938,6 +1938,51 @@ impl<S: KeepAliveStream> RunnerConnPool<S> {
     }
 }
 
+/// Maximum Euclidean drag distance (in video frame pixels) still classified as a crisp tap
+/// rather than a swipe so slight mouse/trackpad release jitter on Retina displays (`1170x2532`)
+/// always opens app icons cleanly.
+pub const IOS_TAP_MAX_DISTANCE_PX: f64 = 20.0;
+
+/// Classified iOS pointer gesture derived from `PointerDown` + `PointerUp` frame coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IosPointerGesture {
+    Tap {
+        x: i32,
+        y: i32,
+    },
+    Swipe {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        duration_ms: u64,
+    },
+}
+
+/// Classifies a human `PointerUp` (paired with an optional prior `PointerDown`) into either a
+/// crisp tap (`distance <= 20px`) or an interactive swipe (`distance > 20px`, clamped `90..=350ms`).
+pub fn classify_ios_pointer_gesture(
+    start: Option<(i32, i32, u64)>,
+    end_x: i32,
+    end_y: i32,
+    now: u64,
+) -> IosPointerGesture {
+    if let Some((sx, sy, started_at_ms)) = start {
+        let dist = ((end_x - sx) as f64).hypot((end_y - sy) as f64);
+        if dist > IOS_TAP_MAX_DISTANCE_PX {
+            let duration_ms = now.saturating_sub(started_at_ms).clamp(90, 350);
+            return IosPointerGesture::Swipe {
+                x1: sx,
+                y1: sy,
+                x2: end_x,
+                y2: end_y,
+                duration_ms,
+            };
+        }
+    }
+    IosPointerGesture::Tap { x: end_x, y: end_y }
+}
+
 /// Honest, clean-room MIT/Apache-2.0 iOS backend (`B2: macOS -> iOS`, `B6: Windows -> iOS`):
 /// - macOS USB live mirror via CoreMediaIO (`kCMIOHardwarePropertyAllowScreenCaptureDevices = 1`)
 ///   + AVFoundation + VideoToolbox H.264 Annex-B helper (`mgo-ios-capture`).
@@ -1961,6 +2006,8 @@ pub struct IosBackend {
     http_client: reqwest::Client,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     runner_pool: RunnerConnPool<UsbmuxTransport>,
+    #[cfg(target_os = "macos")]
+    runner_supervisor: crate::ios_runner_supervisor::IosRunnerSupervisor,
 }
 
 impl IosBackend {
@@ -1985,6 +2032,8 @@ impl IosBackend {
                 .expect("ios reqwest client"),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             runner_pool: RunnerConnPool::new(),
+            #[cfg(target_os = "macos")]
+            runner_supervisor: crate::ios_runner_supervisor::IosRunnerSupervisor::new(),
         }
     }
 
@@ -2623,6 +2672,9 @@ impl ControlBackend for IosBackend {
             // paired Wi-Fi (`localNetwork`) CoreDevice iPhones that are NOT physically attached
             // over USB; macOS CoreMediaIO screen capture requires real USB attachment.
             let usb_udids = Self::list_usbmux_usb_udids().await;
+            self.runner_supervisor
+                .prune_absent_usb_udids(&usb_udids)
+                .await;
             let has_runner_override = Self::runner_url_override().is_some();
             let conflict_apps = if physical.is_empty() {
                 Vec::new()
@@ -2658,6 +2710,13 @@ impl ControlBackend for IosBackend {
                         self.clear_pointer_start(&e.identifier);
                         None
                     };
+                    if avail && usb_attached && !has_runner_override && runner_health.is_none() {
+                        self.runner_supervisor.ensure_started(
+                            &e.identifier,
+                            Self::runner_port(),
+                            self.runner_pool.clone(),
+                        );
+                    }
                     let mut desc = build_ios_device_descriptor_with_transport(
                         &e.identifier,
                         &name,
@@ -2668,6 +2727,15 @@ impl ControlBackend for IosBackend {
                         true,
                         runner_health.as_ref(),
                     );
+                    if runner_health.is_none()
+                        && avail
+                        && usb_attached
+                        && let Some(sup_diag) = self.runner_supervisor.diagnostic(&e.identifier)
+                    {
+                        desc.detail = Some(format!(
+                            "USB CoreMediaIO live video ready; Apple XCUITest runner: {sup_diag}"
+                        ));
+                    }
                     desc.display_corner_radii_px = resolve_ios_display_corner_radii_px(
                         e.model_code.as_deref(),
                         runner_health.as_ref(),
@@ -2752,6 +2820,23 @@ impl ControlBackend for IosBackend {
         #[cfg(target_os = "macos")]
         {
             let udid = Self::parse_udid(device_id).to_string();
+            // Proactively kick off the supervised Apple XCUITest control runner when opening a
+            // USB-attached iPhone stream so touch/nav control becomes ready automatically even if
+            // `start_stream` is called before `discover()`.
+            if Self::runner_url_override().is_none()
+                && self
+                    .runner_pool
+                    .health_cache()
+                    .get_fresh(&udid, DEFAULT_HEALTH_CACHE_TTL)
+                    .is_none()
+                && Self::is_usb_device_connected(&udid).await
+            {
+                self.runner_supervisor.ensure_started(
+                    &udid,
+                    Self::runner_port(),
+                    self.runner_pool.clone(),
+                );
+            }
             // Serialize concurrent `start_stream` calls strictly per-UDID so 5 different iPhones
             // start streams completely concurrently while duplicate calls for the same UDID coalesce.
             let start_gate = self.stream_start_gate_for(&udid);
@@ -3425,6 +3510,7 @@ impl ControlBackend for IosBackend {
                 self.clear_pointer_start(&udid);
                 st.shutdown().await;
             }
+            let _ = self.runner_supervisor.stop_all().await;
             count
         }
         #[cfg(not(target_os = "macos"))]
@@ -3558,8 +3644,26 @@ impl ControlBackend for IosBackend {
                             .await
                             .is_none()
                     {
+                        #[cfg(target_os = "macos")]
+                        if Self::runner_url_override().is_none()
+                            && Self::is_usb_device_connected(udid).await
+                        {
+                            self.runner_supervisor.ensure_started(
+                                udid,
+                                Self::runner_port(),
+                                self.runner_pool.clone(),
+                            );
+                        }
+                        #[cfg(target_os = "macos")]
+                        let extra = self
+                            .runner_supervisor
+                            .diagnostic(udid)
+                            .map(|d| format!(" ({d})"))
+                            .unwrap_or_default();
+                        #[cfg(not(target_os = "macos"))]
+                        let extra = String::new();
                         return Err(BackendError::Unavailable(format!(
-                            "iOS human input for {device_id} fails closed: XCUITest runner not connected. {IOS_RUNNER_REMEDIATION_HINT}"
+                            "iOS human input for {device_id} fails closed: XCUITest runner not connected{extra}. {IOS_RUNNER_REMEDIATION_HINT}"
                         )));
                     }
                     self.pointer_starts
@@ -3581,35 +3685,40 @@ impl ControlBackend for IosBackend {
                         .pointer_starts
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .remove(udid);
+                        .remove(udid)
+                        .map(|st| (st.x, st.y, st.started_at_ms));
                     let (fw, fh) = self.frame_dimensions_for_input(udid).await;
-                    let (path, payload) = match start {
-                        Some(st) if (st.x - *x).abs() + (st.y - *y).abs() >= 18 => {
-                            let dur = now_ms().saturating_sub(st.started_at_ms).clamp(90, 350);
-                            (
+                    let (path, payload) =
+                        match classify_ios_pointer_gesture(start, *x, *y, now_ms()) {
+                            IosPointerGesture::Swipe {
+                                x1,
+                                y1,
+                                x2,
+                                y2,
+                                duration_ms,
+                            } => (
                                 "/swipe",
                                 serde_json::json!({
-                                    "x1": st.x,
-                                    "y1": st.y,
-                                    "x2": *x,
-                                    "y2": *y,
-                                    "duration_ms": dur,
+                                    "x1": x1,
+                                    "y1": y1,
+                                    "x2": x2,
+                                    "y2": y2,
+                                    "duration_ms": duration_ms,
                                     "interactive": true,
                                     "frame_width": (fw > 0).then_some(fw),
                                     "frame_height": (fh > 0).then_some(fh),
                                 }),
-                            )
-                        }
-                        _ => (
-                            "/tap",
-                            serde_json::json!({
-                                "x": *x,
-                                "y": *y,
-                                "frame_width": (fw > 0).then_some(fw),
-                                "frame_height": (fh > 0).then_some(fh),
-                            }),
-                        ),
-                    };
+                            ),
+                            IosPointerGesture::Tap { x: tx, y: ty } => (
+                                "/tap",
+                                serde_json::json!({
+                                    "x": tx,
+                                    "y": ty,
+                                    "frame_width": (fw > 0).then_some(fw),
+                                    "frame_height": (fh > 0).then_some(fh),
+                                }),
+                            ),
+                        };
                     let body = serde_json::to_vec(&payload)
                         .map_err(|e| BackendError::Internal(e.to_string()))?;
                     let (status, _) = self
@@ -3633,7 +3742,7 @@ impl ControlBackend for IosBackend {
                     let normalized = normalize_ios_key_name(key);
                     let body = serde_json::to_vec(&serde_json::json!({ "key": normalized }))
                         .map_err(|e| BackendError::Internal(e.to_string()))?;
-                    let (status, _) = self
+                    let res = self
                         .runner_http_request(
                             udid,
                             "POST",
@@ -3641,7 +3750,23 @@ impl ControlBackend for IosBackend {
                             Some(&body),
                             Duration::from_secs(5),
                         )
-                        .await?;
+                        .await;
+                    let (status, _) = match res {
+                        Ok(ok) => ok,
+                        Err(err) => {
+                            #[cfg(target_os = "macos")]
+                            if Self::runner_url_override().is_none()
+                                && Self::is_usb_device_connected(udid).await
+                            {
+                                self.runner_supervisor.ensure_started(
+                                    udid,
+                                    Self::runner_port(),
+                                    self.runner_pool.clone(),
+                                );
+                            }
+                            return Err(err);
+                        }
+                    };
                     if status != 200 {
                         self.runner_pool.invalidate_device(udid);
                         return Err(BackendError::Unavailable(format!(
@@ -5886,5 +6011,51 @@ mod tests {
         assert!(chosen.is_dir());
 
         let _ = tokio::fs::remove_dir_all(&base).await;
+    }
+
+    #[test]
+    fn ios_pointer_gesture_classifies_short_jitter_clicks_as_tap_and_drags_as_swipe() {
+        // Exact click (distance = 0, duration = 60ms) -> Tap
+        assert_eq!(
+            classify_ios_pointer_gesture(Some((585, 1266, 1_000)), 585, 1266, 1_060),
+            IosPointerGesture::Tap { x: 585, y: 1266 }
+        );
+        // Diagonal release jitter (dx=12, dy=12 -> Euclidean 16.97px <= 20px) -> Tap
+        assert_eq!(
+            classify_ios_pointer_gesture(Some((585, 1266, 1_000)), 597, 1278, 1_080),
+            IosPointerGesture::Tap { x: 597, y: 1278 }
+        );
+        // Boundary (dx=20, dy=0 -> Euclidean 20.0px <= 20px) -> Tap
+        assert_eq!(
+            classify_ios_pointer_gesture(Some((100, 200, 1_000)), 120, 200, 1_120),
+            IosPointerGesture::Tap { x: 120, y: 200 }
+        );
+        // Intentional drag (dx=21, dy=0 -> Euclidean 21.0px > 20px) -> Swipe with clamped duration
+        assert_eq!(
+            classify_ios_pointer_gesture(Some((100, 200, 1_000)), 121, 200, 1_040),
+            IosPointerGesture::Swipe {
+                x1: 100,
+                y1: 200,
+                x2: 121,
+                y2: 200,
+                duration_ms: 90,
+            }
+        );
+        // Long horizontal page swipe -> Swipe clamped to 350ms
+        assert_eq!(
+            classify_ios_pointer_gesture(Some((900, 1200, 1_000)), 250, 1210, 1_600),
+            IosPointerGesture::Swipe {
+                x1: 900,
+                y1: 1200,
+                x2: 250,
+                y2: 1210,
+                duration_ms: 350,
+            }
+        );
+        // Standalone PointerUp -> Tap
+        assert_eq!(
+            classify_ios_pointer_gesture(None, 300, 400, 1_000),
+            IosPointerGesture::Tap { x: 300, y: 400 }
+        );
     }
 }

@@ -55,8 +55,8 @@ final class MgoRunnerServerTests: XCTestCase {
     private let netQueue = DispatchQueue(label: "com.mgo.iosrunner.net")
     private var activeBundleId: String = "com.apple.springboard"
     private var keepRunning = true
-    private var springboard: XCUIApplication!
-    private var springboardOrigin: XCUICoordinate!
+    private var springboard: XCUIApplication?
+    private var springboardOrigin: XCUICoordinate?
     private var cachedPortraitWidthPt: Double = 390.0
     private var cachedPortraitHeightPt: Double = 844.0
     private var cachedScale: Double = 3.0
@@ -73,18 +73,28 @@ final class MgoRunnerServerTests: XCTestCase {
         continueAfterFailure = true
     }
 
+    private func fallbackSpringboardOrigin() -> XCUICoordinate {
+        if let origin = self.springboardOrigin {
+            return origin
+        }
+        let sb = self.springboard ?? XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        self.springboard = sb
+        let origin = sb.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
+        self.springboardOrigin = origin
+        return origin
+    }
+
     func testRunMgoControlServer() throws {
-        // Cache SpringBoard proxy, origin coordinate, and true logical screen points ONCE at
-        // startup. `MgoRunnerUITests-Runner.app` lacks a LaunchStoryboard so UIScreen.main.bounds
-        // reports legacy 320x480; querying `springboard.frame` once at startup captures exact
-        // hardware points (e.g. 390x844 on iPhone 12 Pro) with ZERO AX IPC on every request.
-        self.springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        self.springboardOrigin = self.springboard.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
-        let sbSize = self.springboard.frame.size
+        // Compute exact hardware logical portrait points purely from `UIScreen.main.nativeBounds`
+        // and `UIScreen.main.nativeScale` with ZERO XCTest AX IPC at startup.
+        // Calling `XCUIApplication("com.apple.springboard").frame` at startup can stall for 60s+
+        // on SpringBoard AX quiescence (e.g. while locked or during CoreMediaIO capture) before
+        // `NWListener` even binds port 8187!
         let nativeScale = Double(UIScreen.main.nativeScale)
         self.cachedScale = nativeScale > 0 ? nativeScale : max(1.0, Double(UIScreen.main.scale))
-        var pw = sbSize.width > 0 ? Double(sbSize.width) : Double(UIScreen.main.nativeBounds.size.width) / self.cachedScale
-        var ph = sbSize.height > 0 ? Double(sbSize.height) : Double(UIScreen.main.nativeBounds.size.height) / self.cachedScale
+        let nativeBounds = UIScreen.main.nativeBounds.size
+        var pw = nativeBounds.width > 0 ? Double(nativeBounds.width) / self.cachedScale : Double(UIScreen.main.bounds.size.width)
+        var ph = nativeBounds.height > 0 ? Double(nativeBounds.height) / self.cachedScale : Double(UIScreen.main.bounds.size.height)
         if pw > ph {
             swap(&pw, &ph)
         }
@@ -780,7 +790,7 @@ final class MgoRunnerServerTests: XCTestCase {
                 orientationRaw: orient
             )
             if !fast {
-                springboardOrigin.withOffset(pt).tap()
+                fallbackSpringboardOrigin().withOffset(pt).tap()
             }
             let execMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
             return jsonResponse(status: "200 OK", object: ["ok": true, "action": "tap", "pt_x": pt.dx, "pt_y": pt.dy, "fast_synth": fast, "exec_ms": execMs])
@@ -818,8 +828,9 @@ final class MgoRunnerServerTests: XCTestCase {
                 orientationRaw: orient
             )
             if !fast {
-                let start = springboardOrigin.withOffset(p1)
-                let end = springboardOrigin.withOffset(p2)
+                let origin = fallbackSpringboardOrigin()
+                let start = origin.withOffset(p1)
+                let end = origin.withOffset(p2)
                 let velocity = XCUIGestureVelocity(velocityPtPerSec)
                 start.press(forDuration: 0.005, thenDragTo: end, withVelocity: velocity, thenHoldForDuration: 0.035)
             }
@@ -862,8 +873,9 @@ final class MgoRunnerServerTests: XCTestCase {
                     holdSec: 0.0
                 )
                 if !fast {
-                    let start = springboardOrigin.withOffset(CGVector(dx: startPt.x, dy: startPt.y))
-                    let end = springboardOrigin.withOffset(CGVector(dx: endPt.x, dy: endPt.y))
+                    let origin = fallbackSpringboardOrigin()
+                    let start = origin.withOffset(CGVector(dx: startPt.x, dy: startPt.y))
+                    let end = origin.withOffset(CGVector(dx: endPt.x, dy: endPt.y))
                     start.press(forDuration: 0.005, thenDragTo: end, withVelocity: XCUIGestureVelocity(1400.0), thenHoldForDuration: 0.0)
                 }
                 return jsonResponse(status: "200 OK", object: ["ok": true, "key": "back", "fast_synth": fast])
@@ -881,8 +893,9 @@ final class MgoRunnerServerTests: XCTestCase {
                     holdSec: 0.28
                 )
                 if !fast {
-                    let start = springboardOrigin.withOffset(CGVector(dx: startPt.x, dy: startPt.y))
-                    let end = springboardOrigin.withOffset(CGVector(dx: endPt.x, dy: endPt.y))
+                    let origin = fallbackSpringboardOrigin()
+                    let start = origin.withOffset(CGVector(dx: startPt.x, dy: startPt.y))
+                    let end = origin.withOffset(CGVector(dx: endPt.x, dy: endPt.y))
                     start.press(forDuration: 0.005, thenDragTo: end, withVelocity: XCUIGestureVelocity(650.0), thenHoldForDuration: 0.28)
                 }
                 return jsonResponse(status: "200 OK", object: ["ok": true, "key": "appswitch", "fast_synth": fast])

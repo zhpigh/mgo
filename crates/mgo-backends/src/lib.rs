@@ -2,6 +2,7 @@ pub mod android;
 pub mod android_protocol;
 pub mod harmonyos;
 pub mod ios;
+pub mod ios_runner_supervisor;
 pub mod linux;
 pub mod macos;
 pub mod mobile_self;
