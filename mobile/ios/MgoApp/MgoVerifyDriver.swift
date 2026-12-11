@@ -15,8 +15,8 @@ final class MgoVerifyDriver {
     private let directSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.connectionProxyDictionary = [:]
-        cfg.timeoutIntervalForRequest = 15
-        cfg.timeoutIntervalForResource = 20
+        cfg.timeoutIntervalForRequest = 25
+        cfg.timeoutIntervalForResource = 30
         return URLSession(configuration: cfg)
     }()
 
@@ -44,6 +44,10 @@ final class MgoVerifyDriver {
                 result = self.runD2()
             case "d2_calc":
                 result = self.runD2Calc()
+            case "d22":
+                result = self.runD22()
+            case "d20_target":
+                result = self.runD20Target()
             default:
                 result = [
                     "passed": false,
@@ -727,6 +731,7 @@ final class MgoVerifyDriver {
         let preemptCode = (preemptFfi?["code"] as? String) ?? ""
 
         // 12. Prove 0ms Peer Revocation (kills ALREADY-OPEN mirror WS + rejects subsequent actions & audit!)
+        let streamAliveBeforeRevoke = !liveWs.isClosed
         let revokeT0 = nowMs()
         let (revCoordCode, revCoordJson) = httpJson(
             method: "POST",
@@ -796,7 +801,7 @@ final class MgoVerifyDriver {
             && (textStatus == "sent" && textEffect == "confirmed")
             && (remAuditCode == 200 && remAuditHasAction && remAuditHasMirror && remAuditRedacted)
             && (preemptStatus == 409 && preemptCode == "HUMAN_CONTROL_ACTIVE")
-            && (revCoordCode == 200 && streamClosedAfterRevoke)
+            && (revCoordCode == 200 && streamAliveBeforeRevoke && streamClosedAfterRevoke)
             && (revActStatus == 403 && revActCode == "PEER_REVOKED")
             && (revAuditCode == 403 && revAuditErrCode == "PEER_REVOKED")
             && (locAuditCode == 200 && locAuditComplete && locAuditAllNonMock && locJsonlRedacted)
@@ -1090,6 +1095,782 @@ final class MgoVerifyDriver {
         ]
     }
 
+    // MARK: - Direction D22 (iPhone 12 Pro -> OPPO Android 12 Real Cross-Phone Control)
+
+    private func runD22() -> [String: Any] {
+        let env = ProcessInfo.processInfo.environment
+        guard let oppoPeerUrl = env["MGO_D22_OPPO_PEER_URL"], !oppoPeerUrl.isEmpty,
+              let coordUrl = env["MGO_D22_COORD_URL"], !coordUrl.isEmpty,
+              let oppoNodeId = env["MGO_D22_OPPO_NODE_ID"], !oppoNodeId.isEmpty,
+              let pairingId = env["MGO_D22_PAIRING_ID"], !pairingId.isEmpty,
+              let pairingCode = env["MGO_D22_PAIRING_CODE"], !pairingCode.isEmpty,
+              let oppoX25519Pub = env["MGO_D22_OPPO_X25519_PUB"], !oppoX25519Pub.isEmpty
+        else {
+            return ["passed": false, "mode": "d22", "error": "Missing required MGO_D22_* environment variables"]
+        }
+        let oppoNodeName = env["MGO_D22_OPPO_NODE_NAME"] ?? "Oppo-PDYM20-D22"
+        let iphoneNodeId = env["MGO_D22_IPHONE_NODE_ID"] ?? "iphone-d22-ctrl"
+        let coordToken = env["MGO_D22_COORD_TOKEN"]
+        let deviceName = DispatchQueue.main.sync { UIDevice.current.name }
+        let systemVersion = DispatchQueue.main.sync { UIDevice.current.systemVersion }
+        let auditPath = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("mgo-d22-audit-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(atPath: auditPath) }
+
+        let cfg: [String: Any] = [
+            "bind_addr": "127.0.0.1:0",
+            "mock": false,
+            "node_id": iphoneNodeId,
+            "node_name": deviceName,
+            "platform": "ios",
+            "enable_lan_discovery": false,
+            "audit_path": auditPath,
+        ]
+        guard let handle = startFfi(cfg: cfg) else {
+            return ["passed": false, "mode": "d22", "error": "mgo_mobile_start returned NULL"]
+        }
+        defer { mgo_mobile_stop(handle) }
+        guard let baseUrl = takeCString(mgo_mobile_base_url(handle)), !baseUrl.isEmpty else {
+            return ["passed": false, "mode": "d22", "error": "mgo_mobile_base_url returned NULL/empty"]
+        }
+
+        // Optional direct Wi-Fi probe (honest transport check)
+        var directWifiProbe: [String: Any] = [:]
+        if let directUrl = env["MGO_D22_DIRECT_WIFI_PROBE_URL"], !directUrl.isEmpty {
+            directWifiProbe = diagnoseLanConnectivity(urlString: directUrl)
+        }
+
+        // 1. 6-digit X25519 mutual-consent pairing via C-ABI mgo_mobile_pair_confirm_json
+        let pairPayloadObj: [String: Any] = [
+            "pairing_id": pairingId,
+            "code": pairingCode,
+            "ephemeral_x25519_pubkey_hex": oppoX25519Pub,
+            "peer_id": oppoNodeId,
+            "peer_name": oppoNodeName,
+            "platform": "android",
+            "authorize_local": true,
+        ]
+        guard let pairPayloadData = try? JSONSerialization.data(withJSONObject: pairPayloadObj),
+              let pairPayloadStr = String(data: pairPayloadData, encoding: .utf8)
+        else {
+            return ["passed": false, "mode": "d22", "error": "failed to encode pair payload"]
+        }
+
+        let pairT0 = nowMs()
+        let pairRaw = oppoPeerUrl.withCString { uPtr in
+            pairPayloadStr.withCString { cPtr in
+                takeCString(mgo_mobile_pair_confirm_json(handle, uPtr, cPtr))
+            }
+        }
+        let pairRttMs = nowMs() - pairT0
+        let parsedPair = pairRaw.flatMap { parseJsonDict($0) }
+        guard let pairJson = parsedPair, (pairJson["ok"] as? Bool) == true else {
+            return [
+                "passed": false,
+                "mode": "d22",
+                "pair_rtt_ms": pairRttMs,
+                "pair_response": parsedPair ?? ["raw": pairRaw ?? "nil"],
+                "direct_wifi_probe": directWifiProbe,
+                "error": "mgo_mobile_pair_confirm_json failed against OPPO peer endpoint",
+            ]
+        }
+        let remotePeerStateAfterPair = (pairJson["remote_peer"] as? [String: Any])?["state"] as? String ?? ""
+
+        // 2. Discover remote:<oppo_node_id>:mobile-self:android
+        let discT0 = nowMs()
+        let discRaw = takeCString(mgo_mobile_discover_peers_json(handle))
+        let discRttMs = nowMs() - discT0
+        let discJson = discRaw.flatMap { parseJsonDict($0) }
+        let devices = (discJson?["devices"] as? [[String: Any]]) ?? []
+        let expectedRemoteId = "remote:\(oppoNodeId):mobile-self:android"
+        guard let oppoDev = devices.first(where: { ($0["id"] as? String) == expectedRemoteId }) else {
+            return [
+                "passed": false,
+                "mode": "d22",
+                "pair_response": pairJson,
+                "devices_seen": devices,
+                "error": "remote Android device \(expectedRemoteId) not discovered after pairing",
+            ]
+        }
+
+        // 3. Open session + acquire AI lease
+        let (openCode, openJson) = httpJson(
+            method: "POST",
+            url: "\(baseUrl)/api/v2/sessions",
+            body: ["device_id": expectedRemoteId]
+        )
+        guard (200..<300).contains(openCode),
+              let sessionId = openJson?["session_id"] as? String
+        else {
+            return ["passed": false, "mode": "d22", "error": "open session failed (HTTP \(openCode)): \(String(describing: openJson))"]
+        }
+        defer { _ = httpJson(method: "DELETE", url: "\(baseUrl)/api/v2/sessions/\(sessionId)", body: nil) }
+
+        let (acqCode, acqJson) = httpJson(
+            method: "POST",
+            url: "\(baseUrl)/api/v2/sessions/\(sessionId)/ai/acquire",
+            body: ["actor": "iphone-d22-ai"]
+        )
+        guard acqCode == 200,
+              let ownerObj = acqJson?["owner"] as? [String: Any],
+              let leaseId = ownerObj["lease_id"] as? String,
+              let fenceEpoch = acqJson?["fence_epoch"] as? Int
+        else {
+            return ["passed": false, "mode": "d22", "error": "ai/acquire failed (HTTP \(acqCode))"]
+        }
+
+        // 4. 4-Channel PairedUnauth Fail-Closed Check (observe / mirror / action / audit)
+        let (unauthObsCode, unauthObsJson) = httpJson(
+            method: "GET",
+            url: "\(baseUrl)/api/v2/sessions/\(sessionId)/observe",
+            body: nil
+        )
+        let unauthObsErrCode = (unauthObsJson?["code"] as? String) ?? ""
+
+        let unauthWs = WsMirrorProbe(baseUrl: baseUrl, sessionId: sessionId)
+        unauthWs.connect()
+        let unauthWsRes = unauthWs.waitForCloseOrFrame(timeoutSec: 3.5)
+        unauthWs.disconnect()
+
+        let unauthActFfi = ffiSendAction(
+            handle: handle,
+            sessionId: sessionId,
+            payload: [
+                "lease_id": leaseId,
+                "expected_fence_epoch": fenceEpoch,
+                "operation_id": UUID().uuidString.lowercased(),
+                "action": ["kind": "key", "key": "Home"],
+            ]
+        )
+        let unauthActStatus = (unauthActFfi?["status"] as? Int) ?? 0
+        let unauthActCode = (unauthActFfi?["code"] as? String) ?? ""
+
+        let (unauthAuditCode, unauthAuditJson) = httpJson(
+            method: "GET",
+            url: "\(baseUrl)/api/v2/peer/peers/\(oppoNodeId)/audit?limit=20",
+            body: nil
+        )
+        let unauthAuditErrCode = (unauthAuditJson?["code"] as? String) ?? ""
+
+        // 5. Explicit OPPO authorization (observe + control)
+        let (authCoordCode, authCoordJson) = httpJson(
+            method: "POST",
+            url: "\(coordUrl)/phase",
+            body: ["phase": "authorize", "peer_id": iphoneNodeId],
+            coordToken: coordToken
+        )
+        guard authCoordCode == 200, (authCoordJson?["state"] as? String) == "authorized" else {
+            return ["passed": false, "mode": "d22", "error": "OPPO authorize failed (HTTP \(authCoordCode)): \(String(describing: authCoordJson))"]
+        }
+
+        // 6. ChaCha20-Poly1305 AEAD encrypted live 1080x2400 OPPO mirror WS (KEEP OPEN for revocation!)
+        let liveWs = WsMirrorProbe(baseUrl: baseUrl, sessionId: sessionId)
+        liveWs.connect()
+        let liveWsInitial = liveWs.waitForFrames(minFrames: 2, timeoutSec: 12.0)
+
+        // 7. ChaCha20-Poly1305 AEAD Remote Observe
+        let obsT0 = nowMs()
+        let (obsCode, obsJson) = httpJson(
+            method: "GET",
+            url: "\(baseUrl)/api/v2/sessions/\(sessionId)/observe",
+            body: nil
+        )
+        let obsRttMs = nowMs() - obsT0
+
+        // 8. PR #66 TARGET-AUTHORITATIVE CROSS-PEER HIGH-RISK APPROVAL LIVE PROOF:
+        //    Unapproved LaunchApp("com.android.settings") -> AEAD 403 APPROVAL_REQUIRED with OPPO target approval_id
+        let gateT0 = nowMs()
+        let (gateCode, gateJson) = httpJson(
+            method: "POST",
+            url: "\(baseUrl)/api/v2/sessions/\(sessionId)/ai/action",
+            body: [
+                "lease_id": leaseId,
+                "expected_fence_epoch": fenceEpoch,
+                "operation_id": UUID().uuidString.lowercased(),
+                "action": ["kind": "launch_app", "app_id": "com.android.settings"],
+            ]
+        )
+        let gateRttMs = nowMs() - gateT0
+        let gateErrCode = (gateJson?["code"] as? String) ?? ""
+        let gateApprovalId = (gateJson?["approval_id"] as? String) ?? ""
+        let gateApprovalObj = gateJson?["approval"] as? [String: Any]
+        let gateTargetNodeId = (gateApprovalObj?["target_node_id"] as? String) ?? ""
+        let gateTargetDeviceId = (gateApprovalObj?["target_device_id"] as? String) ?? ""
+        let gateOk = (gateCode == 403 && gateErrCode == "APPROVAL_REQUIRED"
+            && !gateApprovalId.isEmpty && gateTargetNodeId == oppoNodeId
+            && gateTargetDeviceId == "mobile-self:android")
+
+        // Local loopback human approval on OPPO issues OPPO-signed single-use HMAC ApprovalToken
+        let (apprCoordCode, apprCoordJson) = httpJson(
+            method: "POST",
+            url: "\(coordUrl)/phase",
+            body: ["phase": "approve_pending", "approval_id": gateApprovalId],
+            coordToken: coordToken
+        )
+        guard apprCoordCode == 200,
+              let approvalToken = apprCoordJson?["token"] as? [String: Any]
+        else {
+            liveWs.disconnect()
+            return [
+                "passed": false,
+                "mode": "d22",
+                "pr66_gate": ["http": gateCode, "code": gateErrCode, "approval_id": gateApprovalId],
+                "error": "OPPO approve_pending failed (HTTP \(apprCoordCode)): \(String(describing: apprCoordJson))",
+            ]
+        }
+        let tokenSig = (approvalToken["signature"] as? String) ?? ""
+
+        // Forward OPPO-signed ApprovalToken over AEAD -> OPPO verifies & executes LaunchApp("com.android.settings")
+        let launchOpId = UUID().uuidString.lowercased()
+        let launchT0 = nowMs()
+        let (launchCode, launchJson) = httpJson(
+            method: "POST",
+            url: "\(baseUrl)/api/v2/sessions/\(sessionId)/ai/action",
+            body: [
+                "lease_id": leaseId,
+                "expected_fence_epoch": fenceEpoch,
+                "operation_id": launchOpId,
+                "approval_token": approvalToken,
+                "action": ["kind": "launch_app", "app_id": "com.android.settings"],
+            ]
+        )
+        let launchRttMs = nowMs() - launchT0
+        let launchOutcome = launchJson?["outcome"] as? [String: Any]
+        let launchStatus = (launchOutcome?["status"] as? String) ?? ""
+        let launchEffect = (launchOutcome?["verified_effect"] as? String) ?? ""
+
+        // Idempotency replay check with identical operation_id
+        let (launchDupCode, launchDupJson) = httpJson(
+            method: "POST",
+            url: "\(baseUrl)/api/v2/sessions/\(sessionId)/ai/action",
+            body: [
+                "lease_id": leaseId,
+                "expected_fence_epoch": fenceEpoch,
+                "operation_id": launchOpId,
+                "action": ["kind": "launch_app", "app_id": "com.android.settings"],
+            ]
+        )
+        let launchDupDedup = (launchDupJson?["deduplicated"] as? Bool) ?? false
+
+        // Wait briefly for Android Settings UI, then ask coordinator to capture live mgo.app dual-phone screenshot
+        Thread.sleep(forTimeInterval: 0.7)
+        let (_, shotJson) = httpJson(
+            method: "POST",
+            url: "\(coordUrl)/phase",
+            body: ["phase": "capture_settings", "peer_id": iphoneNodeId],
+            coordToken: coordToken
+        )
+
+        // 9. iPhone sends Key("Home") -> EffectVerdict::Confirmed returning OPPO to Home Screen
+        let homeT0 = nowMs()
+        let (homeCode, homeJson) = httpJson(
+            method: "POST",
+            url: "\(baseUrl)/api/v2/sessions/\(sessionId)/ai/action",
+            body: [
+                "lease_id": leaseId,
+                "expected_fence_epoch": fenceEpoch,
+                "operation_id": UUID().uuidString.lowercased(),
+                "action": ["kind": "key", "key": "Home"],
+            ]
+        )
+        let homeRttMs = nowMs() - homeT0
+        let homeOutcome = homeJson?["outcome"] as? [String: Any]
+        let homeStatus = (homeOutcome?["status"] as? String) ?? ""
+        let homeEffect = (homeOutcome?["verified_effect"] as? String) ?? ""
+
+        // 10. Authorized AEAD Remote Audit
+        let (remAuditCode, remAuditJson) = httpJson(
+            method: "GET",
+            url: "\(baseUrl)/api/v2/peer/peers/\(oppoNodeId)/audit?limit=100",
+            body: nil
+        )
+        let remAuditEntries = (remAuditJson?["entries"] as? [[String: Any]]) ?? []
+        let remAuditHasAction = remAuditEntries.contains { ($0["event_type"] as? String) == "remote_action" }
+        let remAuditHasMirror = remAuditEntries.contains { ($0["event_type"] as? String) == "remote_mirror_open" }
+
+        // 11. OPPO local 0ms Human Preemption -> iPhone remote action rejected with 409 HUMAN_CONTROL_ACTIVE
+        let (takeCoordCode, takeCoordJson) = httpJson(
+            method: "POST",
+            url: "\(coordUrl)/phase",
+            body: ["phase": "oppo_human_takeover", "peer_id": iphoneNodeId],
+            coordToken: coordToken
+        )
+        guard takeCoordCode == 200 else {
+            liveWs.disconnect()
+            return ["passed": false, "mode": "d22", "error": "OPPO human_takeover failed (HTTP \(takeCoordCode))"]
+        }
+        let preemptT0 = nowMs()
+        let preemptFfi = ffiSendAction(
+            handle: handle,
+            sessionId: sessionId,
+            payload: [
+                "lease_id": leaseId,
+                "expected_fence_epoch": fenceEpoch,
+                "operation_id": UUID().uuidString.lowercased(),
+                "action": ["kind": "key", "key": "Home"],
+            ]
+        )
+        let preemptRttMs = nowMs() - preemptT0
+        let preemptStatus = (preemptFfi?["status"] as? Int) ?? 0
+        let preemptCode = (preemptFfi?["code"] as? String) ?? ""
+
+        // 12. OPPO local 0ms Revocation -> active AEAD mirror WS terminated + subsequent action & audit 403 PEER_REVOKED
+        let streamAliveBeforeRevoke = !liveWs.isClosed
+        let revokeT0 = nowMs()
+        let (revCoordCode, revCoordJson) = httpJson(
+            method: "POST",
+            url: "\(coordUrl)/phase",
+            body: ["phase": "oppo_release_and_revoke", "peer_id": iphoneNodeId],
+            coordToken: coordToken
+        )
+        let streamClosedAfterRevoke = liveWs.waitForTermination(timeoutSec: 3.5)
+        let streamTermMs = nowMs() - revokeT0
+        liveWs.disconnect()
+
+        let revActT0 = nowMs()
+        let revActFfi = ffiSendAction(
+            handle: handle,
+            sessionId: sessionId,
+            payload: [
+                "lease_id": leaseId,
+                "expected_fence_epoch": fenceEpoch,
+                "operation_id": UUID().uuidString.lowercased(),
+                "action": ["kind": "key", "key": "Home"],
+            ]
+        )
+        let revActRttMs = nowMs() - revActT0
+        let revActStatus = (revActFfi?["status"] as? Int) ?? 0
+        let revActCode = (revActFfi?["code"] as? String) ?? ""
+
+        let (revAuditCode, revAuditJson) = httpJson(
+            method: "GET",
+            url: "\(baseUrl)/api/v2/peer/peers/\(oppoNodeId)/audit?limit=10",
+            body: nil
+        )
+        let revAuditErrCode = (revAuditJson?["code"] as? String) ?? ""
+
+        // 13. Complete redacted JSONL audit check on iPhone
+        let (locAuditCode, locAuditJson) = httpJson(
+            method: "GET",
+            url: "\(baseUrl)/api/v2/audit?limit=200",
+            body: nil
+        )
+        let locAuditTotal = (locAuditJson?["total_entries"] as? Int) ?? 0
+        let locAuditComplete = (locAuditJson?["coverage_complete"] as? Bool) == true
+        let locAuditEntries = (locAuditJson?["entries"] as? [[String: Any]]) ?? []
+        let locAuditAllNonMock = !locAuditEntries.isEmpty && locAuditEntries.allSatisfy { ($0["is_mock"] as? Bool) == false }
+        let locJsonlText = (try? String(contentsOfFile: auditPath, encoding: .utf8)) ?? ""
+        let locJsonlLines = locJsonlText.split(separator: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.count
+        let locJsonlRedacted = !locJsonlText.contains("iVBORw0KGgo") && (tokenSig.isEmpty || !locJsonlText.contains(tokenSig))
+
+        let unauthAllBlocked = (unauthObsCode == 403 && unauthObsErrCode == "PEER_NOT_AUTHORIZED")
+            && ((unauthWsRes["closed_without_frames"] as? Bool) == true)
+            && (unauthActStatus == 403 && unauthActCode == "PEER_NOT_AUTHORIZED")
+            && (unauthAuditCode == 403 && unauthAuditErrCode == "PEER_NOT_AUTHORIZED")
+
+        let mirrorNonBlack = (liveWsInitial["non_black_ratio"] as? Double) ?? 0.0
+        let passed = (remotePeerStateAfterPair == "paired_unauth")
+            && unauthAllBlocked
+            && ((liveWsInitial["frames_received"] as? Int) ?? 0) >= 2
+            && mirrorNonBlack > 0.8
+            && (obsCode == 200 && (obsJson?["is_mock"] as? Bool) == false)
+            && gateOk
+            && (launchCode == 200 && launchStatus == "sent" && launchEffect == "confirmed" && launchDupCode == 200 && launchDupDedup)
+            && (homeCode == 200 && homeStatus == "sent" && homeEffect == "confirmed")
+            && (remAuditCode == 200 && remAuditHasAction && remAuditHasMirror)
+            && (preemptStatus == 409 && preemptCode == "HUMAN_CONTROL_ACTIVE")
+            && (revCoordCode == 200 && streamAliveBeforeRevoke && streamClosedAfterRevoke)
+            && (revActStatus == 403 && revActCode == "PEER_REVOKED")
+            && (revAuditCode == 403 && revAuditErrCode == "PEER_REVOKED")
+            && (locAuditCode == 200 && locAuditComplete && locAuditAllNonMock && locJsonlRedacted)
+
+        return [
+            "passed": passed,
+            "mode": "d22",
+            "is_mock": false,
+            "device_name": deviceName,
+            "ios_version": systemVersion,
+            "iphone_node_id": iphoneNodeId,
+            "oppo_peer_url": oppoPeerUrl,
+            "direct_wifi_probe": directWifiProbe,
+            "pairing": [
+                "rtt_ms": pairRttMs,
+                "remote_state_after_pair": remotePeerStateAfterPair,
+                "local_registered": pairJson["local_registered"] ?? false,
+                "discover_rtt_ms": discRttMs,
+                "remote_device_id": expectedRemoteId,
+                "remote_device_width": oppoDev["width"] ?? 0,
+                "remote_device_height": oppoDev["height"] ?? 0,
+            ],
+            "paired_unauth_fail_closed": [
+                "all_blocked": unauthAllBlocked,
+                "observe_http": unauthObsCode,
+                "observe_code": unauthObsErrCode,
+                "stream": unauthWsRes,
+                "action_http": unauthActStatus,
+                "action_code": unauthActCode,
+                "audit_http": unauthAuditCode,
+                "audit_code": unauthAuditErrCode,
+            ],
+            "authorized_mirror": liveWsInitial,
+            "authorized_observe": [
+                "http": obsCode,
+                "rtt_ms": obsRttMs,
+                "width": obsJson?["width"] ?? 0,
+                "height": obsJson?["height"] ?? 0,
+                "captured_at_ms": obsJson?["captured_at_ms"] ?? 0,
+                "png_base64_len": (obsJson?["png_base64"] as? String)?.count ?? 0,
+                "is_mock": obsJson?["is_mock"] ?? true,
+            ],
+            "pr66_approval_gate": [
+                "unapproved_http": gateCode,
+                "unapproved_code": gateErrCode,
+                "approval_id": gateApprovalId,
+                "target_node_id": gateTargetNodeId,
+                "target_device_id": gateTargetDeviceId,
+                "rtt_ms": gateRttMs,
+                "passed": gateOk,
+                "target_pending_matched": apprCoordJson?["pending_matched"] ?? false,
+                "token_issued": !tokenSig.isEmpty,
+            ],
+            "approved_launch_settings": [
+                "http": launchCode,
+                "rtt_ms": launchRttMs,
+                "status": launchStatus,
+                "verified_effect": launchEffect,
+                "evidence": launchOutcome?["evidence"] ?? NSNull(),
+                "replay_http": launchDupCode,
+                "replay_deduplicated": launchDupDedup,
+                "screenshot": shotJson ?? [:],
+            ],
+            "key_home": [
+                "http": homeCode,
+                "rtt_ms": homeRttMs,
+                "status": homeStatus,
+                "verified_effect": homeEffect,
+                "evidence": homeOutcome?["evidence"] ?? NSNull(),
+            ],
+            "remote_audit": [
+                "http": remAuditCode,
+                "entries_count": remAuditEntries.count,
+                "has_remote_action": remAuditHasAction,
+                "has_remote_mirror_open": remAuditHasMirror,
+            ],
+            "oppo_human_preemption": [
+                "oppo_takeover_ack": takeCoordJson ?? [:],
+                "blocked_http": preemptStatus,
+                "blocked_code": preemptCode,
+                "blocked_rtt_ms": preemptRttMs,
+            ],
+            "peer_revocation": [
+                "oppo_revoke_ack": revCoordJson ?? [:],
+                "stream_alive_before_revoke": streamAliveBeforeRevoke,
+                "active_stream_terminated": streamClosedAfterRevoke,
+                "stream_termination_ms": streamTermMs,
+                "subsequent_action_http": revActStatus,
+                "subsequent_action_code": revActCode,
+                "subsequent_action_rtt_ms": revActRttMs,
+                "subsequent_audit_http": revAuditCode,
+                "subsequent_audit_code": revAuditErrCode,
+            ],
+            "local_audit": [
+                "total_entries": locAuditTotal,
+                "coverage_complete": locAuditComplete,
+                "all_is_mock_false": locAuditAllNonMock,
+                "jsonl_lines": locJsonlLines,
+                "jsonl_redacted": locJsonlRedacted,
+            ],
+        ]
+    }
+
+    // MARK: - Direction D20 Target Node (Physical iPhone 12 Pro Controlled by OPPO Android 12)
+
+    private func runD20Target() -> [String: Any] {
+        var bgTask: UIBackgroundTaskIdentifier = .invalid
+        DispatchQueue.main.sync {
+            bgTask = UIApplication.shared.beginBackgroundTask(withName: "mgo-d20-target") {
+                if bgTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTask)
+                    bgTask = .invalid
+                }
+            }
+        }
+        defer {
+            DispatchQueue.main.sync {
+                if bgTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTask)
+                    bgTask = .invalid
+                }
+            }
+        }
+
+        let env = ProcessInfo.processInfo.environment
+        guard let coordUrl = env["MGO_D20_COORD_URL"], !coordUrl.isEmpty else {
+            return ["passed": false, "mode": "d20_target", "error": "Missing MGO_D20_COORD_URL"]
+        }
+        let coordToken = env["MGO_D20_COORD_TOKEN"]
+        let iosSelfUrl = env["MGO_IOS_SELF_URL"] ?? "http://127.0.0.1:8187"
+        let peerBindAddr = env["MGO_D20_PEER_BIND"] ?? "[::]:17385"
+        let iphoneNodeId = env["MGO_D20_IPHONE_NODE_ID"] ?? "iphone-d20-target"
+        let androidNodeId = env["MGO_D20_ANDROID_NODE_ID"] ?? "oppo-d20-ctrl"
+        let deviceName = DispatchQueue.main.sync { UIDevice.current.name }
+        let systemVersion = DispatchQueue.main.sync { UIDevice.current.systemVersion }
+        let auditPath = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("mgo-d20-target-audit-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(atPath: auditPath) }
+
+        let cfg: [String: Any] = [
+            "bind_addr": "127.0.0.1:0",
+            "peer_bind_addr": peerBindAddr,
+            "mock": false,
+            "node_id": iphoneNodeId,
+            "node_name": deviceName,
+            "platform": "ios",
+            "ios_self_url": iosSelfUrl,
+            "enable_lan_discovery": false,
+            "audit_path": auditPath,
+        ]
+        guard let handle = startFfi(cfg: cfg) else {
+            return ["passed": false, "mode": "d20_target", "error": "mgo_mobile_start returned NULL (peer_bind=\(peerBindAddr))"]
+        }
+        defer { mgo_mobile_stop(handle) }
+        guard let baseUrl = takeCString(mgo_mobile_base_url(handle)), !baseUrl.isEmpty else {
+            return ["passed": false, "mode": "d20_target", "error": "mgo_mobile_base_url returned NULL/empty"]
+        }
+
+        // Verify mobile-self:ios is ready & non-mock and retrieve bound peer_base_url
+        guard let discRaw = takeCString(mgo_mobile_discover_peers_json(handle)),
+              let discJson = parseJsonDict(discRaw),
+              (discJson["ok"] as? Bool) == true
+        else {
+            return ["passed": false, "mode": "d20_target", "error": "mgo_mobile_discover_peers_json failed"]
+        }
+        let devices = (discJson["devices"] as? [[String: Any]]) ?? []
+        guard let iosDev = devices.first(where: { ($0["id"] as? String) == "mobile-self:ios" }),
+              (iosDev["state"] as? String) == "ready",
+              (iosDev["is_mock"] as? Bool) == false
+        else {
+            return [
+                "passed": false,
+                "mode": "d20_target",
+                "devices_seen": devices,
+                "error": "mobile-self:ios not ready/non-mock on iPhone target",
+            ]
+        }
+        let peerBaseUrl = (discJson["peer_base_url"] as? String) ?? ""
+
+        // Initiate 6-digit X25519 pairing challenge locally on iPhone
+        let (initCode, initJson) = httpJson(
+            method: "POST",
+            url: "\(baseUrl)/api/v2/peer/pair/init",
+            body: [
+                "peer_id": androidNodeId,
+                "peer_name": "OPPO PDYM20 Android 12",
+                "base_url": "http://127.0.0.1:0",
+                "platform": "android",
+            ]
+        )
+        guard (200..<300).contains(initCode),
+              let pairingId = initJson?["pairing_id"] as? String,
+              let pairingCode = initJson?["pairing_code"] as? String,
+              let x25519Pub = initJson?["ephemeral_x25519_pubkey_hex"] as? String
+        else {
+            return ["passed": false, "mode": "d20_target", "error": "pair/init failed (HTTP \(initCode)): \(String(describing: initJson))"]
+        }
+
+        // Notify coordinator that iPhone target peer daemon is ready
+        let (readyCode, _) = httpJson(
+            method: "POST",
+            url: "\(coordUrl)/d20_ready",
+            body: [
+                "node_id": iphoneNodeId,
+                "node_name": deviceName,
+                "ios_version": systemVersion,
+                "peer_base_url": peerBaseUrl,
+                "pairing_id": pairingId,
+                "pairing_code": pairingCode,
+                "ephemeral_x25519_pubkey_hex": x25519Pub,
+                "device": iosDev,
+            ],
+            coordToken: coordToken
+        )
+        guard readyCode == 200 else {
+            return ["passed": false, "mode": "d20_target", "error": "coordinator /d20_ready failed (HTTP \(readyCode))"]
+        }
+
+        // Event loop: handle target-side local loopback human commands until coordinator sends "finish"
+        var localSessionId: String? = nil
+        var issuedTokenSignature = ""
+        var phaseLog: [[String: Any]] = []
+        let deadline = Date().addingTimeInterval(150.0)
+        var finishedCleanly = false
+
+        while Date() < deadline {
+            let (cmdCode, cmdJson) = httpJson(
+                method: "GET",
+                url: "\(coordUrl)/d20_cmd",
+                body: nil,
+                coordToken: coordToken
+            )
+            if cmdCode == 204 || cmdJson == nil {
+                Thread.sleep(forTimeInterval: 0.1)
+                continue
+            }
+            guard let cmd = cmdJson,
+                  let reqId = cmd["req_id"] as? String,
+                  let phase = cmd["phase"] as? String
+            else {
+                Thread.sleep(forTimeInterval: 0.1)
+                continue
+            }
+
+            var respHttp = 200
+            var respBody: [String: Any] = [:]
+
+            switch phase {
+            case "authorize":
+                let peerId = (cmd["peer_id"] as? String) ?? androidNodeId
+                let (sc, body) = httpJson(
+                    method: "POST",
+                    url: "\(baseUrl)/api/v2/peer/authorize",
+                    body: ["peer_id": peerId, "scopes": ["observe", "control"]]
+                )
+                respHttp = sc
+                respBody = body ?? [:]
+
+            case "approve_pending":
+                let approvalId = (cmd["approval_id"] as? String) ?? ""
+                let (_, pendRaw) = httpJsonAny(
+                    method: "GET",
+                    url: "\(baseUrl)/api/v2/approvals/pending",
+                    body: nil
+                )
+                let pendingArr = (pendRaw as? [[String: Any]]) ?? []
+                let matched = pendingArr.contains { ($0["pending_id"] as? String) == approvalId }
+                let (sc, tok) = httpJson(
+                    method: "POST",
+                    url: "\(baseUrl)/api/v2/approvals/\(approvalId)/approve",
+                    body: ["approver": "iphone-local-owner-d20"]
+                )
+                if let sig = tok?["signature"] as? String {
+                    issuedTokenSignature = sig
+                }
+                respHttp = sc
+                respBody = [
+                    "pending_matched": matched,
+                    "pending_count_before": pendingArr.count,
+                    "token": tok ?? [:],
+                ]
+
+            case "ios_human_takeover":
+                let (sOpen, sBody) = httpJson(
+                    method: "POST",
+                    url: "\(baseUrl)/api/v2/sessions",
+                    body: ["device_id": "mobile-self:ios"]
+                )
+                if (200..<300).contains(sOpen), let sid = sBody?["session_id"] as? String {
+                    localSessionId = sid
+                    let (sc, tk) = httpJson(
+                        method: "POST",
+                        url: "\(baseUrl)/api/v2/sessions/\(sid)/human/takeover",
+                        body: ["reason": "d20_iphone_owner_preempt"]
+                    )
+                    respHttp = sc
+                    respBody = tk ?? [:]
+                } else {
+                    respHttp = sOpen
+                    respBody = sBody ?? ["error": "open local ios session failed"]
+                }
+
+            case "ios_release_and_revoke":
+                let peerId = (cmd["peer_id"] as? String) ?? androidNodeId
+                var relRes: [String: Any] = [:]
+                if let sid = localSessionId {
+                    let (_, r) = httpJson(
+                        method: "POST",
+                        url: "\(baseUrl)/api/v2/sessions/\(sid)/human/release",
+                        body: nil
+                    )
+                    relRes = r ?? [:]
+                    _ = httpJson(method: "DELETE", url: "\(baseUrl)/api/v2/sessions/\(sid)", body: nil)
+                    localSessionId = nil
+                }
+                let (sc, rev) = httpJson(
+                    method: "POST",
+                    url: "\(baseUrl)/api/v2/peer/revoke",
+                    body: ["peer_id": peerId]
+                )
+                respHttp = sc
+                respBody = ["release": relRes, "revoke": rev ?? [:]]
+
+            case "finish":
+                finishedCleanly = true
+                respHttp = 200
+                respBody = ["ok": true]
+
+            default:
+                respHttp = 400
+                respBody = ["error": "unknown phase \(phase)"]
+            }
+
+            phaseLog.append(["phase": phase, "http": respHttp, "ts_ms": nowMs()])
+            _ = httpJson(
+                method: "POST",
+                url: "\(coordUrl)/d20_resp",
+                body: ["req_id": reqId, "http": respHttp, "body": respBody],
+                coordToken: coordToken
+            )
+            if finishedCleanly {
+                break
+            }
+        }
+
+        // Verify complete redacted JSONL audit on physical iPhone target
+        let (auditCode, auditJson) = httpJson(
+            method: "GET",
+            url: "\(baseUrl)/api/v2/audit?limit=200",
+            body: nil
+        )
+        let auditTotal = (auditJson?["total_entries"] as? Int) ?? 0
+        let auditComplete = (auditJson?["coverage_complete"] as? Bool) == true
+        let auditGaps = (auditJson?["gaps"] as? [Any]) ?? []
+        let auditEntries = (auditJson?["entries"] as? [[String: Any]]) ?? []
+        let auditAllNonMock = !auditEntries.isEmpty && auditEntries.allSatisfy { ($0["is_mock"] as? Bool) == false }
+        let jsonlText = (try? String(contentsOfFile: auditPath, encoding: .utf8)) ?? ""
+        let jsonlLines = jsonlText.split(separator: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.count
+        let jsonlRedacted = !jsonlText.contains("iVBORw0KGgo")
+            && (issuedTokenSignature.isEmpty || !jsonlText.contains(issuedTokenSignature))
+
+        let passed = finishedCleanly
+            && auditCode == 200
+            && auditComplete
+            && auditGaps.isEmpty
+            && auditAllNonMock
+            && jsonlLines == auditTotal
+            && jsonlRedacted
+
+        let report: [String: Any] = [
+            "passed": passed,
+            "mode": "d20_target",
+            "is_mock": false,
+            "node_id": iphoneNodeId,
+            "device_name": deviceName,
+            "ios_version": systemVersion,
+            "peer_base_url": peerBaseUrl,
+            "phases": phaseLog,
+            "audit": [
+                "total_entries": auditTotal,
+                "coverage_complete": auditComplete,
+                "gaps_count": auditGaps.count,
+                "all_is_mock_false": auditAllNonMock,
+                "jsonl_lines": jsonlLines,
+                "jsonl_redacted": jsonlRedacted,
+            ],
+        ]
+        _ = httpJson(method: "POST", url: "\(coordUrl)/d20_done", body: report, coordToken: coordToken)
+        return report
+    }
+
     // MARK: - Helpers
 
     private func startFfi(cfg: [String: Any]) -> OpaquePointer? {
@@ -1124,29 +1905,47 @@ final class MgoVerifyDriver {
         return obj
     }
 
-    private func httpJson(method: String, url: String, body: [String: Any]?) -> (Int, [String: Any]?) {
+    private func httpJson(
+        method: String,
+        url: String,
+        body: [String: Any]?,
+        coordToken: String? = nil
+    ) -> (Int, [String: Any]?) {
+        let (code, anyObj) = httpJsonAny(method: method, url: url, body: body, coordToken: coordToken)
+        return (code, anyObj as? [String: Any])
+    }
+
+    private func httpJsonAny(
+        method: String,
+        url: String,
+        body: [String: Any]?,
+        coordToken: String? = nil
+    ) -> (Int, Any?) {
         guard let u = URL(string: url) else { return (0, nil) }
-        var req = URLRequest(url: u, timeoutInterval: 15)
+        var req = URLRequest(url: u, timeoutInterval: 25)
         req.httpMethod = method
+        if let coordToken, !coordToken.isEmpty {
+            req.setValue(coordToken, forHTTPHeaderField: "X-Mgo-Coord-Token")
+        }
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         }
         let sema = DispatchSemaphore(value: 0)
         var status = 0
-        var parsed: [String: Any]? = nil
+        var parsed: Any? = nil
         directSession.dataTask(with: req) { data, resp, err in
             if let http = resp as? HTTPURLResponse {
                 status = http.statusCode
             }
-            if let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let data, !data.isEmpty, let obj = try? JSONSerialization.jsonObject(with: data) {
                 parsed = obj
             } else if let err {
                 parsed = ["transport_error": err.localizedDescription]
             }
             sema.signal()
         }.resume()
-        _ = sema.wait(timeout: .now() + 20)
+        _ = sema.wait(timeout: .now() + 30)
         return (status, parsed)
     }
 
@@ -1250,6 +2049,7 @@ private final class WsMirrorProbe {
 
     func connect() {
         let ws = URLSession.shared.webSocketTask(with: wsUrl)
+        ws.maximumMessageSize = 16 * 1024 * 1024
         lock.lock()
         task = ws
         connectMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
@@ -1390,6 +2190,12 @@ private final class WsMirrorProbe {
             "frames_received": frameCount,
             "close_error": closeError ?? "",
         ]
+    }
+
+    var isClosed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return closed
     }
 
     func waitForTermination(timeoutSec: TimeInterval) -> Bool {
