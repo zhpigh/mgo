@@ -24,7 +24,8 @@
 //!   ALL phones smoothly transitions back to 1 waiting placeholder window without crashing.
 
 use crate::client::{
-    DEFAULT_APPROVAL_POLL_INTERVAL, DaemonClientHandle, TileSnapshot, is_pending_approval_active,
+    DEFAULT_APPROVAL_POLL_INTERVAL, DaemonClientHandle, TileSnapshot, is_input_error_active,
+    is_pending_approval_active,
 };
 use crate::clipboard::read_host_clipboard_text_async;
 use crate::cursor::{
@@ -40,16 +41,17 @@ use crate::renderer::{GpuContext, OuterChromeRenderState, SurfaceRenderer};
 use mgo_core::{ControlOwner, HumanInputEvent, now_ms};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration as StdDuration, Instant};
 use tokio::time::Duration;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{
-    ElementState, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
+    ElementState, Ime, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
 };
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::monitor::MonitorHandle;
 #[cfg(target_os = "macos")]
@@ -67,9 +69,21 @@ pub const APP_DISPLAY_NAME: &str = "mgo";
 pub const HOVER_CHROME_REVEAL_SECS: f32 = 0.160;
 /// Smooth hide duration for the external macOS outer hover chrome shell (180ms ease-in-out cubic).
 pub const HOVER_CHROME_HIDE_SECS: f32 = 0.180;
+/// Crisp pressed highlight duration (ms) for clicked top-right navigation buttons.
+pub const NAV_BUTTON_PRESS_FLASH_MS: u64 = 130;
+/// Minimum cadence between consecutive `PointerMove` WS messages (~60Hz) so 120Hz ProMotion drags
+/// stay buttery smooth without flooding WebSocket/daemon audit logs. `PointerDown` & `PointerUp`
+/// are NEVER throttled or dropped.
+pub const POINTER_MOVE_COALESCE_INTERVAL: StdDuration = StdDuration::from_millis(16);
+/// Minimum outer hover chrome reveal alpha (`0.15`, reached ~10ms into the 160ms ease-out
+/// reveal) before top-bar Close/Minimize/Pin/NavButton clicks become active, preventing blind
+/// accidental misfires when clicking the invisible idle 36pt top gutter.
+pub const HEADER_INTERACTIVE_MIN_ALPHA: f32 = 0.15;
 const TRACKPAD_TRIGGER_THRESHOLD_PT: f32 = 26.0;
 const TRACKPAD_END_MIN_PT: f32 = 12.0;
-const TRACKPAD_COOLDOWN_MS: u128 = 400;
+const TRACKPAD_COOLDOWN_MS: u128 = 220;
+const TRACKPAD_SWIPE_STEPS: usize = 7;
+const TRACKPAD_SWIPE_STEP_MS: u64 = 14;
 
 #[derive(Debug, Clone, Copy)]
 pub enum UserWakeEvent {
@@ -315,7 +329,12 @@ pub fn route_pointer_press(
     let (lx, ly) = physical_to_logical(cursor_phys.0, cursor_phys.1, scale_factor);
 
     // 1. Strictly external top outer header (traffic lights + top-right nav + drag handle, `y < 36.0`).
-    if let Some(action) = layout.chrome.hit_test_header(lx, ly) {
+    //    Gate interactive header buttons on `hover_chrome_alpha > HEADER_INTERACTIVE_MIN_ALPHA`
+    //    so blind clicks in the invisible idle top gutter NEVER misfire Close/Minimize/Pin/Nav,
+    //    while mid-reveal hovers (~10ms+ into the 160ms ease-out bloom) click crisply!
+    if hover_chrome_alpha > HEADER_INTERACTIVE_MIN_ALPHA
+        && let Some(action) = layout.chrome.hit_test_header(lx, ly)
+    {
         return match action {
             HeaderAction::CloseWindow => PointerPressOutcome::CloseWindow,
             HeaderAction::MinimizeWindow => PointerPressOutcome::MinimizeWindow,
@@ -367,7 +386,9 @@ pub fn route_pointer_press(
     if layout.tile.is_none() && layout.chrome.contains_rounded_shell(lx, ly) {
         return PointerPressOutcome::DragWindow;
     }
-    if hover_chrome_alpha > 0.05 && layout.chrome.contains_rounded_shell(lx, ly) {
+    if hover_chrome_alpha > HEADER_INTERACTIVE_MIN_ALPHA
+        && layout.chrome.contains_rounded_shell(lx, ly)
+    {
         return PointerPressOutcome::DragWindow;
     }
 
@@ -828,11 +849,15 @@ pub struct InteractionState {
     hover_chrome: HoverChromeAnimation,
     hovering_traffic_lights: bool,
     hovered_nav_button: Option<TopNavButton>,
+    pressed_nav_button: Option<(TopNavButton, Instant)>,
     pinned: bool,
     dragging: bool,
     last_sent_move: Option<(i32, i32)>,
+    last_sent_move_at: Option<Instant>,
+    pending_move: Option<(i32, i32)>,
     has_active_approval: bool,
     is_ai_busy: bool,
+    ime_composing: bool,
     trackpad: TrackpadSwipeState,
     modifiers: Modifiers,
 }
@@ -850,11 +875,15 @@ impl Default for InteractionState {
             hover_chrome: HoverChromeAnimation::default(),
             hovering_traffic_lights: false,
             hovered_nav_button: None,
+            pressed_nav_button: None,
             pinned: false,
             dragging: false,
             last_sent_move: None,
+            last_sent_move_at: None,
+            pending_move: None,
             has_active_approval: false,
             is_ai_busy: false,
+            ime_composing: false,
             trackpad: TrackpadSwipeState::default(),
             modifiers: Modifiers::default(),
         }
@@ -900,6 +929,115 @@ impl InteractionState {
         self.hovered_nav_button
     }
 
+    /// Records a crisp transient press highlight on a clicked top-right navigation button.
+    pub fn on_nav_button_pressed(&mut self, button: TopNavButton, now: Instant) {
+        self.pressed_nav_button = Some((
+            button,
+            now + StdDuration::from_millis(NAV_BUTTON_PRESS_FLASH_MS),
+        ));
+    }
+
+    /// Returns the currently flashing pressed nav button if its visual feedback window is active.
+    pub fn active_pressed_nav_button(&self, now: Instant) -> Option<TopNavButton> {
+        self.pressed_nav_button
+            .and_then(|(btn, expires)| (now < expires).then_some(btn))
+    }
+
+    /// Clears an expired nav-button press flash. Returns `true` iff visual state changed.
+    pub fn prune_expired_nav_press(&mut self, now: Instant) -> bool {
+        if let Some((_, expires)) = self.pressed_nav_button
+            && now >= expires
+        {
+            self.pressed_nav_button = None;
+            return true;
+        }
+        false
+    }
+
+    /// Earliest `Instant` when a transient interaction timer on THIS window expires
+    /// (nav-button press flash or pending coalesced `PointerMove` flush).
+    pub fn next_timer_deadline(&self) -> Option<Instant> {
+        let nav_deadline = self.pressed_nav_button.map(|(_, exp)| exp);
+        let move_deadline = if self.dragging && self.pending_move.is_some() {
+            self.last_sent_move_at
+                .map(|t| t + POINTER_MOVE_COALESCE_INTERVAL)
+        } else {
+            None
+        };
+        match (nav_deadline, move_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Marks window focus & pointer-inside state on an incoming left mouse press so an unfocused
+    /// first click immediately activates focus-aware cursor feedback without waiting for `Focused(true)`.
+    pub fn on_pointer_press_focus(&mut self) {
+        self.window_focused = true;
+        self.cursor_inside_window = true;
+    }
+
+    /// Begins a phone touch drag at `(dx, dy)`, initializing 60Hz `PointerMove` coalescing.
+    pub fn begin_drag(&mut self, dx: i32, dy: i32, now: Instant) {
+        self.dragging = true;
+        self.last_sent_move = Some((dx, dy));
+        self.last_sent_move_at = Some(now);
+        self.pending_move = None;
+    }
+
+    /// Coalesces high-frequency `PointerMove` updates during an active drag to ~60Hz (`16ms`)
+    /// while skipping sub-2px micro-jitter. Returns `Some((dx, dy))` when a move should be sent
+    /// immediately over WebSocket, or `None` when buffered for the next 16ms tick.
+    pub fn on_drag_move(&mut self, dx: i32, dy: i32, now: Instant) -> Option<(i32, i32)> {
+        if !self.dragging {
+            return None;
+        }
+        let moved_enough = self
+            .last_sent_move
+            .is_none_or(|(px, py)| (px - dx).abs() + (py - dy).abs() >= 2);
+        if !moved_enough {
+            return None;
+        }
+        let interval_elapsed = self
+            .last_sent_move_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= POINTER_MOVE_COALESCE_INTERVAL);
+        if interval_elapsed {
+            self.last_sent_move = Some((dx, dy));
+            self.last_sent_move_at = Some(now);
+            self.pending_move = None;
+            Some((dx, dy))
+        } else {
+            self.pending_move = Some((dx, dy));
+            None
+        }
+    }
+
+    /// Flushes a buffered coalesced `PointerMove` once its 16ms cadence deadline has elapsed.
+    pub fn flush_due_drag_move(&mut self, now: Instant) -> Option<(i32, i32)> {
+        if !self.dragging {
+            self.pending_move = None;
+            return None;
+        }
+        let pending = self.pending_move?;
+        let due = self
+            .last_sent_move_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= POINTER_MOVE_COALESCE_INTERVAL);
+        if !due {
+            return None;
+        }
+        self.pending_move = None;
+        let moved_enough = self
+            .last_sent_move
+            .is_none_or(|(px, py)| (px - pending.0).abs() + (py - pending.1).abs() >= 2);
+        if moved_enough {
+            self.last_sent_move = Some(pending);
+            self.last_sent_move_at = Some(now);
+            Some(pending)
+        } else {
+            None
+        }
+    }
+
     /// Clears transient top-right nav hover state on window geometry/DPI changes (`Resized` /
     /// `ScaleFactorChanged`). Returns `true` iff hover state actually changed.
     pub fn on_geometry_changed(&mut self) -> bool {
@@ -909,12 +1047,16 @@ impl InteractionState {
     pub fn reset_for_placeholder(&mut self, now: Instant) -> CursorSyncEffects {
         self.dragging = false;
         self.last_sent_move = None;
+        self.last_sent_move_at = None;
+        self.pending_move = None;
         self.has_active_approval = false;
         self.is_ai_busy = false;
+        self.ime_composing = false;
         self.trackpad.reset();
         self.hover_chrome.reset_hidden(now);
         self.hovering_traffic_lights = false;
         self.hovered_nav_button = None;
+        self.pressed_nav_button = None;
         self.pinned = false;
         self.apply_resolved_cursor(ResolvedCursorTarget::os(CursorState::Outside), (0.0, 0.0))
     }
@@ -1061,14 +1203,19 @@ impl InteractionState {
             None
         };
         self.last_sent_move = None;
+        self.last_sent_move_at = None;
+        self.pending_move = None;
         let had_hover = self.hover_chrome.set_target(false, now)
             || self.hover_chrome.alpha() > 0.001
             || self.hover_chrome.is_animating()
             || self.hovering_traffic_lights
-            || self.hovered_nav_button.is_some();
+            || self.hovered_nav_button.is_some()
+            || self.pressed_nav_button.is_some();
         self.hovering_traffic_lights = false;
         self.hovered_nav_button = None;
+        self.pressed_nav_button = None;
         self.modifiers = Modifiers::default();
+        self.ime_composing = false;
         self.trackpad.reset();
         self.window_focused = false;
         self.cursor_inside_window = false;
@@ -1105,9 +1252,13 @@ impl InteractionState {
         self.cursor_inside_window = false;
         self.dragging = false;
         self.last_sent_move = None;
+        self.last_sent_move_at = None;
+        self.pending_move = None;
         self.hover_chrome.reset_hidden(Instant::now());
         self.hovering_traffic_lights = false;
         self.hovered_nav_button = None;
+        self.pressed_nav_button = None;
+        self.ime_composing = false;
         self.trackpad.reset();
         self.apply_resolved_cursor(ResolvedCursorTarget::os(CursorState::Outside), cursor_phys)
     }
@@ -1166,6 +1317,8 @@ impl InteractionState {
         } else {
             self.dragging = false;
             self.last_sent_move = None;
+            self.last_sent_move_at = None;
+            self.pending_move = None;
             self.has_active_approval = false;
             self.is_ai_busy = false;
             self.trackpad.reset();
@@ -1204,14 +1357,59 @@ fn compute_trackpad_swipe_points(
     }
 }
 
+/// Computes smooth ease-out intermediate `PointerMove` coordinates between `(x1, y1)` and
+/// `(x2, y2)` so trackpad two-finger scrolls inject realistic multi-step touch swipes instead of
+/// 0ms Down->Up teleports.
+pub fn compute_trackpad_swipe_steps(
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    steps: usize,
+) -> Vec<(i32, i32)> {
+    let n = steps.clamp(2, 16);
+    let mut out = Vec::with_capacity(n);
+    let dx = (x2 - x1) as f32;
+    let dy = (y2 - y1) as f32;
+    for i in 1..=n {
+        let t = (i as f32) / (n as f32);
+        // Smooth ease-out quadratic deceleration matching natural human finger scroll physics.
+        let eased = 1.0 - (1.0 - t) * (1.0 - t);
+        let px = (x1 as f32 + dx * eased).round() as i32;
+        let py = (y1 as f32 + dy * eased).round() as i32;
+        out.push((px, py));
+    }
+    out
+}
+
+/// Sanitizes committed IME text (Chinese/Japanese/Korean/emoji/Latin) for forwarding via
+/// `WsClientMessage::Text`, stripping control/NUL/macOS function-key codepoints.
+pub fn sanitize_ime_commit_text(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .chars()
+        .filter(|&c| {
+            c != '\0' && (!c.is_control() || c == '\n') && !('\u{F700}'..='\u{F8FF}').contains(&c)
+        })
+        .collect();
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
 pub fn run_native_window(rt: tokio::runtime::Handle, cfg: DesktopAppConfig) -> Result<(), String> {
     let event_loop = EventLoop::<UserWakeEvent>::with_user_event()
         .build()
         .map_err(|e| format!("failed to create winit event loop: {e}"))?;
+    // Explicitly suspend on Wait when idle so static screens perform zero redraws (<1% CPU).
+    event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
 
+    // Coalesce concurrent wakeups from multiple device workers into a single UserWakeEvent::Redraw
+    // so multi-device 60fps streams never flood CFRunLoop / the winit event queue.
+    let wake_pending = Arc::new(AtomicBool::new(false));
+    let wake_flag = Arc::clone(&wake_pending);
     let wake = Arc::new(move || {
-        let _ = proxy.send_event(UserWakeEvent::Redraw);
+        if !wake_flag.swap(true, Ordering::AcqRel) {
+            let _ = proxy.send_event(UserWakeEvent::Redraw);
+        }
     });
     let client = DaemonClientHandle::spawn_with_telemetry_options(
         &rt,
@@ -1228,9 +1426,11 @@ pub fn run_native_window(rt: tokio::runtime::Handle, cfg: DesktopAppConfig) -> R
         gpu: None,
         rt,
         client,
+        wake_pending,
         title: resolve_window_title(&cfg.window_title),
         window_order: Vec::new(),
         user_dismissed_devices: HashSet::new(),
+        active_scroll_cancels: HashMap::new(),
         cleaned_up: false,
     };
 
@@ -1249,6 +1449,7 @@ struct WindowRenderSignature {
     owner: ControlOwner,
     reconnecting: bool,
     pending_approval_id: Option<Uuid>,
+    input_error_received_at_ms: Option<u64>,
     daemon_connected: bool,
 }
 
@@ -1270,6 +1471,11 @@ impl WindowRenderSignature {
                     .as_ref()
                     .filter(|p| is_pending_approval_active(p, now))
                     .map(|p| p.pending_id),
+                input_error_received_at_ms: t
+                    .last_input_error
+                    .as_ref()
+                    .filter(|e| is_input_error_active(e, now))
+                    .map(|e| e.received_at_ms),
                 daemon_connected,
             },
             None => Self {
@@ -1278,6 +1484,7 @@ impl WindowRenderSignature {
                 owner: ControlOwner::Idle,
                 reconnecting: false,
                 pending_approval_id: None,
+                input_error_received_at_ms: None,
                 daemon_connected,
             },
         }
@@ -1300,7 +1507,9 @@ struct PhoneWindow {
     last_logical_rect: Rect,
     last_rendered_sig: Option<WindowRenderSignature>,
     optimistically_cleared_approval: Option<Uuid>,
+    active_input_error_expires_at_ms: Option<u64>,
     needs_redraw: bool,
+    redraw_in_flight: bool,
 }
 
 impl PhoneWindow {
@@ -1356,9 +1565,13 @@ impl PhoneWindow {
         (1440.0, 900.0)
     }
 
-    fn request_redraw_if_visible(&self) {
+    fn request_redraw_if_visible(&mut self) {
+        if self.redraw_in_flight {
+            return;
+        }
         let sz = self.window.inner_size();
         if !should_skip_redraw(sz.width, sz.height) {
+            self.redraw_in_flight = true;
             self.window.request_redraw();
         }
     }
@@ -1373,10 +1586,10 @@ impl PhoneWindow {
         }
     }
 
-    fn apply_cursor_effects(&self, effects: CursorSyncEffects) {
+    fn apply_cursor_effects(&mut self, effects: CursorSyncEffects) {
         self.apply_os_cursor_effects(effects);
         if effects.request_redraw {
-            self.request_redraw_if_visible();
+            self.needs_redraw = true;
         }
     }
 
@@ -1437,9 +1650,11 @@ struct MirrorApp {
     gpu: Option<GpuContext>,
     rt: tokio::runtime::Handle,
     client: DaemonClientHandle,
+    wake_pending: Arc<AtomicBool>,
     title: String,
     window_order: Vec<WindowId>,
     user_dismissed_devices: HashSet<String>,
+    active_scroll_cancels: HashMap<String, Arc<AtomicBool>>,
     cleaned_up: bool,
 }
 
@@ -1526,7 +1741,7 @@ impl MirrorApp {
         let mut attrs = WindowAttributes::default()
             .with_title(self.title.clone())
             .with_inner_size(LogicalSize::new(ideal_w as f64, ideal_h as f64))
-            .with_min_inner_size(LogicalSize::new(240.0_f64, 300.0_f64))
+            .with_min_inner_size(LogicalSize::new(220.0_f64, 280.0_f64))
             .with_decorations(false)
             .with_transparent(true)
             .with_resizable(false);
@@ -1535,8 +1750,10 @@ impl MirrorApp {
         {
             // Disable NSWindow rectangular shadow on transparent frameless phone windows so macOS
             // WindowServer never draws a ghost rectangular box around the invisible 36pt top
-            // hover-hit strip when a phone window is clicked/focused.
-            attrs = attrs.with_has_shadow(false);
+            // hover-hit strip when a phone window is clicked/focused, and explicitly enable
+            // acceptsFirstMouse so clicking an unfocused floating phone window or top-bar button
+            // delivers the first click immediately instead of swallowing it for focus activation!
+            attrs = attrs.with_has_shadow(false).with_accepts_first_mouse(true);
         }
         #[cfg(target_os = "linux")]
         {
@@ -1554,6 +1771,9 @@ impl MirrorApp {
         let phys_x = mon_phys_x + ((placement.x - mon_lx) as f64 * mon_sf).round() as i32;
         let phys_y = mon_phys_y + ((placement.y - mon_ly) as f64 * mon_sf).round() as i32;
         win.set_outer_position(PhysicalPosition::new(phys_x, phys_y));
+        // Enable native OS IME composition (Chinese/Japanese/Korean/accented text) on every mirror
+        // window so `WindowEvent::Ime(Ime::Commit(text))` forwards committed Unicode cleanly.
+        win.set_ime_allowed(true);
 
         let win = Arc::new(win);
         let wid = win.id();
@@ -1603,9 +1823,10 @@ impl MirrorApp {
             last_logical_rect: placement.rect(ideal_w, ideal_h),
             last_rendered_sig: None,
             optimistically_cleared_approval: None,
+            active_input_error_expires_at_ms: None,
             needs_redraw: true,
+            redraw_in_flight: false,
         };
-        phone_window.request_redraw_if_visible();
         self.windows.insert(wid, phone_window);
         self.window_order.push(wid);
         info!(
@@ -1631,6 +1852,7 @@ impl MirrorApp {
     fn reconcile_devices(&mut self, event_loop: &ActiveEventLoop) {
         let now = now_ms();
         let _ = self.client.prune_expired_approvals(now);
+        let _ = self.client.prune_expired_input_errors(now);
         let snapshots = self.client.snapshots();
         let daemon_connected = self.client.daemon_connected();
 
@@ -1688,6 +1910,7 @@ impl MirrorApp {
             pw.surface_renderer.clear_video_texture();
             pw.last_device_dims = None;
             pw.optimistically_cleared_approval = None;
+            pw.active_input_error_expires_at_ms = None;
             let effects = pw.input.reset_for_placeholder(Instant::now());
             pw.window.set_window_level(WindowLevel::Normal);
             pw.apply_cursor_effects(effects);
@@ -1747,6 +1970,11 @@ impl MirrorApp {
                 .sync_tile_and_cursor(snap, &pw.layout, pw.cursor_phys, sf, now);
             pw.apply_os_cursor_effects(effects);
 
+            pw.active_input_error_expires_at_ms = snap
+                .and_then(|s| s.last_input_error.as_ref())
+                .filter(|e| is_input_error_active(e, now))
+                .map(|e| e.expires_at_ms);
+
             let sig = WindowRenderSignature::from_state(
                 pw.device_id.as_deref(),
                 snap,
@@ -1759,7 +1987,6 @@ impl MirrorApp {
                 || pw.last_rendered_sig.as_ref() != Some(&sig);
             if dirty {
                 pw.needs_redraw = true;
-                pw.request_redraw_if_visible();
             }
         }
     }
@@ -1798,25 +2025,28 @@ impl MirrorApp {
         state: ElementState,
     ) {
         let now = now_ms();
-        let snapshots = self.client.snapshots();
+        let now_inst = Instant::now();
+        let device_id_opt = self
+            .windows
+            .get(&window_id)
+            .and_then(|pw| pw.device_id.clone());
+        let raw_tile_snap = device_id_opt
+            .as_deref()
+            .and_then(|id| self.client.snapshot_for(id, now));
         let Some(pw) = self.windows.get_mut(&window_id) else {
             return;
         };
 
-        if !pw.input.window_focused && pw.window.has_focus() {
-            pw.input.window_focused = true;
-        }
         let (_, _, sf) = pw.logical_viewport();
         let (lx, ly) = physical_to_logical(pw.cursor_phys.0, pw.cursor_phys.1, sf);
-        let raw_tile_snap = pw
-            .device_id
-            .as_deref()
-            .and_then(|id| snapshots.iter().find(|s| s.descriptor.id == id));
-        let tile_snap_owned = pw.effective_snapshot(raw_tile_snap);
+        let tile_snap_owned = pw.effective_snapshot(raw_tile_snap.as_ref());
         let tile_snap = tile_snap_owned.as_ref();
 
         match state {
             ElementState::Pressed => {
+                // First-click on an unfocused floating window immediately marks focus & inside
+                // state so cursor feedback and top-bar/screen hit-testing act on the very first click.
+                pw.input.on_pointer_press_focus();
                 let outcome = route_pointer_press(
                     tile_snap,
                     &pw.layout,
@@ -1830,32 +2060,57 @@ impl MirrorApp {
                         self.close_single_window(event_loop, window_id);
                     }
                     PointerPressOutcome::MinimizeWindow => {
-                        pw.input.hover_chrome.reset_hidden(Instant::now());
+                        pw.input.hover_chrome.reset_hidden(now_inst);
                         pw.input.hovering_traffic_lights = false;
                         pw.input.hovered_nav_button = None;
+                        pw.input.pressed_nav_button = None;
                         pw.window.set_minimized(true);
                         pw.needs_redraw = true;
-                        pw.request_redraw_if_visible();
                     }
                     PointerPressOutcome::TogglePin => {
                         let pinned = pw.input.toggle_pinned();
+                        let _ = pw.input.sync_hover_chrome(
+                            &pw.layout.chrome,
+                            pw.cursor_phys,
+                            sf,
+                            now_inst,
+                        );
                         pw.window.set_window_level(if pinned {
                             WindowLevel::AlwaysOnTop
                         } else {
                             WindowLevel::Normal
                         });
                         pw.needs_redraw = true;
-                        pw.request_redraw_if_visible();
                     }
                     PointerPressOutcome::NavButton { device_id, button } => {
-                        let _ = self.client.send_input(
+                        pw.input.on_nav_button_pressed(button, now_inst);
+                        let _ = pw.input.sync_hover_chrome(
+                            &pw.layout.chrome,
+                            pw.cursor_phys,
+                            sf,
+                            now_inst,
+                        );
+                        if !self.client.send_input(
                             &device_id,
                             HumanInputEvent::KeyPress {
                                 key: button.action_key().to_string(),
                             },
-                        );
+                        ) {
+                            warn!(
+                                device = %device_id,
+                                key = button.action_key(),
+                                "nav button click could not be sent: mirror WebSocket not connected"
+                            );
+                            self.client.record_local_input_error(
+                                &device_id,
+                                "STREAM_DISCONNECTED",
+                                "Device mirror stream is not ready for input",
+                                None,
+                            );
+                            pw.active_input_error_expires_at_ms =
+                                Some(now.saturating_add(crate::client::INPUT_ERROR_TTL_MS));
+                        }
                         pw.needs_redraw = true;
-                        pw.request_redraw_if_visible();
                     }
                     PointerPressOutcome::Ignore => {}
                     PointerPressOutcome::DragWindow => {
@@ -1879,12 +2134,11 @@ impl MirrorApp {
                             }
                             ApprovalClickOutcome::Consumed { .. } => {}
                         }
-                        let updated_snaps = self.client.snapshots();
                         let updated_raw = pw
                             .device_id
                             .as_deref()
-                            .and_then(|id| updated_snaps.iter().find(|s| s.descriptor.id == id));
-                        let updated_owned = pw.effective_snapshot(updated_raw);
+                            .and_then(|id| self.client.snapshot_for(id, now));
+                        let updated_owned = pw.effective_snapshot(updated_raw.as_ref());
                         let effects = pw.input.sync_tile_and_cursor(
                             updated_owned.as_ref(),
                             &pw.layout,
@@ -1894,15 +2148,16 @@ impl MirrorApp {
                         );
                         pw.needs_redraw = true;
                         pw.apply_cursor_effects(effects);
-                        pw.request_redraw_if_visible();
                     }
                     PointerPressOutcome::PhoneTouch {
                         device_id,
                         device_x,
                         device_y,
                     } => {
-                        pw.input.dragging = true;
-                        pw.input.last_sent_move = Some((device_x, device_y));
+                        if let Some(cancel) = self.active_scroll_cancels.remove(&device_id) {
+                            cancel.store(true, Ordering::Release);
+                        }
+                        pw.input.begin_drag(device_x, device_y, now_inst);
                         let effects = pw.input.sync_tile_and_cursor(
                             tile_snap,
                             &pw.layout,
@@ -1911,20 +2166,34 @@ impl MirrorApp {
                             now,
                         );
                         pw.apply_cursor_effects(effects);
-                        let _ = self.client.send_input(
+                        if !self.client.send_input(
                             &device_id,
                             HumanInputEvent::PointerDown {
                                 x: device_x,
                                 y: device_y,
                             },
-                        );
+                        ) {
+                            warn!(
+                                device = %device_id,
+                                "pointer_down could not be sent: mirror WebSocket not connected"
+                            );
+                            self.client.record_local_input_error(
+                                &device_id,
+                                "STREAM_DISCONNECTED",
+                                "Device mirror stream is not ready for touch input",
+                                None,
+                            );
+                            pw.active_input_error_expires_at_ms =
+                                Some(now.saturating_add(crate::client::INPUT_ERROR_TTL_MS));
+                        }
                         pw.needs_redraw = true;
-                        pw.request_redraw_if_visible();
                     }
                 }
             }
             ElementState::Released => {
                 pw.input.last_sent_move = None;
+                pw.input.last_sent_move_at = None;
+                pw.input.pending_move = None;
                 if pw.input.dragging {
                     pw.input.dragging = false;
                     if let Some(tile) = pw.layout.tile.as_ref() {
@@ -1944,8 +2213,7 @@ impl MirrorApp {
     }
 
     fn handle_pointer_move(&mut self, window_id: WindowId, phys_x: f64, phys_y: f64) {
-        let now = now_ms();
-        let snapshots = self.client.snapshots();
+        let now_inst = Instant::now();
         let Some(pw) = self.windows.get_mut(&window_id) else {
             return;
         };
@@ -1962,36 +2230,29 @@ impl MirrorApp {
         // THIS window's top 36pt header strip (`y < 36.0`, strictly above `screen_rect`)!
         if pw
             .input
-            .sync_hover_chrome(&pw.layout.chrome, pw.cursor_phys, sf, Instant::now())
+            .sync_hover_chrome(&pw.layout.chrome, pw.cursor_phys, sf, now_inst)
         {
             pw.needs_redraw = true;
-            pw.request_redraw_if_visible();
         }
 
-        let raw_tile_snap = pw
-            .device_id
-            .as_deref()
-            .and_then(|id| snapshots.iter().find(|s| s.descriptor.id == id));
-        let tile_snap_owned = pw.effective_snapshot(raw_tile_snap);
-        let tile_snap = tile_snap_owned.as_ref();
+        // Lock-free, zero-allocation 120Hz cursor sync using THIS window's already-synced
+        // approval & AI-busy flags (never locks TileStore or clones snapshots on mouse move!).
         let effects = pw
             .input
-            .sync_tile_and_cursor(tile_snap, &pw.layout, pw.cursor_phys, sf, now);
+            .sync_cursor_for_current_state(&pw.layout, pw.cursor_phys, sf);
         pw.apply_cursor_effects(effects);
 
         if pw.input.dragging
             && let Some(tile) = pw.layout.tile.as_ref()
         {
             let (dx, dy) = map_logical_to_device(tile, lx, ly);
-            let moved_enough = pw
-                .input
-                .last_sent_move
-                .is_none_or(|(px, py)| (px - dx).abs() + (py - dy).abs() >= 2);
-            if moved_enough {
-                pw.input.last_sent_move = Some((dx, dy));
+            if let Some((send_x, send_y)) = pw.input.on_drag_move(dx, dy, now_inst) {
                 let _ = self.client.send_input(
                     &tile.device_id,
-                    HumanInputEvent::PointerMove { x: dx, y: dy },
+                    HumanInputEvent::PointerMove {
+                        x: send_x,
+                        y: send_y,
+                    },
                 );
             }
         }
@@ -2024,29 +2285,89 @@ impl MirrorApp {
         };
         let device_id = tile.device_id.clone();
         let (x1, y1, x2, y2) = compute_trackpad_swipe_points(tile, lx, ly, sx, sy);
-        let _ = self
-            .client
-            .send_input(&device_id, HumanInputEvent::PointerDown { x: x1, y: y1 });
-        let _ = self
-            .client
-            .send_input(&device_id, HumanInputEvent::PointerUp { x: x2, y: y2 });
+        let steps = compute_trackpad_swipe_steps(x1, y1, x2, y2, TRACKPAD_SWIPE_STEPS);
+        if let Some(prev_cancel) = self.active_scroll_cancels.remove(&device_id) {
+            prev_cancel.store(true, Ordering::Release);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active_scroll_cancels
+            .insert(device_id.clone(), Arc::clone(&cancel));
+        let client = self.client.clone();
+        // Inject a smooth multi-step paced touch swipe (PointerDown -> 7 eased PointerMoves over
+        // ~100ms -> PointerUp) off the winit main thread so scrolling lists/TikTok/Settings works
+        // reliably on both Android and iOS without ever blocking the UI event loop.
+        self.rt.spawn(async move {
+            if !client.send_input(&device_id, HumanInputEvent::PointerDown { x: x1, y: y1 }) {
+                return;
+            }
+            let mut cur = (x1, y1);
+            for (mx, my) in steps {
+                tokio::time::sleep(Duration::from_millis(TRACKPAD_SWIPE_STEP_MS)).await;
+                if cancel.load(Ordering::Acquire) {
+                    let _ = client.send_input(
+                        &device_id,
+                        HumanInputEvent::PointerUp { x: cur.0, y: cur.1 },
+                    );
+                    return;
+                }
+                cur = (mx, my);
+                let _ =
+                    client.send_input(&device_id, HumanInputEvent::PointerMove { x: mx, y: my });
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = client.send_input(&device_id, HumanInputEvent::PointerUp { x: x2, y: y2 });
+        });
+    }
+
+    fn handle_ime(&mut self, window_id: WindowId, ime: Ime) {
+        let Some(pw) = self.windows.get_mut(&window_id) else {
+            return;
+        };
+        match ime {
+            Ime::Enabled => {}
+            Ime::Preedit(text, _) => {
+                pw.input.ime_composing = !text.is_empty();
+            }
+            Ime::Commit(text) => {
+                pw.input.ime_composing = false;
+                if let Some(device_id) = pw.device_id.as_deref()
+                    && let Some(clean) = sanitize_ime_commit_text(&text)
+                {
+                    let _ = self.client.send_text(device_id, clean);
+                }
+            }
+            Ime::Disabled => {
+                pw.input.ime_composing = false;
+            }
+        }
     }
 
     fn handle_key(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: &KeyEvent) {
         let now = now_ms();
-        let snapshots = self.client.snapshots();
-        let (target_device, mods, pending) = {
+        let (target_device, mods, pending, ime_composing) = {
             let Some(pw) = self.windows.get_mut(&window_id) else {
                 return;
             };
             let raw_snap = pw
                 .device_id
                 .as_deref()
-                .and_then(|id| snapshots.iter().find(|s| s.descriptor.id == id));
-            let snap = pw.effective_snapshot(raw_snap);
+                .and_then(|id| self.client.snapshot_for(id, now));
+            let snap = pw.effective_snapshot(raw_snap.as_ref());
             let pending = active_pending_approval_for_window(snap.as_ref(), now);
-            (pw.device_id.clone(), pw.input.modifiers.state(), pending)
+            (
+                pw.device_id.clone(),
+                pw.input.modifiers.state(),
+                pending,
+                pw.input.ime_composing,
+            )
         };
+
+        // While an IME preedit session is active (e.g. Chinese/Japanese/Korean composition), let
+        // `WindowEvent::Ime(Ime::Commit)` deliver the finalized text unless a Cmd/Ctrl shortcut
+        // is pressed.
+        if ime_composing && !(mods.super_key() || mods.control_key()) {
+            return;
+        }
 
         let action = resolve_key_action_with_approval(
             &event.logical_key,
@@ -2080,7 +2401,6 @@ impl MirrorApp {
                     self.client.takeover(&target, "desktop_shortcut_takeover");
                     if let Some(pw) = self.windows.get_mut(&window_id) {
                         pw.needs_redraw = true;
-                        pw.request_redraw_if_visible();
                     }
                 }
             }
@@ -2089,22 +2409,17 @@ impl MirrorApp {
                     self.client.release(&target);
                     if let Some(pw) = self.windows.get_mut(&window_id) {
                         pw.needs_redraw = true;
-                        pw.request_redraw_if_visible();
                     }
                 }
             }
             KeyDispatchAction::ApprovePending => {
                 if let Some((target, approval_id)) = pending {
                     self.client.approve_pending(&target, approval_id);
-                    let updated_snaps = self.client.snapshots();
+                    let updated_raw = self.client.snapshot_for(&target, now);
                     if let Some(pw) = self.windows.get_mut(&window_id) {
                         pw.optimistically_cleared_approval = Some(approval_id);
                         let (_, _, sf) = pw.logical_viewport();
-                        let updated_raw = pw
-                            .device_id
-                            .as_deref()
-                            .and_then(|id| updated_snaps.iter().find(|s| s.descriptor.id == id));
-                        let updated_owned = pw.effective_snapshot(updated_raw);
+                        let updated_owned = pw.effective_snapshot(updated_raw.as_ref());
                         let effects = pw.input.sync_tile_and_cursor(
                             updated_owned.as_ref(),
                             &pw.layout,
@@ -2114,22 +2429,17 @@ impl MirrorApp {
                         );
                         pw.needs_redraw = true;
                         pw.apply_cursor_effects(effects);
-                        pw.request_redraw_if_visible();
                     }
                 }
             }
             KeyDispatchAction::DismissPending => {
                 if let Some((target, approval_id)) = pending {
                     self.client.dismiss_pending(&target, approval_id);
-                    let updated_snaps = self.client.snapshots();
+                    let updated_tile = self.client.snapshot_for(&target, now);
                     if let Some(pw) = self.windows.get_mut(&window_id) {
                         let (_, _, sf) = pw.logical_viewport();
-                        let updated_tile = pw
-                            .device_id
-                            .as_deref()
-                            .and_then(|id| updated_snaps.iter().find(|s| s.descriptor.id == id));
                         let effects = pw.input.sync_tile_and_cursor(
-                            updated_tile,
+                            updated_tile.as_ref(),
                             &pw.layout,
                             pw.cursor_phys,
                             sf,
@@ -2137,7 +2447,6 @@ impl MirrorApp {
                         );
                         pw.needs_redraw = true;
                         pw.apply_cursor_effects(effects);
-                        pw.request_redraw_if_visible();
                     }
                 }
             }
@@ -2170,6 +2479,10 @@ impl MirrorApp {
     }
 
     fn ensure_cleanup(&mut self) {
+        for cancel in self.active_scroll_cancels.values() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.active_scroll_cancels.clear();
         for pw in self.windows.values_mut() {
             let effects = pw.input.on_shutdown(pw.cursor_phys);
             pw.apply_os_cursor_effects(effects);
@@ -2199,10 +2512,82 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: UserWakeEvent) {
+        self.wake_pending.store(false, Ordering::Release);
         if self.windows.is_empty() {
             return;
         }
         self.reconcile_devices(event_loop);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now_inst = Instant::now();
+        let now = now_ms();
+        let mut earliest_deadline: Option<Instant> = None;
+        let mut flushed_moves: Vec<(String, i32, i32)> = Vec::new();
+        let mut pruned_any_input_error = false;
+
+        for cancel in self.active_scroll_cancels.values() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.active_scroll_cancels.clear();
+        for pw in self.windows.values_mut() {
+            // 1. Flush any coalesced 60Hz drag move whose 16ms cadence just came due.
+            if let Some((mx, my)) = pw.input.flush_due_drag_move(now_inst)
+                && let Some(dev_id) = pw.device_id.as_deref()
+            {
+                flushed_moves.push((dev_id.to_string(), mx, my));
+            }
+
+            // 2. Expire crisp 130ms nav-button press flash cleanly without polling.
+            if pw.input.prune_expired_nav_press(now_inst) {
+                pw.needs_redraw = true;
+            }
+
+            // 3. Expire transient 4s daemon `input_error` indicator pill cleanly without polling.
+            if let Some(exp_ms) = pw.active_input_error_expires_at_ms {
+                if now >= exp_ms {
+                    pw.active_input_error_expires_at_ms = None;
+                    pw.needs_redraw = true;
+                    pruned_any_input_error = true;
+                } else {
+                    let rem_ms = exp_ms.saturating_sub(now).min(10_000);
+                    let deadline = now_inst + StdDuration::from_millis(rem_ms.max(1));
+                    earliest_deadline = Some(match earliest_deadline {
+                        Some(prev) => prev.min(deadline),
+                        None => deadline,
+                    });
+                }
+            }
+
+            if let Some(d) = pw.input.next_timer_deadline() {
+                earliest_deadline = Some(match earliest_deadline {
+                    Some(prev) => prev.min(d),
+                    None => d,
+                });
+            }
+
+            // Coalesce all pending redraw requests per window to strictly ONE per event-loop turn!
+            if pw.needs_redraw || pw.input.hover_chrome.is_animating() {
+                pw.request_redraw_if_visible();
+            }
+        }
+
+        if pruned_any_input_error {
+            let _ = self.client.prune_expired_input_errors(now);
+        }
+        for (dev_id, mx, my) in flushed_moves {
+            let _ = self
+                .client
+                .send_input(&dev_id, HumanInputEvent::PointerMove { x: mx, y: my });
+        }
+
+        // Suspend strictly on ControlFlow::Wait when idle (0 redraws, <1% CPU), or wake exactly
+        // at the earliest transient timer deadline via ControlFlow::WaitUntil (zero polling!).
+        if let Some(deadline) = earliest_deadline {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
     }
 
     fn window_event(
@@ -2266,24 +2651,25 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                         );
                         pw.apply_os_cursor_effects(effects);
                         pw.needs_redraw = true;
-                        pw.window.request_redraw();
                     }
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 let now = now_ms();
-                let snapshots = self.client.snapshots();
+                let device_id_opt = self
+                    .windows
+                    .get(&window_id)
+                    .and_then(|pw| pw.device_id.clone());
+                let raw_snap = device_id_opt
+                    .as_deref()
+                    .and_then(|id| self.client.snapshot_for(id, now));
                 if let Some(pw) = self.windows.get_mut(&window_id) {
                     let old_sf = pw.scale_factor;
                     let new_sf = sanitize_scale_factor(scale_factor);
                     pw.scale_factor = new_sf;
                     pw.cursor_phys = rescale_cursor_physical(pw.cursor_phys, old_sf, new_sf);
 
-                    let raw_snap = pw
-                        .device_id
-                        .as_deref()
-                        .and_then(|id| snapshots.iter().find(|s| s.descriptor.id == id));
-                    let snap_owned = pw.effective_snapshot(raw_snap);
+                    let snap_owned = pw.effective_snapshot(raw_snap.as_ref());
                     let snap = snap_owned.as_ref();
                     let spec = snap.map(Self::build_spec).or_else(|| pw.fallback_spec());
 
@@ -2313,7 +2699,6 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                             .sync_tile_and_cursor(snap, &pw.layout, pw.cursor_phys, sf, now);
                     pw.apply_os_cursor_effects(effects);
                     pw.needs_redraw = true;
-                    pw.request_redraw_if_visible();
                 }
             }
             WindowEvent::ModifiersChanged(mods) => {
@@ -2340,7 +2725,6 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                     pw.apply_cursor_effects(effects);
                     if needs_chrome_redraw {
                         pw.needs_redraw = true;
-                        pw.request_redraw_if_visible();
                     }
                     pointer_up
                 } else {
@@ -2360,7 +2744,6 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                     pw.apply_cursor_effects(effects);
                     if needs_chrome_redraw {
                         pw.needs_redraw = true;
-                        pw.request_redraw_if_visible();
                     }
                 }
             }
@@ -2377,10 +2760,19 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
             WindowEvent::KeyboardInput { event, .. } => {
                 self.handle_key(event_loop, window_id, &event);
             }
+            WindowEvent::Ime(ime) => {
+                self.handle_ime(window_id, ime);
+            }
             WindowEvent::RedrawRequested => {
                 let now = now_ms();
-                let _ = self.client.prune_expired_approvals(now);
-                let snapshots = self.client.snapshots();
+                let now_inst = Instant::now();
+                let device_id_opt = self
+                    .windows
+                    .get(&window_id)
+                    .and_then(|pw| pw.device_id.clone());
+                let raw_snap = device_id_opt
+                    .as_deref()
+                    .and_then(|id| self.client.snapshot_for(id, now));
                 let connected = self.client.daemon_connected();
 
                 let Some(gpu) = self.gpu.as_ref() else {
@@ -2389,18 +2781,19 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                 let Some(pw) = self.windows.get_mut(&window_id) else {
                     return;
                 };
+                pw.redraw_in_flight = false;
 
                 let sz = pw.window.inner_size();
                 if should_skip_redraw(sz.width, sz.height) {
                     return;
                 }
 
-                let raw_snap = pw
-                    .device_id
-                    .as_deref()
-                    .and_then(|id| snapshots.iter().find(|s| s.descriptor.id == id));
-                let snap_owned = pw.effective_snapshot(raw_snap);
+                let snap_owned = pw.effective_snapshot(raw_snap.as_ref());
                 let snap = snap_owned.as_ref();
+                pw.active_input_error_expires_at_ms = snap
+                    .and_then(|s| s.last_input_error.as_ref())
+                    .filter(|e| is_input_error_active(e, now))
+                    .map(|e| e.expires_at_ms);
 
                 // Ensure layout & cursor state reflect latest snapshot for THIS window.
                 let (_, _, sf) = pw.logical_viewport();
@@ -2411,8 +2804,8 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
 
                 // Advance smooth outer hover chrome animation ONLY on THIS window (160ms ease-out
                 // cubic reveal, 180ms ease-in-out hide) and stop requesting redraws once settled!
-                let (chrome_alpha, chrome_animating) =
-                    pw.input.hover_chrome.advance(Instant::now());
+                let (chrome_alpha, chrome_animating) = pw.input.hover_chrome.advance(now_inst);
+                let _ = pw.input.prune_expired_nav_press(now_inst);
 
                 let (vw, vh, sf) = pw.logical_viewport();
                 let sdf_cursor = pw.input.active_sdf_cursor(pw.cursor_phys, sf);
@@ -2423,6 +2816,7 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                     hovering_traffic_lights: pw.input.hovering_traffic_lights,
                     pinned: pw.input.pinned,
                     hovered_nav_button: pw.input.hovered_nav_button,
+                    pressed_nav_button: pw.input.active_pressed_nav_button(now_inst),
                 };
 
                 match pw.surface_renderer.render(
@@ -2442,22 +2836,18 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                             connected,
                             now,
                         ));
-                        pw.needs_redraw = false;
+                        pw.needs_redraw = chrome_animating;
                     }
                     Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                         let sz = pw.window.inner_size();
                         if !should_skip_redraw(sz.width, sz.height) {
                             pw.surface_renderer.resize(gpu, sz.width, sz.height);
-                            pw.window.request_redraw();
+                            pw.needs_redraw = true;
                         }
                     }
                     Err(err) => {
                         warn!(?window_id, error = ?err, "wgpu per-window render error");
                     }
-                }
-
-                if chrome_animating {
-                    pw.request_redraw_if_visible();
                 }
             }
             _ => {}
@@ -2473,12 +2863,14 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
 mod tests {
     use super::{
         APP_DISPLAY_NAME, ApprovalClickOutcome, CloseWindowOutcome, CursorSyncEffects,
-        HOVER_CHROME_HIDE_SECS, HOVER_CHROME_REVEAL_SECS, HoverChromeAnimation, InteractionState,
-        KeyDispatchAction, MultiWindowCoordinator, PointerPressOutcome, TrackpadSwipeState,
-        active_pending_approval_for_window, compute_trackpad_swipe_points, ease_in_out_cubic,
-        ease_out_cubic, rescale_cursor_physical, resolve_key_action,
-        resolve_key_action_with_approval, resolve_window_title, route_approval_pill_click,
-        route_pointer_press, should_skip_redraw,
+        HEADER_INTERACTIVE_MIN_ALPHA, HOVER_CHROME_HIDE_SECS, HOVER_CHROME_REVEAL_SECS,
+        HoverChromeAnimation, InteractionState, KeyDispatchAction, MultiWindowCoordinator,
+        NAV_BUTTON_PRESS_FLASH_MS, POINTER_MOVE_COALESCE_INTERVAL, PointerPressOutcome,
+        TrackpadSwipeState, active_pending_approval_for_window, compute_trackpad_swipe_points,
+        compute_trackpad_swipe_steps, ease_in_out_cubic, ease_out_cubic, rescale_cursor_physical,
+        resolve_key_action, resolve_key_action_with_approval, resolve_window_title,
+        route_approval_pill_click, route_pointer_press, sanitize_ime_commit_text,
+        should_skip_redraw,
     };
     use crate::client::TileSnapshot;
     use crate::cursor::{CursorState, TouchCursorStyle, resolve_cursor_state_with_approvals};
@@ -2523,6 +2915,7 @@ mod tests {
             latency: LatencyStats::default(),
             telemetry: crate::telemetry::DecodeTelemetrySnapshot::default(),
             pending_approval,
+            last_input_error: None,
         }
     }
 
@@ -3939,5 +4332,158 @@ mod tests {
         );
         assert!(had_hover);
         assert_eq!(st.hovered_nav_button(), None);
+    }
+
+    #[test]
+    fn unfocused_first_click_and_header_alpha_gate_and_nav_press_feedback() {
+        let now = 30_000_000u64;
+        let t0 = Instant::now();
+        let (_vw, _vh, wl) = single_phone_layout("android:oppo", 1080, 2400);
+        let tile = wl.tile.as_ref().expect("tile");
+        let chrome = &wl.chrome;
+        let tile_snap = make_tile_snapshot("android:oppo", None);
+
+        // 1. Unfocused first click inside phone screen -> immediately focuses & delivers PhoneTouch!
+        let mut st = InteractionState::default();
+        assert!(!st.window_focused);
+        assert!(!st.cursor_inside_window);
+        let app_icon_phys = (
+            (tile.screen_rect.x + tile.screen_rect.w * 0.5) as f64 * 2.0,
+            (tile.screen_rect.y + tile.screen_rect.h * 0.5) as f64 * 2.0,
+        );
+        st.on_pointer_press_focus();
+        assert!(st.window_focused);
+        assert!(st.cursor_inside_window);
+        assert!(matches!(
+            route_pointer_press(Some(&tile_snap), &wl, 0.0, app_icon_phys, 2.0, now),
+            PointerPressOutcome::PhoneTouch { ref device_id, .. } if device_id == "android:oppo"
+        ));
+
+        // 2. Blind click on INVISIBLE idle top bar (alpha <= 0.15) NEVER misfires Close or NavButton!
+        let close_phys = (
+            chrome.close_button.cx as f64 * 2.0,
+            chrome.close_button.cy as f64 * 2.0,
+        );
+        let back_phys = (
+            (chrome.back_button.x + chrome.back_button.w * 0.5) as f64 * 2.0,
+            (chrome.back_button.y + chrome.back_button.h * 0.5) as f64 * 2.0,
+        );
+        for &alpha in &[0.0_f32, 0.10_f32, HEADER_INTERACTIVE_MIN_ALPHA] {
+            assert_eq!(
+                route_pointer_press(Some(&tile_snap), &wl, alpha, close_phys, 2.0, now),
+                PointerPressOutcome::Ignore,
+                "blind click at alpha={alpha} must not close window"
+            );
+            assert_eq!(
+                route_pointer_press(Some(&tile_snap), &wl, alpha, back_phys, 2.0, now),
+                PointerPressOutcome::Ignore,
+                "blind click at alpha={alpha} must not trigger invisible Back button"
+            );
+        }
+
+        // 3. Mid-reveal click (alpha = 0.25, ~15ms into 160ms bloom) fires NavButton immediately
+        //    and activates crisp 130ms visual press feedback that expires cleanly!
+        assert_eq!(
+            route_pointer_press(Some(&tile_snap), &wl, 0.25, back_phys, 2.0, now),
+            PointerPressOutcome::NavButton {
+                device_id: "android:oppo".to_string(),
+                button: TopNavButton::Back,
+            }
+        );
+        st.on_nav_button_pressed(TopNavButton::Back, t0);
+        assert_eq!(
+            st.active_pressed_nav_button(t0 + Duration::from_millis(40)),
+            Some(TopNavButton::Back)
+        );
+        assert!(st.next_timer_deadline().is_some());
+        assert!(!st.prune_expired_nav_press(t0 + Duration::from_millis(40)));
+        assert!(
+            st.prune_expired_nav_press(t0 + Duration::from_millis(NAV_BUTTON_PRESS_FLASH_MS + 1))
+        );
+        assert_eq!(
+            st.active_pressed_nav_button(t0 + Duration::from_millis(NAV_BUTTON_PRESS_FLASH_MS + 1)),
+            None
+        );
+        assert!(st.next_timer_deadline().is_none());
+    }
+
+    #[test]
+    fn drag_pointer_move_coalesces_to_60hz_and_flushes_latest_coordinate() {
+        let t0 = Instant::now();
+        let mut st = InteractionState::default();
+        st.begin_drag(100, 200, t0);
+
+        // Rapid 120Hz sub-16ms moves are buffered (coalesced) instead of flooding WS.
+        assert_eq!(
+            st.on_drag_move(110, 200, t0 + Duration::from_millis(4)),
+            None
+        );
+        assert_eq!(
+            st.on_drag_move(125, 205, t0 + Duration::from_millis(8)),
+            None
+        );
+        assert_eq!(
+            st.on_drag_move(140, 210, t0 + Duration::from_millis(12)),
+            None
+        );
+        // Timer deadline is scheduled for exact 16ms flush without busy polling.
+        assert!(st.next_timer_deadline().is_some());
+        assert_eq!(st.flush_due_drag_move(t0 + Duration::from_millis(14)), None);
+
+        // Once 16ms elapses, flush delivers the exact LATEST coordinate (140, 210)!
+        assert_eq!(
+            st.flush_due_drag_move(t0 + POINTER_MOVE_COALESCE_INTERVAL),
+            Some((140, 210))
+        );
+        assert!(st.next_timer_deadline().is_none());
+
+        // Subsequent move after >=16ms sends immediately.
+        assert_eq!(
+            st.on_drag_move(180, 240, t0 + POINTER_MOVE_COALESCE_INTERVAL * 2),
+            Some((180, 240))
+        );
+        // Sub-2px micro-jitter is ignored even after 16ms.
+        assert_eq!(
+            st.on_drag_move(181, 240, t0 + POINTER_MOVE_COALESCE_INTERVAL * 4),
+            None
+        );
+    }
+
+    #[test]
+    fn trackpad_swipe_steps_produce_smooth_monotonic_eased_trajectory() {
+        let steps = compute_trackpad_swipe_steps(540, 1700, 540, 600, 7);
+        assert_eq!(steps.len(), 7);
+        assert_eq!(*steps.last().unwrap(), (540, 600));
+        // Monotonically moving upward with ease-out deceleration (larger first step than last step).
+        let mut prev_y = 1700;
+        for &(x, y) in &steps {
+            assert_eq!(x, 540);
+            assert!(y < prev_y, "expected y={y} < prev_y={prev_y}");
+            prev_y = y;
+        }
+        let first_delta = 1700 - steps[0].1;
+        let last_delta = steps[5].1 - steps[6].1;
+        assert!(
+            first_delta > last_delta,
+            "ease-out swipe should start faster ({first_delta}) and decelerate ({last_delta})"
+        );
+    }
+
+    #[test]
+    fn ime_commit_sanitization_preserves_cjk_and_emoji_and_strips_control_chars() {
+        assert_eq!(
+            sanitize_ime_commit_text("你好世界🚀"),
+            Some("你好世界🚀".to_string())
+        );
+        assert_eq!(
+            sanitize_ime_commit_text("こんにちは"),
+            Some("こんにちは".to_string())
+        );
+        assert_eq!(
+            sanitize_ime_commit_text("a\0b\x07\u{F700}c"),
+            Some("abc".to_string())
+        );
+        assert_eq!(sanitize_ime_commit_text(""), None);
+        assert_eq!(sanitize_ime_commit_text("\0\x01\u{F701}"), None);
     }
 }

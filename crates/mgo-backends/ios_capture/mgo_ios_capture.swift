@@ -283,7 +283,7 @@ private final class H264Encoder {
         lastPtsMs = safePtsMs
         let safePts = CMTime(value: safePtsMs, timescale: 1000)
 
-        let keyframeInterval = Int64(max(30, targetFps))
+        let keyframeInterval = Int64(max(60, targetFps * 2))
         let shouldForceKey = forceKeyframe || (frameIndex % keyframeInterval == 0)
         if forceEmitConfig {
             configLock.lock()
@@ -355,8 +355,8 @@ private final class H264Encoder {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: targetFps as CFNumber)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 1.0 as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (targetFps * 2) as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 2.0 as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: targetFps as CFNumber)
         let avgBitrate: Int = targetFps >= 50 ? 8_000_000 : 6_000_000
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: avgBitrate as CFNumber)
@@ -471,6 +471,11 @@ private final class CaptureRunner: NSObject, AVCaptureVideoDataOutputSampleBuffe
     private var latestHeight: UInt32 = 0
     private var pendingSnap = false
     private var pendingKeyframe = false
+    private var isEncoding = false
+    private var pendingEncodeBuffer: CVPixelBuffer?
+    private var pendingEncodeWidth: Int32 = 0
+    private var pendingEncodeHeight: Int32 = 0
+    private var pendingEncodeForceKey = false
     private var finishedOnce = false
     private var receivedAnyFrame = false
     private var keepaliveTimer: DispatchSourceTimer?
@@ -478,7 +483,10 @@ private final class CaptureRunner: NSObject, AVCaptureVideoDataOutputSampleBuffe
 
     init(oncePng: Bool, maxFps: Double, startupTimeoutSec: Double) {
         self.oncePng = oncePng
-        self.minIntervalSec = maxFps > 0 ? (1.0 / maxFps) : 0.0
+        // At >=60fps, CoreMediaIO USB delivery already runs at native 60Hz with ±1.5ms isochronous
+        // jitter; gating on exact `1.0 / 60.0` drops ~45% of frames down to 30fps! Use 0.0 for
+        // native 60fps and apply a 12% jitter margin for lower custom caps.
+        self.minIntervalSec = (maxFps > 0 && maxFps < 60.0) ? ((1.0 / maxFps) * 0.88) : 0.0
         self.encoder = H264Encoder(targetFps: maxFps)
         super.init()
         if !oncePng {
@@ -514,8 +522,11 @@ private final class CaptureRunner: NSObject, AVCaptureVideoDataOutputSampleBuffe
     }
 
     private func startStaticScreenKeepalive() {
+        // Low-cadence 10s static keepalive keeps static iPhone screens near ~0% CPU while
+        // explicit `KEYFRAME\n` commands still deliver immediate IDR frames for new viewers.
+        let keepaliveSec: Double = 10.0
         let timer = DispatchSource.makeTimerSource(queue: encodeQueue)
-        timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
+        timer.schedule(deadline: .now() + keepaliveSec, repeating: keepaliveSec)
         timer.setEventHandler { [weak self] in
             guard let self = self else { return }
             let now = CFAbsoluteTimeGetCurrent()
@@ -524,12 +535,12 @@ private final class CaptureRunner: NSObject, AVCaptureVideoDataOutputSampleBuffe
             let pb = self.latestPixelBuffer
             let w = self.latestWidth
             let h = self.latestHeight
-            if pb != nil && elapsed >= 0.95 {
+            if pb != nil && elapsed >= (keepaliveSec - 0.5) {
                 self.lastFrameTime = now
             }
             self.stateLock.unlock()
 
-            if let pb = pb, elapsed >= 0.95, w > 0, h > 0 {
+            if let pb = pb, elapsed >= (keepaliveSec - 0.5), w > 0, h > 0 {
                 self.encoder.encode(
                     pixelBuffer: pb,
                     width: Int32(w),
@@ -657,13 +668,59 @@ private final class CaptureRunner: NSObject, AVCaptureVideoDataOutputSampleBuffe
             emitPng(pixelBuffer: pixelBuffer, width: w, height: h)
         }
         if allowEncode {
-            encodeQueue.async { [weak self] in
-                self?.encoder.encode(
-                    pixelBuffer: pixelBuffer,
-                    width: Int32(w),
-                    height: Int32(h),
-                    forceKeyframe: shouldForceKey,
-                    forceEmitConfig: shouldForceKey
+            enqueueLatestFrameForEncode(
+                pixelBuffer: pixelBuffer,
+                width: Int32(w),
+                height: Int32(h),
+                forceKey: shouldForceKey
+            )
+        }
+    }
+
+    /// Single-slot coalescing dispatch to `encodeQueue`: guarantees strictly zero encoder backlog
+    /// and never starves CoreMediaIO's CVPixelBuffer pool if VideoToolbox briefly exceeds 16.6ms.
+    private func enqueueLatestFrameForEncode(
+        pixelBuffer: CVPixelBuffer,
+        width: Int32,
+        height: Int32,
+        forceKey: Bool
+    ) {
+        stateLock.lock()
+        pendingEncodeBuffer = pixelBuffer
+        pendingEncodeWidth = width
+        pendingEncodeHeight = height
+        if forceKey {
+            pendingEncodeForceKey = true
+        }
+        if isEncoding {
+            stateLock.unlock()
+            return
+        }
+        isEncoding = true
+        stateLock.unlock()
+
+        encodeQueue.async { [weak self] in
+            guard let self = self else { return }
+            while true {
+                self.stateLock.lock()
+                guard let pb = self.pendingEncodeBuffer else {
+                    self.isEncoding = false
+                    self.stateLock.unlock()
+                    return
+                }
+                let ew = self.pendingEncodeWidth
+                let eh = self.pendingEncodeHeight
+                let eKey = self.pendingEncodeForceKey
+                self.pendingEncodeBuffer = nil
+                self.pendingEncodeForceKey = false
+                self.stateLock.unlock()
+
+                self.encoder.encode(
+                    pixelBuffer: pb,
+                    width: ew,
+                    height: eh,
+                    forceKeyframe: eKey,
+                    forceEmitConfig: eKey
                 )
             }
         }

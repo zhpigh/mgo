@@ -32,8 +32,9 @@
 //!     rounded-glass bottom SDF vector pill with a crisp green check button (Approve) and subtle X
 //!     button (Dismiss).
 
-use crate::client::{TileSnapshot, is_pending_approval_active};
+use crate::client::{TileSnapshot, is_input_error_active, is_pending_approval_active};
 use crate::cursor::SdfTouchCursor;
+use crate::decoder::FramePixelFormat;
 use crate::layout::{
     OuterChromeLayout, Rect, TRAFFIC_LIGHT_SPACING, TileLayout, TopNavButton, WindowLayout,
 };
@@ -69,7 +70,7 @@ struct QuadUniform {
     viewport: vec4<f32>,     // vw, vh, radius, border_width_or_scale
     fill_color: vec4<f32>,   // linear/srgb rgba
     border_color: vec4<f32>, // linear/srgb rgba (mode 4: amber alert; mode 5: cursor rim)
-    params: vec4<f32>,       // mode (0=rounded_quad, 1=textured, 2=backdrop, 3=unified_bezel, 4=approval_pill, 5=sdf_cursor, 6=top_hover_hit_floor, 7=top_nav_buttons), ...
+    params: vec4<f32>,       // mode (0=rounded_quad, 1=textured, 2=backdrop, 3=unified_bezel, 4=approval_pill, 5=sdf_cursor, 6=top_hover_hit_floor, 7=top_nav_buttons, 8=input_error_pill), ...
     extra: vec4<f32>,        // mode-specific parameters
     corner_radii: vec4<f32>, // per-corner logical radii: (top_right, bottom_right, top_left, bottom_left)
 };
@@ -329,9 +330,55 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(rgb, final_alpha);
     }
 
-    if (mode > 6.5) {
+    if (mode > 7.5) {
+        // Mode 8: Sleek minimal translucent bottom input-error indicator pill (4s transient TTL,
+        // auto-clears once input succeeds; zero visual clutter during normal operation).
+        let sf = max(u.viewport.w, 1.0);
+        let px_aa = 0.5 / sf;
+        let aa = 1.0 - smoothstep(-px_aa, px_aa, dist);
+        if (aa <= 0.001) {
+            discard;
+        }
+        let rim_cov = smoothstep(-1.0 - px_aa, -1.0 + px_aa, dist);
+        var rgb = mix(u.fill_color.rgb, u.border_color.rgb, rim_cov * u.border_color.a);
+        var alpha = max(u.fill_color.a, rim_cov * u.border_color.a);
+
+        // Left warm coral/amber warning circle + analytical SDF `!` mark.
+        let badge_r = half_size.y * 0.60;
+        let badge_c = vec2<f32>(-half_size.x + half_size.y * 1.02, 0.0);
+        let p_badge = local - badge_c;
+        let d_badge = length(p_badge) - badge_r;
+        let badge_cov = 1.0 - smoothstep(-px_aa, px_aa, d_badge);
+        rgb = mix(rgb, u.border_color.rgb, badge_cov * 0.92);
+        alpha = max(alpha, badge_cov);
+
+        let d_bar = sd_segment(
+            p_badge,
+            vec2<f32>(0.0, -badge_r * 0.44),
+            vec2<f32>(0.0, badge_r * 0.08)
+        ) - max(badge_r * 0.14, 0.85);
+        let d_dot = length(p_badge - vec2<f32>(0.0, badge_r * 0.42)) - max(badge_r * 0.15, 0.90);
+        let excl_cov = (1.0 - smoothstep(-px_aa, px_aa, min(d_bar, d_dot))) * badge_cov;
+        rgb = mix(rgb, vec3<f32>(0.98, 0.98, 0.99), excl_cov);
+
+        // Minimal frosted indicator bar to the right of the warning badge.
+        let bar_left = badge_c.x + badge_r + 7.0;
+        let bar_right = half_size.x - half_size.y * 0.85;
+        let bar_half_w = (bar_right - bar_left) * 0.5;
+        if (bar_half_w >= 4.0) {
+            let bar_c = vec2<f32>((bar_left + bar_right) * 0.5, 0.0);
+            let bar_d = sd_rounded_box(local - bar_c, vec2<f32>(bar_half_w, 1.8), 1.8);
+            let bar_cov = (1.0 - smoothstep(-px_aa, px_aa, bar_d)) * 0.62;
+            rgb = mix(rgb, mix(vec3<f32>(0.96, 0.92, 0.92), u.border_color.rgb, 0.35), bar_cov);
+        }
+
+        return vec4<f32>(rgb, alpha * aa * clamp(u.params.z, 0.0, 1.0));
+    }
+
+    if (mode > 6.5 && mode < 7.5) {
         // Mode 7: Retina analytical WGSL SDF top-right navigation buttons strictly inside the
-        // revealed 36pt top hover header bar (right-to-left: AppSwitch, Home, Back).
+        // revealed 36pt top hover header bar (right-to-left: AppSwitch, Home, Back), with crisp
+        // hover AND pressed highlight feedback.
         let sf = max(u.viewport.w, 1.0);
         let px_aa = 0.5 / sf;
         let clip_aa = 1.0 - smoothstep(-px_aa, px_aa, dist);
@@ -341,6 +388,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
 
         let hovered_idx = u.params.w;
+        let pressed_idx = u.fill_color.z;
         let back_c = vec2<f32>(u.extra.x, u.extra.w);
         let home_c = vec2<f32>(u.extra.y, u.extra.w);
         let app_c = vec2<f32>(u.extra.z, u.extra.w);
@@ -354,16 +402,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (u.extra.x > 0.5) {
             let p_back = pos - back_c;
             let is_hov = hovered_idx > 0.5 && hovered_idx < 1.5;
-            if (is_hov) {
+            let is_prs = pressed_idx > 0.5 && pressed_idx < 1.5;
+            if (is_hov || is_prs) {
                 let d_pill = sd_rounded_box(p_back, pill_half, pill_r);
-                pill_a = max(pill_a, (1.0 - smoothstep(-px_aa, px_aa, d_pill)) * 0.12);
+                let bg_strength = select(0.12, 0.28, is_prs);
+                pill_a = max(pill_a, (1.0 - smoothstep(-px_aa, px_aa, d_pill)) * bg_strength);
             }
             let d_chev = min(
                 sd_segment(p_back, vec2<f32>(2.1, -4.6), vec2<f32>(-2.5, 0.0)),
                 sd_segment(p_back, vec2<f32>(-2.5, 0.0), vec2<f32>(2.1, 4.6))
             ) - 0.78;
             let cov = 1.0 - smoothstep(-px_aa, px_aa, d_chev);
-            let intensity = select(0.72, 0.98, is_hov);
+            let intensity = select(select(0.72, 0.98, is_hov), 1.0, is_prs);
             glyph_a = max(glyph_a, cov * intensity);
         }
 
@@ -371,15 +421,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (u.extra.y > 0.5) {
             let p_home = pos - home_c;
             let is_hov = hovered_idx > 1.5 && hovered_idx < 2.5;
-            if (is_hov) {
+            let is_prs = pressed_idx > 1.5 && pressed_idx < 2.5;
+            if (is_hov || is_prs) {
                 let d_pill = sd_rounded_box(p_home, pill_half, pill_r);
-                pill_a = max(pill_a, (1.0 - smoothstep(-px_aa, px_aa, d_pill)) * 0.12);
+                let bg_strength = select(0.12, 0.28, is_prs);
+                pill_a = max(pill_a, (1.0 - smoothstep(-px_aa, px_aa, d_pill)) * bg_strength);
             }
             let cell = round(clamp(p_home / 4.0, vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0)));
             let q_home = p_home - cell * 4.0;
             let d_grid = sd_rounded_box(q_home, vec2<f32>(1.15, 1.15), 0.50);
             let cov = 1.0 - smoothstep(-px_aa, px_aa, d_grid);
-            let intensity = select(0.72, 0.98, is_hov);
+            let intensity = select(select(0.72, 0.98, is_hov), 1.0, is_prs);
             glyph_a = max(glyph_a, cov * intensity);
         }
 
@@ -387,9 +439,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (u.extra.z > 0.5) {
             let p_app = pos - app_c;
             let is_hov = hovered_idx > 2.5 && hovered_idx < 3.5;
-            if (is_hov) {
+            let is_prs = pressed_idx > 2.5 && pressed_idx < 3.5;
+            if (is_hov || is_prs) {
                 let d_pill = sd_rounded_box(p_app, pill_half, pill_r);
-                pill_a = max(pill_a, (1.0 - smoothstep(-px_aa, px_aa, d_pill)) * 0.12);
+                let bg_strength = select(0.12, 0.28, is_prs);
+                pill_a = max(pill_a, (1.0 - smoothstep(-px_aa, px_aa, d_pill)) * bg_strength);
             }
             // Front rounded card outline (rightmost card)
             let d_front_fill = sd_rounded_box(p_app - vec2<f32>(2.1, 0.0), vec2<f32>(3.3, 4.9), 1.35);
@@ -409,7 +463,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let cov_far = (1.0 - smoothstep(-px_aa, px_aa, d_far_stroke)) * mask_out_mid * mask_out_front;
 
             let cov = max(cov_front, max(cov_mid * 0.88, cov_far * 0.72));
-            let intensity = select(0.72, 0.98, is_hov);
+            let intensity = select(select(0.72, 0.98, is_hov), 1.0, is_prs);
             glyph_a = max(glyph_a, cov * intensity);
         }
 
@@ -634,12 +688,14 @@ pub struct OuterChromeRenderState<'a> {
     pub hovering_traffic_lights: bool,
     pub pinned: bool,
     pub hovered_nav_button: Option<TopNavButton>,
+    pub pressed_nav_button: Option<TopNavButton>,
 }
 
 struct GpuTextureEntry {
     device_id: String,
     width: u32,
     height: u32,
+    pixel_format: FramePixelFormat,
     generation: u64,
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
@@ -772,13 +828,14 @@ impl GpuContext {
         });
 
         // Subtle dark slate placeholder until first video frame arrives.
-        let (_dummy_tex, dummy_tex_bg) = create_rgba_texture(
+        let (_dummy_tex, dummy_tex_bg) = create_video_texture(
             &device,
             &queue,
             &tex_bgl,
             &sampler,
             1,
             1,
+            FramePixelFormat::Rgba8,
             &[14, 15, 19, 255],
         );
 
@@ -976,23 +1033,26 @@ impl SurfaceRenderer {
                         e.device_id != tile.descriptor.id
                             || e.width != frame.width
                             || e.height != frame.height
+                            || e.pixel_format != frame.pixel_format
                     }
                     None => true,
                 };
                 if needs_recreate {
-                    let (tex, bg) = create_rgba_texture(
+                    let (tex, bg) = create_video_texture(
                         &ctx.device,
                         &ctx.queue,
                         &ctx.tex_bgl,
                         &ctx.sampler,
                         frame.width.max(1),
                         frame.height.max(1),
+                        frame.pixel_format,
                         &frame.rgba,
                     );
                     self.video_texture = Some(GpuTextureEntry {
                         device_id: tile.descriptor.id.clone(),
                         width: frame.width,
                         height: frame.height,
+                        pixel_format: frame.pixel_format,
                         generation: tile.frame_generation,
                         texture: tex,
                         bind_group: bg,
@@ -1137,6 +1197,19 @@ impl SurfaceRenderer {
                     },
                     TexKind::Dummy,
                 ));
+            } else if should_render_input_error_pill(tile, now) {
+                // Sleek minimal transient coral/amber bottom indicator pill ONLY when daemon
+                // reported an input injection error (4s TTL, auto-clears once input succeeds).
+                draws.push((
+                    build_input_error_pill_uniform(
+                        logical_w,
+                        logical_h,
+                        tile_layout,
+                        chrome.scale_factor,
+                        self.surface_is_srgb,
+                    ),
+                    TexKind::Dummy,
+                ));
             }
         } else {
             // 2. Minimalist 0-device waiting placeholder using the exact same single unified
@@ -1184,12 +1257,14 @@ impl SurfaceRenderer {
         }
 
         draws.truncate(MAX_QUADS_PER_WINDOW);
-        let mut staging = vec![0u8; draws.len() * UNIFORM_STRIDE];
+        let mut staging = [0u8; MAX_QUADS_PER_WINDOW * UNIFORM_STRIDE];
+        let staging_len = draws.len() * UNIFORM_STRIDE;
         for (i, (u, _)) in draws.iter().enumerate() {
             let bytes = bytemuck::bytes_of(u);
             staging[i * UNIFORM_STRIDE..i * UNIFORM_STRIDE + bytes.len()].copy_from_slice(bytes);
         }
-        ctx.queue.write_buffer(&self.uniform_buf, 0, &staging);
+        ctx.queue
+            .write_buffer(&self.uniform_buf, 0, &staging[..staging_len]);
 
         let output = self.surface.get_current_texture()?;
         let view = output
@@ -1251,6 +1326,52 @@ pub fn should_render_approval_pill(tile: &TileSnapshot, now: u64) -> bool {
     tile.pending_approval
         .as_ref()
         .is_some_and(|p| is_pending_approval_active(p, now))
+}
+
+/// Returns `true` ONLY when `tile` has an active (unexpired) daemon `input_error` notice and no
+/// higher-priority pending approval pill is currently visible.
+pub fn should_render_input_error_pill(tile: &TileSnapshot, now: u64) -> bool {
+    !should_render_approval_pill(tile, now)
+        && tile
+            .last_input_error
+            .as_ref()
+            .is_some_and(|e| is_input_error_active(e, now))
+}
+
+/// Maps a decoded video frame's [`FramePixelFormat`] directly to its native hardware `wgpu`
+/// texture format (`Bgra8UnormSrgb` for VideoToolbox 32BGRA -> zero CPU swizzle!).
+pub fn wgpu_texture_format_for_frame(pixel_format: FramePixelFormat) -> wgpu::TextureFormat {
+    match pixel_format {
+        FramePixelFormat::Rgba8 => wgpu::TextureFormat::Rgba8UnormSrgb,
+        FramePixelFormat::Bgra8 => wgpu::TextureFormat::Bgra8UnormSrgb,
+    }
+}
+
+fn build_input_error_pill_uniform(
+    logical_w: f32,
+    logical_h: f32,
+    tile_layout: &TileLayout,
+    scale_factor: f32,
+    surface_is_srgb: bool,
+) -> QuadUniform {
+    let sr = tile_layout.screen_rect;
+    let pill_h = 26.0_f32.min((sr.h * 0.08).max(18.0));
+    let pill_w = (sr.w * 0.42)
+        .clamp(96.0, 148.0)
+        .min((sr.w - 24.0).max(48.0));
+    let pill_x = sr.x + (sr.w - pill_w) * 0.5;
+    let pill_y = (sr.bottom() - pill_h - 16.0).max(sr.y + 8.0);
+    let pill_r = pill_h * 0.5;
+    let srgb_flag = if surface_is_srgb { 1.0 } else { 0.0 };
+    QuadUniform {
+        rect: [pill_x, pill_y, pill_w, pill_h],
+        viewport: [logical_w, logical_h, pill_r, scale_factor.max(1.0)],
+        fill_color: srgb_rgba_for_surface([28, 18, 20], 0.90, surface_is_srgb),
+        border_color: srgb_rgba_for_surface([239, 98, 86], 0.78, surface_is_srgb),
+        params: [8.0, srgb_flag, 1.0, 0.0],
+        extra: [0.0; 4],
+        corner_radii: [pill_r; 4],
+    }
 }
 
 /// Resolves THE ONE AND ONLY 1.0pt continuous hairline RGBA color and logical stroke width
@@ -1518,6 +1639,10 @@ fn build_top_nav_buttons_uniform(
         .hovered_nav_button
         .map(TopNavButton::wgsl_index)
         .unwrap_or(0.0);
+    let pressed_idx = chrome
+        .pressed_nav_button
+        .map(TopNavButton::wgsl_index)
+        .unwrap_or(0.0);
 
     let back_cx_local = (c.back_button.x + c.back_button.w * 0.5) - unified.rect.x;
     let home_cx_local = (c.home_button.x + c.home_button.w * 0.5) - unified.rect.x;
@@ -1532,7 +1657,12 @@ fn build_top_nav_buttons_uniform(
             unified.extended_cap_h,
         ],
         viewport: [logical_w, logical_h, 0.0, chrome.scale_factor.max(1.0)],
-        fill_color: [c.app_switch_button.w, c.app_switch_button.h, 0.0, 0.0],
+        fill_color: [
+            c.app_switch_button.w,
+            c.app_switch_button.h,
+            pressed_idx,
+            0.0,
+        ],
         border_color: [0.0; 4],
         params: [7.0, srgb_flag, progress, hovered_idx],
         extra: [back_cx_local, home_cx_local, app_cx_local, nav_cy_local],
@@ -1586,17 +1716,19 @@ fn rect_arr(r: Rect) -> [f32; 4] {
     [r.x, r.y, r.w, r.h]
 }
 
-fn create_rgba_texture(
+#[allow(clippy::too_many_arguments)]
+fn create_video_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     bgl: &wgpu::BindGroupLayout,
     sampler: &wgpu::Sampler,
     width: u32,
     height: u32,
-    rgba: &[u8],
+    pixel_format: FramePixelFormat,
+    pixels: &[u8],
 ) -> (wgpu::Texture, wgpu::BindGroup) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("mgo-rgba-tex"),
+        label: Some("mgo-video-tex"),
         size: wgpu::Extent3d {
             width,
             height,
@@ -1605,11 +1737,11 @@ fn create_rgba_texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format: wgpu_texture_format_for_frame(pixel_format),
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    upload_rgba(queue, &texture, width, height, rgba);
+    upload_rgba(queue, &texture, width, height, pixels);
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("mgo-rgba-bg"),
@@ -1660,12 +1792,14 @@ mod tests {
         HOVER_FRAME_BORDER_ALPHA, HOVER_FRAME_BORDER_WIDTH, HOVER_FRAME_FILL_ALPHA,
         IDLE_TOP_TRIGGER_ALPHA, OuterChromeRenderState, QUAD_WGSL, QuadUniform, UNIFORM_STRIDE,
         build_hover_frame_body_uniform, build_hover_frame_hairline_uniform,
-        build_hover_frame_uniform, build_screen_quad_uniform, build_sdf_cursor_uniform,
-        build_top_hover_hit_floor_uniform, build_top_nav_buttons_uniform, resolve_bezel_rim_style,
-        select_transparent_alpha_mode, should_render_approval_pill,
+        build_hover_frame_uniform, build_input_error_pill_uniform, build_screen_quad_uniform,
+        build_sdf_cursor_uniform, build_top_hover_hit_floor_uniform, build_top_nav_buttons_uniform,
+        resolve_bezel_rim_style, select_transparent_alpha_mode, should_render_approval_pill,
+        should_render_input_error_pill, wgpu_texture_format_for_frame,
     };
-    use crate::client::TileSnapshot;
+    use crate::client::{InputErrorNotice, TileSnapshot};
     use crate::cursor::{SdfTouchCursor, TouchCursorStyle};
+    use crate::decoder::FramePixelFormat;
     use crate::layout::{
         BEZEL_PAD, FRAME_PAD, OUTER_HEADER_HEIGHT, OUTER_SHELL_MARGIN, OUTER_SHELL_TOP_RADIUS,
         TRAFFIC_LIGHT_SPACING, TileSpec, TopNavButton, compute_ideal_window_size,
@@ -1705,6 +1839,7 @@ mod tests {
             latency: LatencyStats::default(),
             telemetry: crate::telemetry::DecodeTelemetrySnapshot::default(),
             pending_approval,
+            last_input_error: None,
         }
     }
 
@@ -1945,6 +2080,7 @@ mod tests {
                 hovering_traffic_lights: false,
                 pinned: false,
                 hovered_nav_button: None,
+                pressed_nav_button: None,
             };
             let u_idle =
                 build_hover_frame_uniform(vw, vh, idle_state, &ControlOwner::Idle, false, false);
@@ -1986,6 +2122,7 @@ mod tests {
                 hovering_traffic_lights: false,
                 pinned: false,
                 hovered_nav_button: None,
+                pressed_nav_button: None,
             };
             let u_mid =
                 build_hover_frame_uniform(vw, vh, mid_state, &ControlOwner::Idle, false, false);
@@ -2023,6 +2160,7 @@ mod tests {
                 hovering_traffic_lights: true,
                 pinned: false,
                 hovered_nav_button: None,
+                pressed_nav_button: None,
             };
             let u_full =
                 build_hover_frame_uniform(vw, vh, full_state, &ControlOwner::Idle, false, false);
@@ -2141,6 +2279,7 @@ mod tests {
                 hovering_traffic_lights: hover_tl,
                 pinned,
                 hovered_nav_button: None,
+                pressed_nav_button: None,
             };
             let u = build_hover_frame_uniform(vw, vh, state, &ControlOwner::Idle, false, true);
             assert_eq!(u.params[0], 3.0);
@@ -2155,6 +2294,7 @@ mod tests {
             hovering_traffic_lights: false,
             pinned: false,
             hovered_nav_button: None,
+            pressed_nav_button: None,
         };
         assert!(build_top_nav_buttons_uniform(vw, vh, idle, true).is_none());
 
@@ -2171,6 +2311,7 @@ mod tests {
                 hovering_traffic_lights: false,
                 pinned: true,
                 hovered_nav_button: hovered,
+                pressed_nav_button: None,
             };
             let u_nav = build_top_nav_buttons_uniform(vw, vh, state, true)
                 .expect("revealed phone header must emit Mode 7 top-right nav uniform");
@@ -2190,6 +2331,7 @@ mod tests {
             hovering_traffic_lights: false,
             pinned: false,
             hovered_nav_button: None,
+            pressed_nav_button: None,
         };
         assert!(build_top_nav_buttons_uniform(vw, vh, placeholder_state, true).is_none());
     }
@@ -2266,6 +2408,7 @@ mod tests {
                 hovering_traffic_lights: false,
                 pinned: false,
                 hovered_nav_button: None,
+                pressed_nav_button: None,
             };
             let hover_chrome = OuterChromeRenderState {
                 layout: &wl.chrome,
@@ -2274,6 +2417,7 @@ mod tests {
                 hovering_traffic_lights: true,
                 pinned: false,
                 hovered_nav_button: None,
+                pressed_nav_button: None,
             };
 
             let u_body = build_hover_frame_body_uniform(vw, vh, hover_chrome, false);
@@ -2332,5 +2476,83 @@ mod tests {
             assert_eq!(u_hover_hairline.rect, [0.0, 0.0, vw, vh]);
             assert_eq!(u_idle_hairline.border_color, u_hover_hairline.border_color);
         }
+    }
+
+    #[test]
+    fn nav_button_pressed_state_input_error_pill_and_bgra_texture_format_encode_cleanly() {
+        let now = 2_000_000u64;
+        let spec = TileSpec {
+            device_id: "android:oppo".to_string(),
+            device_width: 1080,
+            device_height: 2400,
+            platform: Some(Platform::Android),
+            is_desktop: false,
+            display_corner_radii_px: Some([0.0; 4]),
+        };
+        let (vw, vh) = compute_ideal_window_size(Some(&spec), 1440.0, 900.0);
+        let wl = compute_window_layout(vw, vh, Some(&spec));
+        let tile = wl.tile.as_ref().expect("phone tile");
+
+        // 1. Hardware VideoToolbox BGRA maps directly to Bgra8UnormSrgb (zero CPU swizzle!).
+        assert_eq!(
+            wgpu_texture_format_for_frame(FramePixelFormat::Bgra8),
+            wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        assert_eq!(
+            wgpu_texture_format_for_frame(FramePixelFormat::Rgba8),
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        );
+
+        // 2. Mode 7 encodes `pressed_nav_button` cleanly in `fill_color[2]`.
+        for (pressed, exp_idx) in [
+            (None, 0.0_f32),
+            (Some(TopNavButton::Back), 1.0_f32),
+            (Some(TopNavButton::Home), 2.0_f32),
+            (Some(TopNavButton::AppSwitch), 3.0_f32),
+        ] {
+            let state = OuterChromeRenderState {
+                layout: &wl.chrome,
+                alpha: 1.0,
+                scale_factor: 2.0,
+                hovering_traffic_lights: false,
+                pinned: false,
+                hovered_nav_button: pressed,
+                pressed_nav_button: pressed,
+            };
+            let u = build_top_nav_buttons_uniform(vw, vh, state, true).expect("nav uniform");
+            assert_eq!(u.params[3], exp_idx);
+            assert_eq!(u.fill_color[2], exp_idx);
+        }
+
+        // 3. Mode 8 input-error pill renders ONLY when active, unexpired, and no approval pill active.
+        let mut t = sample_tile(None);
+        assert!(!should_render_input_error_pill(&t, now));
+        t.last_input_error = Some(InputErrorNotice {
+            code: "PERMISSION_DENIED".to_string(),
+            message: "blocked".to_string(),
+            hint: None,
+            received_at_ms: now - 500,
+            expires_at_ms: now + 3_500,
+        });
+        assert!(should_render_input_error_pill(&t, now));
+        assert!(!should_render_input_error_pill(&t, now + 3_500));
+
+        // Approval pill takes visual precedence over transient input-error pill.
+        t.pending_approval = Some(PendingApproval {
+            pending_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            device_id: "ios:test".to_string(),
+            app_id: None,
+            action_kind: "tap".to_string(),
+            payload_digest: "f".repeat(64),
+            created_at_ms: now - 100,
+            expires_at_ms: now + 10_000,
+        });
+        assert!(!should_render_input_error_pill(&t, now));
+
+        let u_err = build_input_error_pill_uniform(vw, vh, tile, 2.0, true);
+        assert_eq!(u_err.params[0], 8.0);
+        assert!(u_err.rect[0] >= tile.screen_rect.x);
+        assert!(u_err.rect[1] + u_err.rect[3] <= tile.screen_rect.bottom());
     }
 }
