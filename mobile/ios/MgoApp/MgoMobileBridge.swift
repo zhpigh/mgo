@@ -951,6 +951,7 @@ final class MirrorStreamClient: ObservableObject {
         let delegate = MirrorWebSocketDelegate(owner: self, generation: generation)
         let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
         let ws = session.webSocketTask(with: url)
+        ws.maximumMessageSize = 16 * 1024 * 1024
 
         guard stateBox.attachSocket(generation: generation, session: session, task: ws) else {
             return
