@@ -164,6 +164,7 @@ pub struct AppState {
     started_at: Instant,
     active_mirror_streams: Arc<AtomicUsize>,
     active_device_mirror_streams: Arc<Mutex<HashMap<String, usize>>>,
+    device_descriptors: Arc<Mutex<HashMap<String, (Instant, DeviceDescriptor)>>>,
     state_events_tx: broadcast::Sender<String>,
     shutdown_tx: Arc<watch::Sender<bool>>,
     shutdown_completed: Arc<AtomicBool>,
@@ -267,6 +268,46 @@ impl AppState {
     /// Number of currently active WebSocket mirror stream connections.
     pub fn active_mirror_streams(&self) -> usize {
         self.active_mirror_streams.load(Ordering::SeqCst)
+    }
+
+    fn has_active_device_mirror_stream(&self, device_id: &str) -> bool {
+        self.active_device_mirror_streams
+            .lock()
+            .expect("device mirror stream map lock")
+            .get(device_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    fn cache_device_descriptor(&self, dev: &DeviceDescriptor) {
+        let mut cache = self
+            .device_descriptors
+            .lock()
+            .expect("device descriptor cache lock");
+        cache.insert(dev.id.clone(), (Instant::now(), dev.clone()));
+    }
+
+    fn cache_device_descriptors(&self, devices: &[DeviceDescriptor]) {
+        let now = Instant::now();
+        let mut cache = self
+            .device_descriptors
+            .lock()
+            .expect("device descriptor cache lock");
+        for dev in devices {
+            cache.insert(dev.id.clone(), (now, dev.clone()));
+        }
+    }
+
+    fn cached_device_descriptor(&self, device_id: &str) -> Option<DeviceDescriptor> {
+        const DEVICE_CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(5);
+        let cache = self
+            .device_descriptors
+            .lock()
+            .expect("device descriptor cache lock");
+        cache.get(device_id).and_then(|(seen_at, dev)| {
+            (seen_at.elapsed() <= DEVICE_CAPABILITY_CACHE_TTL).then(|| dev.clone())
+        })
     }
 
     /// Collects a real-time, redacted observability snapshot of daemon uptime, audit stats,
@@ -400,6 +441,7 @@ impl AppState {
             started_at: Instant::now(),
             active_mirror_streams: Arc::new(AtomicUsize::new(0)),
             active_device_mirror_streams: Arc::new(Mutex::new(HashMap::new())),
+            device_descriptors: Arc::new(Mutex::new(HashMap::new())),
             state_events_tx,
             shutdown_tx: Arc::new(shutdown_tx),
             shutdown_completed: Arc::new(AtomicBool::new(false)),
@@ -779,17 +821,89 @@ struct ApiError {
     code: ErrorCode,
     error: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     approval_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     approval: Option<ApprovalRequiredInfo>,
 }
 
+fn error_code_str(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::HumanControlActive => "HUMAN_CONTROL_ACTIVE",
+        ErrorCode::StaleFence => "STALE_FENCE",
+        ErrorCode::OperationInFlight => "OPERATION_IN_FLIGHT",
+        ErrorCode::LeaseRequired => "LEASE_REQUIRED",
+        ErrorCode::ApprovalRequired => "APPROVAL_REQUIRED",
+        ErrorCode::DeviceUnauthorized => "DEVICE_UNAUTHORIZED",
+        ErrorCode::DeviceUnavailable => "DEVICE_UNAVAILABLE",
+        ErrorCode::PeerNotPaired => "PEER_NOT_PAIRED",
+        ErrorCode::PeerNotAuthorized => "PEER_NOT_AUTHORIZED",
+        ErrorCode::PeerRevoked => "PEER_REVOKED",
+        ErrorCode::InvalidInput => "INVALID_INPUT",
+        ErrorCode::NotFound => "NOT_FOUND",
+        ErrorCode::Internal => "INTERNAL",
+    }
+}
+
+/// Derives a concise, actionable remediation hint for common device permission / runner failures
+/// without echoing free-text user payloads or secrets.
+pub fn remediation_hint_for_error(code: ErrorCode, message: &str) -> Option<String> {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("xcuitest") || lower.contains("usbmuxd") || lower.contains("ios runner") {
+        return Some(
+            "Start the Apple XCUITest runner on this iPhone (xcodebuild test-without-building for ios-runner/MgoRunner.xcodeproj on port 8187) or set MGO_IOS_RUNNER_URL."
+                .to_string(),
+        );
+    }
+    if lower.contains("inject_events")
+        || lower.contains("securityexception")
+        || lower.contains("permission monitoring")
+        || lower.contains("security settings")
+    {
+        return Some(
+            "Enable 'Disable permission monitoring' (OPPO/OnePlus/Realme ColorOS) or 'USB debugging (Security Settings)' (Xiaomi MIUI/HyperOS, Vivo OriginOS) in Android Developer Options."
+                .to_string(),
+        );
+    }
+    if code == ErrorCode::DeviceUnauthorized || lower.contains("unauthorized") {
+        if lower.contains("accessibility") || lower.contains("tcc") {
+            return Some(
+                "Grant Accessibility permission to mgo in macOS System Settings -> Privacy & Security -> Accessibility."
+                    .to_string(),
+            );
+        }
+        return Some(
+            "Unlock the device and accept the USB debugging / computer trust authorization prompt."
+                .to_string(),
+        );
+    }
+    if lower.contains("scrcpy control socket is closed")
+        || lower.contains("timed out waiting for scrcpy")
+    {
+        return Some(
+            "Reconnect the USB cable or restart the mirror stream so scrcpy-server re-establishes its control channel."
+                .to_string(),
+        );
+    }
+    if lower.contains("iphone mirroring") || lower.contains("quicktime player") {
+        return Some(
+            "Quit iPhone Mirroring or QuickTime Player so macOS CoreMediaIO can attach exclusively to the USB iPhone."
+                .to_string(),
+        );
+    }
+    None
+}
+
 fn err_resp(code: ErrorCode, msg: impl Into<String>) -> axum::response::Response {
+    let error = msg.into();
+    let hint = remediation_hint_for_error(code, &error);
     (
         code_to_status(code),
         Json(ApiError {
             code,
-            error: msg.into(),
+            error,
+            hint,
             approval_id: None,
             approval: None,
         }),
@@ -805,6 +919,7 @@ fn encrypted_approval_required_resp(
     let payload = ApiError {
         code: ErrorCode::ApprovalRequired,
         error: reason.into(),
+        hint: None,
         approval_id: approval.as_ref().map(|a| a.approval_id),
         approval,
     };
@@ -955,9 +1070,11 @@ pub struct DevicesResponse {
 }
 
 async fn list_devices(State(st): State<AppState>) -> Json<DevicesResponse> {
+    let devices = st.backend.discover_all().await;
+    st.cache_device_descriptors(&devices);
     Json(DevicesResponse {
         node: st.node_info.clone(),
-        devices: st.backend.discover_all().await,
+        devices,
     })
 }
 
@@ -976,6 +1093,7 @@ async fn create_session(
             format!("device {} not found", req.device_id),
         );
     };
+    st.cache_device_descriptor(&dev);
     if dev.state == ConnectionState::Unauthorized {
         return err_resp(
             ErrorCode::DeviceUnauthorized,
@@ -1133,25 +1251,171 @@ fn validate_human_text(text: &str) -> Result<(), (ErrorCode, String)> {
     Ok(())
 }
 
+fn check_human_input_capability(
+    dev: &DeviceDescriptor,
+    payload: &HumanInputWire,
+) -> Result<(), (ErrorCode, String)> {
+    if dev.state == ConnectionState::Unauthorized {
+        return Err((
+            ErrorCode::DeviceUnauthorized,
+            dev.detail
+                .clone()
+                .unwrap_or_else(|| "device is unauthorized".into()),
+        ));
+    }
+    if dev.state != ConnectionState::Ready {
+        return Err((
+            ErrorCode::DeviceUnavailable,
+            dev.detail
+                .clone()
+                .unwrap_or_else(|| format!("device is not ready (state={:?})", dev.state)),
+        ));
+    }
+    let supported = match payload {
+        HumanInputWire::Event(
+            HumanInputEvent::PointerDown { .. }
+            | HumanInputEvent::PointerMove { .. }
+            | HumanInputEvent::PointerUp { .. },
+        ) => dev.capabilities.touch || dev.capabilities.pointer,
+        HumanInputWire::Event(HumanInputEvent::KeyPress { .. }) => {
+            dev.capabilities.keyboard || dev.capabilities.touch
+        }
+        HumanInputWire::Text(_) => dev.capabilities.text_input || dev.capabilities.keyboard,
+    };
+    if supported {
+        return Ok(());
+    }
+    let msg = if let Some(detail) = dev.detail.as_deref().filter(|d| !d.trim().is_empty()) {
+        detail.to_string()
+    } else if dev.platform == Platform::Ios {
+        format!(
+            "iOS XCUITest runner is not active on {} (input capabilities disabled)",
+            dev.id
+        )
+    } else {
+        format!(
+            "device {} does not currently support this human input capability",
+            dev.id
+        )
+    };
+    Err((ErrorCode::DeviceUnavailable, msg))
+}
+
+fn spawn_transient_human_idle_release(st: AppState, session_id: Uuid, device_id: String) {
+    let idle_release_ms = st.ws_human_idle_release_ms();
+    let mut shutdown_rx = st.subscribe_shutdown();
+    tokio::spawn(async move {
+        let mut wait_ms = idle_release_ms;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            // If a mirror WebSocket is open for this device, its `pointer_down`-aware idle loop
+            // owns the auto-release countdown so we never release mid-drag.
+            if st.has_active_device_mirror_stream(&device_id) {
+                return;
+            }
+            if let Some(released) = st
+                .sessions
+                .release_device_ws_human_if_idle(&device_id, idle_release_ms)
+            {
+                st.audit_simple(
+                    Some(session_id),
+                    &device_id,
+                    "human",
+                    "rest_human_idle_release",
+                    released.fence_epoch,
+                    "released_to_idle",
+                    released.is_mock,
+                );
+                st.notify_device_state_changed(&device_id);
+                return;
+            }
+            match st
+                .sessions
+                .ws_human_idle_remaining_ms(session_id, idle_release_ms)
+            {
+                Ok(Some(rem)) if rem > 0 => {
+                    wait_ms = rem;
+                }
+                _ => return,
+            }
+        }
+    });
+}
+
 async fn human_input(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
     Json(payload): Json<HumanInputWire>,
 ) -> axum::response::Response {
+    let existing = match st.sessions.get_session(id) {
+        Ok(v) => v,
+        Err(e) => return err_resp(e.code, e.message),
+    };
+    if let HumanInputWire::Text(HumanTextWire::Text { text }) = &payload
+        && let Err((code, msg)) = validate_human_text(text)
+    {
+        return err_resp(code, msg);
+    }
+    // Fail fast on known capability/readiness mismatches (0ms in-memory lookup, no I/O)
+    // BEFORE preempting so touchless/runner-offline devices never hijack AI control.
+    if let Some(dev) = st.cached_device_descriptor(&existing.device_id)
+        && let Err((code, msg)) = check_human_input_capability(&dev, &payload)
+    {
+        let audit_ev = match &payload {
+            HumanInputWire::Event(_) => "human_input",
+            HumanInputWire::Text(_) => "human_text",
+        };
+        st.audit_simple(
+            Some(existing.session_id),
+            &existing.device_id,
+            "human",
+            audit_ev,
+            existing.fence_epoch,
+            format!("failed:{}", error_code_str(code)),
+            existing.is_mock,
+        );
+        return err_resp(code, msg);
+    }
+
+    // 0ms human preemption BEFORE awaiting backend injection, using the transient
+    // `WS_HUMAN_INPUT_REASON` sentinel + idle auto-release timer so AI is fenced immediately
+    // during slow backend calls yet NEVER permanently locked out after idle timeout.
+    // Explicit `POST /human/takeover` continues to use `"manual_takeover"` and stays latched.
+    let (v, was_ai) = match st.sessions.human_input_preempt(id, WS_HUMAN_INPUT_REASON) {
+        Ok(res) => res,
+        Err(e) => return err_resp(e.code, e.message),
+    };
+    st.notify_device_state_changed(&v.device_id);
+    spawn_transient_human_idle_release(st.clone(), v.session_id, v.device_id.clone());
+
     match payload {
         HumanInputWire::Event(event) => {
-            let (v, was_ai) = match st.sessions.human_input_preempt(id, "rest_human_input") {
-                Ok(res) => res,
-                Err(e) => return err_resp(e.code, e.message),
-            };
-            if let Err(e) = st.backend.inject_human_input(&v.device_id, &event).await {
-                return err_resp(e.error_code(), e.to_string());
-            }
             let ev = if was_ai {
                 "human_preempt_input"
             } else {
                 "human_input"
             };
+            if let Err(e) = st.backend.inject_human_input(&v.device_id, &event).await {
+                let code = e.error_code();
+                st.audit_simple(
+                    Some(v.session_id),
+                    &v.device_id,
+                    "human",
+                    ev,
+                    v.fence_epoch,
+                    format!("failed:{}", error_code_str(code)),
+                    v.is_mock,
+                );
+                return err_resp(code, e.to_string());
+            }
             st.audit_simple(
                 Some(v.session_id),
                 &v.device_id,
@@ -1161,29 +1425,31 @@ async fn human_input(
                 "injected",
                 v.is_mock,
             );
-            st.notify_device_state_changed(&v.device_id);
             Json(v).into_response()
         }
         HumanInputWire::Text(HumanTextWire::Text { text }) => {
-            if let Err((code, msg)) = validate_human_text(&text) {
-                return err_resp(code, msg);
-            }
-            let (v, was_ai) = match st.sessions.human_input_preempt(id, "rest_human_text") {
-                Ok(res) => res,
-                Err(e) => return err_resp(e.code, e.message),
+            let ev = if was_ai {
+                "human_preempt_text"
+            } else {
+                "human_text"
             };
             if let Err(e) = st
                 .backend
                 .execute_action(&v.device_id, &Action::Text { text }, false)
                 .await
             {
-                return err_resp(e.error_code(), e.to_string());
+                let code = e.error_code();
+                st.audit_simple(
+                    Some(v.session_id),
+                    &v.device_id,
+                    "human",
+                    ev,
+                    v.fence_epoch,
+                    format!("failed:{}", error_code_str(code)),
+                    v.is_mock,
+                );
+                return err_resp(code, e.to_string());
             }
-            let ev = if was_ai {
-                "human_preempt_text"
-            } else {
-                "human_text"
-            };
             st.audit_simple(
                 Some(v.session_id),
                 &v.device_id,
@@ -1193,7 +1459,6 @@ async fn human_input(
                 "injected",
                 v.is_mock,
             );
-            st.notify_device_state_changed(&v.device_id);
             Json(v).into_response()
         }
     }
@@ -1511,6 +1776,8 @@ pub struct AiActionResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<ErrorCode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<ApprovalRequiredInfo>,
@@ -1555,9 +1822,11 @@ async fn ai_action(
                 outcome_tag(&cached),
                 view.is_mock,
             );
-            let cached_code = match &cached {
-                ActionOutcome::NotSent { code, .. } => Some(*code),
-                _ => None,
+            let (cached_code, cached_hint) = match &cached {
+                ActionOutcome::NotSent { code, reason } => {
+                    (Some(*code), remediation_hint_for_error(*code, reason))
+                }
+                _ => (None, None),
             };
             return Json(AiActionResponse {
                 operation_id: req.operation_id,
@@ -1565,6 +1834,7 @@ async fn ai_action(
                 fence_epoch: view.fence_epoch,
                 outcome: cached,
                 code: cached_code,
+                hint: cached_hint,
                 approval_id: None,
                 approval: None,
             })
@@ -1624,6 +1894,7 @@ async fn ai_action(
                 fence_epoch: view.fence_epoch,
                 outcome: ActionOutcome::NotSent { code, reason },
                 code: Some(code),
+                hint: None,
                 approval_id: approval_info.as_ref().map(|a| a.approval_id),
                 approval: approval_info,
             }),
@@ -1681,9 +1952,13 @@ async fn ai_action(
         audit_summary,
         view.is_mock,
     );
-    let (status, err_code) = match &final_outcome {
-        ActionOutcome::NotSent { code, .. } => (code_to_status(*code), Some(*code)),
-        _ => (StatusCode::OK, None),
+    let (status, err_code, hint) = match &final_outcome {
+        ActionOutcome::NotSent { code, reason } => (
+            code_to_status(*code),
+            Some(*code),
+            remediation_hint_for_error(*code, reason),
+        ),
+        _ => (StatusCode::OK, None, None),
     };
     (
         status,
@@ -1693,6 +1968,7 @@ async fn ai_action(
             fence_epoch: view.fence_epoch,
             outcome: final_outcome,
             code: err_code,
+            hint,
             approval_id: approval_info.as_ref().map(|a| a.approval_id),
             approval: approval_info,
         }),
@@ -2474,6 +2750,116 @@ async fn ws_mirror(
     }
 }
 
+/// Minimum interval between `input_error` WebSocket notifications per mirror connection so
+/// rapid `PointerMove` bursts never flood the client WebSocket.
+const WS_INPUT_ERROR_RATE_LIMIT: Duration = Duration::from_secs(2);
+/// Bounded ordered input queue depth per mirror WebSocket connection.
+const WS_INPUT_QUEUE_CAPACITY: usize = 64;
+
+enum WsInputTask {
+    Event {
+        event: HumanInputEvent,
+        fence_epoch: u64,
+        is_mock: bool,
+        audit_event: &'static str,
+    },
+    Text {
+        text: String,
+        fence_epoch: u64,
+        is_mock: bool,
+        audit_event: &'static str,
+    },
+}
+
+enum WsWriterEvent {
+    HumanInputAccepted {
+        owner: ControlOwner,
+        fence_epoch: u64,
+        is_mock: bool,
+        pointer_down: bool,
+    },
+    InputError(String),
+    ClientClosed,
+}
+
+fn spawn_ws_input_worker(
+    st: AppState,
+    session_id: Uuid,
+    device_id: String,
+    mut input_rx: tokio::sync::mpsc::Receiver<WsInputTask>,
+    writer_ev_tx: tokio::sync::mpsc::UnboundedSender<WsWriterEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_error_sent_at: Option<Instant> = None;
+        while let Some(task) = input_rx.recv().await {
+            let (audit_event, fence_epoch, is_mock, res) = match task {
+                WsInputTask::Event {
+                    event,
+                    fence_epoch,
+                    is_mock,
+                    audit_event,
+                } => {
+                    let res = st.backend.inject_human_input(&device_id, &event).await;
+                    (audit_event, fence_epoch, is_mock, res)
+                }
+                WsInputTask::Text {
+                    text,
+                    fence_epoch,
+                    is_mock,
+                    audit_event,
+                } => {
+                    let res = st
+                        .backend
+                        .execute_action(&device_id, &Action::Text { text }, false)
+                        .await
+                        .map(|_| ());
+                    (audit_event, fence_epoch, is_mock, res)
+                }
+            };
+            match res {
+                Ok(()) => {
+                    st.audit_simple(
+                        Some(session_id),
+                        &device_id,
+                        "human",
+                        audit_event,
+                        fence_epoch,
+                        "injected",
+                        is_mock,
+                    );
+                }
+                Err(err) => {
+                    let code = err.error_code();
+                    let code_str = error_code_str(code);
+                    let raw_msg = err.to_string();
+                    st.audit_simple(
+                        Some(session_id),
+                        &device_id,
+                        "human",
+                        audit_event,
+                        fence_epoch,
+                        format!("failed:{code_str}"),
+                        is_mock,
+                    );
+                    let should_notify = last_error_sent_at
+                        .is_none_or(|prev| prev.elapsed() >= WS_INPUT_ERROR_RATE_LIMIT);
+                    if should_notify {
+                        last_error_sent_at = Some(Instant::now());
+                        let hint = remediation_hint_for_error(code, &raw_msg).unwrap_or_default();
+                        let payload = serde_json::json!({
+                            "type": "input_error",
+                            "code": code_str,
+                            "message": raw_msg,
+                            "hint": hint,
+                        });
+                        let _ = writer_ev_tx.send(WsWriterEvent::InputError(payload.to_string()));
+                    }
+                }
+            }
+        }
+    })
+}
+
 async fn handle_mirror_socket(
     socket: WebSocket,
     st: AppState,
@@ -2543,6 +2929,113 @@ async fn handle_mirror_socket(
         let finished_ms = now_ms();
         telemetry.record_frame_sent(send_started.elapsed().as_millis() as u64, finished_ms);
     }
+
+    // Decouple incoming human input reading (`ws_reader_task`), ordered backend injection
+    // (`input_worker`), and outbound video/control frame writing (`ws_tx` loop) so video
+    // backpressure NEVER stalls human clicks/nav buttons and backend input latency NEVER
+    // stalls video frame delivery!
+    let (input_tx, input_rx) = tokio::sync::mpsc::channel::<WsInputTask>(WS_INPUT_QUEUE_CAPACITY);
+    let (writer_ev_tx, mut writer_ev_rx) = tokio::sync::mpsc::unbounded_channel::<WsWriterEvent>();
+    let _input_worker = spawn_ws_input_worker(
+        st.clone(),
+        view.session_id,
+        view.device_id.clone(),
+        input_rx,
+        writer_ev_tx.clone(),
+    );
+
+    let reader_st = st.clone();
+    let reader_session_id = view.session_id;
+    let reader_device_id = view.device_id.clone();
+    let reader_ev_tx = writer_ev_tx;
+    let ws_reader_task = tokio::spawn(async move {
+        let mut reader_pointer_down = false;
+        while let Some(incoming) = ws_rx.next().await {
+            match incoming {
+                Ok(Message::Text(txt)) => {
+                    if let Ok(wire) = serde_json::from_str::<HumanInputWire>(&txt) {
+                        match wire {
+                            HumanInputWire::Event(event) => {
+                                let is_pointer_down =
+                                    matches!(event, HumanInputEvent::PointerDown { .. });
+                                let is_pointer_move =
+                                    matches!(event, HumanInputEvent::PointerMove { .. });
+                                if let Ok((updated, was_ai)) = reader_st
+                                    .sessions
+                                    .human_input_preempt(reader_session_id, WS_HUMAN_INPUT_REASON)
+                                {
+                                    let ev = if was_ai {
+                                        "ws_human_preempt_input"
+                                    } else {
+                                        "ws_human_input"
+                                    };
+                                    let task = WsInputTask::Event {
+                                        event,
+                                        fence_epoch: updated.fence_epoch,
+                                        is_mock: updated.is_mock,
+                                        audit_event: ev,
+                                    };
+                                    if is_pointer_move {
+                                        let _ = input_tx.try_send(task);
+                                    } else if input_tx.send(task).await.is_err() {
+                                        break;
+                                    }
+                                    if is_pointer_down {
+                                        reader_pointer_down = true;
+                                    } else if !is_pointer_move {
+                                        reader_pointer_down = false;
+                                    }
+                                    reader_st.notify_device_state_changed(&reader_device_id);
+                                    let _ = reader_ev_tx.send(WsWriterEvent::HumanInputAccepted {
+                                        owner: updated.owner,
+                                        fence_epoch: updated.fence_epoch,
+                                        is_mock: updated.is_mock,
+                                        pointer_down: reader_pointer_down,
+                                    });
+                                }
+                            }
+                            HumanInputWire::Text(HumanTextWire::Text { text }) => {
+                                if validate_human_text(&text).is_ok()
+                                    && let Ok((updated, was_ai)) =
+                                        reader_st.sessions.human_input_preempt(
+                                            reader_session_id,
+                                            WS_HUMAN_INPUT_REASON,
+                                        )
+                                {
+                                    let ev = if was_ai {
+                                        "ws_human_preempt_text"
+                                    } else {
+                                        "ws_human_text"
+                                    };
+                                    let task = WsInputTask::Text {
+                                        text,
+                                        fence_epoch: updated.fence_epoch,
+                                        is_mock: updated.is_mock,
+                                        audit_event: ev,
+                                    };
+                                    if input_tx.send(task).await.is_err() {
+                                        break;
+                                    }
+                                    reader_pointer_down = false;
+                                    reader_st.notify_device_state_changed(&reader_device_id);
+                                    let _ = reader_ev_tx.send(WsWriterEvent::HumanInputAccepted {
+                                        owner: updated.owner,
+                                        fence_epoch: updated.fence_epoch,
+                                        is_mock: updated.is_mock,
+                                        pointer_down: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Message::Close(_)) | Err(_) => break,
+                _ => {}
+            }
+        }
+        let _ = reader_ev_tx.send(WsWriterEvent::ClientClosed);
+    });
+
     let mut rx = stream.rx;
     let idle_release_ms = st.ws_human_idle_release_ms();
     let mut pointer_down = false;
@@ -2580,68 +3073,35 @@ async fn handle_mirror_socket(
                     break;
                 }
             }
-            incoming = ws_rx.next() => match incoming {
-                Some(Ok(Message::Text(txt))) => {
-                    if let Ok(wire) = serde_json::from_str::<HumanInputWire>(&txt) {
-                        match wire {
-                            HumanInputWire::Event(event) => {
-                                let is_pointer_down = matches!(event, HumanInputEvent::PointerDown { .. });
-                                let is_pointer_move = matches!(event, HumanInputEvent::PointerMove { .. });
-                                if let Ok((updated, was_ai)) = st.sessions.human_input_preempt(view.session_id, WS_HUMAN_INPUT_REASON) {
-                                    let _ = st.backend.inject_human_input(&view.device_id, &event).await;
-                                    if is_pointer_down {
-                                        pointer_down = true;
-                                        idle_release_deadline = None;
-                                    } else if is_pointer_move {
-                                        if !pointer_down && is_ws_human_owned(&updated.owner) {
-                                            let deadline = tokio::time::Instant::now() + Duration::from_millis(idle_release_ms);
-                                            idle_release_deadline = Some(deadline);
-                                            idle_sleep.as_mut().reset(deadline);
-                                        }
-                                    } else {
-                                        pointer_down = false;
-                                        if is_ws_human_owned(&updated.owner) {
-                                            let deadline = tokio::time::Instant::now() + Duration::from_millis(idle_release_ms);
-                                            idle_release_deadline = Some(deadline);
-                                            idle_sleep.as_mut().reset(deadline);
-                                        } else {
-                                            idle_release_deadline = None;
-                                        }
-                                    }
-                                    let ev = if was_ai { "ws_human_preempt_input" } else { "ws_human_input" };
-                                    st.audit_simple(Some(view.session_id), &view.device_id, "human", ev, updated.fence_epoch, "injected", updated.is_mock);
-                                    last_sent_state = (updated.owner.clone(), updated.fence_epoch);
-                                    st.notify_device_state_changed(&view.device_id);
-                                    let msg = serde_json::json!({ "type": "state", "owner": updated.owner, "fence_epoch": updated.fence_epoch, "is_mock": updated.is_mock });
-                                    if ws_tx.send(Message::Text(msg.to_string().into())).await.is_err() { break; }
-                                }
-                            }
-                            HumanInputWire::Text(HumanTextWire::Text { text }) => {
-                                if validate_human_text(&text).is_ok()
-                                    && let Ok((updated, was_ai)) = st.sessions.human_input_preempt(view.session_id, WS_HUMAN_INPUT_REASON)
-                                {
-                                    let _ = st.backend.execute_action(&view.device_id, &Action::Text { text }, false).await;
-                                    pointer_down = false;
-                                    if is_ws_human_owned(&updated.owner) {
-                                        let deadline = tokio::time::Instant::now() + Duration::from_millis(idle_release_ms);
-                                        idle_release_deadline = Some(deadline);
-                                        idle_sleep.as_mut().reset(deadline);
-                                    } else {
-                                        idle_release_deadline = None;
-                                    }
-                                    let ev = if was_ai { "ws_human_preempt_text" } else { "ws_human_text" };
-                                    st.audit_simple(Some(view.session_id), &view.device_id, "human", ev, updated.fence_epoch, "injected", updated.is_mock);
-                                    last_sent_state = (updated.owner.clone(), updated.fence_epoch);
-                                    st.notify_device_state_changed(&view.device_id);
-                                    let msg = serde_json::json!({ "type": "state", "owner": updated.owner, "fence_epoch": updated.fence_epoch, "is_mock": updated.is_mock });
-                                    if ws_tx.send(Message::Text(msg.to_string().into())).await.is_err() { break; }
-                                }
-                            }
-                        }
+            ev = writer_ev_rx.recv() => match ev {
+                Some(WsWriterEvent::HumanInputAccepted { owner, fence_epoch, is_mock, pointer_down: pd }) => {
+                    pointer_down = pd;
+                    if pointer_down {
+                        idle_release_deadline = None;
+                    } else if is_ws_human_owned(&owner) {
+                        let deadline = tokio::time::Instant::now() + Duration::from_millis(idle_release_ms);
+                        idle_release_deadline = Some(deadline);
+                        idle_sleep.as_mut().reset(deadline);
+                    } else {
+                        idle_release_deadline = None;
+                    }
+                    last_sent_state = (owner.clone(), fence_epoch);
+                    let msg = serde_json::json!({
+                        "type": "state",
+                        "owner": owner,
+                        "fence_epoch": fence_epoch,
+                        "is_mock": is_mock,
+                    });
+                    if ws_tx.send(Message::Text(msg.to_string().into())).await.is_err() {
+                        break;
                     }
                 }
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                _ => {}
+                Some(WsWriterEvent::InputError(err_json)) => {
+                    if ws_tx.send(Message::Text(err_json.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Some(WsWriterEvent::ClientClosed) | None => break,
             },
             _ = &mut idle_sleep, if idle_release_deadline.is_some() && !pointer_down => {
                 idle_release_deadline = None;
@@ -2744,6 +3204,7 @@ async fn handle_mirror_socket(
             },
         }
     }
+    ws_reader_task.abort();
 }
 
 #[cfg(test)]
@@ -3162,5 +3623,861 @@ mod tests {
             MAX_WS_HUMAN_IDLE_RELEASE_MS
         );
         assert_eq!(parse_ws_human_idle_release_ms(Some(" 250 ")), 250);
+    }
+
+    #[test]
+    fn remediation_hints_cover_ios_runner_android_oem_and_conflicts() {
+        let ios_hint = remediation_hint_for_error(
+            ErrorCode::DeviceUnavailable,
+            "iOS XCUITest runner on 00008101:8187 refused usbmuxd connect (code=3)",
+        )
+        .expect("ios hint");
+        assert!(ios_hint.contains("XCUITest"));
+
+        let android_hint = remediation_hint_for_error(
+            ErrorCode::DeviceUnavailable,
+            "java.lang.SecurityException: INJECT_EVENTS permission denied",
+        )
+        .expect("android hint");
+        assert!(android_hint.contains("Disable permission monitoring"));
+
+        let unauth_hint = remediation_hint_for_error(
+            ErrorCode::DeviceUnauthorized,
+            "TCC Accessibility not granted",
+        )
+        .expect("tcc hint");
+        assert!(unauth_hint.contains("Accessibility"));
+
+        let conflict_hint = remediation_hint_for_error(
+            ErrorCode::DeviceUnavailable,
+            "Detected conflicting app running: iPhone Mirroring",
+        )
+        .expect("conflict hint");
+        assert!(conflict_hint.contains("iPhone Mirroring"));
+    }
+
+    struct FailingInputBackend {
+        device: DeviceDescriptor,
+        inject_delay: Duration,
+        error_msg: String,
+        tx: broadcast::Sender<mgo_core::FramePacket>,
+    }
+
+    impl ControlBackend for FailingInputBackend {
+        fn name(&self) -> &'static str {
+            "failing-input-test"
+        }
+
+        fn discover<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Vec<DeviceDescriptor>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let dev = self.device.clone();
+            Box::pin(async move { vec![dev] })
+        }
+
+        fn start_stream<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _device_id: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<mgo_core::StreamHandle, BackendError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let rx = self.tx.subscribe();
+            let (w, h) = (self.device.width, self.device.height);
+            Box::pin(async move {
+                Ok(mgo_core::StreamHandle {
+                    rx,
+                    width: w,
+                    height: h,
+                    codec: mgo_core::VideoCodecKind::Png,
+                    initial_config: None,
+                    initial_keyframe: None,
+                })
+            })
+        }
+
+        fn stop_stream<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _device_id: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BackendError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn latest_rgba<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _device_id: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<mgo_core::RgbaFrame, BackendError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Err(BackendError::Unavailable("no frame".into())) })
+        }
+
+        fn ui_tree<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _device_id: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<mgo_core::UiNode>, BackendError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+
+        fn inject_human_input<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _device_id: &'life1 str,
+            _event: &'life2 HumanInputEvent,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BackendError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            let delay = self.inject_delay;
+            let msg = self.error_msg.clone();
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                Err(BackendError::Unavailable(msg))
+            })
+        }
+
+        fn execute_action<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _device_id: &'life1 str,
+            _action: &'life2 Action,
+            _simulate_unknown: bool,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<mgo_core::ActionExecResult, BackendError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            let msg = self.error_msg.clone();
+            Box::pin(async move { Err(BackendError::Unavailable(msg)) })
+        }
+
+        fn latency_stats<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _device_id: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = mgo_core::LatencyStats> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { mgo_core::LatencyStats::default() })
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_and_rest_input_errors_are_audited_rate_limited_and_never_stall_frames() {
+        let (frame_tx, _) = broadcast::channel::<mgo_core::FramePacket>(32);
+        let device = DeviceDescriptor {
+            id: "ios:TEST-FAIL-01".into(),
+            name: "Test iPhone".into(),
+            platform: Platform::Ios,
+            target_kind: TargetKind::AttachedPhone,
+            state: ConnectionState::Ready,
+            is_mock: false,
+            width: 1170,
+            height: 2532,
+            node_id: "node-err-test".into(),
+            remote_peer_id: None,
+            capabilities: mgo_core::DeviceCapabilities {
+                video_stream: true,
+                screenshot_rgba: true,
+                ui_tree: false,
+                touch: false,
+                pointer: false,
+                keyboard: false,
+                text_input: false,
+                launch_app: false,
+                clipboard_readback: false,
+                human_preemption: true,
+            },
+            detail: None,
+            display_corner_radii_px: Some([142.0; 4]),
+        };
+        let backend = Arc::new(CompositeBackend::new(vec![Arc::new(FailingInputBackend {
+            device: device.clone(),
+            inject_delay: Duration::from_millis(200),
+            error_msg: "iOS XCUITest runner on TEST-FAIL-01:8187 refused usbmuxd connect (code=3)"
+                .into(),
+            tx: frame_tx.clone(),
+        })]));
+
+        let cfg = DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            mock: false,
+            node_id: Some("node-err-test".into()),
+            node_name: "err-test".into(),
+            audit_path: None,
+            ..Default::default()
+        };
+        let mut state = AppState::from_config(&cfg);
+        state.backend = backend;
+        let daemon = start_daemon_with_state(cfg, state)
+            .await
+            .expect("start daemon with failing backend");
+        let base = daemon.base_url();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let sess: SessionView = http
+            .post(format!("{base}/api/v2/sessions"))
+            .json(&serde_json::json!({ "device_id": "ios:TEST-FAIL-01" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // 1. REST POST /human/input fails with 503 + actionable hint, audits failure,
+        //    and does NOT leave session stuck in Human owner!
+        let rest_resp = http
+            .post(format!(
+                "{base}/api/v2/sessions/{}/human/input",
+                sess.session_id
+            ))
+            .json(&serde_json::json!({ "type": "key_press", "key": "Home" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rest_resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let rest_json: serde_json::Value = rest_resp.json().await.unwrap();
+        assert_eq!(rest_json["code"], "DEVICE_UNAVAILABLE");
+        assert!(
+            rest_json["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("XCUITest")),
+            "expected actionable XCUITest hint, got {rest_json}"
+        );
+        let after_rest: SessionView = http
+            .get(format!("{base}/api/v2/sessions/{}", sess.session_id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            after_rest.owner,
+            ControlOwner::Idle,
+            "failed REST human input must not leave session stuck in Human owner"
+        );
+
+        // 2. REST AI action failure also returns actionable remediation hint.
+        let acq: SessionView = http
+            .post(format!(
+                "{base}/api/v2/sessions/{}/ai/acquire",
+                sess.session_id
+            ))
+            .json(&serde_json::json!({ "actor": "ai-hint-test" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let lease_id = match acq.owner {
+            ControlOwner::Ai { lease_id, .. } => lease_id,
+            other => panic!("expected AI owner, got {other:?}"),
+        };
+        let act_resp = http
+            .post(format!(
+                "{base}/api/v2/sessions/{}/ai/action",
+                sess.session_id
+            ))
+            .json(&serde_json::json!({
+                "lease_id": lease_id,
+                "expected_fence_epoch": acq.fence_epoch,
+                "operation_id": Uuid::new_v4(),
+                "action": Action::Home,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(act_resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let act_json: AiActionResponse = act_resp.json().await.unwrap();
+        assert!(
+            act_json
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("XCUITest")),
+            "expected hint on AiActionResponse, got {act_json:?}"
+        );
+
+        // 3. Mirror WS: slow failing input does NOT stall video frames, emits rate-limited
+        //    structured `input_error`, and audits `failed:DEVICE_UNAVAILABLE` (never `injected`)!
+        let ws_url = format!(
+            "ws://{}/ws/v2/sessions/{}/mirror",
+            daemon.addr, sess.session_id
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("connect WS");
+        // Consume initial `init` message.
+        let _ = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap();
+
+        // Send a burst of 3 failing inputs back-to-back (each backend call takes 200ms).
+        for _ in 0..3 {
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                r#"{"type":"key_press","key":"Back"}"#.into(),
+            ))
+            .await
+            .unwrap();
+        }
+        // Immediately push a binary video frame while the 200ms input call is still in flight
+        // and verify it arrives within <120ms (proving input does NOT stall video delivery!).
+        let frame_sent_at = Instant::now();
+        let _ = frame_tx.send(mgo_core::FramePacket {
+            seq: 1,
+            timestamp_ms: now_ms(),
+            codec: mgo_core::VideoCodecKind::Png,
+            is_config: false,
+            is_keyframe: true,
+            width: 1170,
+            height: 2532,
+            payload: bytes::Bytes::from_static(b"PNGDATA"),
+        });
+
+        let mut saw_fast_frame = false;
+        let mut input_errors: Vec<serde_json::Value> = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(900);
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(rem, ws.next()).await {
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(_)))) => {
+                    if frame_sent_at.elapsed() < Duration::from_millis(150) {
+                        saw_fast_frame = true;
+                    }
+                }
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) => {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt)
+                        && v.get("type").and_then(|t| t.as_str()) == Some("input_error")
+                    {
+                        input_errors.push(v);
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert!(
+            saw_fast_frame,
+            "video frame must arrive immediately without stalling on 200ms input backend call"
+        );
+        assert_eq!(
+            input_errors.len(),
+            1,
+            "rate limiting must emit at most 1 input_error per 2s burst, got {input_errors:?}"
+        );
+        assert_eq!(input_errors[0]["code"], "DEVICE_UNAVAILABLE");
+        assert!(
+            input_errors[0]["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("XCUITest"))
+        );
+
+        // Audit log must record real `failed:DEVICE_UNAVAILABLE` and NEVER false `injected`.
+        let audit: AuditReport = http
+            .get(format!("{base}/api/v2/audit"))
+            .query(&[("session_id", sess.session_id.to_string())])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let input_entries: Vec<_> = audit
+            .entries
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.event_type.as_str(),
+                    "human_input" | "ws_human_input" | "ws_human_preempt_input"
+                )
+            })
+            .collect();
+        assert!(!input_entries.is_empty());
+        assert!(
+            input_entries
+                .iter()
+                .all(|e| e.outcome_summary == "failed:DEVICE_UNAVAILABLE"),
+            "audit must never falsely record 'injected' on failed inputs: {input_entries:?}"
+        );
+
+        let _ = ws.close(None).await;
+        daemon.shutdown().await;
+    }
+
+    struct SlowOrderedInputBackend {
+        device: DeviceDescriptor,
+        inject_delay: Duration,
+        tx: broadcast::Sender<mgo_core::FramePacket>,
+        recorded: Arc<std::sync::Mutex<Vec<HumanInputEvent>>>,
+    }
+
+    impl mgo_core::ControlBackend for SlowOrderedInputBackend {
+        fn name(&self) -> &'static str {
+            "slow-ordered-test"
+        }
+
+        fn discover<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Vec<DeviceDescriptor>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let dev = self.device.clone();
+            Box::pin(async move { vec![dev] })
+        }
+
+        fn start_stream<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _device_id: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<mgo_core::StreamHandle, BackendError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let rx = self.tx.subscribe();
+            let (w, h) = (self.device.width, self.device.height);
+            Box::pin(async move {
+                Ok(mgo_core::StreamHandle {
+                    rx,
+                    width: w,
+                    height: h,
+                    codec: mgo_core::VideoCodecKind::Png,
+                    initial_config: None,
+                    initial_keyframe: None,
+                })
+            })
+        }
+
+        fn stop_stream<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _device_id: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BackendError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn latest_rgba<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _device_id: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<mgo_core::RgbaFrame, BackendError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let (w, h) = (self.device.width, self.device.height);
+            Box::pin(async move {
+                Ok(mgo_core::RgbaFrame {
+                    width: w,
+                    height: h,
+                    rgba: vec![0u8; (w * h * 4) as usize],
+                    captured_at_ms: now_ms(),
+                })
+            })
+        }
+
+        fn ui_tree<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _device_id: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<mgo_core::UiNode>, BackendError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok(vec![]) })
+        }
+
+        fn inject_human_input<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _device_id: &'life1 str,
+            event: &'life2 HumanInputEvent,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BackendError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            let delay = self.inject_delay;
+            let ev = event.clone();
+            let rec = Arc::clone(&self.recorded);
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                rec.lock().expect("recorded lock").push(ev);
+                Ok(())
+            })
+        }
+
+        fn execute_action<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _device_id: &'life1 str,
+            _action: &'life2 Action,
+            _simulate_unknown: bool,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<mgo_core::ActionExecResult, BackendError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                Ok(mgo_core::ActionExecResult {
+                    unknown_outcome: false,
+                    detail: "ok".into(),
+                })
+            })
+        }
+
+        fn latency_stats<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _device_id: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = mgo_core::LatencyStats> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { mgo_core::LatencyStats::default() })
+        }
+    }
+
+    #[tokio::test]
+    async fn rest_human_input_preempts_at_0ms_and_auto_releases_and_ws_preserves_strict_fifo() {
+        let (frame_tx, _) = broadcast::channel::<mgo_core::FramePacket>(32);
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<HumanInputEvent>::new()));
+        let device = DeviceDescriptor {
+            id: "android:TEST-FIFO-01".into(),
+            name: "Test Android".into(),
+            platform: Platform::Android,
+            target_kind: TargetKind::AttachedPhone,
+            state: ConnectionState::Ready,
+            is_mock: false,
+            width: 576,
+            height: 1280,
+            node_id: "node-fifo-test".into(),
+            remote_peer_id: None,
+            capabilities: mgo_core::DeviceCapabilities {
+                video_stream: true,
+                screenshot_rgba: true,
+                ui_tree: true,
+                touch: true,
+                pointer: true,
+                keyboard: true,
+                text_input: true,
+                launch_app: true,
+                clipboard_readback: false,
+                human_preemption: true,
+            },
+            detail: None,
+            display_corner_radii_px: Some([54.4; 4]),
+        };
+
+        // Part A: 0ms REST preemption during a 250ms slow inject_human_input + automatic idle
+        // release back to Idle (while explicit POST /human/takeover remains latched).
+        let backend_slow = Arc::new(CompositeBackend::new(vec![Arc::new(
+            SlowOrderedInputBackend {
+                device: device.clone(),
+                inject_delay: Duration::from_millis(250),
+                tx: frame_tx.clone(),
+                recorded: Arc::clone(&recorded),
+            },
+        )]));
+        let cfg = DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            mock: false,
+            node_id: Some("node-fifo-test".into()),
+            node_name: "fifo-test".into(),
+            audit_path: None,
+            ..Default::default()
+        };
+        let mut state = AppState::from_config(&cfg).with_ws_human_idle_release_ms(180);
+        state.backend = backend_slow;
+        let daemon = start_daemon_with_state(cfg.clone(), state)
+            .await
+            .expect("start daemon for preemption test");
+        let base = daemon.base_url();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let sess: SessionView = http
+            .post(format!("{base}/api/v2/sessions"))
+            .json(&serde_json::json!({ "device_id": "android:TEST-FIFO-01" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let acq: SessionView = http
+            .post(format!(
+                "{base}/api/v2/sessions/{}/ai/acquire",
+                sess.session_id
+            ))
+            .json(&serde_json::json!({ "actor": "ai-preempt-test" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let lease_id = match acq.owner {
+            ControlOwner::Ai { lease_id, .. } => lease_id,
+            other => panic!("expected AI owner, got {other:?}"),
+        };
+
+        // Fire slow REST human_input in background (takes 250ms in backend).
+        let http_bg = http.clone();
+        let input_url = format!("{base}/api/v2/sessions/{}/human/input", sess.session_id);
+        let rest_task = tokio::spawn(async move {
+            http_bg
+                .post(input_url)
+                .json(&serde_json::json!({ "type": "pointer_down", "x": 100, "y": 200 }))
+                .send()
+                .await
+                .unwrap()
+        });
+
+        // After only 35ms (while backend inject_human_input is STILL in flight), an AI action
+        // MUST already be preempted with 409 HUMAN_CONTROL_ACTIVE (0ms preemption!).
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let ai_resp = http
+            .post(format!(
+                "{base}/api/v2/sessions/{}/ai/action",
+                sess.session_id
+            ))
+            .json(&serde_json::json!({
+                "lease_id": lease_id,
+                "expected_fence_epoch": acq.fence_epoch,
+                "operation_id": Uuid::new_v4(),
+                "action": Action::Home,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            ai_resp.status(),
+            reqwest::StatusCode::CONFLICT,
+            "AI action must be fenced immediately at 0ms while slow REST human_input is in flight"
+        );
+        let rest_res = rest_task.await.unwrap();
+        assert_eq!(rest_res.status(), reqwest::StatusCode::OK);
+
+        // Wait past the 180ms transient idle release timeout and verify ownership auto-decays to Idle!
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        let after_idle: SessionView = http
+            .get(format!("{base}/api/v2/sessions/{}", sess.session_id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            after_idle.owner,
+            ControlOwner::Idle,
+            "transient REST human input must auto-release to Idle instead of permanently locking AI"
+        );
+
+        // Contrast with explicit POST /human/takeover: must stay latched past 180ms!
+        let took: SessionView = http
+            .post(format!(
+                "{base}/api/v2/sessions/{}/human/takeover",
+                sess.session_id
+            ))
+            .json(&serde_json::json!({ "reason": "manual_takeover" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(matches!(took.owner, ControlOwner::Human { .. }));
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        let still_taken: SessionView = http
+            .get(format!("{base}/api/v2/sessions/{}", sess.session_id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            matches!(still_taken.owner, ControlOwner::Human { .. }),
+            "explicit POST /human/takeover must remain permanently latched"
+        );
+        daemon.shutdown().await;
+
+        // Part B: Bursting > WS_INPUT_QUEUE_CAPACITY (76 alternating Down/Up events) over WS
+        // must preserve 100% strict FIFO ordering with zero dropped or reordered events!
+        let fifo_recorded = Arc::new(std::sync::Mutex::new(Vec::<HumanInputEvent>::new()));
+        let backend_fifo = Arc::new(CompositeBackend::new(vec![Arc::new(
+            SlowOrderedInputBackend {
+                device: device.clone(),
+                inject_delay: Duration::from_millis(2),
+                tx: frame_tx.clone(),
+                recorded: Arc::clone(&fifo_recorded),
+            },
+        )]));
+        let mut fifo_state = AppState::from_config(&cfg);
+        fifo_state.backend = backend_fifo;
+        let fifo_daemon = start_daemon_with_state(cfg, fifo_state)
+            .await
+            .expect("start daemon for FIFO test");
+        let fifo_base = fifo_daemon.base_url();
+        let fifo_sess: SessionView = http
+            .post(format!("{fifo_base}/api/v2/sessions"))
+            .json(&serde_json::json!({ "device_id": "android:TEST-FIFO-01" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ws_url = format!(
+            "ws://{}/ws/v2/sessions/{}/mirror",
+            fifo_daemon.addr, fifo_sess.session_id
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("connect FIFO WS");
+        let _ = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap();
+
+        // Send 38 Down+Up pairs (76 events > WS_INPUT_QUEUE_CAPACITY=64).
+        let pairs = 38i32;
+        let mut expected = Vec::with_capacity((pairs * 2) as usize);
+        for i in 0..pairs {
+            let down = HumanInputEvent::PointerDown { x: i, y: i * 10 };
+            let up = HumanInputEvent::PointerUp { x: i, y: i * 10 };
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::to_string(&down).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::to_string(&up).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+            expected.push(down);
+            expected.push(up);
+        }
+
+        // Wait for the ordered worker to drain all 76 events.
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < wait_deadline {
+            if fifo_recorded.lock().unwrap().len() >= expected.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let actual = fifo_recorded.lock().unwrap().clone();
+        assert_eq!(
+            actual, expected,
+            "WS non-move events beyond WS_INPUT_QUEUE_CAPACITY must preserve strict FIFO ordering"
+        );
+
+        let _ = ws.close(None).await;
+        fifo_daemon.shutdown().await;
     }
 }
