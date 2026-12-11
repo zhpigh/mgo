@@ -1,21 +1,24 @@
-//! Independent per-phone floating window geometry, authentic macOS iPhone Mirroring outer
-//! hover-chrome layout, smart auto-staggered multi-window placement, and HiDPI-aware hit-testing.
+//! Independent per-phone floating window geometry, minimalist single-bezel upward-extending
+//! hover chrome, smart auto-staggered multi-window placement, and HiDPI-aware hit-testing.
 //!
-//! Geometry model:
+//! Geometry model (ZERO double-layered outer wrapper!):
 //! - Every connected phone owns its OWN independent frameless transparent floating window (NEVER
 //!   wrapping multiple phones inside one shared box).
-//! - Each window reserves a completely invisible outer gutter around its single floating rounded
-//!   phone bezel:
-//!   - Top outer header gutter: `OUTER_HEADER_HEIGHT` (`36.0` logical pt) strictly ABOVE the
-//!     phone bezel — ZERO pixel overlap with the phone video screen.
-//!   - Left / Right / Bottom outer shell margin: `OUTER_SHELL_MARGIN` (`8.0` logical pt).
-//! - When idle (`hover_chrome_alpha == 0.0`), only the pure floating rounded phone bezel is
-//!   visible; clicking anywhere inside the phone's `screen_rect` (including the very top status bar
-//!   / Dynamic Island pixel `y == screen_rect.y`) ALWAYS dispatches to the phone.
-//! - When hovering ONLY this window's top outer edge (or the subtle `OUTER_TOP_TRIGGER_LIP` strictly
-//!   along the top bezel rim above `screen_rect.y`), the dark translucent rounded outer shell and
-//!   external macOS traffic lights smoothly animate in around this phone without overlapping a
-//!   single pixel of its screen.
+//! - Outer left, right, and bottom margins are strictly `0.0pt` (`OUTER_SHELL_MARGIN == 0.0`):
+//!   the window width equals the single phone bezel width (`bezel_rect.x == 0.0`,
+//!   `bezel_rect.w == window_w`) and the bottom of the phone bezel touches the bottom of the
+//!   window (`bezel_rect.bottom() == window_h`).
+//! - ONLY the top reserves a `36.0pt` (`OUTER_HEADER_HEIGHT`) transparent header band strictly
+//!   above the phone bezel (`bezel_rect.y == 36.0`), with ZERO pixel overlap with `screen_rect`.
+//! - When idle (`hover_progress == 0.0`), ONLY the single sleek dark phone bezel (`x=0, y=36`,
+//!   uniform platform-accurate `bezel_radius`) is visible; clicking anywhere inside `screen_rect`
+//!   (including the very top status bar / Dynamic Island pixel `y == screen_rect.y`) ALWAYS
+//!   dispatches to the phone.
+//! - When hovering ONLY this window's top 36pt header band (or the `<= 5pt` top bezel trigger lip
+//!   strictly above `screen_rect.y`), the EXACT SAME SINGLE BEZEL smoothly extends upward from
+//!   `y = 36.0` to `y = 0.0` while its top corners interpolate from `bezel_radius` to a crisp
+//!   `12.0pt` macOS rounded square, its left/right/bottom edges & bottom corners NEVER move, and
+//!   the 3 macOS traffic lights fade in cleanly inside the newly extended 36pt top cap.
 
 use mgo_core::Platform;
 
@@ -53,13 +56,14 @@ impl Rect {
     }
 }
 
-/// Top outer header gutter strictly above the phone bezel in logical points.
+/// Top transparent header space strictly above the phone bezel in logical points.
 pub const OUTER_HEADER_HEIGHT: f32 = 36.0;
-/// Left, right, and bottom outer shell margin around the phone bezel in logical points.
-pub const OUTER_SHELL_MARGIN: f32 = 8.0;
-/// Crisp macOS standard titlebar top corner radius for the outer hover shell (`12.0pt`).
-/// Intentionally small and independent of the phone display corner radius so the top header bar
-/// stays clean and never curves around or crowds the top-left red close button.
+/// Left, right, and bottom outer wrapper margin in logical points (`0.0pt` — single seamless
+/// phone bezel with ZERO second outer wrapper layer around the sides or bottom).
+pub const OUTER_SHELL_MARGIN: f32 = 0.0;
+/// Crisp macOS standard titlebar top corner radius when the single bezel extends upward on top
+/// hover (`12.0pt`). Intentionally small and independent of the phone display corner radius so
+/// the extended top cap stays clean and never crowds the top-left red close button.
 pub const OUTER_SHELL_TOP_RADIUS: f32 = 12.0;
 /// Subtle top-edge reveal/hysteresis lip along the top bezel rim strictly ABOVE `screen_rect.y`.
 /// Strictly smaller than `BEZEL_PAD` (`6.0pt`) so it NEVER intersects any phone screen pixel.
@@ -183,20 +187,39 @@ pub enum HeaderAction {
     DragWindow,
 }
 
-/// Geometry of the external macOS iPhone Mirroring hover shell & top traffic-light header
-/// for a single independent floating phone window.
+/// Animated single unified bezel silhouette at a given `hover_progress` (`0.0..=1.0`).
 ///
-/// The outer shell uses asymmetric vertical corners just like Apple iPhone Mirroring:
-/// - Top-left & top-right: crisp macOS standard window titlebar radius (`<= 12.0pt`).
-/// - Bottom-left & bottom-right: smoothly concentric with the phone bottom bezel
-///   (`bezel_radius + OUTER_SHELL_MARGIN`).
+/// - `hover_progress == 0.0` (idle): exact bare phone bezel (`x=0, y=36, w=window_w, h=window_h-36`)
+///   with uniform `bezel_radius` on all 4 corners.
+/// - `hover_progress == 1.0` (hover-extended): the exact same single bezel extended smoothly upward
+///   to `y=0` (`x=0, y=0, w=window_w, h=window_h`) with crisp `12.0pt` top corners and unchanged
+///   `bezel_radius` bottom corners.
+/// - Left edge (`x=0`), right edge (`w=window_w`), bottom edge (`bottom=window_h`), and bottom
+///   corner radii NEVER move during animation!
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UnifiedBezelGeometry {
+    pub rect: Rect,
+    pub radii: CornerRadii,
+    /// Height of the newly extended top cap strictly above the idle phone bezel top (`0.0..=36.0pt`).
+    pub extended_cap_h: f32,
+}
+
+/// Geometry of the single upward-extending phone bezel hover chrome & top traffic-light cap
+/// for one independent floating phone window.
 ///
-/// Every header rect and button is guaranteed to sit strictly above the phone bezel and
-/// have ZERO pixel intersection with `screen_rect`.
+/// When extended (`hover_progress == 1.0`), this single unified bezel spans `shell_rect`
+/// (`x=0, y=0, w=window_w, h=window_h`) with asymmetric vertical corners:
+/// - Top-left & top-right: crisp macOS titlebar radius (`<= 12.0pt`).
+/// - Bottom-left & bottom-right: exact phone `bezel_radius` (100% continuous, ZERO second layer).
+///
+/// Every header rect and traffic-light button sits strictly above `bezel_rect.y` and has
+/// ZERO pixel intersection with `screen_rect`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OuterChromeLayout {
     pub shell_rect: Rect,
     pub shell_radii: CornerRadii,
+    pub bezel_rect: Rect,
+    pub bezel_radius: f32,
     pub header_rect: Rect,
     pub top_trigger_lip: Rect,
     pub close_button: CircleButton,
@@ -206,14 +229,38 @@ pub struct OuterChromeLayout {
 }
 
 impl OuterChromeLayout {
-    /// Returns the top corner radius (top-left == top-right, crisp macOS titlebar curve `<= 12.0pt`).
+    /// Returns the top corner radius when fully extended (`top_left == top_right <= 12.0pt`).
     pub fn top_corner_radius(&self) -> f32 {
         self.shell_radii.top_left
     }
 
-    /// Returns the bottom corner radius (bottom-left == bottom-right, concentric with phone bottom bezel).
+    /// Returns the bottom corner radius (`bottom_left == bottom_right == bezel_radius`).
     pub fn bottom_corner_radius(&self) -> f32 {
         self.shell_radii.bottom_left
+    }
+
+    /// Computes the single unified bezel rectangle and 4-corner radii at `hover_progress`
+    /// (`0.0` = bare idle phone bezel, `1.0` = smoothly upward-extended bezel with 36pt top cap).
+    pub fn unified_bezel_at(&self, hover_progress: f32) -> UnifiedBezelGeometry {
+        let p = hover_progress.clamp(0.0, 1.0);
+        let extended_top = self.bezel_rect.y + (self.shell_rect.y - self.bezel_rect.y) * p;
+        let extended_bottom = self.bezel_rect.bottom();
+        let extended_h = (extended_bottom - extended_top).max(0.0);
+        let extended_cap_h = (self.bezel_rect.y - extended_top).max(0.0);
+
+        let top_r = self.bezel_radius + (self.shell_radii.top_left - self.bezel_radius) * p;
+        let bottom_r = self.bezel_radius;
+
+        UnifiedBezelGeometry {
+            rect: Rect {
+                x: self.bezel_rect.x,
+                y: extended_top,
+                w: self.bezel_rect.w,
+                h: extended_h,
+            },
+            radii: CornerRadii::symmetric_vertical(top_r, bottom_r),
+            extended_cap_h,
+        }
     }
 
     /// Returns `true` iff `(lx, ly)` lies inside the asymmetric 4-corner rounded outer shell silhouette.
@@ -431,11 +478,12 @@ pub fn compute_screen_corner_radius(
 }
 
 /// Computes the 0-device waiting placeholder bezel silhouette `(rect, bezel_radius)` beneath the
-/// external `36pt` outer header gutter so `layout.rs` and `renderer.rs` stay geometrically identical.
+/// external `36pt` top header space (`x=0, y=36, w=viewport_w, h=viewport_h-36`) so `layout.rs`
+/// and `renderer.rs` stay geometrically identical.
 pub fn placeholder_bezel_geometry(viewport_w: f32, viewport_h: f32) -> (Rect, f32) {
     let header_h = OUTER_HEADER_HEIGHT.min((viewport_h * 0.25).max(0.0));
-    let bw = (viewport_w - OUTER_SHELL_MARGIN * 2.0).max(48.0);
-    let bh = (viewport_h - header_h - OUTER_SHELL_MARGIN).max(80.0);
+    let bw = (viewport_w - OUTER_SHELL_MARGIN * 2.0).max(0.0);
+    let bh = (viewport_h - header_h - OUTER_SHELL_MARGIN).max(0.0);
     let screen_short = (bw.min(bh) - BEZEL_PAD * 2.0).max(16.0);
     let screen_r = compute_screen_corner_radius(screen_short, Some(Platform::Ios), false);
     let bezel_r = (screen_r + BEZEL_PAD).min(bw.min(bh) * 0.5);
@@ -478,9 +526,9 @@ pub fn monitor_work_area_bounds(monitor_logical_w: f32, monitor_logical_h: f32) 
 }
 
 /// Computes the ideal tight native window logical size `(width, height)` for a single independent
-/// phone window (or the 0-device waiting placeholder when `spec` is `None`), reserving the
-/// invisible `36pt` top outer header gutter and `8pt` left/right/bottom margins while matching
-/// the phone's exact aspect ratio.
+/// phone window (or the 0-device waiting placeholder when `spec` is `None`), reserving ONLY the
+/// invisible `36pt` top header space strictly above the phone bezel (`0pt` left/right/bottom
+/// wrapper margins) while matching the phone's exact aspect ratio.
 pub fn compute_ideal_window_size(
     spec: Option<&TileSpec>,
     monitor_logical_w: f32,
@@ -714,32 +762,27 @@ pub fn compute_window_layout(
     };
 
     let header_h = OUTER_HEADER_HEIGHT.min((viewport_h * 0.25).max(0.0));
-    let avail_w = (viewport_w - OUTER_SHELL_MARGIN * 2.0).max(32.0);
-    let avail_h = (viewport_h - header_h - OUTER_SHELL_MARGIN).max(32.0);
+    let bezel_rect = Rect {
+        x: OUTER_SHELL_MARGIN,
+        y: header_h,
+        w: (viewport_w - OUTER_SHELL_MARGIN * 2.0).max(0.0),
+        h: (viewport_h - header_h - OUTER_SHELL_MARGIN).max(0.0),
+    };
 
     let dev_w = spec.device_width.max(1);
     let dev_h = spec.device_height.max(1);
     let (screen_w, screen_h) = fit_aspect(
-        (avail_w - BEZEL_PAD * 2.0).max(16.0),
-        (avail_h - BEZEL_PAD * 2.0).max(16.0),
+        (bezel_rect.w - BEZEL_PAD * 2.0).max(16.0),
+        (bezel_rect.h - BEZEL_PAD * 2.0).max(16.0),
         dev_w as f32,
         dev_h as f32,
     );
 
-    let bezel_w = screen_w + BEZEL_PAD * 2.0;
-    let bezel_h = screen_h + BEZEL_PAD * 2.0;
-    let bezel_x = OUTER_SHELL_MARGIN + ((avail_w - bezel_w) * 0.5).max(0.0);
-    let bezel_y = header_h + ((avail_h - bezel_h) * 0.5).max(0.0);
-
-    let bezel_rect = Rect {
-        x: bezel_x,
-        y: bezel_y,
-        w: bezel_w,
-        h: bezel_h,
-    };
+    let screen_x = bezel_rect.x + ((bezel_rect.w - screen_w) * 0.5).max(0.0);
+    let screen_y = bezel_rect.y + ((bezel_rect.h - screen_h) * 0.5).max(0.0);
     let screen_rect = Rect {
-        x: bezel_x + BEZEL_PAD,
-        y: bezel_y + BEZEL_PAD,
+        x: screen_x,
+        y: screen_y,
         w: screen_w,
         h: screen_h,
     };
@@ -759,10 +802,10 @@ pub fn compute_window_layout(
         h: approval_pill_h,
     };
 
-    // Platform-accurate inner display corner radius + smoothly concentric outer metallic bezel.
+    // Platform-accurate inner display corner radius + smoothly concentric single phone bezel.
     let screen_radius =
         compute_screen_corner_radius(screen_w.min(screen_h), spec.platform, spec.is_desktop);
-    let bezel_radius = (screen_radius + BEZEL_PAD).min(bezel_w.min(bezel_h) * 0.5);
+    let bezel_radius = (screen_radius + BEZEL_PAD).min(bezel_rect.w.min(bezel_rect.h) * 0.5);
 
     let tile = TileLayout {
         device_id: spec.device_id.clone(),
@@ -802,9 +845,9 @@ fn build_empty_outer_chrome(viewport_w: f32, viewport_h: f32) -> OuterChromeLayo
         h: header_h,
     };
     let top_trigger_lip = Rect {
-        x: shell_rect.x + OUTER_SHELL_MARGIN,
-        y: header_rect.bottom(),
-        w: (shell_rect.w - OUTER_SHELL_MARGIN * 2.0).max(0.0),
+        x: placeholder_rect.x,
+        y: placeholder_rect.y,
+        w: placeholder_rect.w,
         h: OUTER_TOP_TRIGGER_LIP.min(placeholder_rect.h * 0.2),
     };
     let (close_button, minimize_button, zoom_button, traffic_light_cluster_rect) =
@@ -813,6 +856,8 @@ fn build_empty_outer_chrome(viewport_w: f32, viewport_h: f32) -> OuterChromeLayo
     OuterChromeLayout {
         shell_rect,
         shell_radii,
+        bezel_rect: placeholder_rect,
+        bezel_radius: placeholder_bezel_radius,
         header_rect,
         top_trigger_lip,
         close_button,
@@ -828,6 +873,8 @@ fn build_outer_chrome_for_tile(
     header_h: f32,
     tile: &TileLayout,
 ) -> OuterChromeLayout {
+    // Single seamless bezel extending strictly upward to y = 0.0 on hover;
+    // left/right/bottom match tile.bezel_rect identically (OUTER_SHELL_MARGIN == 0.0).
     let shell_x = (tile.bezel_rect.x - OUTER_SHELL_MARGIN).max(0.0);
     let shell_y = (tile.bezel_rect.y - header_h).max(0.0);
     let shell_r = (tile.bezel_rect.right() + OUTER_SHELL_MARGIN).min(viewport_w);
@@ -839,10 +886,9 @@ fn build_outer_chrome_for_tile(
         h: (shell_b - shell_y).max(0.0),
     };
 
-    // Asymmetric Apple iPhone Mirroring outer wrapper corners:
-    // - Top-left & top-right: crisp macOS window titlebar corner (<= 12.0pt).
-    // - Bottom-left & bottom-right: smoothly concentric with the phone bottom bezel
-    //   (`tile.bezel_radius + OUTER_SHELL_MARGIN == tile.screen_radius + BEZEL_PAD + OUTER_SHELL_MARGIN`).
+    // Fully extended unified bezel corners:
+    // - Top-left & top-right: crisp macOS 12.0pt small rounded square.
+    // - Bottom-left & bottom-right: exact phone `bezel_radius` (100% continuous, zero seam).
     let shell_radii = compute_outer_shell_radii(shell_rect, tile.bezel_radius);
 
     // Strictly above the phone's bezel_rect.y (and therefore >= BEZEL_PAD above screen_rect.y).
@@ -869,6 +915,8 @@ fn build_outer_chrome_for_tile(
     OuterChromeLayout {
         shell_rect,
         shell_radii,
+        bezel_rect: tile.bezel_rect,
+        bezel_radius: tile.bezel_radius,
         header_rect,
         top_trigger_lip,
         close_button,
@@ -878,19 +926,16 @@ fn build_outer_chrome_for_tile(
     }
 }
 
-/// Computes asymmetric 4-corner radii for the dark translucent outer hover wrapper shell:
-/// - Top corners: crisp macOS standard window titlebar radius (`OUTER_SHELL_TOP_RADIUS = 12.0pt`).
-/// - Bottom corners: smoothly concentric with the phone bottom bezel (`bezel_radius + OUTER_SHELL_MARGIN`).
+/// Computes fully-extended 4-corner radii for the single unified upward-extending phone bezel:
+/// - Top corners: crisp macOS standard titlebar radius (`OUTER_SHELL_TOP_RADIUS = 12.0pt`).
+/// - Bottom corners: exact phone `bezel_radius` (100% continuous with the idle phone bezel).
 fn compute_outer_shell_radii(shell_rect: Rect, bezel_radius: f32) -> CornerRadii {
     let top_cap = (shell_rect.w * 0.25).min(shell_rect.h * 0.25).max(0.0);
     let top_radius = OUTER_SHELL_TOP_RADIUS.min(top_cap);
-    let bottom_cap = (shell_rect.w * 0.35)
+    let bottom_cap = (shell_rect.w * 0.5)
         .min((shell_rect.h - top_radius).max(0.0))
-        .min(shell_rect.h * 0.35)
         .max(0.0);
-    let bottom_radius = (bezel_radius + OUTER_SHELL_MARGIN)
-        .max(top_radius)
-        .min(bottom_cap);
+    let bottom_radius = (bezel_radius + OUTER_SHELL_MARGIN).min(bottom_cap);
     CornerRadii::symmetric_vertical(top_radius, bottom_radius)
 }
 
@@ -1043,12 +1088,18 @@ mod tests {
         let tile = wl.tile.as_ref().expect("single phone tile");
         let chrome = &wl.chrome;
 
-        // Exact 36pt top outer header strictly above the phone bezel and 8pt left/right/bottom margins.
-        assert!((chrome.header_rect.h - OUTER_HEADER_HEIGHT).abs() < 0.5);
-        assert!((tile.bezel_rect.y - OUTER_HEADER_HEIGHT).abs() < 0.5);
-        assert!((tile.bezel_rect.x - OUTER_SHELL_MARGIN).abs() < 1.0);
-        assert!(((w - tile.bezel_rect.right()) - OUTER_SHELL_MARGIN).abs() < 1.0);
-        assert!(((h - tile.bezel_rect.bottom()) - OUTER_SHELL_MARGIN).abs() < 1.0);
+        // Exact 36pt top transparent header space strictly above the phone bezel and
+        // ZERO left/right/bottom outer wrapper margins (single seamless bezel!).
+        assert_eq!(OUTER_SHELL_MARGIN, 0.0);
+        assert!((chrome.header_rect.h - OUTER_HEADER_HEIGHT).abs() < 1e-4);
+        assert!((tile.bezel_rect.y - OUTER_HEADER_HEIGHT).abs() < 1e-4);
+        assert_eq!(tile.bezel_rect.x, 0.0);
+        assert!((tile.bezel_rect.w - w).abs() < 1e-4);
+        assert!((tile.bezel_rect.bottom() - h).abs() < 1e-4);
+        assert_eq!(chrome.shell_rect.x, 0.0);
+        assert_eq!(chrome.shell_rect.y, 0.0);
+        assert!((chrome.shell_rect.w - w).abs() < 1e-4);
+        assert!((chrome.shell_rect.h - h).abs() < 1e-4);
 
         let expected_aspect = 1170.0 / 2532.0;
         let actual_aspect = tile.screen_rect.w / tile.screen_rect.h;
@@ -1435,25 +1486,24 @@ mod tests {
                 );
                 assert_eq!(wl.chrome.top_corner_radius(), r.top_left);
 
-                // Bottom-left & bottom-right corners MUST stay smoothly concentric with the phone
-                // bottom bezel (`bezel_radius + OUTER_SHELL_MARGIN == screen_radius + BEZEL_PAD + OUTER_SHELL_MARGIN`)!
+                // Bottom-left & bottom-right corners MUST stay exact phone `bezel_radius`
+                // (`screen_radius + BEZEL_PAD`, with ZERO outer wrapper margin -> 100% continuous!).
+                assert_eq!(OUTER_SHELL_MARGIN, 0.0);
                 assert_eq!(r.bottom_left, r.bottom_right);
-                let expected_bottom = tile.bezel_radius + OUTER_SHELL_MARGIN;
                 assert!(
-                    (r.bottom_left - expected_bottom).abs() < 1e-3,
-                    "{} on {mon_w}x{mon_h}: bottom radius {} != concentric {}",
+                    (r.bottom_left - tile.bezel_radius).abs() < 1e-4,
+                    "{} on {mon_w}x{mon_h}: bottom radius {} != exact bezel_radius {}",
                     spec.device_id,
                     r.bottom_left,
-                    expected_bottom
+                    tile.bezel_radius
                 );
                 assert!(
-                    (r.bottom_left - (tile.screen_radius + BEZEL_PAD + OUTER_SHELL_MARGIN)).abs()
-                        < 1e-3,
-                    "{} on {mon_w}x{mon_h}: bottom radius must equal screen_radius + BEZEL_PAD + OUTER_SHELL_MARGIN",
+                    (r.bottom_left - (tile.screen_radius + BEZEL_PAD)).abs() < 1e-3,
+                    "{} on {mon_w}x{mon_h}: bottom radius must equal screen_radius + BEZEL_PAD",
                     spec.device_id
                 );
                 assert!(
-                    r.bottom_left > r.top_left + 10.0,
+                    r.bottom_left > r.top_left + 7.5,
                     "{} on {mon_w}x{mon_h}: bottom radius {} should be organically larger than crisp top {}",
                     spec.device_id,
                     r.bottom_left,
@@ -1464,6 +1514,84 @@ mod tests {
                 assert_eq!(
                     r.to_wgsl_vec4(),
                     [r.top_right, r.bottom_right, r.top_left, r.bottom_left]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn single_unified_bezel_extends_upward_smoothly_with_zero_side_or_bottom_outer_layer() {
+        let cases: [Option<TileSpec>; 5] = [
+            Some(sample_phone("ios:15pro", 1179, 2556)),
+            Some(sample_phone("android:oppo", 1080, 2412)),
+            Some(sample_phone("harmony:mate", 1260, 2720)),
+            Some(TileSpec {
+                device_id: "desktop:mac".to_string(),
+                device_width: 1440,
+                device_height: 900,
+                platform: Some(Platform::Macos),
+                is_desktop: true,
+            }),
+            None, // 0-device waiting placeholder
+        ];
+
+        assert_eq!(OUTER_SHELL_MARGIN, 0.0);
+        for spec in &cases {
+            let (vw, vh) = compute_ideal_window_size(spec.as_ref(), 1440.0, 900.0);
+            let wl = compute_window_layout(vw, vh, spec.as_ref());
+            let chrome = &wl.chrome;
+
+            // Single-bezel geometry: ZERO left/right/bottom outer margin!
+            assert_eq!(chrome.bezel_rect.x, 0.0);
+            assert!((chrome.bezel_rect.w - vw).abs() < 1e-4);
+            assert!((chrome.bezel_rect.y - OUTER_HEADER_HEIGHT).abs() < 1e-4);
+            assert!((chrome.bezel_rect.bottom() - vh).abs() < 1e-4);
+
+            // At progress == 0.0 (idle): exact bare phone bezel with uniform bezel_radius on all 4 corners.
+            let idle = chrome.unified_bezel_at(0.0);
+            assert_eq!(idle.rect, chrome.bezel_rect);
+            assert_eq!(idle.radii, CornerRadii::uniform(chrome.bezel_radius));
+            assert_eq!(idle.extended_cap_h, 0.0);
+
+            // Mid-flight interpolation (0.25, 0.5, 0.75): left/right/bottom & bottom corners NEVER move!
+            for p in [0.25_f32, 0.5, 0.75] {
+                let mid = chrome.unified_bezel_at(p);
+                let expected_top = chrome.bezel_rect.y * (1.0 - p);
+                let expected_top_r =
+                    chrome.bezel_radius + (OUTER_SHELL_TOP_RADIUS - chrome.bezel_radius) * p;
+                assert_eq!(mid.rect.x, 0.0);
+                assert!((mid.rect.w - vw).abs() < 1e-4);
+                assert!((mid.rect.bottom() - vh).abs() < 1e-4);
+                assert!((mid.rect.y - expected_top).abs() < 1e-4);
+                assert!((mid.extended_cap_h - (OUTER_HEADER_HEIGHT * p)).abs() < 1e-4);
+                assert!((mid.radii.top_left - expected_top_r).abs() < 1e-4);
+                assert!((mid.radii.top_right - expected_top_r).abs() < 1e-4);
+                assert!((mid.radii.bottom_left - chrome.bezel_radius).abs() < 1e-4);
+                assert!((mid.radii.bottom_right - chrome.bezel_radius).abs() < 1e-4);
+            }
+
+            // At progress == 1.0 (fully extended): top reaches y == 0.0 with 12.0pt top corners,
+            // bottom stays exact bezel_radius, and x/w/bottom remain 100% identical!
+            let full = chrome.unified_bezel_at(1.0);
+            assert_eq!(full.rect.x, 0.0);
+            assert_eq!(full.rect.y, 0.0);
+            assert!((full.rect.w - vw).abs() < 1e-4);
+            assert!((full.rect.h - vh).abs() < 1e-4);
+            assert!((full.rect.bottom() - vh).abs() < 1e-4);
+            assert!((full.extended_cap_h - OUTER_HEADER_HEIGHT).abs() < 1e-4);
+            assert!((full.radii.top_left - OUTER_SHELL_TOP_RADIUS).abs() < 1e-4);
+            assert!((full.radii.top_right - OUTER_SHELL_TOP_RADIUS).abs() < 1e-4);
+            assert!((full.radii.bottom_left - chrome.bezel_radius).abs() < 1e-4);
+            assert!((full.radii.bottom_right - chrome.bezel_radius).abs() < 1e-4);
+
+            // Screen rect stays strictly below bezel_rect.y + BEZEL_PAD with zero shift.
+            if let Some(tile) = wl.tile.as_ref() {
+                assert!(tile.screen_rect.y >= OUTER_HEADER_HEIGHT + BEZEL_PAD - 1e-3);
+                assert!(!chrome.header_rect.intersects(tile.screen_rect));
+                assert!(
+                    !chrome
+                        .traffic_light_cluster_rect
+                        .intersects(tile.screen_rect)
                 );
             }
         }
