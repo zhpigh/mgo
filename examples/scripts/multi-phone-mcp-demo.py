@@ -3,7 +3,7 @@
 """Unified multi-phone AI Harness MCP demo script (zero external dependencies).
 
 Demonstrates an end-to-end multi-device AI Harness workflow strictly through
-`mgo mcp` (stdio JSON-RPC 2.0 14-tool interface):
+`mgo mcp` (stdio JSON-RPC 2.0 17-tool interface):
   1. Runs `mgo doctor --json` preflight check.
   2. Spawns an isolated loopback `mgo daemon --mock --mock-devices 3` (with `--mock`)
      or connects to a running daemon (`--daemon-url` for real USB/Wi-Fi/paired devices).
@@ -309,10 +309,10 @@ def main() -> int:
         else:
             wait_for_daemon_health(daemon_url, timeout_s=5.0)
 
-        # Step 3: Drive everything strictly via `mgo mcp` (stdio JSON-RPC 2.0 14 tools)
+        # Step 3: Drive everything strictly via `mgo mcp` (stdio JSON-RPC 2.0 17 tools)
         with McpClient(mgo_bin, daemon_url) as mcp:
             tools = mcp.rpc("tools/list", {})["result"]["tools"]
-            assert len(tools) == 14, f"expected 14 MCP tools, got {len(tools)}"
+            assert len(tools) == 17, f"expected 17 MCP tools, got {len(tools)}"
             tool_names = [t["name"] for t in tools]
 
             # Discover devices & open 3 independent sessions
@@ -322,10 +322,33 @@ def main() -> int:
             for idx, dev in enumerate(targets):
                 sess = mcp.call_tool("mgo_open_session", {"device_id": dev["id"]})
                 sid = sess["session_id"]
-                obs = mcp.call_tool("mgo_observe", {"session_id": sid})
-                assert obs["width"] > 0 and obs["height"] > 0 and obs.get("png_base64"), (
-                    f"invalid observe snapshot on {dev['id']}"
+                obs_raw = mcp.call_tool_raw("mgo_observe", {"session_id": sid})
+                assert not obs_raw.get("isError"), f"mgo_observe failed on {dev['id']}: {obs_raw}"
+                obs_content = obs_raw.get("content", [])
+                img_blocks = [
+                    c for c in obs_content
+                    if isinstance(c, dict)
+                    and c.get("type") == "image"
+                    and c.get("mimeType") == "image/png"
+                    and c.get("data")
+                ]
+                assert len(img_blocks) == 1, (
+                    f"expected native MCP image/png content block on {dev['id']}: {obs_content}"
                 )
+                text_blocks = [
+                    c for c in obs_content
+                    if isinstance(c, dict) and c.get("type") == "text"
+                ]
+                assert len(text_blocks) == 1 and "png_base64" not in text_blocks[0].get("text", ""), (
+                    f"mgo_observe text block must omit png_base64 on {dev['id']}"
+                )
+                obs = obs_raw["structuredContent"]
+                assert (
+                    obs["width"] > 0
+                    and obs["height"] > 0
+                    and obs.get("has_screenshot") is True
+                    and "png_base64" not in obs
+                ), f"invalid observe snapshot on {dev['id']}: {obs}"
                 acq = mcp.call_tool(
                     "mgo_ai_acquire",
                     {"session_id": sid, "actor": f"ai-harness-worker-{idx + 1}"},

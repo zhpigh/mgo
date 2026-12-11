@@ -5,7 +5,7 @@ Starts a real non-mock `mgo daemon` on an ephemeral loopback port and an isolate
 floating Cocoa scratch window (`macos-scratch-window.swift`), then drives ONLY the
 scratch window through all three AI harness surfaces:
   1. CLI (`mgo doctor --json`, `mgo sessions`, `mgo observe`, `mgo action --json`, `mgo takeover/release`, `mgo audit`)
-  2. MCP stdio JSON-RPC 2.0 (`mgo mcp` 14-tool interface)
+  2. MCP stdio JSON-RPC 2.0 (`mgo mcp` 17-tool interface)
   3. Direct REST cross-session 0ms human preemption (S1 human/input preempts S2 AI)
 
 Never touches any user application and cleanly closes both scratch window and daemon on exit.
@@ -232,7 +232,7 @@ def main() -> int:
             init = mcp_rpc(1, "initialize", {})
             assert init["result"]["serverInfo"]["name"] == "mgo-mcp"
             tools = mcp_rpc(2, "tools/list", {})["result"]["tools"]
-            assert len(tools) == 14
+            assert len(tools) == 17
 
             mcp_devs = mcp_tool(3, "mgo_devices", {})["devices"]
             assert any(d["id"] == DEVICE_ID and not d["is_mock"] for d in mcp_devs)
@@ -240,8 +240,20 @@ def main() -> int:
             mcp_sess = mcp_tool(4, "mgo_open_session", {"device_id": DEVICE_ID})
             mcp_sid = mcp_sess["session_id"]
 
-            mcp_obs = mcp_tool(5, "mgo_observe", {"session_id": mcp_sid})
-            assert mcp_obs["is_mock"] is False and mcp_obs["width"] == mac_dev["width"]
+            mcp_obs_res = mcp_rpc(5, "tools/call", {"name": "mgo_observe", "arguments": {"session_id": mcp_sid}})["result"]
+            assert not mcp_obs_res.get("isError"), f"mgo_observe failed: {mcp_obs_res}"
+            assert any(
+                c.get("type") == "image" and c.get("mimeType") == "image/png" and c.get("data")
+                for c in mcp_obs_res.get("content", [])
+                if isinstance(c, dict)
+            ), f"expected native MCP image/png content block: {mcp_obs_res}"
+            mcp_obs = mcp_obs_res["structuredContent"]
+            assert (
+                mcp_obs["is_mock"] is False
+                and mcp_obs["width"] == mac_dev["width"]
+                and mcp_obs.get("has_screenshot") is True
+                and "png_base64" not in mcp_obs
+            )
 
             mcp_acq = mcp_tool(6, "mgo_ai_acquire", {"session_id": mcp_sid, "actor": "mcp-a1-real"})
             mcp_lease = mcp_acq["owner"]["lease_id"]

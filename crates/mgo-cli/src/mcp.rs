@@ -23,6 +23,29 @@ struct JsonRpcResponse {
     error: Option<Value>,
 }
 
+struct ToolCallOutput {
+    content: Vec<Value>,
+    structured_content: Value,
+}
+
+impl ToolCallOutput {
+    fn text_json(val: Value) -> Self {
+        let text = serde_json::to_string_pretty(&val).unwrap_or_default();
+        Self {
+            content: vec![json!({ "type": "text", "text": text })],
+            structured_content: val,
+        }
+    }
+
+    fn compact_text_json(val: Value) -> Self {
+        let text = serde_json::to_string(&val).unwrap_or_default();
+        Self {
+            content: vec![json!({ "type": "text", "text": text })],
+            structured_content: val,
+        }
+    }
+}
+
 pub async fn run_mcp_server(daemon_url: String) -> Result<(), String> {
     let base = daemon_url.trim_end_matches('/').to_string();
     let http = reqwest::Client::builder()
@@ -93,12 +116,12 @@ pub async fn handle_jsonrpc_line(http: &reqwest::Client, base: &str, raw: &str) 
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             match dispatch_tool(http, base, name, args).await {
-                Ok(val) => JsonRpcResponse {
+                Ok(out) => JsonRpcResponse {
                     jsonrpc: "2.0",
                     id,
                     result: Some(json!({
-                        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }],
-                        "structuredContent": val
+                        "content": out.content,
+                        "structuredContent": out.structured_content
                     })),
                     error: None,
                 },
@@ -141,6 +164,20 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "mgo_close_session",
+            "description": "Close an open control/observation session (DELETE /api/v2/sessions/{session_id}) and immediately release any associated stream or AI lease",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "UUID of the session to close"
+                    }
+                },
+                "required": ["session_id"]
+            }
+        }),
+        json!({
             "name": "mgo_session_status",
             "description": "Inspect current session owner (idle/ai/human) and monotonic fence_epoch",
             "inputSchema": {
@@ -151,16 +188,39 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "mgo_observe",
-            "description": "Read-only screenshot (PNG base64) + UI tree snapshot; safe even while human holds control",
+            "description": "Read-only screenshot (returned as a native MCP image/png content block) + compact JSON metadata & UI tree; safe even while human holds control",
             "inputSchema": {
                 "type": "object",
-                "properties": { "session_id": { "type": "string" } },
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "UUID of the open session"
+                    },
+                    "include_screenshot": {
+                        "type": "boolean",
+                        "description": "Include native image/png MCP content block (default: true; set false for metadata + UI tree only)"
+                    }
+                },
+                "required": ["session_id"]
+            }
+        }),
+        json!({
+            "name": "mgo_ui_tree",
+            "description": "Fast read-only structured UI accessibility tree inspection without returning a screenshot image block (preserves LLM vision context)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "UUID of the open session"
+                    }
+                },
                 "required": ["session_id"]
             }
         }),
         json!({
             "name": "mgo_ai_acquire",
-            "description": "Acquire an AI control lease; fails closed with HUMAN_CONTROL_ACTIVE if human holds control",
+            "description": "Acquire an AI control lease; fails closed with HUMAN_CONTROL_ACTIVE if human holds control or LEASE_REQUIRED if another AI session holds the device",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -171,19 +231,166 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "mgo_action",
-            "description": "Execute a fenced, idempotent AI action (tap/swipe/key/text/launch_app/home/back); returns Sent, NotSent, or permanently sealed OutcomeUnknown",
+            "name": "mgo_ai_release",
+            "description": "Release an active AI control lease back to Idle (calls POST /api/v2/sessions/{session_id}/ai/release when supported by daemon, or reports/closes cleanly without disturbing human control)",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "session_id": { "type": "string" },
-                    "lease_id": { "type": "string" },
-                    "expected_fence_epoch": { "type": "integer" },
-                    "operation_id": { "type": "string" },
-                    "action": { "type": "object" },
-                    "app_id": { "type": "string" },
-                    "approval_token": { "type": "object" },
-                    "simulate_unknown_outcome": { "type": "boolean" }
+                    "session_id": {
+                        "type": "string",
+                        "description": "UUID of the session holding the AI lease"
+                    },
+                    "close_on_unsupported": {
+                        "type": "boolean",
+                        "description": "If daemon does not expose /ai/release yet, close the session via DELETE to release the device immediately (default: false)"
+                    }
+                },
+                "required": ["session_id"]
+            }
+        }),
+        json!({
+            "name": "mgo_action",
+            "description": "Execute a fenced, idempotent AI action (tap, swipe, key, text, launch_app, home, back, wait, clipboard_read); returns Sent, NotSent, or permanently sealed OutcomeUnknown",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "UUID of the open session"
+                    },
+                    "lease_id": {
+                        "type": "string",
+                        "description": "Optional active AI lease UUID (auto-acquired if omitted)"
+                    },
+                    "expected_fence_epoch": {
+                        "type": "integer",
+                        "description": "Optional monotonic fence_epoch matching the active lease (auto-acquired if omitted)"
+                    },
+                    "operation_id": {
+                        "type": "string",
+                        "description": "Optional idempotency UUID for deduplicated retries (auto-generated if omitted)"
+                    },
+                    "action": {
+                        "description": "Tagged action object specifying the control operation to perform",
+                        "oneOf": [
+                            {
+                                "type": "object",
+                                "title": "Tap",
+                                "description": "Tap or click at device display coordinates (x, y)",
+                                "properties": {
+                                    "kind": { "type": "string", "const": "tap" },
+                                    "x": { "type": "integer", "description": "Horizontal pixel coordinate" },
+                                    "y": { "type": "integer", "description": "Vertical pixel coordinate" }
+                                },
+                                "required": ["kind", "x", "y"],
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "object",
+                                "title": "Swipe",
+                                "description": "Swipe or drag gesture from (x1, y1) to (x2, y2) over duration_ms",
+                                "properties": {
+                                    "kind": { "type": "string", "const": "swipe" },
+                                    "x1": { "type": "integer", "description": "Start horizontal pixel coordinate" },
+                                    "y1": { "type": "integer", "description": "Start vertical pixel coordinate" },
+                                    "x2": { "type": "integer", "description": "End horizontal pixel coordinate" },
+                                    "y2": { "type": "integer", "description": "End vertical pixel coordinate" },
+                                    "duration_ms": { "type": "integer", "minimum": 1, "description": "Gesture duration in milliseconds (e.g. 250)" }
+                                },
+                                "required": ["kind", "x1", "y1", "x2", "y2", "duration_ms"],
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "object",
+                                "title": "Key",
+                                "description": "Press a named navigation, system, or keyboard key (e.g. Back, Home, AppSwitch, Overview, Enter, Escape, Tab, Backspace, Space, VolumeUp, VolumeDown, Power)",
+                                "properties": {
+                                    "kind": { "type": "string", "const": "key" },
+                                    "key": {
+                                        "type": "string",
+                                        "description": "Key name such as Back, Home, AppSwitch, Overview, Enter, Escape, Tab, Backspace, Space, VolumeUp, VolumeDown, Power"
+                                    }
+                                },
+                                "required": ["kind", "key"],
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "object",
+                                "title": "Text",
+                                "description": "Type UTF-8 text into the currently focused input field",
+                                "properties": {
+                                    "kind": { "type": "string", "const": "text" },
+                                    "text": { "type": "string", "description": "UTF-8 text to input" }
+                                },
+                                "required": ["kind", "text"],
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "object",
+                                "title": "LaunchApp",
+                                "description": "Launch an app by Android package name or Apple/HarmonyOS bundle ID",
+                                "properties": {
+                                    "kind": { "type": "string", "const": "launch_app" },
+                                    "app_id": { "type": "string", "description": "Package or bundle identifier (e.g. com.android.settings)" }
+                                },
+                                "required": ["kind", "app_id"],
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "object",
+                                "title": "Home",
+                                "description": "Navigate directly to the device home screen",
+                                "properties": {
+                                    "kind": { "type": "string", "const": "home" }
+                                },
+                                "required": ["kind"],
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "object",
+                                "title": "Back",
+                                "description": "Trigger device back navigation",
+                                "properties": {
+                                    "kind": { "type": "string", "const": "back" }
+                                },
+                                "required": ["kind"],
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "object",
+                                "title": "Wait",
+                                "description": "Pause execution for duration_ms milliseconds (clamped to 0..=10000ms) while letting UI animations settle",
+                                "properties": {
+                                    "kind": { "type": "string", "const": "wait" },
+                                    "duration_ms": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Delay in milliseconds" }
+                                },
+                                "required": ["kind", "duration_ms"],
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "object",
+                                "title": "ClipboardRead",
+                                "description": "Read device clipboard text when supported by the daemon and target backend",
+                                "properties": {
+                                    "kind": { "type": "string", "const": "clipboard_read" }
+                                },
+                                "required": ["kind"],
+                                "additionalProperties": false
+                            }
+                        ]
+                    },
+                    "app_id": {
+                        "type": "string",
+                        "description": "Optional target app package/bundle ID for high-risk policy evaluation"
+                    },
+                    "approval_token": {
+                        "type": "object",
+                        "description": "Optional human-issued HMAC approval token for high-risk actions"
+                    },
+                    "simulate_unknown_outcome": {
+                        "type": "boolean",
+                        "description": "Test-only flag simulating a transport drop after dispatch (seals OutcomeUnknown)"
+                    }
                 },
                 "required": ["session_id", "action"]
             }
@@ -280,6 +487,16 @@ async fn get_value(http: &reqwest::Client, url: &str) -> Result<Value, String> {
     serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())
 }
 
+async fn delete_value(http: &reqwest::Client, url: &str) -> Result<Value, String> {
+    let resp = http.delete(url).send().await.map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("HTTP {status}: {text}"));
+    }
+    serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())
+}
+
 async fn post_value(
     http: &reqwest::Client,
     url: &str,
@@ -299,14 +516,43 @@ async fn post_value(
     serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())
 }
 
+fn build_observe_metadata(
+    sid: Uuid,
+    mut raw_obs: Value,
+    session_meta: Option<Value>,
+) -> (Option<String>, Value) {
+    let png_base64 = raw_obs
+        .as_object_mut()
+        .and_then(|obj| obj.remove("png_base64"))
+        .and_then(|v| v.as_str().map(ToString::to_string))
+        .filter(|s| !s.is_empty());
+
+    let has_screenshot = png_base64.is_some();
+    if let Some(obj) = raw_obs.as_object_mut() {
+        obj.insert("session_id".to_string(), json!(sid.to_string()));
+        obj.insert("has_screenshot".to_string(), json!(has_screenshot));
+        if let Some(sess) = session_meta {
+            if let Some(fence) = sess.get("fence_epoch") {
+                obj.insert("fence_epoch".to_string(), fence.clone());
+            }
+            if let Some(owner) = sess.get("owner") {
+                obj.insert("owner".to_string(), owner.clone());
+            }
+        }
+    }
+    (png_base64, raw_obs)
+}
+
 async fn dispatch_tool(
     http: &reqwest::Client,
     base: &str,
     name: &str,
     args: Value,
-) -> Result<Value, String> {
+) -> Result<ToolCallOutput, String> {
     match name {
-        "mgo_devices" => get_value(http, &format!("{base}/api/v2/devices")).await,
+        "mgo_devices" => get_value(http, &format!("{base}/api/v2/devices"))
+            .await
+            .map(ToolCallOutput::text_json),
         "mgo_open_session" => {
             let device_id = req_str(&args, "device_id")?;
             post_value(
@@ -315,17 +561,74 @@ async fn dispatch_tool(
                 Some(&json!({ "device_id": device_id })),
             )
             .await
+            .map(ToolCallOutput::text_json)
+        }
+        "mgo_close_session" => {
+            let sid = req_uuid(&args, "session_id")?;
+            delete_value(http, &format!("{base}/api/v2/sessions/{sid}"))
+                .await
+                .map(ToolCallOutput::text_json)
         }
         "mgo_session_status" => {
-            let sid = req_str(&args, "session_id")?;
-            get_value(http, &format!("{base}/api/v2/sessions/{sid}")).await
+            let sid = req_uuid(&args, "session_id")?;
+            get_value(http, &format!("{base}/api/v2/sessions/{sid}"))
+                .await
+                .map(ToolCallOutput::text_json)
         }
         "mgo_observe" => {
-            let sid = req_str(&args, "session_id")?;
-            get_value(http, &format!("{base}/api/v2/sessions/{sid}/observe")).await
+            let sid = req_uuid(&args, "session_id")?;
+            let include_screenshot = args
+                .get("include_screenshot")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let obs_url = format!("{base}/api/v2/sessions/{sid}/observe");
+            let sess_url = format!("{base}/api/v2/sessions/{sid}");
+            let (obs_res, sess_res) =
+                tokio::join!(get_value(http, &obs_url), get_value(http, &sess_url));
+            let raw_obs = obs_res?;
+            let (png_base64, mut meta) = build_observe_metadata(sid, raw_obs, sess_res.ok());
+            let mut content = Vec::with_capacity(2);
+            if include_screenshot {
+                if let Some(b64) = png_base64 {
+                    content.push(json!({
+                        "type": "image",
+                        "data": b64,
+                        "mimeType": "image/png"
+                    }));
+                }
+            } else if let Some(obj) = meta.as_object_mut() {
+                obj.insert("has_screenshot".to_string(), json!(false));
+            }
+            content.push(json!({
+                "type": "text",
+                "text": serde_json::to_string(&meta).unwrap_or_default()
+            }));
+            Ok(ToolCallOutput {
+                content,
+                structured_content: meta,
+            })
+        }
+        "mgo_ui_tree" => {
+            let sid = req_uuid(&args, "session_id")?;
+            let obs_url = format!("{base}/api/v2/sessions/{sid}/observe");
+            let sess_url = format!("{base}/api/v2/sessions/{sid}");
+            let (obs_res, sess_res) =
+                tokio::join!(get_value(http, &obs_url), get_value(http, &sess_url));
+            let raw_obs = obs_res?;
+            let (_, mut meta) = build_observe_metadata(sid, raw_obs, sess_res.ok());
+            if let Some(obj) = meta.as_object_mut() {
+                obj.remove("has_screenshot");
+                let node_count = obj
+                    .get("ui_nodes")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                obj.insert("ui_node_count".to_string(), json!(node_count));
+            }
+            Ok(ToolCallOutput::compact_text_json(meta))
         }
         "mgo_ai_acquire" => {
-            let sid = req_str(&args, "session_id")?;
+            let sid = req_uuid(&args, "session_id")?;
             let actor = args
                 .get("actor")
                 .and_then(|v| v.as_str())
@@ -336,20 +639,118 @@ async fn dispatch_tool(
                 Some(&json!({ "actor": actor })),
             )
             .await
+            .map(ToolCallOutput::text_json)
+        }
+        "mgo_ai_release" => {
+            let sid = req_uuid(&args, "session_id")?;
+            let close_on_unsupported = args
+                .get("close_on_unsupported")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let url = format!("{base}/api/v2/sessions/{sid}/ai/release");
+            let resp = http.post(&url).send().await.map_err(|e| e.to_string())?;
+            let status = resp.status();
+            let text = resp.text().await.map_err(|e| e.to_string())?;
+            if status.is_success() {
+                let val = serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())?;
+                return Ok(ToolCallOutput::text_json(val));
+            }
+            if status == reqwest::StatusCode::NOT_FOUND
+                || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+            {
+                let view = get_value(http, &format!("{base}/api/v2/sessions/{sid}")).await?;
+                let owner_kind = view
+                    .get("owner")
+                    .and_then(|o| o.get("kind"))
+                    .and_then(|k| k.as_str());
+                match owner_kind {
+                    Some("human") => {
+                        return Err(
+                            "HUMAN_CONTROL_ACTIVE: cannot release AI lease while human holds control"
+                                .to_string(),
+                        );
+                    }
+                    Some("idle") => {
+                        return Ok(ToolCallOutput::text_json(json!({
+                            "released": true,
+                            "method": "already_idle",
+                            "session": view,
+                        })));
+                    }
+                    Some("ai") => {
+                        if close_on_unsupported {
+                            let closed =
+                                delete_value(http, &format!("{base}/api/v2/sessions/{sid}"))
+                                    .await?;
+                            return Ok(ToolCallOutput::text_json(json!({
+                                "released": true,
+                                "method": "session_closed",
+                                "daemon_supports_ai_release": false,
+                                "session": closed,
+                            })));
+                        }
+                        return Ok(ToolCallOutput::text_json(json!({
+                            "released": false,
+                            "daemon_supports_ai_release": false,
+                            "session": view,
+                            "hint": "Daemon does not expose POST /api/v2/sessions/{id}/ai/release; pass close_on_unsupported=true or call mgo_close_session to release immediately, or wait for AI lease TTL expiration."
+                        })));
+                    }
+                    other => {
+                        return Err(format!(
+                            "fail-closed: unrecognized session owner kind ({other:?}); refusing to release or close potentially human-controlled session"
+                        ));
+                    }
+                }
+            }
+            Err(format!("HTTP {status}: {text}"))
         }
         "mgo_action" => {
-            let sid = req_str(&args, "session_id")?;
+            let sid = req_uuid(&args, "session_id")?;
+            let action = args.get("action").cloned().unwrap_or(Value::Null);
+            let action_kind = action.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            if action_kind == "wait" {
+                let _ = get_value(http, &format!("{base}/api/v2/sessions/{sid}")).await?;
+                let raw_ms = action
+                    .get("duration_ms")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| "wait action requires integer duration_ms".to_string())?;
+                let clamped_ms = raw_ms.min(10_000);
+                if clamped_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(clamped_ms)).await;
+                }
+                return Ok(ToolCallOutput::text_json(json!({
+                    "session_id": sid.to_string(),
+                    "action": "wait",
+                    "duration_ms": clamped_ms,
+                    "status": "ok"
+                })));
+            }
+            if action_kind == "clipboard_read" {
+                let url = format!("{base}/api/v2/sessions/{sid}/clipboard");
+                let resp = http.get(&url).send().await.map_err(|e| e.to_string())?;
+                let status = resp.status();
+                let text = resp.text().await.map_err(|e| e.to_string())?;
+                if status.is_success() {
+                    let val = serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())?;
+                    return Ok(ToolCallOutput::text_json(val));
+                }
+                if status == reqwest::StatusCode::NOT_FOUND
+                    || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+                {
+                    return Err(
+                        "clipboard_read is not exposed by this daemon version (GET /api/v2/sessions/{id}/clipboard unavailable)".to_string(),
+                    );
+                }
+                return Err(format!("HTTP {status}: {text}"));
+            }
+            let op_id = opt_uuid(&args, "operation_id")?.unwrap_or_else(Uuid::new_v4);
             let (lease_id, fence) = resolve_lease(http, base, sid, &args).await?;
-            let op_id = args
-                .get("operation_id")
-                .and_then(|v| v.as_str())
-                .and_then(|s| Uuid::parse_str(s).ok())
-                .unwrap_or_else(Uuid::new_v4);
             let mut body = json!({
                 "lease_id": lease_id,
                 "expected_fence_epoch": fence,
                 "operation_id": op_id,
-                "action": args.get("action").cloned().unwrap_or(Value::Null),
+                "action": action,
                 "simulate_unknown_outcome": args.get("simulate_unknown_outcome").and_then(|v| v.as_bool()).unwrap_or(false),
             });
             if let Some(app_id) = args.get("app_id") {
@@ -364,16 +765,13 @@ async fn dispatch_tool(
                 Some(&body),
             )
             .await
+            .map(ToolCallOutput::text_json)
         }
         "mgo_launch_app" => {
-            let sid = req_str(&args, "session_id")?;
+            let sid = req_uuid(&args, "session_id")?;
             let app_id = req_str(&args, "app_id")?;
+            let op_id = opt_uuid(&args, "operation_id")?.unwrap_or_else(Uuid::new_v4);
             let (lease_id, fence) = resolve_lease(http, base, sid, &args).await?;
-            let op_id = args
-                .get("operation_id")
-                .and_then(|v| v.as_str())
-                .and_then(|s| Uuid::parse_str(s).ok())
-                .unwrap_or_else(Uuid::new_v4);
             let mut body = json!({
                 "lease_id": lease_id,
                 "expected_fence_epoch": fence,
@@ -390,9 +788,10 @@ async fn dispatch_tool(
                 Some(&body),
             )
             .await
+            .map(ToolCallOutput::text_json)
         }
         "mgo_human_takeover" => {
-            let sid = req_str(&args, "session_id")?;
+            let sid = req_uuid(&args, "session_id")?;
             let reason = args
                 .get("reason")
                 .and_then(|v| v.as_str())
@@ -403,17 +802,21 @@ async fn dispatch_tool(
                 Some(&json!({ "reason": reason })),
             )
             .await
+            .map(ToolCallOutput::text_json)
         }
         "mgo_human_release" => {
-            let sid = req_str(&args, "session_id")?;
+            let sid = req_uuid(&args, "session_id")?;
             post_value(
                 http,
                 &format!("{base}/api/v2/sessions/{sid}/human/release"),
                 None,
             )
             .await
+            .map(ToolCallOutput::text_json)
         }
-        "mgo_peer_list" => get_value(http, &format!("{base}/api/v2/peer/peers")).await,
+        "mgo_peer_list" => get_value(http, &format!("{base}/api/v2/peer/peers"))
+            .await
+            .map(ToolCallOutput::text_json),
         "mgo_peer_pair" => {
             let op = req_str(&args, "operation")?;
             match op {
@@ -431,9 +834,10 @@ async fn dispatch_tool(
                         })),
                     )
                     .await
+                    .map(ToolCallOutput::text_json)
                 }
                 "confirm" => {
-                    let pairing_id = req_str(&args, "pairing_id")?;
+                    let pairing_id = req_uuid(&args, "pairing_id")?;
                     let code = req_str(&args, "code")?;
                     post_value(
                         http,
@@ -441,6 +845,7 @@ async fn dispatch_tool(
                         Some(&json!({ "pairing_id": pairing_id, "code": code })),
                     )
                     .await
+                    .map(ToolCallOutput::text_json)
                 }
                 "authorize" => {
                     let peer_id = req_str(&args, "peer_id")?;
@@ -450,6 +855,7 @@ async fn dispatch_tool(
                         Some(&json!({ "peer_id": peer_id, "scopes": ["observe", "control"] })),
                     )
                     .await
+                    .map(ToolCallOutput::text_json)
                 }
                 "revoke" => {
                     let peer_id = req_str(&args, "peer_id")?;
@@ -459,6 +865,7 @@ async fn dispatch_tool(
                         Some(&json!({ "peer_id": peer_id })),
                     )
                     .await
+                    .map(ToolCallOutput::text_json)
                 }
                 other => Err(format!("unsupported mgo_peer_pair operation: {other}")),
             }
@@ -466,7 +873,7 @@ async fn dispatch_tool(
         "mgo_audit" => {
             let mut url = format!("{base}/api/v2/audit");
             let mut qs = Vec::new();
-            if let Some(sid) = args.get("session_id").and_then(|v| v.as_str()) {
+            if let Some(sid) = opt_uuid(&args, "session_id")? {
                 qs.push(format!("session_id={sid}"));
             }
             if let Some(lim) = args.get("limit").and_then(|v| v.as_u64()) {
@@ -476,12 +883,16 @@ async fn dispatch_tool(
                 url.push('?');
                 url.push_str(&qs.join("&"));
             }
-            get_value(http, &url).await
+            get_value(http, &url).await.map(ToolCallOutput::text_json)
         }
-        "mgo_metrics" => get_value(http, &format!("{base}/api/v2/metrics")).await,
+        "mgo_metrics" => get_value(http, &format!("{base}/api/v2/metrics"))
+            .await
+            .map(ToolCallOutput::text_json),
         "mgo_doctor" => {
             let report = crate::doctor::run_doctor(base).await;
-            serde_json::to_value(report).map_err(|e| e.to_string())
+            serde_json::to_value(report)
+                .map(ToolCallOutput::text_json)
+                .map_err(|e| e.to_string())
         }
         other => Err(format!("unknown tool: {other}")),
     }
@@ -493,16 +904,40 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing required parameter: {key}"))
 }
 
+fn parse_strict_uuid(key: &str, raw: &str) -> Result<Uuid, String> {
+    if raw.is_empty() || raw.len() > 36 || !raw.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+    {
+        return Err(format!("invalid {key}: must be a canonical UUID"));
+    }
+    Uuid::parse_str(raw).map_err(|_| format!("invalid {key}: must be a canonical UUID"))
+}
+
+fn req_uuid(args: &Value, key: &str) -> Result<Uuid, String> {
+    let raw = req_str(args, key)?;
+    parse_strict_uuid(key, raw)
+}
+
+fn opt_uuid(args: &Value, key: &str) -> Result<Option<Uuid>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| format!("invalid {key}: expected UUID string"))?;
+            parse_strict_uuid(key, raw).map(Some)
+        }
+    }
+}
+
 async fn resolve_lease(
     http: &reqwest::Client,
     base: &str,
-    sid: &str,
+    sid: Uuid,
     args: &Value,
 ) -> Result<(Uuid, u64), String> {
+    let explicit_lease = opt_uuid(args, "lease_id")?;
     if let (Some(lease), Some(fence)) = (
-        args.get("lease_id")
-            .and_then(|v| v.as_str())
-            .and_then(|s| Uuid::parse_str(s).ok()),
+        explicit_lease,
         args.get("expected_fence_epoch").and_then(|v| v.as_u64()),
     ) {
         return Ok((lease, fence));
@@ -538,7 +973,7 @@ mod tests {
     }
 
     #[test]
-    fn exposes_all_14_unified_mcp_tools() {
+    fn exposes_all_17_unified_mcp_tools_with_complete_action_schema() {
         let tools = tool_definitions();
         let names: Vec<&str> = tools
             .iter()
@@ -547,9 +982,12 @@ mod tests {
         for expected in [
             "mgo_devices",
             "mgo_open_session",
+            "mgo_close_session",
             "mgo_session_status",
             "mgo_observe",
+            "mgo_ui_tree",
             "mgo_ai_acquire",
+            "mgo_ai_release",
             "mgo_action",
             "mgo_launch_app",
             "mgo_human_takeover",
@@ -562,7 +1000,49 @@ mod tests {
         ] {
             assert!(names.contains(&expected), "missing MCP tool {expected}");
         }
-        assert_eq!(names.len(), 14);
+        assert_eq!(names.len(), 17);
+
+        // Verify mgo_action exposes complete documented oneOf JSON Schema (not bare object)
+        let action_tool = tools
+            .iter()
+            .find(|t| t["name"] == "mgo_action")
+            .expect("mgo_action present");
+        let one_of = action_tool["inputSchema"]["properties"]["action"]["oneOf"]
+            .as_array()
+            .expect("mgo_action action.oneOf must be an array");
+        let kinds: Vec<&str> = one_of
+            .iter()
+            .filter_map(|v| v["properties"]["kind"]["const"].as_str())
+            .collect();
+        for expected_kind in [
+            "tap",
+            "swipe",
+            "key",
+            "text",
+            "launch_app",
+            "home",
+            "back",
+            "wait",
+            "clipboard_read",
+        ] {
+            assert!(
+                kinds.contains(&expected_kind),
+                "mgo_action schema missing action kind {expected_kind}"
+            );
+        }
+        let key_schema = one_of
+            .iter()
+            .find(|v| v["properties"]["kind"]["const"] == "key")
+            .expect("key schema");
+        let key_desc = key_schema["properties"]["key"]["description"]
+            .as_str()
+            .unwrap_or("");
+        for key_name in ["Back", "Home", "AppSwitch", "Overview", "Enter"] {
+            assert!(
+                key_desc.contains(key_name),
+                "key schema description should document {key_name}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -608,7 +1088,7 @@ mod tests {
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
         )
         .await;
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 17);
 
         // 2. Pair + authorize remote node via mgo_peer_pair on remote & register on primary
         let ch = call_rpc(&http, &rbase, json!({
@@ -674,7 +1154,39 @@ mod tests {
                 }),
             )
             .await;
-            assert!(obs["result"]["structuredContent"]["png_base64"].is_string());
+            let obs_content = obs["result"]["content"].as_array().unwrap();
+            assert_eq!(
+                obs_content.len(),
+                2,
+                "mgo_observe with screenshot must return multipart [image, text]"
+            );
+            assert_eq!(obs_content[0]["type"], "image");
+            assert_eq!(obs_content[0]["mimeType"], "image/png");
+            assert!(
+                obs_content[0]["data"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
+                "image content block must contain base64 PNG data"
+            );
+            assert_eq!(obs_content[1]["type"], "text");
+            let meta_text = obs_content[1]["text"].as_str().unwrap();
+            assert!(
+                !meta_text.contains("png_base64"),
+                "mgo_observe text block must NEVER dump png_base64"
+            );
+            let meta_parsed: Value = serde_json::from_str(meta_text).unwrap();
+            assert_eq!(meta_parsed["session_id"], sid);
+            assert_eq!(meta_parsed["has_screenshot"], true);
+            assert!(meta_parsed["width"].is_u64());
+            assert!(meta_parsed["height"].is_u64());
+            assert!(meta_parsed["fence_epoch"].is_u64());
+            assert!(meta_parsed["owner"].is_object());
+            assert!(
+                obs["result"]["structuredContent"]
+                    .get("png_base64")
+                    .is_none(),
+                "structuredContent must strip png_base64 to protect LLM context"
+            );
 
             let acq = call_rpc(&http, &base, json!({
                 "jsonrpc":"2.0","id":12,"method":"tools/call",
@@ -1157,5 +1669,506 @@ mod tests {
 
         daemon.shutdown().await;
         bridge_task.abort();
+    }
+
+    #[tokio::test]
+    async fn mgo_observe_handles_text_only_snapshot_without_png_base64() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sid = Uuid::new_v4().to_string();
+        let sid_srv = sid.clone();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                        .await
+                        .unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("/observe") {
+                        json!({
+                            "device_id": "mock-headless-01",
+                            "captured_at_ms": 123456,
+                            "width": 360,
+                            "height": 640,
+                            "ui_nodes": [{"id": "btn_1", "text": "OK", "class_name": "Button", "bounds": [0,0,10,10], "clickable": true}],
+                            "is_mock": true
+                        })
+                        .to_string()
+                    } else {
+                        json!({
+                            "session_id": sid_srv,
+                            "device_id": "mock-headless-01",
+                            "is_mock": true,
+                            "owner": { "kind": "idle" },
+                            "fence_epoch": 1,
+                            "created_at_ms": 1000,
+                            "last_activity_ms": 1000
+                        })
+                        .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+        let obs = call_rpc(
+            &http,
+            &base,
+            json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"mgo_observe","arguments":{"session_id":sid}}
+            }),
+        )
+        .await;
+        let _ = srv.await;
+
+        assert!(obs["result"].get("isError").is_none());
+        let content = obs["result"]["content"].as_array().unwrap();
+        assert_eq!(
+            content.len(),
+            1,
+            "text-only snapshot must return 1 text block"
+        );
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(obs["result"]["structuredContent"]["has_screenshot"], false);
+        assert_eq!(obs["result"]["structuredContent"]["session_id"], sid);
+        assert_eq!(obs["result"]["structuredContent"]["fence_epoch"], 1);
+    }
+
+    #[tokio::test]
+    async fn mgo_ui_tree_ai_release_wait_and_close_session_work_end_to_end() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let daemon = start_daemon(DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            mock: true,
+            mock_devices: 1,
+            node_id: Some("node-mcp-ergonomics".into()),
+            node_name: "mcp-ergonomics".into(),
+            audit_path: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = daemon.base_url();
+
+        let opened = call_rpc(
+            &http,
+            &base,
+            json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"mgo_open_session","arguments":{"device_id":"mock-android-01"}}
+            }),
+        )
+        .await;
+        let sid = opened["result"]["structuredContent"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 1. mgo_ui_tree returns structured UI tree without any image content block or png_base64
+        let tree = call_rpc(
+            &http,
+            &base,
+            json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":"mgo_ui_tree","arguments":{"session_id":sid}}
+            }),
+        )
+        .await;
+        assert!(tree["result"].get("isError").is_none());
+        let tree_content = tree["result"]["content"].as_array().unwrap();
+        assert_eq!(tree_content.len(), 1);
+        assert_eq!(tree_content[0]["type"], "text");
+        assert!(
+            !tree_content[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("png_base64")
+        );
+        assert!(tree["result"]["structuredContent"]["ui_nodes"].is_array());
+        assert!(tree["result"]["structuredContent"]["ui_node_count"].is_u64());
+        assert_eq!(tree["result"]["structuredContent"]["session_id"], sid);
+
+        // 2. mgo_action wait variant succeeds cleanly
+        let wait_res = call_rpc(
+            &http,
+            &base,
+            json!({
+                "jsonrpc":"2.0","id":3,"method":"tools/call",
+                "params":{"name":"mgo_action","arguments":{"session_id":sid,"action":{"kind":"wait","duration_ms":5}}}
+            }),
+        )
+        .await;
+        assert!(wait_res["result"].get("isError").is_none());
+        assert_eq!(wait_res["result"]["structuredContent"]["action"], "wait");
+        assert_eq!(wait_res["result"]["structuredContent"]["duration_ms"], 5);
+
+        // 3. mgo_ai_release gracefully reports when daemon lacks /ai/release route,
+        //    and fails closed if human holds control
+        let _ = call_rpc(
+            &http,
+            &base,
+            json!({
+                "jsonrpc":"2.0","id":4,"method":"tools/call",
+                "params":{"name":"mgo_ai_acquire","arguments":{"session_id":sid,"actor":"claude"}}
+            }),
+        )
+        .await;
+        let rel_report = call_rpc(
+            &http,
+            &base,
+            json!({
+                "jsonrpc":"2.0","id":5,"method":"tools/call",
+                "params":{"name":"mgo_ai_release","arguments":{"session_id":sid}}
+            }),
+        )
+        .await;
+        assert!(rel_report["result"].get("isError").is_none());
+        assert_eq!(
+            rel_report["result"]["structuredContent"]["daemon_supports_ai_release"],
+            false
+        );
+
+        // Human takeover -> mgo_ai_release MUST fail closed (never close/disturb human)
+        let _ = call_rpc(
+            &http,
+            &base,
+            json!({
+                "jsonrpc":"2.0","id":6,"method":"tools/call",
+                "params":{"name":"mgo_human_takeover","arguments":{"session_id":sid,"reason":"owner"}}
+            }),
+        )
+        .await;
+        let rel_human = call_rpc(
+            &http,
+            &base,
+            json!({
+                "jsonrpc":"2.0","id":7,"method":"tools/call",
+                "params":{"name":"mgo_ai_release","arguments":{"session_id":sid,"close_on_unsupported":true}}
+            }),
+        )
+        .await;
+        assert_eq!(rel_human["result"]["isError"], true);
+        let _ = call_rpc(
+            &http,
+            &base,
+            json!({
+                "jsonrpc":"2.0","id":8,"method":"tools/call",
+                "params":{"name":"mgo_human_release","arguments":{"session_id":sid}}
+            }),
+        )
+        .await;
+
+        // 4. mgo_close_session closes the session via DELETE /api/v2/sessions/{id}
+        let closed = call_rpc(
+            &http,
+            &base,
+            json!({
+                "jsonrpc":"2.0","id":9,"method":"tools/call",
+                "params":{"name":"mgo_close_session","arguments":{"session_id":sid}}
+            }),
+        )
+        .await;
+        assert!(closed["result"].get("isError").is_none());
+        assert_eq!(closed["result"]["structuredContent"]["session_id"], sid);
+        let after_close = call_rpc(
+            &http,
+            &base,
+            json!({
+                "jsonrpc":"2.0","id":10,"method":"tools/call",
+                "params":{"name":"mgo_session_status","arguments":{"session_id":sid}}
+            }),
+        )
+        .await;
+        assert_eq!(after_close["result"]["isError"], true);
+
+        // 5. Verify mgo_ai_release calls POST /api/v2/sessions/{id}/ai/release directly when daemon supports it
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fake_sid = Uuid::new_v4().to_string();
+        let fake_sid_srv = fake_sid.clone();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let body = json!({
+                    "session_id": fake_sid_srv,
+                    "device_id": "mock-android-01",
+                    "is_mock": true,
+                    "owner": { "kind": "idle" },
+                    "fence_epoch": 3,
+                    "created_at_ms": 1000,
+                    "last_activity_ms": 2000
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let rel_supported = call_rpc(
+            &http,
+            &format!("http://{addr}"),
+            json!({
+                "jsonrpc":"2.0","id":11,"method":"tools/call",
+                "params":{"name":"mgo_ai_release","arguments":{"session_id":fake_sid}}
+            }),
+        )
+        .await;
+        let _ = srv.await;
+        assert!(rel_supported["result"].get("isError").is_none());
+        assert_eq!(
+            rel_supported["result"]["structuredContent"]["owner"]["kind"],
+            "idle"
+        );
+        assert_eq!(
+            rel_supported["result"]["structuredContent"]["fence_epoch"],
+            3
+        );
+
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rejects_path_traversal_and_non_uuid_ids_before_any_http_request() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            while let Ok((_sock, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+        let valid_uuid = Uuid::new_v4().to_string();
+
+        let bad_sids = [
+            format!("../approvals/{valid_uuid}/approve#"),
+            format!("{valid_uuid}/human/release#"),
+            format!("../approvals/pending/{valid_uuid}"),
+            format!("{valid_uuid}?limit=1"),
+            format!("{valid_uuid} "),
+            format!("urn:uuid:{valid_uuid}"),
+            "not-a-uuid".to_string(),
+            "".to_string(),
+        ];
+
+        for bad in &bad_sids {
+            for (tool, args) in [
+                ("mgo_ai_release", json!({"session_id": bad})),
+                ("mgo_close_session", json!({"session_id": bad})),
+                ("mgo_session_status", json!({"session_id": bad})),
+                ("mgo_observe", json!({"session_id": bad})),
+                ("mgo_ui_tree", json!({"session_id": bad})),
+                ("mgo_ai_acquire", json!({"session_id": bad})),
+                (
+                    "mgo_action",
+                    json!({"session_id": bad, "action": {"kind": "home"}}),
+                ),
+                (
+                    "mgo_launch_app",
+                    json!({"session_id": bad, "app_id": "com.android.settings"}),
+                ),
+                ("mgo_human_takeover", json!({"session_id": bad})),
+                ("mgo_human_release", json!({"session_id": bad})),
+                ("mgo_audit", json!({"session_id": bad})),
+            ] {
+                let res = call_rpc(
+                    &http,
+                    &base,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": tool, "arguments": args }
+                    }),
+                )
+                .await;
+                assert_eq!(
+                    res["result"]["isError"], true,
+                    "tool {tool} MUST reject malicious/non-UUID session_id={bad:?}"
+                );
+            }
+        }
+
+        // Also reject malformed optional operation_id, lease_id, and pairing_id before HTTP!
+        let bad_op = call_rpc(
+            &http,
+            &base,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "mgo_action",
+                    "arguments": {
+                        "session_id": valid_uuid,
+                        "operation_id": "../bad-op",
+                        "action": { "kind": "home" }
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bad_op["result"]["isError"], true);
+
+        let bad_lease = call_rpc(
+            &http,
+            &base,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "mgo_action",
+                    "arguments": {
+                        "session_id": valid_uuid,
+                        "lease_id": "not-a-uuid",
+                        "expected_fence_epoch": 2,
+                        "action": { "kind": "home" }
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bad_lease["result"]["isError"], true);
+
+        let bad_pair = call_rpc(
+            &http,
+            &base,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "mgo_peer_pair",
+                    "arguments": {
+                        "operation": "confirm",
+                        "pairing_id": "../evil",
+                        "code": "123456"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bad_pair["result"]["isError"], true);
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "ZERO HTTP requests may reach daemon when UUID validation fails"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn mgo_ai_release_fails_closed_on_unknown_owner_kind() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let delete_hits = Arc::new(AtomicUsize::new(0));
+        let delete_hits_srv = Arc::clone(&delete_hits);
+        let sid = Uuid::new_v4().to_string();
+        let sid_srv = sid.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                        .await
+                        .unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("DELETE ") {
+                        delete_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let (status, body) = if req.contains("/ai/release") {
+                        ("404 Not Found", r#"{"error":"not found"}"#.to_string())
+                    } else {
+                        // Return unrecognized owner kind (neither "ai", "idle", nor "human")
+                        (
+                            "200 OK",
+                            json!({
+                                "session_id": sid_srv,
+                                "device_id": "mock-android-01",
+                                "is_mock": true,
+                                "owner": { "kind": "unknown" },
+                                "fence_epoch": 2
+                            })
+                            .to_string(),
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // Even with close_on_unsupported=true, unknown owner_kind MUST fail closed and NEVER DELETE!
+        let res = call_rpc(
+            &http,
+            &base,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mgo_ai_release",
+                    "arguments": { "session_id": sid, "close_on_unsupported": true }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(res["result"]["isError"], true);
+        assert!(
+            res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("fail-closed")
+        );
+        assert_eq!(
+            delete_hits.load(Ordering::SeqCst),
+            0,
+            "mgo_ai_release must NEVER send DELETE when owner kind is unrecognized"
+        );
+        srv.abort();
     }
 }
