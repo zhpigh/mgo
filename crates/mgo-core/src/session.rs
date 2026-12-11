@@ -10,6 +10,11 @@ use uuid::Uuid;
 /// for automatic idle release back to [`ControlOwner::Idle`].
 pub const WS_HUMAN_INPUT_REASON: &str = "ws_human_input";
 
+/// Default AI control lease TTL (30 seconds) so crashed or abandoned AI agents
+/// never lock a device indefinitely. Active AI actions refresh this TTL on every
+/// valid `validate_ai_control` check.
+pub const DEFAULT_AI_LEASE_TTL_MS: u64 = 30_000;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ControlOwner {
@@ -57,6 +62,7 @@ pub struct DeviceSession {
     pub view: SessionView,
     ledger: HashMap<Uuid, OperationState>,
     telemetry: Arc<SessionTelemetry>,
+    ai_lease_expires_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,15 +82,76 @@ impl SessionError {
 
 /// Unified preemptive session state machine with monotonic `fence_epoch`,
 /// device-wide 0ms human preemption across all sessions sharing a `device_id`,
+/// device-wide single-AI mutual exclusion with bounded lease TTL auto-expiration,
 /// and per-session in-flight + sealed `operation_id` idempotency ledger.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SessionManager {
     sessions: RwLock<HashMap<Uuid, DeviceSession>>,
+    ai_lease_ttl_ms: u64,
+}
+
+impl Default for SessionManager {
+    fn default() -> Self {
+        Self {
+            sessions: RwLock::new(HashMap::new()),
+            ai_lease_ttl_ms: DEFAULT_AI_LEASE_TTL_MS,
+        }
+    }
 }
 
 impl SessionManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a `SessionManager` with an explicit AI lease TTL in milliseconds
+    /// (clamped to at least 1ms so leases always have a positive validity window).
+    pub fn with_ai_lease_ttl_ms(ttl_ms: u64) -> Self {
+        Self {
+            sessions: RwLock::new(HashMap::new()),
+            ai_lease_ttl_ms: ttl_ms.max(1),
+        }
+    }
+
+    /// Configured AI lease TTL in milliseconds.
+    pub fn ai_lease_ttl_ms(&self) -> u64 {
+        self.ai_lease_ttl_ms
+    }
+
+    fn has_stale_ai_lease(map: &HashMap<Uuid, DeviceSession>, now: u64) -> bool {
+        map.values().any(|s| {
+            matches!(s.view.owner, ControlOwner::Ai { .. })
+                && s.ai_lease_expires_at_ms.is_some_and(|exp| now >= exp)
+        })
+    }
+
+    /// Lazily transitions every expired `ControlOwner::Ai` lease back to `ControlOwner::Idle`
+    /// and bumps its monotonic `fence_epoch`.
+    fn expire_stale_ai_leases_in_map(map: &mut HashMap<Uuid, DeviceSession>, now: u64) -> usize {
+        let mut expired = 0usize;
+        for s in map.values_mut() {
+            if matches!(s.view.owner, ControlOwner::Ai { .. })
+                && s.ai_lease_expires_at_ms.is_some_and(|exp| now >= exp)
+            {
+                s.view.owner = ControlOwner::Idle;
+                s.view.fence_epoch += 1;
+                s.view.last_activity_ms = now;
+                s.ai_lease_expires_at_ms = None;
+                expired += 1;
+            }
+        }
+        expired
+    }
+
+    fn expire_stale_ai_leases_if_needed(&self, now: u64) {
+        let needs_expire = {
+            let map = self.sessions.read().expect("session lock");
+            Self::has_stale_ai_lease(&map, now)
+        };
+        if needs_expire {
+            let mut map = self.sessions.write().expect("session lock");
+            Self::expire_stale_ai_leases_in_map(&mut map, now);
+        }
     }
 
     fn device_has_human(map: &HashMap<Uuid, DeviceSession>, device_id: &str) -> bool {
@@ -133,6 +200,7 @@ impl SessionManager {
         let now = now_ms();
         let device_id = device_id.into();
         let mut map = self.sessions.write().expect("session lock");
+        Self::expire_stale_ai_leases_in_map(&mut map, now);
         let (owner, last_activity_ms) = match Self::device_inherited_human(&map, &device_id) {
             Some((reason, inherited_activity)) => (
                 ControlOwner::Human {
@@ -158,17 +226,45 @@ impl SessionManager {
                 view: view.clone(),
                 ledger: HashMap::new(),
                 telemetry: Arc::new(SessionTelemetry::new()),
+                ai_lease_expires_at_ms: None,
             },
         );
         view
     }
 
     pub fn get_session(&self, session_id: Uuid) -> Result<SessionView, SessionError> {
+        self.get_session_at(session_id, now_ms())
+    }
+
+    /// Deterministic-clock variant of [`Self::get_session`] that lazily expires stale AI leases.
+    pub fn get_session_at(&self, session_id: Uuid, now: u64) -> Result<SessionView, SessionError> {
+        self.expire_stale_ai_leases_if_needed(now);
         self.sessions
             .read()
             .expect("session lock")
             .get(&session_id)
             .map(|s| s.view.clone())
+            .ok_or_else(|| SessionError::new(ErrorCode::NotFound, "session not found"))
+    }
+
+    /// Returns the active AI lease expiration timestamp (epoch ms) for `session_id`,
+    /// or `Ok(None)` when the session does not currently hold a non-expired AI lease.
+    pub fn ai_lease_expires_at_ms(&self, session_id: Uuid) -> Result<Option<u64>, SessionError> {
+        self.ai_lease_expires_at_ms_at(session_id, now_ms())
+    }
+
+    /// Deterministic-clock variant of [`Self::ai_lease_expires_at_ms`].
+    pub fn ai_lease_expires_at_ms_at(
+        &self,
+        session_id: Uuid,
+        now: u64,
+    ) -> Result<Option<u64>, SessionError> {
+        self.expire_stale_ai_leases_if_needed(now);
+        self.sessions
+            .read()
+            .expect("session lock")
+            .get(&session_id)
+            .map(|s| s.ai_lease_expires_at_ms)
             .ok_or_else(|| SessionError::new(ErrorCode::NotFound, "session not found"))
     }
 
@@ -178,6 +274,7 @@ impl SessionManager {
         &self,
         session_id: Uuid,
     ) -> Result<(SessionView, Arc<SessionTelemetry>), SessionError> {
+        self.expire_stale_ai_leases_if_needed(now_ms());
         self.sessions
             .read()
             .expect("session lock")
@@ -189,6 +286,7 @@ impl SessionManager {
     /// Collects redacted real-time metrics for all active sessions sorted deterministically
     /// by `(device_id, session_id)`.
     pub fn list_session_metrics(&self) -> Vec<SessionMetrics> {
+        self.expire_stale_ai_leases_if_needed(now_ms());
         let map = self.sessions.read().expect("session lock");
         let mut out: Vec<SessionMetrics> = map
             .values()
@@ -216,6 +314,7 @@ impl SessionManager {
     }
 
     pub fn find_by_device(&self, device_id: &str) -> Option<SessionView> {
+        self.expire_stale_ai_leases_if_needed(now_ms());
         self.sessions
             .read()
             .expect("session lock")
@@ -225,6 +324,7 @@ impl SessionManager {
     }
 
     pub fn list_sessions(&self) -> Vec<SessionView> {
+        self.expire_stale_ai_leases_if_needed(now_ms());
         self.sessions
             .read()
             .expect("session lock")
@@ -273,6 +373,7 @@ impl SessionManager {
                 };
                 s.view.fence_epoch += 1;
                 s.view.last_activity_ms = now;
+                s.ai_lease_expires_at_ms = None;
             }
         }
         Ok(map.get(&session_id).expect("session present").view.clone())
@@ -286,13 +387,14 @@ impl SessionManager {
         reason: impl Into<String>,
     ) -> Result<(SessionView, bool), SessionError> {
         let mut map = self.sessions.write().expect("session lock");
+        let now = now_ms();
+        Self::expire_stale_ai_leases_in_map(&mut map, now);
         let device_id = map
             .get(&session_id)
             .ok_or_else(|| SessionError::new(ErrorCode::NotFound, "session not found"))?
             .view
             .device_id
             .clone();
-        let now = now_ms();
         let reason = reason.into();
         let mut was_ai = false;
         for s in map.values_mut() {
@@ -307,6 +409,7 @@ impl SessionManager {
                     };
                     s.view.fence_epoch += 1;
                 }
+                s.ai_lease_expires_at_ms = None;
                 s.view.last_activity_ms = now;
             }
         }
@@ -466,14 +569,31 @@ impl SessionManager {
         Ok(Some(idle_ms.saturating_sub(elapsed)))
     }
 
-    /// AI control acquisition. Fails closed with `HUMAN_CONTROL_ACTIVE` if ANY session
-    /// on the same `device_id` is currently held by Human.
+    /// AI control acquisition.
+    ///
+    /// - Lazily expires any stale AI leases before evaluating ownership.
+    /// - Fails closed with `HUMAN_CONTROL_ACTIVE` if ANY session on the same `device_id`
+    ///   is currently held by Human.
+    /// - Enforces device-wide single-AI mutual exclusion: fails closed with `LEASE_REQUIRED`
+    ///   if ANOTHER session on the same `device_id` currently holds a non-expired AI lease.
+    /// - Same-session re-acquire refreshes the lease TTL cleanly.
     pub fn ai_acquire(
         &self,
         session_id: Uuid,
         actor: impl Into<String>,
     ) -> Result<SessionView, SessionError> {
+        self.ai_acquire_at(session_id, actor, now_ms())
+    }
+
+    /// Deterministic-clock variant of [`Self::ai_acquire`].
+    pub fn ai_acquire_at(
+        &self,
+        session_id: Uuid,
+        actor: impl Into<String>,
+        now: u64,
+    ) -> Result<SessionView, SessionError> {
         let mut map = self.sessions.write().expect("session lock");
+        Self::expire_stale_ai_leases_in_map(&mut map, now);
         let device_id = map
             .get(&session_id)
             .ok_or_else(|| SessionError::new(ErrorCode::NotFound, "session not found"))?
@@ -486,8 +606,24 @@ impl SessionManager {
                 "human currently holds control on this device; AI cannot acquire lease",
             ));
         }
+        if let Some((holder_sid, holder_actor)) = map.iter().find_map(|(&sid, s)| {
+            if sid != session_id
+                && s.view.device_id == device_id
+                && let ControlOwner::Ai { actor, .. } = &s.view.owner
+            {
+                Some((sid, actor.clone()))
+            } else {
+                None
+            }
+        }) {
+            return Err(SessionError::new(
+                ErrorCode::LeaseRequired,
+                format!(
+                    "another AI session ({holder_sid}, actor={holder_actor}) already holds an active lease on this device"
+                ),
+            ));
+        }
         let session = map.get_mut(&session_id).expect("session present");
-        let now = now_ms();
         session.view.owner = ControlOwner::Ai {
             lease_id: Uuid::new_v4(),
             actor: actor.into(),
@@ -495,27 +631,78 @@ impl SessionManager {
         };
         session.view.fence_epoch += 1;
         session.view.last_activity_ms = now;
+        session.ai_lease_expires_at_ms = Some(now.saturating_add(self.ai_lease_ttl_ms));
         Ok(session.view.clone())
     }
 
+    /// Explicitly releases an active AI lease on `session_id` back to `ControlOwner::Idle`,
+    /// bumping `fence_epoch`. Fails closed with `HUMAN_CONTROL_ACTIVE` if human control is active
+    /// (AI can never release human ownership). Calling on an already-`Idle` session is idempotent.
+    pub fn ai_release(&self, session_id: Uuid) -> Result<SessionView, SessionError> {
+        self.ai_release_at(session_id, now_ms())
+    }
+
+    /// Deterministic-clock variant of [`Self::ai_release`].
+    pub fn ai_release_at(&self, session_id: Uuid, now: u64) -> Result<SessionView, SessionError> {
+        let mut map = self.sessions.write().expect("session lock");
+        Self::expire_stale_ai_leases_in_map(&mut map, now);
+        let session = map
+            .get_mut(&session_id)
+            .ok_or_else(|| SessionError::new(ErrorCode::NotFound, "session not found"))?;
+        match &session.view.owner {
+            ControlOwner::Human { .. } => Err(SessionError::new(
+                ErrorCode::HumanControlActive,
+                "cannot release AI lease while human control is active",
+            )),
+            ControlOwner::Idle => {
+                session.ai_lease_expires_at_ms = None;
+                Ok(session.view.clone())
+            }
+            ControlOwner::Ai { .. } => {
+                session.view.owner = ControlOwner::Idle;
+                session.view.fence_epoch += 1;
+                session.view.last_activity_ms = now;
+                session.ai_lease_expires_at_ms = None;
+                Ok(session.view.clone())
+            }
+        }
+    }
+
     /// Validates that NO session on this `device_id` is Human-controlled, and that
-    /// this session holds the active AI lease and matching monotonic fence epoch.
+    /// this session holds the active non-expired AI lease and matching monotonic fence epoch.
+    /// On success, refreshes the AI lease TTL so active multi-step AI tasks never expire mid-flight.
     pub fn validate_ai_control(
         &self,
         session_id: Uuid,
         lease_id: Uuid,
         expected_fence_epoch: u64,
     ) -> Result<SessionView, SessionError> {
-        let map = self.sessions.read().expect("session lock");
-        let session = map
+        self.validate_ai_control_at(session_id, lease_id, expected_fence_epoch, now_ms())
+    }
+
+    /// Deterministic-clock variant of [`Self::validate_ai_control`].
+    pub fn validate_ai_control_at(
+        &self,
+        session_id: Uuid,
+        lease_id: Uuid,
+        expected_fence_epoch: u64,
+        now: u64,
+    ) -> Result<SessionView, SessionError> {
+        let mut map = self.sessions.write().expect("session lock");
+        Self::expire_stale_ai_leases_in_map(&mut map, now);
+        let device_id = map
             .get(&session_id)
-            .ok_or_else(|| SessionError::new(ErrorCode::NotFound, "session not found"))?;
-        if Self::device_has_human(&map, &session.view.device_id) {
+            .ok_or_else(|| SessionError::new(ErrorCode::NotFound, "session not found"))?
+            .view
+            .device_id
+            .clone();
+        if Self::device_has_human(&map, &device_id) {
             return Err(SessionError::new(
                 ErrorCode::HumanControlActive,
                 "human control is active on this device; AI action rejected",
             ));
         }
+        let session = map.get_mut(&session_id).expect("session present");
         match &session.view.owner {
             ControlOwner::Human { .. } => Err(SessionError::new(
                 ErrorCode::HumanControlActive,
@@ -523,7 +710,7 @@ impl SessionManager {
             )),
             ControlOwner::Idle => Err(SessionError::new(
                 ErrorCode::LeaseRequired,
-                "no active AI lease; call ai/acquire first",
+                "no active AI lease (missing or expired); call ai/acquire first",
             )),
             ControlOwner::Ai {
                 lease_id: active_lease,
@@ -544,6 +731,8 @@ impl SessionManager {
                         ),
                     ));
                 }
+                session.ai_lease_expires_at_ms = Some(now.saturating_add(self.ai_lease_ttl_ms));
+                session.view.last_activity_ms = now;
                 Ok(session.view.clone())
             }
         }
@@ -964,6 +1153,224 @@ mod tests {
         assert_eq!(
             mgr.get_session(s2.session_id).unwrap().owner,
             ControlOwner::Idle
+        );
+    }
+
+    #[test]
+    fn multi_ai_mutual_exclusion_on_same_device_and_same_session_reacquire() {
+        let mgr = SessionManager::with_ai_lease_ttl_ms(30_000);
+        let s1 = mgr.open_session("mock-android-01", true);
+        let s2 = mgr.open_session("mock-android-01", true);
+
+        let t0 = 1_000_000u64;
+        let acq1 = mgr.ai_acquire_at(s1.session_id, "claude", t0).unwrap();
+        assert_eq!(acq1.fence_epoch, 2);
+        assert_eq!(
+            mgr.ai_lease_expires_at_ms_at(s1.session_id, t0).unwrap(),
+            Some(t0 + 30_000)
+        );
+
+        // Second AI session on the SAME device MUST be rejected while S1 holds an active lease.
+        let err = mgr
+            .ai_acquire_at(s2.session_id, "codex", t0 + 5_000)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::LeaseRequired);
+        assert!(
+            err.message.contains("another AI session"),
+            "unexpected error message: {}",
+            err.message
+        );
+
+        // Same-session re-acquire refreshes TTL cleanly without conflicting with itself.
+        let refreshed = mgr
+            .ai_acquire_at(s1.session_id, "claude", t0 + 10_000)
+            .unwrap();
+        assert_eq!(refreshed.fence_epoch, 3);
+        assert_eq!(
+            mgr.ai_lease_expires_at_ms_at(s1.session_id, t0 + 10_000)
+                .unwrap(),
+            Some(t0 + 40_000)
+        );
+    }
+
+    #[test]
+    fn cross_device_ai_concurrency_is_allowed() {
+        let mgr = SessionManager::with_ai_lease_ttl_ms(30_000);
+        let phone = mgr.open_session("mock-android-01", true);
+        let desktop = mgr.open_session("mock-desktop-01", true);
+
+        let t0 = 2_000_000u64;
+        let acq_phone = mgr.ai_acquire_at(phone.session_id, "agent-a", t0).unwrap();
+        let acq_desktop = mgr
+            .ai_acquire_at(desktop.session_id, "agent-b", t0 + 100)
+            .unwrap();
+        let lease_phone = match acq_phone.owner {
+            ControlOwner::Ai { lease_id, .. } => lease_id,
+            _ => panic!("expected AI owner"),
+        };
+        let lease_desktop = match acq_desktop.owner {
+            ControlOwner::Ai { lease_id, .. } => lease_id,
+            _ => panic!("expected AI owner"),
+        };
+
+        assert!(
+            mgr.validate_ai_control_at(
+                phone.session_id,
+                lease_phone,
+                acq_phone.fence_epoch,
+                t0 + 200
+            )
+            .is_ok()
+        );
+        assert!(
+            mgr.validate_ai_control_at(
+                desktop.session_id,
+                lease_desktop,
+                acq_desktop.fence_epoch,
+                t0 + 200
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn ai_lease_ttl_auto_expires_to_idle_and_unblocks_other_agents() {
+        let mgr = SessionManager::with_ai_lease_ttl_ms(30_000);
+        assert_eq!(mgr.ai_lease_ttl_ms(), 30_000);
+        let s1 = mgr.open_session("mock-android-01", true);
+        let s2 = mgr.open_session("mock-android-01", true);
+
+        let t0 = 3_000_000u64;
+        let acq1 = mgr.ai_acquire_at(s1.session_id, "crashed-ai", t0).unwrap();
+        let lease1 = match acq1.owner {
+            ControlOwner::Ai { lease_id, .. } => lease_id,
+            _ => panic!("expected AI owner"),
+        };
+        assert_eq!(acq1.fence_epoch, 2);
+
+        // Just before TTL expires -> still active and S2 still blocked.
+        let before = mgr.get_session_at(s1.session_id, t0 + 29_999).unwrap();
+        assert!(matches!(before.owner, ControlOwner::Ai { .. }));
+        assert_eq!(
+            mgr.ai_acquire_at(s2.session_id, "next-ai", t0 + 29_999)
+                .unwrap_err()
+                .code,
+            ErrorCode::LeaseRequired
+        );
+
+        // At TTL expiration -> lazily transitions S1 to Idle and bumps fence_epoch.
+        let expired = mgr.get_session_at(s1.session_id, t0 + 30_000).unwrap();
+        assert_eq!(expired.owner, ControlOwner::Idle);
+        assert_eq!(expired.fence_epoch, 3);
+        assert_eq!(
+            mgr.ai_lease_expires_at_ms_at(s1.session_id, t0 + 30_000)
+                .unwrap(),
+            None
+        );
+
+        // Old lease is now rejected with LeaseRequired.
+        assert_eq!(
+            mgr.validate_ai_control_at(s1.session_id, lease1, acq1.fence_epoch, t0 + 30_000)
+                .unwrap_err()
+                .code,
+            ErrorCode::LeaseRequired
+        );
+
+        // S2 on the same device can now acquire cleanly!
+        let acq2 = mgr
+            .ai_acquire_at(s2.session_id, "next-ai", t0 + 30_001)
+            .unwrap();
+        assert!(matches!(acq2.owner, ControlOwner::Ai { .. }));
+    }
+
+    #[test]
+    fn active_ai_action_refreshes_lease_ttl_mid_flight() {
+        let mgr = SessionManager::with_ai_lease_ttl_ms(30_000);
+        let s = mgr.open_session("mock-android-01", true);
+
+        let t0 = 4_000_000u64;
+        let acq = mgr.ai_acquire_at(s.session_id, "long-task-ai", t0).unwrap();
+        let lease = match acq.owner {
+            ControlOwner::Ai { lease_id, .. } => lease_id,
+            _ => panic!("expected AI owner"),
+        };
+
+        // Action at t0 + 20s refreshes TTL to t0 + 50s.
+        let v1 = mgr
+            .validate_ai_control_at(s.session_id, lease, acq.fence_epoch, t0 + 20_000)
+            .unwrap();
+        assert_eq!(v1.fence_epoch, acq.fence_epoch);
+        assert_eq!(
+            mgr.ai_lease_expires_at_ms_at(s.session_id, t0 + 20_000)
+                .unwrap(),
+            Some(t0 + 50_000)
+        );
+
+        // At t0 + 40s (past original 30s TTL!) the lease is STILL active and refreshes to t0 + 70s.
+        assert!(
+            mgr.validate_ai_control_at(s.session_id, lease, acq.fence_epoch, t0 + 40_000)
+                .is_ok()
+        );
+        assert_eq!(
+            mgr.ai_lease_expires_at_ms_at(s.session_id, t0 + 40_000)
+                .unwrap(),
+            Some(t0 + 70_000)
+        );
+
+        // Once idle for 30s after the last action (at t0 + 70s), lease expires cleanly.
+        let expired = mgr.get_session_at(s.session_id, t0 + 70_000).unwrap();
+        assert_eq!(expired.owner, ControlOwner::Idle);
+        assert_eq!(expired.fence_epoch, acq.fence_epoch + 1);
+    }
+
+    #[test]
+    fn explicit_ai_release_bumps_fence_unblocks_peer_and_never_releases_human() {
+        let mgr = SessionManager::with_ai_lease_ttl_ms(30_000);
+        let s1 = mgr.open_session("mock-android-01", true);
+        let s2 = mgr.open_session("mock-android-01", true);
+
+        let acq1 = mgr.ai_acquire(s1.session_id, "agent-1").unwrap();
+        let lease1 = match acq1.owner {
+            ControlOwner::Ai { lease_id, .. } => lease_id,
+            _ => panic!("expected AI owner"),
+        };
+        assert_eq!(acq1.fence_epoch, 2);
+
+        // Explicit ai_release returns to Idle, bumps fence_epoch, and clears expiration.
+        let released = mgr.ai_release(s1.session_id).unwrap();
+        assert_eq!(released.owner, ControlOwner::Idle);
+        assert_eq!(released.fence_epoch, 3);
+        assert_eq!(mgr.ai_lease_expires_at_ms(s1.session_id).unwrap(), None);
+
+        // Releasing again when already Idle is idempotent (does not bump fence).
+        let released_again = mgr.ai_release(s1.session_id).unwrap();
+        assert_eq!(released_again.owner, ControlOwner::Idle);
+        assert_eq!(released_again.fence_epoch, 3);
+
+        // Old lease cannot act after release.
+        assert_eq!(
+            mgr.validate_ai_control(s1.session_id, lease1, 2)
+                .unwrap_err()
+                .code,
+            ErrorCode::LeaseRequired
+        );
+
+        // Sibling session S2 can acquire immediately after S1 released.
+        let acq2 = mgr.ai_acquire(s2.session_id, "agent-2").unwrap();
+        assert!(matches!(acq2.owner, ControlOwner::Ai { .. }));
+
+        // Human 0ms preemption still wins unconditionally and clears AI lease TTL.
+        let (preempted, was_ai) = mgr
+            .human_input_preempt(s1.session_id, "manual_click")
+            .unwrap();
+        assert!(was_ai);
+        assert!(matches!(preempted.owner, ControlOwner::Human { .. }));
+        assert_eq!(mgr.ai_lease_expires_at_ms(s2.session_id).unwrap(), None);
+
+        // AI release MUST fail closed while human control is active.
+        assert_eq!(
+            mgr.ai_release(s2.session_id).unwrap_err().code,
+            ErrorCode::HumanControlActive
         );
     }
 }

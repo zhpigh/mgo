@@ -41,6 +41,10 @@ pub struct MacosHostDiagnostics {
     pub accessibility_trusted: bool,
     pub screencapture_path: Option<String>,
     pub display_size: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_desktop_state: Option<ConnectionState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_desktop_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +110,8 @@ pub struct IosDiagnostics {
     pub xcodebuild_version: Option<String>,
     pub devicectl_available: bool,
     pub devicectl_path: Option<String>,
+    #[serde(default)]
+    pub iphone_mirroring_running: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -628,6 +634,8 @@ async fn probe_host_diagnostics() -> HostDiagnostics {
                 accessibility_trusted,
                 screencapture_path,
                 display_size,
+                daemon_desktop_state: None,
+                daemon_desktop_detail: None,
             }),
             linux: None,
             windows: None,
@@ -986,6 +994,114 @@ async fn probe_macos_ios_toolchain() -> (Option<String>, Option<String>, Option<
     }
 }
 
+/// Detects whether macOS `iPhone Mirroring.app` is present in `ps -eo comm=` output.
+/// When running, Apple iPhone Mirroring can hold exclusive CoreMediaIO/Continuity camera access
+/// and cause USB iPhone capture to output black frames.
+pub fn detect_iphone_mirroring_in_process_list(ps_stdout: &str) -> bool {
+    ps_stdout.lines().map(str::trim).any(|line| {
+        line == "iPhone Mirroring"
+            || line.ends_with("/iPhone Mirroring")
+            || line.contains("/iPhone Mirroring.app/")
+    })
+}
+
+async fn probe_iphone_mirroring_running() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let ps_bin = [PathBuf::from("/bin/ps")]
+            .into_iter()
+            .find(|p| p.is_file())
+            .or_else(|| find_in_path("ps"));
+        let Some(ps) = ps_bin else {
+            return false;
+        };
+        match run_argv_bounded(&ps, &["-eo", "comm="], PROBE_TIMEOUT).await {
+            Ok(out) if out.success => detect_iphone_mirroring_in_process_list(&out.stdout),
+            _ => false,
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Queries a reachable daemon's `GET /api/v2/devices` for the live `desktop:macos-local`
+/// connection state so `mgo doctor` never reports `[OK]` when the running daemon process
+/// itself lacks macOS TCC permissions (`unauthorized`).
+pub async fn probe_daemon_macos_desktop_state(
+    daemon_url: &str,
+) -> Option<(ConnectionState, Option<String>)> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(LOOPBACK_TIMEOUT)
+        .build()
+        .ok()?;
+    let url = format!("{}/api/v2/devices", daemon_url.trim_end_matches('/'));
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    let devices = body.get("devices")?.as_array()?;
+    for dev in devices {
+        if dev.get("id").and_then(|v| v.as_str()) == Some("desktop:macos-local")
+            && let Some(state_val) = dev.get("state")
+            && let Ok(state) = serde_json::from_value::<ConnectionState>(state_val.clone())
+        {
+            let detail = dev
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            return Some((state, detail));
+        }
+    }
+    None
+}
+
+/// Reconciles local macOS host TCC probe results with the live `desktop:macos-local`
+/// device state reported by the running daemon.
+pub fn apply_daemon_macos_desktop_state(
+    host: &mut HostDiagnostics,
+    daemon_state: Option<(ConnectionState, Option<String>)>,
+) {
+    if host.platform != Platform::Macos {
+        return;
+    }
+    let (Some(mac), Some((state, detail))) = (host.macos.as_mut(), daemon_state) else {
+        return;
+    };
+    mac.daemon_desktop_state = Some(state);
+    mac.daemon_desktop_detail = detail.clone();
+    match state {
+        ConnectionState::Unauthorized => {
+            host.desktop_ready = false;
+            let suffix = detail
+                .as_deref()
+                .filter(|d| !d.trim().is_empty())
+                .map(|d| format!(" ({d})"))
+                .unwrap_or_default();
+            if mac.accessibility_trusted {
+                host.desktop_summary = format!(
+                    "running mgo daemon reports desktop:macos-local unauthorized{suffix}; daemon process lacks macOS TCC permission even though this CLI shell is trusted"
+                );
+            } else {
+                host.desktop_summary = format!(
+                    "macOS TCC Accessibility not granted; running mgo daemon reports desktop:macos-local unauthorized{suffix}"
+                );
+            }
+        }
+        ConnectionState::Unavailable | ConnectionState::Offline => {
+            host.desktop_ready = false;
+            host.desktop_summary = format!(
+                "running mgo daemon reports desktop:macos-local {state:?} (desktop control unavailable)"
+            );
+        }
+        ConnectionState::Ready => {}
+    }
+}
+
 async fn probe_daemon_health(daemon_url: &str) -> (bool, Option<u16>) {
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
@@ -1024,6 +1140,27 @@ pub fn build_checks(
                         summary: host.desktop_summary.clone(),
                         fix_hint: Some(
                             "Ensure macOS /usr/sbin/screencapture is available on PATH".to_string(),
+                        ),
+                    }
+                } else if mac.daemon_desktop_state == Some(ConnectionState::Unauthorized) {
+                    DoctorCheck {
+                        component: "host.desktop".to_string(),
+                        status: CheckStatus::Warn,
+                        summary: host.desktop_summary.clone(),
+                        fix_hint: Some(
+                            "Grant Accessibility & Screen Recording permissions to the running mgo / mgo.app daemon process in System Settings -> Privacy & Security, then restart the daemon".to_string(),
+                        ),
+                    }
+                } else if matches!(
+                    mac.daemon_desktop_state,
+                    Some(ConnectionState::Unavailable | ConnectionState::Offline)
+                ) {
+                    DoctorCheck {
+                        component: "host.desktop".to_string(),
+                        status: CheckStatus::Warn,
+                        summary: host.desktop_summary.clone(),
+                        fix_hint: Some(
+                            "Run the mgo daemon inside an active macOS Aqua GUI session and restart it".to_string(),
                         ),
                     }
                 } else if !mac.accessibility_trusted {
@@ -1239,18 +1376,44 @@ pub fn build_checks(
 
     // 4. iOS usbmuxd / AMDS
     if ios.usbmuxd_reachable {
-        checks.push(DoctorCheck {
-            component: "ios.usbmuxd".to_string(),
-            status: CheckStatus::Ok,
-            summary: format!(
-                "{} reachable — {}/{} ready ({} control-ready)",
-                ios.usbmuxd_endpoint,
-                ios.devices_ready,
-                ios.devices_total,
-                ios.devices_control_ready
-            ),
-            fix_hint: None,
-        });
+        let runner_offline = ios.devices_total > 0 && ios.devices_control_ready == 0;
+        if runner_offline || ios.iphone_mirroring_running {
+            let mut reasons = Vec::new();
+            if runner_offline {
+                reasons.push("0 control-ready (port 8187 runner offline)");
+            }
+            if ios.iphone_mirroring_running {
+                reasons.push("iPhone Mirroring.app is running (may cause black USB capture)");
+            }
+            checks.push(DoctorCheck {
+                component: "ios.usbmuxd".to_string(),
+                status: CheckStatus::Warn,
+                summary: format!(
+                    "{} reachable — {}/{} ready ({} control-ready); {}",
+                    ios.usbmuxd_endpoint,
+                    ios.devices_ready,
+                    ios.devices_total,
+                    ios.devices_control_ready,
+                    reasons.join("; ")
+                ),
+                fix_hint: Some(
+                    "Quit iPhone Mirroring.app if screen is black; start MgoRunnerUITests on port 8187 for touch/nav control".to_string(),
+                ),
+            });
+        } else {
+            checks.push(DoctorCheck {
+                component: "ios.usbmuxd".to_string(),
+                status: CheckStatus::Ok,
+                summary: format!(
+                    "{} reachable — {}/{} ready ({} control-ready)",
+                    ios.usbmuxd_endpoint,
+                    ios.devices_ready,
+                    ios.devices_total,
+                    ios.devices_control_ready
+                ),
+                fix_hint: None,
+            });
+        }
     } else {
         let ios_fix = match host.platform {
             Platform::Windows => {
@@ -1384,13 +1547,14 @@ pub async fn run_doctor(daemon_url: &str) -> DoctorReport {
         discover_mgo_desktop_path_with(current_exe.as_deref(), &path_dirs, cfg!(windows));
 
     let (
-        host,
+        mut host,
         adb_version,
         scrcpy_server_version,
         android_devs,
         usbmuxd_probe,
         ios_devs,
         ios_toolchain,
+        iphone_mirroring_running,
         hdc_version,
         harmony_devs,
         daemon_health,
@@ -1434,6 +1598,7 @@ pub async fn run_doctor(daemon_url: &str) -> DoctorReport {
                 .unwrap_or_default()
         },
         probe_macos_ios_toolchain(),
+        probe_iphone_mirroring_running(),
         async {
             match hdc_path_buf.as_deref() {
                 Some(p) => probe_hdc_version(p).await,
@@ -1513,6 +1678,7 @@ pub async fn run_doctor(daemon_url: &str) -> DoctorReport {
         xcodebuild_version,
         devicectl_available: devicectl_path.is_some(),
         devicectl_path,
+        iphone_mirroring_running,
     };
 
     let harmonyos = HarmonyOsDiagnostics {
@@ -1525,6 +1691,10 @@ pub async fn run_doctor(daemon_url: &str) -> DoctorReport {
     };
 
     let (daemon_reachable, daemon_health_status) = daemon_health;
+    if daemon_reachable && host.platform == Platform::Macos {
+        let daemon_macos = probe_daemon_macos_desktop_state(daemon_url).await;
+        apply_daemon_macos_desktop_state(&mut host, daemon_macos);
+    }
     let runtime = RuntimeDiagnostics {
         daemon_url: daemon_url.to_string(),
         daemon_reachable,
@@ -1622,6 +1792,8 @@ mod tests {
                     accessibility_trusted: true,
                     screencapture_path: Some("/usr/sbin/screencapture".into()),
                     display_size: Some([1440, 900]),
+                    daemon_desktop_state: None,
+                    daemon_desktop_detail: None,
                 }),
                 linux: None,
                 windows: None,
@@ -1649,6 +1821,7 @@ mod tests {
                 devicectl_path: Some(
                     "/Applications/Xcode.app/Contents/Developer/usr/bin/devicectl".into(),
                 ),
+                iphone_mirroring_running: false,
             },
             HarmonyOsDiagnostics {
                 hdc_path: Some("/opt/harmony/toolchains/hdc".into()),
@@ -1757,6 +1930,7 @@ mod tests {
             xcodebuild_version: None,
             devicectl_available: false,
             devicectl_path: None,
+            iphone_mirroring_running: false,
         };
         let harmonyos = HarmonyOsDiagnostics {
             hdc_path: None,
@@ -1868,6 +2042,7 @@ mod tests {
             xcodebuild_version: None,
             devicectl_available: false,
             devicectl_path: None,
+            iphone_mirroring_running: false,
         };
         let harmonyos = HarmonyOsDiagnostics {
             hdc_path: None,
@@ -1929,6 +2104,7 @@ mod tests {
             xcodebuild_version: None,
             devicectl_available: false,
             devicectl_path: None,
+            iphone_mirroring_running: false,
         };
         let base_harmony = HarmonyOsDiagnostics {
             hdc_path: Some("/opt/hdc".into()),
@@ -2149,5 +2325,146 @@ mod tests {
         assert_eq!(parse_adb_server_port(Some("0")), 5037);
         assert_eq!(parse_adb_server_port(Some("not-a-port")), 5037);
         assert_eq!(parse_adb_server_port(Some(" 5038 ")), 5038);
+    }
+
+    #[test]
+    fn detect_iphone_mirroring_process_parser_cases() {
+        assert!(detect_iphone_mirroring_in_process_list(
+            "launchd\n/System/Applications/iPhone Mirroring.app/Contents/MacOS/iPhone Mirroring\nFinder\n"
+        ));
+        assert!(detect_iphone_mirroring_in_process_list(
+            "WindowServer\niPhone Mirroring\n"
+        ));
+        assert!(!detect_iphone_mirroring_in_process_list(
+            "launchd\nmgo-desktop\nQuickTime Player\n"
+        ));
+    }
+
+    #[test]
+    fn ios_connected_without_runner_or_with_iphone_mirroring_warns_with_fix_hint() {
+        // Case 1: iPhone connected via usbmuxd, but 0 control-ready (port 8187 runner offline) -> WARN
+        let mut report = all_ready_macos_report();
+        report.ios.devices_total = 1;
+        report.ios.devices_ready = 1;
+        report.ios.devices_control_ready = 0;
+        report.ios.iphone_mirroring_running = false;
+        let checks = build_checks(
+            &report.host,
+            &report.android,
+            &report.ios,
+            &report.harmonyos,
+            &report.runtime,
+        );
+        let ios_check = checks
+            .iter()
+            .find(|c| c.component == "ios.usbmuxd")
+            .unwrap();
+        assert_eq!(ios_check.status, CheckStatus::Warn);
+        let hint = ios_check.fix_hint.as_deref().unwrap_or("");
+        assert!(hint.contains("Quit iPhone Mirroring.app"));
+        assert!(hint.contains("MgoRunnerUITests on port 8187"));
+
+        // Case 2: iPhone Mirroring.app running on macOS -> WARN even if runner is ready
+        report.ios.devices_control_ready = 1;
+        report.ios.iphone_mirroring_running = true;
+        let checks2 = build_checks(
+            &report.host,
+            &report.android,
+            &report.ios,
+            &report.harmonyos,
+            &report.runtime,
+        );
+        let ios_check2 = checks2
+            .iter()
+            .find(|c| c.component == "ios.usbmuxd")
+            .unwrap();
+        assert_eq!(ios_check2.status, CheckStatus::Warn);
+        assert!(ios_check2.summary.contains("iPhone Mirroring.app"));
+        assert!(
+            ios_check2
+                .fix_hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("port 8187")
+        );
+    }
+
+    #[tokio::test]
+    async fn macos_doctor_cross_checks_running_daemon_unauthorized_desktop_state() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        // Spin up a loopback mock HTTP server reporting `desktop:macos-local` as `unauthorized`.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let body = serde_json::json!({
+                    "devices": [{
+                        "id": "desktop:macos-local",
+                        "state": "unauthorized",
+                        "detail": "macOS Accessibility permission missing for mgo.app"
+                    }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let daemon_url = format!("http://{addr}");
+        let probed = probe_daemon_macos_desktop_state(&daemon_url).await;
+        let _ = srv.await;
+
+        assert_eq!(
+            probed,
+            Some((
+                ConnectionState::Unauthorized,
+                Some("macOS Accessibility permission missing for mgo.app".to_string())
+            ))
+        );
+
+        // Even when the local CLI shell has accessibility_trusted = true, daemon reporting
+        // `unauthorized` MUST flip `host.desktop` from [OK] to [WARN] and `desktop_ready = false`!
+        let mut report = all_ready_macos_report();
+        assert!(report.host.desktop_ready);
+        apply_daemon_macos_desktop_state(&mut report.host, probed);
+        assert!(!report.host.desktop_ready);
+        assert_eq!(
+            report
+                .host
+                .macos
+                .as_ref()
+                .and_then(|m| m.daemon_desktop_state),
+            Some(ConnectionState::Unauthorized)
+        );
+
+        let checks = build_checks(
+            &report.host,
+            &report.android,
+            &report.ios,
+            &report.harmonyos,
+            &report.runtime,
+        );
+        let host_check = checks
+            .iter()
+            .find(|c| c.component == "host.desktop")
+            .unwrap();
+        assert_eq!(host_check.status, CheckStatus::Warn);
+        assert!(host_check.summary.contains("unauthorized"));
+        assert!(
+            host_check
+                .fix_hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("Privacy & Security")
+        );
     }
 }
