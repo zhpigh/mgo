@@ -422,7 +422,8 @@ pub fn validate_harmony_key(key: &str) -> Result<String, BackendError> {
         "left" | "arrowleft" | "dpad_left" => Some("2014"),
         "right" | "arrowright" | "dpad_right" => Some("2015"),
         "menu" | "recent" | "recents" | "recentapps" | "recent_apps" | "app_switch"
-        | "appswitch" | "app_switcher" | "appswitcher" | "keycode_app_switch" => Some("2078"),
+        | "appswitch" | "app_switcher" | "appswitcher" | "overview" | "multitask"
+        | "keycode_app_switch" => Some("2078"),
         "camera" => Some("19"),
         "play_pause" | "media_play_pause" => Some("10"),
         "brightnessup" | "brightness_up" => Some("40"),
@@ -1985,6 +1986,8 @@ bad;injected\tUSB\tConnected\tlocalhost
         assert_eq!(validate_harmony_key("AppSwitcher").unwrap(), "2078");
         assert_eq!(validate_harmony_key("Recents").unwrap(), "2078");
         assert_eq!(validate_harmony_key("RecentApps").unwrap(), "2078");
+        assert_eq!(validate_harmony_key("Overview").unwrap(), "2078");
+        assert_eq!(validate_harmony_key("Multitask").unwrap(), "2078");
         assert_eq!(validate_harmony_key("app_switch").unwrap(), "2078");
         assert_eq!(validate_harmony_key("Power").unwrap(), "Power");
         assert_eq!(validate_harmony_key("Enter").unwrap(), "2054");

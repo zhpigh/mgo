@@ -1151,7 +1151,7 @@ pub fn normalize_ios_key_name(key: &str) -> String {
         "home" => "home".to_string(),
         "back" | "escape" | "esc" => "back".to_string(),
         "appswitch" | "app_switch" | "appswitcher" | "app_switcher" | "recents" | "recent"
-        | "recentapps" | "recent_apps" => "appswitch".to_string(),
+        | "recentapps" | "recent_apps" | "overview" | "multitask" => "appswitch".to_string(),
         "volumeup" | "volume_up" | "vol_up" => "volume_up".to_string(),
         "volumedown" | "volume_down" | "vol_down" => "volume_down".to_string(),
         other => other.to_string(),
@@ -5511,6 +5511,9 @@ mod tests {
             ("Recents", "appswitch"),
             ("RecentApps", "appswitch"),
             ("recent_apps", "appswitch"),
+            ("Overview", "appswitch"),
+            ("overview", "appswitch"),
+            ("Multitask", "appswitch"),
             ("KEYCODE_APP_SWITCH", "appswitch"),
             ("Home", "home"),
             ("home", "home"),

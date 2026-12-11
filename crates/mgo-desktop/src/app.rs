@@ -915,6 +915,7 @@ impl InteractionState {
         self.hover_chrome.reset_hidden(now);
         self.hovering_traffic_lights = false;
         self.hovered_nav_button = None;
+        self.pinned = false;
         self.apply_resolved_cursor(ResolvedCursorTarget::os(CursorState::Outside), (0.0, 0.0))
     }
 
@@ -1392,6 +1393,7 @@ impl PhoneWindow {
         }
         let (vw, vh, _) = self.logical_viewport();
         self.layout = compute_window_layout(vw, vh, spec);
+        let _ = self.input.on_geometry_changed();
         self.last_logical_rect.w = ideal_w;
         self.last_logical_rect.h = ideal_h;
         self.needs_redraw = true;
@@ -1687,6 +1689,7 @@ impl MirrorApp {
             pw.last_device_dims = None;
             pw.optimistically_cleared_approval = None;
             let effects = pw.input.reset_for_placeholder(Instant::now());
+            pw.window.set_window_level(WindowLevel::Normal);
             pw.apply_cursor_effects(effects);
             pw.resize_to_ideal(gpu, None);
             pw.last_rendered_sig = None;
@@ -3818,6 +3821,58 @@ mod tests {
         assert!(!coord.windows.get_mut(&1).unwrap().input.toggle_pinned());
         assert!(!coord.windows[&1].input.is_pinned());
         assert!(!coord.windows[&2].input.is_pinned());
+    }
+
+    #[test]
+    fn reset_for_placeholder_clears_pinned_state_and_does_not_leak_to_next_phone() {
+        let now = Instant::now();
+        let mut st = InteractionState::default();
+        assert!(st.toggle_pinned());
+        assert!(st.is_pinned());
+        let _ = st.reset_for_placeholder(now);
+        assert!(
+            !st.is_pinned(),
+            "reset_for_placeholder MUST clear pinned=false"
+        );
+
+        // End-to-end coordinator check: pin phone A, unplug all phones -> placeholder clears pin,
+        // then plug in phone B -> newly bound window starts unpinned.
+        let mut coord: MultiWindowCoordinator<u32> = MultiWindowCoordinator::default();
+        coord.open_placeholder(1);
+        let mut next_id = 2u32;
+        coord.reconcile(&["ios:phone-a"], || {
+            let id = next_id;
+            next_id += 1;
+            id
+        });
+        assert!(coord.windows.get_mut(&1).unwrap().input.toggle_pinned());
+        assert!(coord.windows[&1].input.is_pinned());
+
+        let unplug_plan = coord.reconcile(&[], || {
+            let id = next_id;
+            next_id += 1;
+            id
+        });
+        assert_eq!(unplug_plan.reset_to_placeholder, Some(1));
+        assert_eq!(coord.windows[&1].device_id, None);
+        assert!(
+            !coord.windows[&1].input.is_pinned(),
+            "unplugging all phones must not leak AlwaysOnTop pin to placeholder"
+        );
+
+        let replug_plan = coord.reconcile(&["android:phone-b"], || {
+            let id = next_id;
+            next_id += 1;
+            id
+        });
+        assert_eq!(
+            replug_plan.bind_placeholder,
+            Some((1, "android:phone-b".to_string()))
+        );
+        assert!(
+            !coord.windows[&1].input.is_pinned(),
+            "next newly bound phone must not inherit previous phone's pin state"
+        );
     }
 
     #[test]

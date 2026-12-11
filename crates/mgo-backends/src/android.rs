@@ -3211,6 +3211,9 @@ mod tests {
             ("recents", 187),
             ("RecentApps", 187),
             ("recent_apps", 187),
+            ("Overview", 187),
+            ("overview", 187),
+            ("Multitask", 187),
             ("187", 187),
         ];
         for (name, code) in expected_mappings {
@@ -4416,6 +4419,8 @@ __MGO_PROP__ro.oplus.display.rc.size=102,102,102,102
             ("AppSwitcher", "187"),
             ("Recents", "187"),
             ("RecentApps", "187"),
+            ("Overview", "187"),
+            ("Multitask", "187"),
             ("Home", "3"),
             ("Back", "4"),
         ] {
@@ -4445,6 +4450,9 @@ __MGO_PROP__ro.oplus.display.rc.size=102,102,102,102
                 args.get(pos + 1).map(String::as_str)
             })
             .collect();
-        assert_eq!(keyevent_codes, vec!["187", "187", "187", "187", "3", "4"]);
+        assert_eq!(
+            keyevent_codes,
+            vec!["187", "187", "187", "187", "187", "187", "3", "4"]
+        );
     }
 }

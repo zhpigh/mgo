@@ -867,7 +867,7 @@ final class MgoRunnerServerTests: XCTestCase {
                     start.press(forDuration: 0.005, thenDragTo: end, withVelocity: XCUIGestureVelocity(1400.0), thenHoldForDuration: 0.0)
                 }
                 return jsonResponse(status: "200 OK", object: ["ok": true, "key": "back", "fast_synth": fast])
-            case "appswitch", "app_switch", "appswitcher", "app_switcher", "recents", "recent", "recentapps", "recent_apps":
+            case "appswitch", "app_switch", "appswitcher", "app_switcher", "recents", "recent", "recentapps", "recent_apps", "overview", "multitask":
                 let m = screenMetrics()
                 let orient = currentInterfaceOrientation(frameWidth: nil, frameHeight: nil)
                 let startPt = CGPoint(x: m.widthPt * 0.50, y: m.heightPt * 0.98)
