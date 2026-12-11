@@ -5,6 +5,7 @@
 // high-risk approval REST helpers, and bounded exponential-backoff Mirror WebSocket client.
 
 import http from '@ohos.net.http';
+import socket from '@ohos.net.socket';
 import webSocket from '@ohos.net.webSocket';
 import mgoNative from 'libmgo_mobile_ffi.so';
 import { DEFAULT_HARMONY_SELF_PORT } from '../../../../../MgoSelfBridgeExtension';
@@ -576,22 +577,77 @@ export class MgoNativeBridge {
     });
   }
 
-  /** Probes Direction C3 local Accessibility self-bridge loopback endpoint. */
+  /**
+   * Probes Direction C3 local Accessibility self-bridge loopback endpoint over raw TCP
+   * JSON-line (`{"op":"health"}\n` on `127.0.0.1:17333`), matching MgoSelfBridgeExtension.ets.
+   */
   probeSelfBridgeHealth(): Promise<boolean> {
     return new Promise<boolean>((resolve) => {
-      const client = http.createHttp();
-      client.request(
-        `http://127.0.0.1:${DEFAULT_HARMONY_SELF_PORT}/health`,
-        {
-          method: http.RequestMethod.GET,
-          connectTimeout: 800,
-          readTimeout: 800,
+      let settled: boolean = false;
+      let buffer: string = '';
+      const tcp = socket.constructTCPSocketInstance();
+
+      let timerId: number = -1;
+      const finish = (ok: boolean): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (timerId !== -1) {
+          clearTimeout(timerId);
+          timerId = -1;
+        }
+        try {
+          tcp.off('message');
+          tcp.off('error');
+          tcp.off('close');
+          tcp.close().catch(() => {});
+        } catch {
+          // Ignore teardown errors on already-closed socket.
+        }
+        resolve(ok);
+      };
+
+      timerId = setTimeout(() => finish(false), 800);
+
+      tcp.on('message', (info: socket.SocketMessageInfo) => {
+        if (settled) {
+          return;
+        }
+        const bytes = new Uint8Array(info.message);
+        for (let i = 0; i < bytes.length; i++) {
+          buffer += String.fromCharCode(bytes[i]);
+        }
+        const newlineIdx = buffer.indexOf('\n');
+        const line = (newlineIdx >= 0 ? buffer.slice(0, newlineIdx) : buffer).trim();
+        if (newlineIdx >= 0 || line.endsWith('}')) {
+          try {
+            const parsed = JSON.parse(line) as Record<string, Object>;
+            finish(parsed['ok'] === true);
+          } catch {
+            finish(false);
+          }
+        }
+      });
+
+      tcp.on('error', () => finish(false));
+      tcp.on('close', () => finish(false));
+
+      tcp.connect({
+        address: {
+          address: '127.0.0.1',
+          port: DEFAULT_HARMONY_SELF_PORT,
+          family: 1,
         },
-        (err, data) => {
-          client.destroy();
-          resolve(!err && data.responseCode >= 200 && data.responseCode < 300);
-        },
-      );
+        timeout: 800,
+      }).then(() => {
+        if (settled) {
+          return;
+        }
+        tcp.send({ data: '{"op":"health"}\n' }).catch(() => finish(false));
+      }).catch(() => {
+        finish(false);
+      });
     });
   }
 }

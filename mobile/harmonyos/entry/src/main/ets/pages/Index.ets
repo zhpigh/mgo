@@ -141,6 +141,7 @@ struct Index {
 
   onPageShow(): void {
     if (!this.disposed) {
+      this.refreshDiscovery();
       this.refreshReadiness();
     }
   }

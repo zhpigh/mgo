@@ -709,7 +709,7 @@ pub fn evaluate_harmonyos_readiness(input: &HarmonyOsReadinessInput) -> DeviceRe
             required: true,
             action_hint: "点击「刷新检测」验证 libmgo_mobile_ffi 环回健康状态".to_string(),
             oem_hint: None,
-            settings_uri_or_path: Some("http://127.0.0.1:17333/health".to_string()),
+            settings_uri_or_path: Some("tcp://127.0.0.1:17333".to_string()),
         },
     ];
 

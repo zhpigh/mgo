@@ -104,7 +104,7 @@ export function evaluateHarmonyReadiness(input: HarmonyReadinessInput): DeviceRe
       light: input.localBridgeReady ? 'green' : 'red',
       required: true,
       action_hint: '点击「刷新检测」验证 libmgo_mobile_ffi 环回健康状态',
-      settings_uri_or_path: 'http://127.0.0.1:17333/health',
+      settings_uri_or_path: 'tcp://127.0.0.1:17333',
     },
   ];
 
@@ -148,21 +148,27 @@ export function openHarmonySettings(context: common.UIAbilityContext | undefined
   if (context === undefined) {
     return;
   }
+  const openFallback = (): void => {
+    try {
+      context.startAbility({
+        action: 'ohos.settings.system',
+      }).catch(() => {
+        // No-op: guidance text remains visible in the wizard step card.
+      });
+    } catch {
+      // No-op: guidance text remains visible in the wizard step card.
+    }
+  };
   try {
     context.startAbility({
       bundleName: 'com.huawei.hmos.settings',
       abilityName: 'com.huawei.hmos.settings.MainAbility',
       uri: uri ?? '',
+    }).catch(() => {
+      openFallback();
     });
   } catch {
-    // Fallback gracefully when running on non-HMS OpenHarmony builds.
-    try {
-      context.startAbility({
-        action: 'ohos.settings.system',
-      });
-    } catch {
-      // No-op: guidance text remains visible in the wizard step card.
-    }
+    openFallback();
   }
 }
 
@@ -380,7 +386,7 @@ export struct ReadinessWizardCard {
           width: 1,
           color: this.lightAccentColor(step.light),
         })
-      }, (step: ReadinessStep) => `${step.id}_${step.light}`)
+      }, (step: ReadinessStep) => `${step.step_number}_${step.id}_${step.light}_${step.required}`)
 
       // Footer controls (non-blocking)
       Row({ space: 8 }) {

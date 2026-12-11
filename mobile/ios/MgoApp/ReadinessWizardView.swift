@@ -92,6 +92,47 @@ struct IosDeviceReadinessReport: Codable, Equatable {
 
 // MARK: - Live iOS Readiness Monitor (Real NWBrowser Local Network + Loopback/Runner Probes)
 
+/// Thread-safe holder for the active `NWBrowser` and its bounded timeout work item so
+/// `deinit` (which may run off-main) can tear down probes without capturing `self` or racing.
+private final class LocalNetProbeBox {
+    private let lock = NSLock()
+    private var browser: NWBrowser?
+    private var timeoutWorkItem: DispatchWorkItem?
+
+    func replace(browser newBrowser: NWBrowser?, timeout newTimeout: DispatchWorkItem?) {
+        let (oldBrowser, oldTimeout): (NWBrowser?, DispatchWorkItem?) = {
+            lock.lock()
+            defer { lock.unlock() }
+            let b = browser
+            let t = timeoutWorkItem
+            browser = newBrowser
+            timeoutWorkItem = newTimeout
+            return (b, t)
+        }()
+        oldTimeout?.cancel()
+        oldBrowser?.cancel()
+    }
+
+    func setTimeout(_ newTimeout: DispatchWorkItem?) {
+        let oldTimeout: DispatchWorkItem? = {
+            lock.lock()
+            defer { lock.unlock() }
+            let t = timeoutWorkItem
+            timeoutWorkItem = newTimeout
+            return t
+        }()
+        oldTimeout?.cancel()
+    }
+
+    func cancelAll() {
+        replace(browser: nil, timeout: nil)
+    }
+
+    deinit {
+        cancelAll()
+    }
+}
+
 final class IosReadinessMonitor: ObservableObject {
     private static let trustConfirmedKey = "mgo_ios_trust_computer_confirmed"
     private static let devModeConfirmedKey = "mgo_ios_developer_mode_confirmed"
@@ -121,9 +162,7 @@ final class IosReadinessMonitor: ObservableObject {
     private var hasDiscoveredLanPeer: Bool = false
 
     private var probeGeneration: UInt64 = 0
-    private var activeBrowser: NWBrowser?
-    private var localNetTimeoutWorkItem: DispatchWorkItem?
-    private let probeQueue = DispatchQueue(label: "dev.mgo.ios.readiness", qos: .userInitiated)
+    private let probeBox = LocalNetProbeBox()
 
     private static let loopbackSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -153,13 +192,18 @@ final class IosReadinessMonitor: ObservableObject {
     }
 
     deinit {
-        localNetTimeoutWorkItem?.cancel()
-        localNetTimeoutWorkItem = nil
-        activeBrowser?.cancel()
-        activeBrowser = nil
+        // NEVER capture `self` in deinit; LocalNetProbeBox cancels browser & timer synchronously.
+        probeBox.cancelAll()
     }
 
     func refresh(engine: MgoMobileEngine) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.refresh(engine: engine)
+            }
+            return
+        }
+
         probeGeneration &+= 1
         let gen = probeGeneration
 
@@ -174,6 +218,10 @@ final class IosReadinessMonitor: ObservableObject {
 
         if hasDiscoveredLanPeer {
             localNetworkGranted = true
+        } else {
+            // Reset any prior denied/stale state before re-probing so returning from iOS
+            // Settings after granting Local Network permission transitions Step 3 to Green.
+            localNetworkGranted = nil
         }
         rebuildReport()
 
@@ -228,12 +276,12 @@ final class IosReadinessMonitor: ObservableObject {
     }
 
     /// Real iOS Local Network permission probe using `NWBrowser` on `_mgo._tcp`.
+    /// All browser callbacks, state mutations, and timeout scheduling are strictly serialized
+    /// on `DispatchQueue.main` (backed by `LocalNetProbeBox` for thread-safe teardown).
     /// Distinguishes granted vs `kDNSServiceErr_PolicyDenied` (-65570) / `EPERM`.
     private func probeLocalNetworkPermission(generation gen: UInt64) {
-        localNetTimeoutWorkItem?.cancel()
-        localNetTimeoutWorkItem = nil
-        activeBrowser?.cancel()
-        activeBrowser = nil
+        assert(Thread.isMainThread)
+        probeBox.cancelAll()
 
         if hasDiscoveredLanPeer {
             localNetworkGranted = true
@@ -245,42 +293,41 @@ final class IosReadinessMonitor: ObservableObject {
         let params = NWParameters()
         params.includePeerToPeer = true
         let browser = NWBrowser(for: .bonjour(type: "_mgo._tcp", domain: nil), using: params)
-        activeBrowser = browser
+
+        // Bounded fallback timeout so UI never stays stuck in probing state.
+        let fallback = DispatchWorkItem { [weak self] in
+            guard let self, self.probeGeneration == gen else { return }
+            self.isChecking = false
+            self.probeBox.cancelAll()
+            self.rebuildReport()
+        }
+        probeBox.replace(browser: browser, timeout: fallback)
 
         browser.stateUpdateHandler = { [weak self] newState in
+            guard let self, self.probeGeneration == gen else { return }
             switch newState {
             case .ready:
                 // Wait briefly after .ready so iOS can emit PolicyDenied if user declined.
                 let settle = DispatchWorkItem { [weak self] in
-                    DispatchQueue.main.async {
-                        guard let self, self.probeGeneration == gen else { return }
-                        if self.localNetworkGranted != false {
-                            self.localNetworkGranted = true
-                        }
-                        self.isChecking = false
-                        self.activeBrowser?.cancel()
-                        self.activeBrowser = nil
-                        self.rebuildReport()
+                    guard let self, self.probeGeneration == gen else { return }
+                    if self.localNetworkGranted != false {
+                        self.localNetworkGranted = true
                     }
+                    self.isChecking = false
+                    self.probeBox.cancelAll()
+                    self.rebuildReport()
                 }
-                self?.localNetTimeoutWorkItem?.cancel()
-                self?.localNetTimeoutWorkItem = settle
-                self?.probeQueue.asyncAfter(deadline: .now() + 0.8, execute: settle)
+                self.probeBox.setTimeout(settle)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: settle)
 
             case .waiting(let err), .failed(let err):
                 let denied = Self.isLocalNetworkPolicyDenied(err)
-                DispatchQueue.main.async {
-                    guard let self, self.probeGeneration == gen else { return }
-                    self.localNetTimeoutWorkItem?.cancel()
-                    self.localNetTimeoutWorkItem = nil
-                    if denied {
-                        self.localNetworkGranted = false
-                    }
-                    self.isChecking = false
-                    self.activeBrowser?.cancel()
-                    self.activeBrowser = nil
-                    self.rebuildReport()
+                if denied {
+                    self.localNetworkGranted = false
                 }
+                self.isChecking = false
+                self.probeBox.cancelAll()
+                self.rebuildReport()
 
             default:
                 break
@@ -288,28 +335,15 @@ final class IosReadinessMonitor: ObservableObject {
         }
 
         browser.browseResultsChangedHandler = { [weak self] _, _ in
-            DispatchQueue.main.async {
-                guard let self, self.probeGeneration == gen else { return }
-                self.localNetworkGranted = true
-                self.isChecking = false
-                self.rebuildReport()
-            }
+            guard let self, self.probeGeneration == gen else { return }
+            self.localNetworkGranted = true
+            self.isChecking = false
+            self.probeBox.cancelAll()
+            self.rebuildReport()
         }
 
-        browser.start(queue: probeQueue)
-
-        // Bounded fallback timeout so UI never stays stuck in probing state.
-        let fallback = DispatchWorkItem { [weak self] in
-            DispatchQueue.main.async {
-                guard let self, self.probeGeneration == gen else { return }
-                self.isChecking = false
-                self.activeBrowser?.cancel()
-                self.activeBrowser = nil
-                self.rebuildReport()
-            }
-        }
-        localNetTimeoutWorkItem = fallback
-        probeQueue.asyncAfter(deadline: .now() + 3.0, execute: fallback)
+        browser.start(queue: .main)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: fallback)
     }
 
     private static func isLocalNetworkPolicyDenied(_ error: NWError) -> Bool {
