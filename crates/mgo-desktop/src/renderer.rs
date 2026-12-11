@@ -135,7 +135,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
         // Crisp subtle hairline border on circle
         let ring = smoothstep(-0.6 - px_aa, -0.6 + px_aa, d_circle);
-        let ring_col = select(vec3<f32>(1.0, 1.0, 1.0), vec3<f32>(0.745, 0.058, 0.048), is_hovered);
+        let hover_ring_col = select(
+            vec3<f32>(0.8784, 0.2667, 0.2431),
+            vec3<f32>(0.7454, 0.0578, 0.0482),
+            is_srgb
+        );
+        let ring_col = select(vec3<f32>(1.0, 1.0, 1.0), hover_ring_col, is_hovered);
         rgb = mix(rgb, ring_col, ring * select(0.10, 0.45, is_hovered));
 
         // Analytical SDF "x" glyph inside per-tile close dot

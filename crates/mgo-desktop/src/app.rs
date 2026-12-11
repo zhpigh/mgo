@@ -841,8 +841,43 @@ impl InteractionState {
         self.apply_resolved_cursor(ResolvedCursorTarget::os(CursorState::Outside), cursor_phys)
     }
 
-    /// Atomically prunes disconnected devices, updates active approval/AI-busy device sets, and
-    /// resynchronizes OS cursor visibility & GPU SDF cursor state in a single pass.
+    /// Synchronizes external outer hover chrome reveal target, traffic-light hover glyphs, and
+    /// multi-device per-tile close button hover against `chrome` and `(cursor_phys, scale_factor)`.
+    ///
+    /// Returns `true` iff visual hover-chrome state changed and a redraw should be scheduled.
+    fn sync_hover_chrome(
+        &mut self,
+        chrome: Option<&OuterChromeLayout>,
+        cursor_phys: (f64, f64),
+        scale_factor: f64,
+        now: Instant,
+    ) -> bool {
+        let active_pointer = self.cursor_inside_window && self.dragging_device.is_none();
+        let (wants_reveal, hover_tl, hover_tile_close) =
+            if active_pointer && let Some(outer) = chrome {
+                let (lx, ly) = physical_to_logical(cursor_phys.0, cursor_phys.1, scale_factor);
+                (
+                    outer.is_in_reveal_trigger(lx, ly),
+                    outer.is_hovering_traffic_lights(lx, ly),
+                    outer.hovered_tile_close_index(lx, ly),
+                )
+            } else {
+                (false, false, None)
+            };
+
+        let chrome_target_changed = self.hover_chrome.set_target(wants_reveal, now);
+        let hover_glyph_changed = hover_tl != self.hovering_traffic_lights
+            || hover_tile_close != self.hovered_tile_close_idx;
+        self.hovering_traffic_lights = hover_tl;
+        self.hovered_tile_close_idx = hover_tile_close;
+
+        chrome_target_changed
+            || (hover_glyph_changed && (wants_reveal || self.hover_chrome.alpha() > 0.001))
+    }
+
+    /// Atomically prunes disconnected devices, updates active approval/AI-busy device sets,
+    /// preserves/recomputes multi-device per-tile close button hover against current `chrome`,
+    /// and resynchronizes OS cursor visibility & GPU SDF cursor state in a single pass.
     ///
     /// Fixes the simultaneous disconnect + approval/owner change race so a removed device and a
     /// concurrent approval/owner flip on another tile can never drop a cursor transition.
@@ -855,6 +890,7 @@ impl InteractionState {
         scale_factor: f64,
         now: u64,
     ) -> CursorSyncEffects {
+        let prev_tile_close = self.hovered_tile_close_idx;
         let live_ids: Vec<&str> = tiles.iter().map(|t| t.descriptor.id.as_str()).collect();
         let _disconnected = self.prune_disconnected(&live_ids);
 
@@ -873,11 +909,29 @@ impl InteractionState {
             .map(|t| t.descriptor.id.clone())
             .collect();
 
-        if tiles.is_empty() {
+        let next_tile_close = if self.cursor_inside_window
+            && self.dragging_device.is_none()
+            && let Some(outer) = chrome
+        {
+            let (lx, ly) = physical_to_logical(cursor_phys.0, cursor_phys.1, scale_factor);
+            outer.hovered_tile_close_index(lx, ly)
+        } else {
+            None
+        };
+        let tile_close_changed = next_tile_close != prev_tile_close;
+        self.hovered_tile_close_idx = next_tile_close;
+
+        let mut effects = if tiles.is_empty() {
             self.apply_resolved_cursor(ResolvedCursorTarget::os(CursorState::Outside), cursor_phys)
         } else {
             self.sync_cursor_for_current_state(layouts, chrome, cursor_phys, scale_factor)
+        };
+        if tile_close_changed
+            && (self.hover_chrome.target_revealed() || self.hover_chrome.alpha() > 0.001)
+        {
+            effects.request_redraw = true;
         }
+        effects
     }
 
     /// Prunes references to disconnected devices from focus, drag, SDF cursor,
@@ -911,7 +965,9 @@ impl InteractionState {
             invalidated = true;
         }
 
-        self.hovered_tile_close_idx = None;
+        if invalidated || live_ids.len() < 2 {
+            self.hovered_tile_close_idx = None;
+        }
 
         let prev_approvals = self.active_approval_devices.len();
         self.active_approval_devices
@@ -1236,11 +1292,17 @@ impl MirrorApp {
                     PointerPressOutcome::CloseTile(dev_id) => {
                         self.client.dismiss_device(&dev_id);
                         self.tiles.retain(|t| t.descriptor.id != dev_id);
-                        let (vw, vh, _) = self.logical_viewport();
+                        let (vw, vh, sf) = self.logical_viewport();
                         let specs = Self::build_specs(&self.tiles);
                         let wl = compute_window_layout(vw, vh, &specs);
                         self.layouts = wl.tiles;
                         self.chrome = wl.chrome;
+                        let _ = self.input.sync_hover_chrome(
+                            Some(&self.chrome),
+                            self.cursor_phys,
+                            sf,
+                            Instant::now(),
+                        );
                         self.sync_cursor_current();
                         self.request_redraw_if_visible();
                     }
@@ -1319,23 +1381,9 @@ impl MirrorApp {
 
         // Reveal the external macOS outer hover chrome shell strictly when hovering the 36pt
         // top outer header or the subtle <=5pt top bezel trigger lip (never during phone drag).
-        let now = Instant::now();
-        let wants_reveal =
-            self.input.dragging_device.is_none() && self.chrome.is_in_reveal_trigger(lx, ly);
-        let chrome_target_changed = self.input.hover_chrome.set_target(wants_reveal, now);
-        let hover_tl =
-            self.input.dragging_device.is_none() && self.chrome.is_hovering_traffic_lights(lx, ly);
-        let hover_tile_close = if self.input.dragging_device.is_none() {
-            self.chrome.hovered_tile_close_index(lx, ly)
-        } else {
-            None
-        };
-        let hover_glyph_changed = hover_tl != self.input.hovering_traffic_lights
-            || hover_tile_close != self.input.hovered_tile_close_idx;
-        self.input.hovering_traffic_lights = hover_tl;
-        self.input.hovered_tile_close_idx = hover_tile_close;
-        if chrome_target_changed
-            || (hover_glyph_changed && (wants_reveal || self.input.hover_chrome.alpha() > 0.001))
+        if self
+            .input
+            .sync_hover_chrome(Some(&self.chrome), self.cursor_phys, sf, Instant::now())
         {
             self.request_redraw_if_visible();
         }
@@ -1599,6 +1647,14 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                     let wl = compute_window_layout(vw, vh, &specs);
                     self.layouts = wl.tiles;
                     self.chrome = wl.chrome;
+                    if self.input.cursor_inside_window {
+                        let _ = self.input.sync_hover_chrome(
+                            Some(&self.chrome),
+                            self.cursor_phys,
+                            sf,
+                            Instant::now(),
+                        );
+                    }
                     self.sync_cursor_current();
                     if let Some(w) = &self.window {
                         w.request_redraw();
@@ -1628,11 +1684,19 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                     }
                 }
 
-                let (vw, vh, _) = self.logical_viewport();
+                let (vw, vh, sf) = self.logical_viewport();
                 let specs = Self::build_specs(&self.tiles);
                 let wl = compute_window_layout(vw, vh, &specs);
                 self.layouts = wl.tiles;
                 self.chrome = wl.chrome;
+                if self.input.cursor_inside_window {
+                    let _ = self.input.sync_hover_chrome(
+                        Some(&self.chrome),
+                        self.cursor_phys,
+                        sf,
+                        Instant::now(),
+                    );
+                }
                 self.sync_cursor_current();
                 self.request_redraw_if_visible();
             }
@@ -3144,5 +3208,140 @@ mod tests {
         let eff_dup = st.on_shutdown(rem_center);
         vis.record(eff_dup);
         assert_eq!(vis.counts(), (8, 8));
+    }
+
+    #[test]
+    fn tile_close_hover_survives_sync_and_redraw_avoids_micro_move_redraws_and_resyncs_on_resize_or_disconnect()
+     {
+        let now_ms_ts = 11_000_000u64;
+        let t0 = Instant::now();
+        let specs = vec![
+            TileSpec {
+                device_id: "ios:phone-1".to_string(),
+                device_width: 1170,
+                device_height: 2532,
+                is_desktop: false,
+            },
+            TileSpec {
+                device_id: "android:phone-2".to_string(),
+                device_width: 1080,
+                device_height: 2400,
+                is_desktop: false,
+            },
+        ];
+        let tiles = vec![
+            make_tile_snapshot("ios:phone-1", None),
+            make_tile_snapshot("android:phone-2", None),
+        ];
+        let (vw, vh) = compute_ideal_window_size(&specs, 1440.0, 900.0);
+        let wl = compute_window_layout(vw, vh, &specs);
+        assert_eq!(wl.chrome.tile_close_buttons.len(), 2);
+        let btn1 = wl.chrome.tile_close_buttons[1].button;
+
+        let mut st = InteractionState {
+            window_focused: true,
+            cursor_inside_window: true,
+            ..Default::default()
+        };
+
+        // 1. Move onto multi-device per-tile close button #1 at 2x Retina DPI.
+        let p_center = (btn1.cx as f64 * 2.0, btn1.cy as f64 * 2.0);
+        assert!(st.sync_hover_chrome(Some(&wl.chrome), p_center, 2.0, t0));
+        assert!(st.hover_chrome.target_revealed());
+        assert_eq!(st.hovered_tile_close_idx, Some(1));
+
+        // 2. Immediate `sync_tiles_and_cursor` (called right after `handle_pointer_move` AND
+        //    again during `RedrawRequested -> refresh_layout()`) MUST preserve `Some(1)` and
+        //    emit ZERO spurious redraws!
+        let eff_after_move = st.sync_tiles_and_cursor(
+            &tiles,
+            &wl.tiles,
+            Some(&wl.chrome),
+            p_center,
+            2.0,
+            now_ms_ts,
+        );
+        assert_eq!(st.hovered_tile_close_idx, Some(1));
+        assert!(!eff_after_move.request_redraw);
+        assert!(st.os_cursor_visible);
+        assert_eq!(st.os_cursor_icon, CursorIcon::Default);
+
+        // Advance reveal animation to settled 1.0, then simulate `RedrawRequested` refresh_layout.
+        let (alpha, animating) = st.hover_chrome.advance(t0 + Duration::from_millis(200));
+        assert_eq!(alpha, 1.0);
+        assert!(!animating);
+        let eff_redraw = st.sync_tiles_and_cursor(
+            &tiles,
+            &wl.tiles,
+            Some(&wl.chrome),
+            p_center,
+            2.0,
+            now_ms_ts,
+        );
+        assert_eq!(st.hovered_tile_close_idx, Some(1));
+        assert!(!eff_redraw.request_redraw);
+
+        // 3. Micro-moves strictly within the same per-tile close button MUST NOT trigger spurious
+        //    redraws in either `sync_hover_chrome` or `sync_tiles_and_cursor`!
+        let p_micro = ((btn1.cx + 1.0) as f64 * 2.0, (btn1.cy - 0.5) as f64 * 2.0);
+        assert!(!st.sync_hover_chrome(
+            Some(&wl.chrome),
+            p_micro,
+            2.0,
+            t0 + Duration::from_millis(210),
+        ));
+        assert_eq!(st.hovered_tile_close_idx, Some(1));
+        let eff_micro =
+            st.sync_tiles_and_cursor(&tiles, &wl.tiles, Some(&wl.chrome), p_micro, 2.0, now_ms_ts);
+        assert_eq!(st.hovered_tile_close_idx, Some(1));
+        assert!(!eff_micro.request_redraw);
+
+        // 4. Resize / ScaleFactorChanged that moves `p_micro` outside the resized chrome resyncs
+        //    hover_chrome target, traffic lights, and hovered_tile_close_idx cleanly!
+        let narrow_wl = compute_window_layout(340.0, 720.0, &specs[0..1]);
+        assert!(st.sync_hover_chrome(
+            Some(&narrow_wl.chrome),
+            p_micro,
+            2.0,
+            t0 + Duration::from_millis(220),
+        ));
+        assert!(!st.hover_chrome.target_revealed());
+        assert!(!st.hovering_traffic_lights);
+        assert_eq!(st.hovered_tile_close_idx, None);
+
+        // 5. Re-hover button #1, then disconnect phone-2 (leaving only phone-1):
+        //    `sync_tiles_and_cursor` clears `hovered_tile_close_idx` to `None` & requests redraw.
+        assert!(st.sync_hover_chrome(
+            Some(&wl.chrome),
+            p_center,
+            2.0,
+            t0 + Duration::from_millis(230),
+        ));
+        assert_eq!(st.hovered_tile_close_idx, Some(1));
+        let single_tiles = vec![make_tile_snapshot("ios:phone-1", None)];
+        let eff_disc = st.sync_tiles_and_cursor(
+            &single_tiles,
+            &narrow_wl.tiles,
+            Some(&narrow_wl.chrome),
+            p_center,
+            2.0,
+            now_ms_ts,
+        );
+        assert_eq!(st.hovered_tile_close_idx, None);
+        assert!(eff_disc.request_redraw);
+
+        // 6. Re-hover button #1, then `CursorLeft` clears hover state cleanly.
+        assert!(st.sync_hover_chrome(
+            Some(&wl.chrome),
+            p_center,
+            2.0,
+            t0 + Duration::from_millis(240),
+        ));
+        assert_eq!(st.hovered_tile_close_idx, Some(1));
+        let (had_hover, _) = st.on_cursor_left(p_center, t0 + Duration::from_millis(250));
+        assert!(had_hover);
+        assert_eq!(st.hovered_tile_close_idx, None);
+        assert!(!st.hovering_traffic_lights);
+        assert!(!st.hover_chrome.target_revealed());
     }
 }
