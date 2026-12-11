@@ -142,7 +142,7 @@ pub struct MgoNodeInfo {
     pub is_mock: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceDescriptor {
     pub id: String,
     pub name: String,
@@ -158,6 +158,10 @@ pub struct DeviceDescriptor {
     pub capabilities: DeviceCapabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Hardware physical display corner radii `[top_left, top_right, bottom_right, bottom_left]`
+    /// in physical device pixels (`0.0` = exact square corner, `None` = unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_corner_radii_px: Option<[f32; 4]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -482,6 +486,55 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Platform>("\"harmony_os_desktop\"").unwrap(),
             Platform::HarmonyOsDesktop
+        );
+    }
+
+    #[test]
+    fn device_descriptor_display_corner_radii_px_is_backwards_compatible() {
+        let base = DeviceDescriptor {
+            id: "ios:test".to_string(),
+            name: "iPhone 12 Pro".to_string(),
+            platform: Platform::Ios,
+            target_kind: TargetKind::AttachedPhone,
+            state: ConnectionState::Ready,
+            is_mock: false,
+            width: 1170,
+            height: 2532,
+            node_id: "node-1".to_string(),
+            remote_peer_id: None,
+            capabilities: DeviceCapabilities::default(),
+            detail: None,
+            display_corner_radii_px: None,
+        };
+
+        // When None, field is omitted from JSON and deserializes back cleanly to None.
+        let json_none = serde_json::to_string(&base).unwrap();
+        assert!(!json_none.contains("display_corner_radii_px"));
+        let decoded_none: DeviceDescriptor = serde_json::from_str(&json_none).unwrap();
+        assert_eq!(decoded_none.display_corner_radii_px, None);
+
+        // When Some (rounded iPhone or 0.0 square Android), roundtrips exact 4-corner array.
+        let rounded = DeviceDescriptor {
+            display_corner_radii_px: Some([142.0, 142.0, 142.0, 142.0]),
+            ..base.clone()
+        };
+        let json_rounded = serde_json::to_string(&rounded).unwrap();
+        assert!(json_rounded.contains("display_corner_radii_px"));
+        let decoded_rounded: DeviceDescriptor = serde_json::from_str(&json_rounded).unwrap();
+        assert_eq!(
+            decoded_rounded.display_corner_radii_px,
+            Some([142.0, 142.0, 142.0, 142.0])
+        );
+
+        let square = DeviceDescriptor {
+            display_corner_radii_px: Some([0.0, 0.0, 0.0, 0.0]),
+            ..base
+        };
+        let json_square = serde_json::to_string(&square).unwrap();
+        let decoded_square: DeviceDescriptor = serde_json::from_str(&json_square).unwrap();
+        assert_eq!(
+            decoded_square.display_corner_radii_px,
+            Some([0.0, 0.0, 0.0, 0.0])
         );
     }
 }

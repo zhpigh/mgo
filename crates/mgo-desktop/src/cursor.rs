@@ -503,6 +503,7 @@ mod tests {
                 device_height: 2532,
                 platform: Some(Platform::Ios),
                 is_desktop: false,
+                display_corner_radii_px: Some([142.0; 4]),
             },
             TileSpec {
                 device_id: "android:test".to_string(),
@@ -510,6 +511,7 @@ mod tests {
                 device_height: 2400,
                 platform: Some(Platform::Android),
                 is_desktop: false,
+                display_corner_radii_px: Some([0.0; 4]),
             },
             TileSpec {
                 device_id: "harmony:test".to_string(),
@@ -517,6 +519,7 @@ mod tests {
                 device_height: 2720,
                 platform: Some(Platform::HarmonyOs),
                 is_desktop: false,
+                display_corner_radii_px: Some([96.0; 4]),
             },
         ];
 

@@ -55,6 +55,107 @@ const SCRCPY_FRESH_FRAME_WAIT_MS: u64 = 1_500;
 const SCRCPY_BEFORE_MAX_AGE_MS: u64 = 1_500;
 const CONTROL_WRITE_TIMEOUT_MS: u64 = 2_500;
 const CLIPBOARD_ACK_TIMEOUT_MS: u64 = 500;
+const ANDROID_DISPLAY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Parsed display metadata from a single bounded `dumpsys window displays` probe.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AndroidDisplayMeta {
+    width: Option<u32>,
+    height: Option<u32>,
+    corner_radii_px: [f32; 4],
+}
+
+/// Parses exact hardware display corner radii `[top_left, top_right, bottom_right, bottom_left]`
+/// in physical pixels from `dumpsys window displays` (or `dumpsys display`) output.
+///
+/// Zero-clipping rule:
+/// - When Android 12+ reports real non-zero `mRoundedCorners=RoundedCorners{[...]}` pixel radii,
+///   returns the exact 4-corner radii `[tl, tr, br, bl]` in physical pixels.
+/// - When Android reports `radius=0` (e.g. OPPO PDYM20) or omits `mRoundedCorners` (e.g. Android
+///   <= 11 / SDK < 31 such as Smartisan OE106), returns `[0.0, 0.0, 0.0, 0.0]` so status-bar and
+///   battery icons at the display edges are NEVER clipped.
+pub fn parse_android_display_corner_radii_px(dumpsys_output: &str) -> [f32; 4] {
+    let mut radii = [0.0_f32; 4];
+    let Some(start) = dumpsys_output
+        .find("mRoundedCorners=RoundedCorners{[")
+        .map(|i| i + "mRoundedCorners=RoundedCorners{[".len())
+        .or_else(|| {
+            dumpsys_output
+                .find("RoundedCorners{[")
+                .map(|i| i + "RoundedCorners{[".len())
+        })
+    else {
+        return radii;
+    };
+
+    let tail = &dumpsys_output[start..];
+    let block = tail
+        .split("]}")
+        .next()
+        .or_else(|| tail.split(']').next())
+        .unwrap_or(tail);
+
+    for entry in block.split("RoundedCorner{").skip(1) {
+        let segment = entry.split('}').next().unwrap_or(entry);
+        let Some(pos_start) = segment.find("position=").map(|i| i + "position=".len()) else {
+            continue;
+        };
+        let pos_token = segment[pos_start..]
+            .split([',', ' ', '\t', '\r', '\n'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let idx = if pos_token.eq_ignore_ascii_case("TopLeft") {
+            0
+        } else if pos_token.eq_ignore_ascii_case("TopRight") {
+            1
+        } else if pos_token.eq_ignore_ascii_case("BottomRight") {
+            2
+        } else if pos_token.eq_ignore_ascii_case("BottomLeft") {
+            3
+        } else {
+            continue;
+        };
+
+        let Some(rad_start) = segment.find("radius=").map(|i| i + "radius=".len()) else {
+            continue;
+        };
+        let rad_token = segment[rad_start..]
+            .split([',', ' ', '\t', '\r', '\n', '}'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if let Ok(val) = rad_token.parse::<f32>()
+            && val.is_finite()
+            && (0.0..=500.0).contains(&val)
+        {
+            radii[idx] = val;
+        }
+    }
+
+    radii
+}
+
+/// Parses primary display pixel dimensions `(width, height)` from `dumpsys window displays`
+/// (`cur=WxH` preferred, falling back to `init=WxH`).
+pub fn parse_android_display_dimensions_px(dumpsys_output: &str) -> Option<(u32, u32)> {
+    for key in ["cur=", "init="] {
+        if let Some(idx) = dumpsys_output.find(key) {
+            let token = dumpsys_output[idx + key.len()..]
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            if let Some((w_s, h_s)) = token.split_once('x')
+                && let (Ok(w), Ok(h)) = (w_s.parse::<u32>(), h_s.parse::<u32>())
+                && w > 0
+                && h > 0
+            {
+                return Some((w, h));
+            }
+        }
+    }
+    None
+}
 
 /// Returns `true` iff `text` is safe for scrcpy 5.0.1 `TYPE_INJECT_TEXT`:
 /// non-empty, `<= 300` bytes (`INJECT_TEXT_MAX_LENGTH`), and printable ASCII
@@ -807,6 +908,7 @@ pub struct AndroidBackend {
     allocator: Arc<ScidPortAllocator>,
     streams: RwLock<HashMap<String, Arc<ScrcpyStreamState>>>,
     serial_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    display_meta_cache: RwLock<HashMap<String, AndroidDisplayMeta>>,
 }
 
 impl AndroidBackend {
@@ -822,6 +924,7 @@ impl AndroidBackend {
             allocator: Arc::new(ScidPortAllocator::new()),
             streams: RwLock::new(HashMap::new()),
             serial_locks: Mutex::new(HashMap::new()),
+            display_meta_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -840,6 +943,7 @@ impl AndroidBackend {
             allocator: Arc::new(ScidPortAllocator::new()),
             streams: RwLock::new(HashMap::new()),
             serial_locks: Mutex::new(HashMap::new()),
+            display_meta_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -1667,6 +1771,41 @@ impl AndroidBackend {
         // Fall back to live adb screencap whenever stream GOP is unavailable or predates `min_timestamp_ms`.
         self.adb_screencap_rgba(serial).await
     }
+
+    async fn probe_display_meta_cached(&self, serial: &str) -> AndroidDisplayMeta {
+        if let Some(cached) = self.display_meta_cache.read().await.get(serial).copied() {
+            return cached;
+        }
+        let args = vec![
+            "-s".to_string(),
+            serial.to_string(),
+            "shell".to_string(),
+            "dumpsys".to_string(),
+            "window".to_string(),
+            "displays".to_string(),
+        ];
+        match timeout(ANDROID_DISPLAY_PROBE_TIMEOUT, self.adb.run_adb(&args)).await {
+            Ok(Ok(out)) if out.success => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let dims = parse_android_display_dimensions_px(&text);
+                let meta = AndroidDisplayMeta {
+                    width: dims.map(|(w, _)| w),
+                    height: dims.map(|(_, h)| h),
+                    corner_radii_px: parse_android_display_corner_radii_px(&text),
+                };
+                self.display_meta_cache
+                    .write()
+                    .await
+                    .insert(serial.to_string(), meta);
+                meta
+            }
+            _ => AndroidDisplayMeta {
+                width: None,
+                height: None,
+                corner_radii_px: [0.0, 0.0, 0.0, 0.0],
+            },
+        }
+    }
 }
 
 #[async_trait]
@@ -1677,6 +1816,7 @@ impl ControlBackend for AndroidBackend {
 
     async fn discover(&self) -> Vec<DeviceDescriptor> {
         if !self.adb.is_available() {
+            self.display_meta_cache.write().await.clear();
             return Vec::new();
         }
         let args = vec!["devices".to_string(), "-l".to_string()];
@@ -1684,43 +1824,64 @@ impl ControlBackend for AndroidBackend {
             return Vec::new();
         };
         let has_scrcpy = self.scrcpy_jar.is_some();
-        parse_adb_devices_output(&String::from_utf8_lossy(&out.stdout))
-            .into_iter()
-            .map(|d| {
-                let ready = d.state == ConnectionState::Ready;
-                DeviceDescriptor {
-                    id: format!("android:{}", d.serial),
-                    name: d.model,
-                    platform: Platform::Android,
-                    target_kind: TargetKind::AttachedPhone,
-                    state: d.state,
-                    is_mock: false,
-                    width: 1080,
-                    height: 2400,
-                    node_id: self.node_id.clone(),
-                    remote_peer_id: None,
-                    capabilities: DeviceCapabilities {
-                        video_stream: ready && has_scrcpy,
-                        screenshot_rgba: ready,
-                        ui_tree: ready,
-                        touch: ready && has_scrcpy,
-                        pointer: ready && has_scrcpy,
-                        keyboard: ready && has_scrcpy,
-                        text_input: ready && has_scrcpy,
-                        launch_app: ready,
-                        clipboard_readback: ready && has_scrcpy,
-                        human_preemption: true,
-                    },
-                    detail: if !ready {
-                        Some(format!("adb state: {}", d.raw_state))
-                    } else if !has_scrcpy {
-                        Some("scrcpy-server jar not found".into())
-                    } else {
-                        None
-                    },
-                }
-            })
-            .collect()
+        let parsed = parse_adb_devices_output(&String::from_utf8_lossy(&out.stdout));
+
+        // Evict cached display metadata for any disconnected or non-ready serials immediately.
+        let ready_serials: HashSet<&str> = parsed
+            .iter()
+            .filter(|d| d.state == ConnectionState::Ready)
+            .map(|d| d.serial.as_str())
+            .collect();
+        {
+            let mut cache = self.display_meta_cache.write().await;
+            cache.retain(|serial, _| ready_serials.contains(serial.as_str()));
+        }
+
+        // Probe cold ready devices concurrently (cached steady-state hits are O(1) with zero adb exec).
+        let futs = parsed.into_iter().map(|d| async move {
+            let ready = d.state == ConnectionState::Ready;
+            let meta = if ready {
+                Some(self.probe_display_meta_cached(&d.serial).await)
+            } else {
+                None
+            };
+            let width = meta.and_then(|m| m.width).unwrap_or(1080);
+            let height = meta.and_then(|m| m.height).unwrap_or(2400);
+            let display_corner_radii_px = meta.map(|m| m.corner_radii_px);
+            DeviceDescriptor {
+                id: format!("android:{}", d.serial),
+                name: d.model,
+                platform: Platform::Android,
+                target_kind: TargetKind::AttachedPhone,
+                state: d.state,
+                is_mock: false,
+                width,
+                height,
+                node_id: self.node_id.clone(),
+                remote_peer_id: None,
+                capabilities: DeviceCapabilities {
+                    video_stream: ready && has_scrcpy,
+                    screenshot_rgba: ready,
+                    ui_tree: ready,
+                    touch: ready && has_scrcpy,
+                    pointer: ready && has_scrcpy,
+                    keyboard: ready && has_scrcpy,
+                    text_input: ready && has_scrcpy,
+                    launch_app: ready,
+                    clipboard_readback: ready && has_scrcpy,
+                    human_preemption: true,
+                },
+                detail: if !ready {
+                    Some(format!("adb state: {}", d.raw_state))
+                } else if !has_scrcpy {
+                    Some("scrcpy-server jar not found".into())
+                } else {
+                    None
+                },
+                display_corner_radii_px,
+            }
+        });
+        futures_util::future::join_all(futs).await
     }
 
     async fn start_stream(&self, device_id: &str) -> Result<StreamHandle, BackendError> {
@@ -3653,5 +3814,166 @@ mod tests {
                 .load(Ordering::SeqCst),
             "cancelled startup must kill scrcpy child on drop"
         );
+    }
+
+    #[test]
+    fn parses_real_android_dumpsys_rounded_corners_for_pixel_samsung_xiaomi_oppo_and_smartisan() {
+        // 1. Pixel / Android 14 uniform non-zero 4 corners (120px)
+        let pixel = r#"
+  Display: mDisplayId=0
+    init=1080x2400 420dpi cur=1080x2400 app=1080x2200
+    mRoundedCorners=RoundedCorners{[RoundedCorner{position=TopLeft, radius=120, center=Point(120, 120)}, RoundedCorner{position=TopRight, radius=120, center=Point(960, 120)}, RoundedCorner{position=BottomRight, radius=120, center=Point(960, 2280)}, RoundedCorner{position=BottomLeft, radius=120, center=Point(120, 2280)}]}
+"#;
+        assert_eq!(
+            parse_android_display_corner_radii_px(pixel),
+            [120.0, 120.0, 120.0, 120.0]
+        );
+        assert_eq!(
+            parse_android_display_dimensions_px(pixel),
+            Some((1080, 2400))
+        );
+
+        // 2. Xiaomi / Samsung asymmetric 4 corners (e.g. top=132px, bottom=96px)
+        let xiaomi = r#"
+    init=1200x2670 480dpi cur=1200x2670
+    mRoundedCorners=RoundedCorners{[RoundedCorner{position=TopLeft, radius=132, center=Point(132, 132)}, RoundedCorner{position=TopRight, radius=132, center=Point(1068, 132)}, RoundedCorner{position=BottomRight, radius=96, center=Point(1104, 2574)}, RoundedCorner{position=BottomLeft, radius=96, center=Point(96, 2574)}]}
+"#;
+        assert_eq!(
+            parse_android_display_corner_radii_px(xiaomi),
+            [132.0, 132.0, 96.0, 96.0]
+        );
+        assert_eq!(
+            parse_android_display_dimensions_px(xiaomi),
+            Some((1200, 2670))
+        );
+
+        // 3. Real OPPO PDYM20 (Android 12, SDK 31): mRoundedCorners explicitly reports radius=0 -> exact [0.0; 4]
+        let oppo_pdym20 = r#"
+    init=1080x2400 480dpi cur=1080x2400 app=1080x2158 rng=1080x970-2158x2158
+      mRoundedCorners=RoundedCorners{[RoundedCorner{position=TopLeft, radius=0, center=Point(0, 0)}, RoundedCorner{position=TopRight, radius=0, center=Point(0, 0)}, RoundedCorner{position=BottomRight, radius=0, center=Point(0, 0)}, RoundedCorner{position=BottomLeft, radius=0, center=Point(0, 0)}]}
+"#;
+        assert_eq!(
+            parse_android_display_corner_radii_px(oppo_pdym20),
+            [0.0, 0.0, 0.0, 0.0]
+        );
+
+        // 4. Real Smartisan OE106 (Android 8.1, SDK 27): NO mRoundedCorners field -> exact [0.0; 4] (zero clipping!)
+        let smartisan_oe106 = r#"
+  Display: mDisplayId=0
+    init=1080x2160 400dpi cur=1080x2160 app=1080x2070 rng=1080x1020-2160x2010
+"#;
+        assert_eq!(
+            parse_android_display_corner_radii_px(smartisan_oe106),
+            [0.0, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            parse_android_display_dimensions_px(smartisan_oe106),
+            Some((1080, 2160))
+        );
+    }
+
+    #[tokio::test]
+    async fn android_discover_caches_display_corner_radii_per_serial_and_evicts_on_disconnect() {
+        struct CornerProbeAdbRunner {
+            devices_output: Mutex<String>,
+            dumpsys_calls: AtomicU32,
+        }
+
+        #[async_trait]
+        impl AdbRunner for CornerProbeAdbRunner {
+            fn is_available(&self) -> bool {
+                true
+            }
+
+            async fn run_adb(&self, args: &[String]) -> Result<AdbOutput, BackendError> {
+                if args.first().map(String::as_str) == Some("devices") {
+                    let out = self.devices_output.lock().await.clone();
+                    return Ok(AdbOutput {
+                        success: true,
+                        stdout: out.into_bytes(),
+                        stderr: Vec::new(),
+                    });
+                }
+                if args.len() >= 6 && args[2] == "shell" && args[3] == "dumpsys" {
+                    self.dumpsys_calls.fetch_add(1, Ordering::SeqCst);
+                    let serial = &args[1];
+                    let stdout = if serial == "PIXEL9" {
+                        "init=1080x2424 cur=1080x2424\nmRoundedCorners=RoundedCorners{[RoundedCorner{position=TopLeft, radius=112, center=Point(112, 112)}, RoundedCorner{position=TopRight, radius=112, center=Point(968, 112)}, RoundedCorner{position=BottomRight, radius=112, center=Point(968, 2312)}, RoundedCorner{position=BottomLeft, radius=112, center=Point(112, 2312)}]}\n"
+                    } else {
+                        "init=1080x2160 cur=1080x2160\n"
+                    };
+                    return Ok(AdbOutput {
+                        success: true,
+                        stdout: stdout.as_bytes().to_vec(),
+                        stderr: Vec::new(),
+                    });
+                }
+                Ok(AdbOutput {
+                    success: false,
+                    stdout: Vec::new(),
+                    stderr: b"unsupported".to_vec(),
+                })
+            }
+
+            async fn spawn_scrcpy_server(
+                &self,
+                _serial: &str,
+                _scid: u32,
+                _local_port: u16,
+                _server_args: &[String],
+            ) -> Result<Box<dyn ScrcpyProcess>, BackendError> {
+                Err(BackendError::Unavailable("not used".into()))
+            }
+
+            fn remove_forward_sync(&self, _serial: &str, _local_port: u16) {}
+        }
+
+        let runner = Arc::new(CornerProbeAdbRunner {
+            devices_output: Mutex::new(
+                "List of devices attached\nPIXEL9 device model:Pixel_9\nOE106 device model:OE106\n"
+                    .to_string(),
+            ),
+            dumpsys_calls: AtomicU32::new(0),
+        });
+        let backend = AndroidBackend::with_adb_runner(
+            "node-cache-test",
+            Arc::clone(&runner) as Arc<dyn AdbRunner>,
+            None,
+        );
+
+        // First discover probes each serial once (2 dumpsys calls total).
+        let d1 = backend.discover().await;
+        assert_eq!(d1.len(), 2);
+        assert_eq!(runner.dumpsys_calls.load(Ordering::SeqCst), 2);
+        let pixel = d1.iter().find(|d| d.id == "android:PIXEL9").unwrap();
+        assert_eq!(pixel.width, 1080);
+        assert_eq!(pixel.height, 2424);
+        assert_eq!(
+            pixel.display_corner_radii_px,
+            Some([112.0, 112.0, 112.0, 112.0])
+        );
+        let oe106 = d1.iter().find(|d| d.id == "android:OE106").unwrap();
+        assert_eq!(oe106.width, 1080);
+        assert_eq!(oe106.height, 2160);
+        assert_eq!(oe106.display_corner_radii_px, Some([0.0, 0.0, 0.0, 0.0]));
+
+        // Second & third discover hit the cache with ZERO additional dumpsys calls!
+        let _ = backend.discover().await;
+        let _ = backend.discover().await;
+        assert_eq!(runner.dumpsys_calls.load(Ordering::SeqCst), 2);
+
+        // Unplug OE106 -> evicted from cache; replug -> probed fresh once more (call #3).
+        *runner.devices_output.lock().await =
+            "List of devices attached\nPIXEL9 device model:Pixel_9\n".to_string();
+        let d_unplugged = backend.discover().await;
+        assert_eq!(d_unplugged.len(), 1);
+        assert_eq!(runner.dumpsys_calls.load(Ordering::SeqCst), 2);
+
+        *runner.devices_output.lock().await =
+            "List of devices attached\nPIXEL9 device model:Pixel_9\nOE106 device model:OE106\n"
+                .to_string();
+        let d_replugged = backend.discover().await;
+        assert_eq!(d_replugged.len(), 2);
+        assert_eq!(runner.dumpsys_calls.load(Ordering::SeqCst), 3);
     }
 }

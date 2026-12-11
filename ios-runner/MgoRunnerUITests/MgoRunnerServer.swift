@@ -690,11 +690,37 @@ final class MgoRunnerServerTests: XCTestCase {
         )
     }
 
+    /// Returns the Apple hardware ProductType (e.g. `"iPhone13,3"`) via POSIX `uname`.
+    private static func hardwareProductType() -> String? {
+        var systemInfo = utsname()
+        uname(&systemInfo)
+        let machineMirror = Mirror(reflecting: systemInfo.machine)
+        let identifier = machineMirror.children.reduce(into: "") { acc, element in
+            guard let value = element.value as? Int8, value != 0 else { return }
+            acc.append(String(UnicodeScalar(UInt8(value))))
+        }
+        return identifier.isEmpty ? nil : identifier
+    }
+
+    /// Safely reads `UIScreen.main` display corner radius in logical points when supported.
+    private static func displayCornerRadiusPt() -> Double? {
+        let key = ["_", "display", "Corner", "Radius"].joined()
+        let sel = NSSelectorFromString(key)
+        guard UIScreen.main.responds(to: sel),
+              let num = UIScreen.main.value(forKey: key) as? NSNumber
+        else {
+            return nil
+        }
+        let pt = num.doubleValue
+        guard pt.isFinite && pt >= 0.0 && pt <= 120.0 else { return nil }
+        return pt
+    }
+
     private func executeOnMain(method: String, path: String, body: Data) -> (String, String, Data) {
         switch (method, path) {
         case ("GET", "/health"):
             let m = healthScreenMetrics()
-            let payload: [String: Any] = [
+            var payload: [String: Any] = [
                 "ok": true,
                 "runner": "mgo-ios-xcuitest",
                 "version": "0.2.0",
@@ -706,6 +732,13 @@ final class MgoRunnerServerTests: XCTestCase {
                 "scale": m.scale,
                 "active_bundle_id": activeBundleId,
             ]
+            if let productType = Self.hardwareProductType() {
+                payload["product_type"] = productType
+            }
+            if let cornerPt = Self.displayCornerRadiusPt() {
+                payload["display_corner_radius_pt"] = cornerPt
+                payload["display_corner_radius_px"] = (cornerPt * m.scale).rounded()
+            }
             return jsonResponse(status: "200 OK", object: payload)
 
         case ("GET", "/screenshot"):

@@ -1459,6 +1459,7 @@ mod tests {
             remote_peer_id: None,
             capabilities: mgo_core::DeviceCapabilities::default(),
             detail: None,
+            display_corner_radii_px: None,
         }
     }
 
