@@ -462,6 +462,8 @@ write_info_plist() {
 	<string>${bundle_ver}</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
+	<key>NSCameraUsageDescription</key>
+	<string>mgo uses macOS CoreMediaIO video capture to mirror USB-connected iPhone and iPad screens locally.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
