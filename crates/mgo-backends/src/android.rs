@@ -1,11 +1,13 @@
 use crate::android_protocol::{
     AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_UP, AMOTION_EVENT_ACTION_DOWN,
-    AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_UP, DEV_MSG_TYPE_ACK_CLIPBOARD,
-    DEV_MSG_TYPE_CLIPBOARD, DEV_MSG_TYPE_UHID_OUTPUT, DEVICE_NAME_FIELD_LENGTH,
-    INJECT_TEXT_MAX_LENGTH, POINTER_ID_GENERIC_FINGER, SAFE_CLIPBOARD_TEXT_MAX_BYTES,
-    SCRCPY_REMOTE_JAR_PATH, VideoHeaderPacket, build_scrcpy_server_args,
-    map_key_to_android_keycode, parse_adb_devices_output, parse_device_meta_name,
-    parse_uiautomator_xml, parse_video_packet_header,
+    AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_UP, ANDROID_KEYCODE_TAP_HOLD_MS,
+    ANDROID_OEM_PERMISSION_HINT, DEV_MSG_TYPE_ACK_CLIPBOARD, DEV_MSG_TYPE_CLIPBOARD,
+    DEV_MSG_TYPE_UHID_OUTPUT, DEVICE_NAME_FIELD_LENGTH, INJECT_TEXT_MAX_LENGTH,
+    POINTER_ID_GENERIC_FINGER, SAFE_CLIPBOARD_TEXT_MAX_BYTES, SCRCPY_REMOTE_JAR_PATH,
+    VideoHeaderPacket, build_scrcpy_server_args, clamp_touch_point,
+    detect_scrcpy_inject_permission_denied, map_key_to_android_keycode, parse_adb_devices_output,
+    parse_android_max_fps, parse_android_max_size, parse_device_meta_name, parse_uiautomator_xml,
+    parse_video_packet_header, scale_stream_to_physical_point,
 };
 /// Verified `scrcpy 5.0.1` binary control wire encoders (verified against
 /// `/opt/homebrew/share/scrcpy/scrcpy-server` `ControlMessageReader` + `Binary`):
@@ -36,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify, RwLock, broadcast};
@@ -827,21 +829,97 @@ struct AdbOutput {
 trait ScrcpyProcess: Send + Sync {
     async fn kill(&mut self);
     fn try_kill_sync(&mut self);
+    fn inject_events_denied_flag(&self) -> Arc<AtomicBool> {
+        Arc::new(AtomicBool::new(false))
+    }
+    fn last_server_diag(&self) -> Arc<std::sync::Mutex<Option<String>>> {
+        Arc::new(std::sync::Mutex::new(None))
+    }
 }
 
 struct SystemScrcpyProcess {
     child: Child,
+    inject_events_denied: Arc<AtomicBool>,
+    last_diag: Arc<std::sync::Mutex<Option<String>>>,
+    drain_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 #[async_trait]
 impl ScrcpyProcess for SystemScrcpyProcess {
     async fn kill(&mut self) {
+        for t in &self.drain_tasks {
+            t.abort();
+        }
         let _ = self.child.kill().await;
     }
 
     fn try_kill_sync(&mut self) {
+        for t in &self.drain_tasks {
+            t.abort();
+        }
         let _ = self.child.start_kill();
     }
+
+    fn inject_events_denied_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.inject_events_denied)
+    }
+
+    fn last_server_diag(&self) -> Arc<std::sync::Mutex<Option<String>>> {
+        Arc::clone(&self.last_diag)
+    }
+}
+
+fn spawn_scrcpy_output_drain<R>(
+    reader: R,
+    serial: String,
+    stream_label: &'static str,
+    inject_events_denied: Arc<AtomicBool>,
+    last_diag: Arc<std::sync::Mutex<Option<String>>>,
+) -> tokio::task::JoinHandle<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if detect_scrcpy_inject_permission_denied(trimmed) {
+                inject_events_denied.store(true, Ordering::Release);
+                warn!(
+                    serial = %serial,
+                    stream = stream_label,
+                    "scrcpy-server reported INJECT_EVENTS permission denial; enabling adb shell input fallback"
+                );
+                if let Ok(mut guard) = last_diag.lock() {
+                    *guard = Some(ANDROID_OEM_PERMISSION_HINT.to_string());
+                }
+            } else {
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.contains("error")
+                    || lower.contains("exception")
+                    || lower.contains("aborted")
+                {
+                    let redacted: String = trimmed.chars().take(240).collect();
+                    warn!(
+                        serial = %serial,
+                        stream = stream_label,
+                        diag = %redacted,
+                        "scrcpy-server diagnostic"
+                    );
+                    if let Ok(mut guard) = last_diag.lock()
+                        && guard.is_none()
+                    {
+                        *guard = Some(redacted);
+                    }
+                } else {
+                    debug!(serial = %serial, stream = stream_label, line = %trimmed, "scrcpy-server");
+                }
+            }
+        }
+    })
 }
 
 #[async_trait]
@@ -899,15 +977,41 @@ impl AdbRunner for SystemAdbRunner {
         _local_port: u16,
         server_args: &[String],
     ) -> Result<Box<dyn ScrcpyProcess>, BackendError> {
-        let child = Command::new(self.adb()?)
+        let mut child = Command::new(self.adb()?)
             .args(["-s", serial, "shell"])
             .args(server_args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| BackendError::Internal(format!("spawn scrcpy-server failed: {e}")))?;
-        Ok(Box::new(SystemScrcpyProcess { child }))
+        let inject_events_denied = Arc::new(AtomicBool::new(false));
+        let last_diag = Arc::new(std::sync::Mutex::new(None));
+        let mut drain_tasks = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            drain_tasks.push(spawn_scrcpy_output_drain(
+                stdout,
+                serial.to_string(),
+                "stdout",
+                Arc::clone(&inject_events_denied),
+                Arc::clone(&last_diag),
+            ));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            drain_tasks.push(spawn_scrcpy_output_drain(
+                stderr,
+                serial.to_string(),
+                "stderr",
+                Arc::clone(&inject_events_denied),
+                Arc::clone(&last_diag),
+            ));
+        }
+        Ok(Box::new(SystemScrcpyProcess {
+            child,
+            inject_events_denied,
+            last_diag,
+            drain_tasks,
+        }))
     }
 
     fn remove_forward_sync(&self, serial: &str, local_port: u16) {
@@ -927,30 +1031,69 @@ impl AdbRunner for SystemAdbRunner {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AndroidPointerDragStart {
+    x: i32,
+    y: i32,
+    started_at_ms: u64,
+    fallback_mode: bool,
+}
+
 struct ScrcpyStreamState {
     serial: String,
     adb: Arc<dyn AdbRunner>,
     allocation: ScidPortReservation,
     width: Arc<RwLock<u32>>,
     height: Arc<RwLock<u32>>,
-    tx: broadcast::Sender<FramePacket>,
+    /// Broadcast sender wrapped in `Option` so exiting `reader_task` can immediately drop the
+    /// channel and wake every mirror WebSocket (`RecvError::Closed`) for instant auto-reconnect.
+    tx: std::sync::Mutex<Option<broadcast::Sender<FramePacket>>>,
     cached_config: Arc<RwLock<Option<FramePacket>>>,
     /// Retains the current GOP (`[latest_keyframe, delta1, ...]`, capped at `MAX_GOP_PACKETS`)
     /// so `ffmpeg` can decode the genuinely latest frame rather than a stale keyframe.
     gop_frames: Arc<RwLock<Vec<FramePacket>>>,
     control_writer: Arc<Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>>,
+    inject_events_denied: Arc<AtomicBool>,
     last_clipboard: Arc<RwLock<Option<String>>>,
     last_clipboard_ack: Arc<AtomicU64>,
     clipboard_ack_notify: Arc<Notify>,
     clipboard_seq: Arc<AtomicU64>,
     latency: Arc<Mutex<LatencyTracker>>,
     child: Mutex<Box<dyn ScrcpyProcess>>,
-    reader_task: tokio::task::JoinHandle<()>,
+    reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     control_reader_task: tokio::task::JoinHandle<()>,
+    alive: Arc<AtomicBool>,
     cleaned_up: AtomicBool,
 }
 
 impl ScrcpyStreamState {
+    fn subscribe(&self) -> Option<broadcast::Receiver<FramePacket>> {
+        self.tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(broadcast::Sender::subscribe)
+    }
+
+    fn is_alive(&self) -> bool {
+        if !self.alive.load(Ordering::Acquire) || self.cleaned_up.load(Ordering::Acquire) {
+            return false;
+        }
+        self.reader_task
+            .try_lock()
+            .map_or(true, |g| g.as_ref().is_none_or(|h| !h.is_finished()))
+    }
+
+    fn is_control_usable(&self) -> bool {
+        self.is_alive()
+            && !self.control_reader_task.is_finished()
+            && !self.inject_events_denied.load(Ordering::Acquire)
+            && self
+                .control_writer
+                .try_lock()
+                .map_or(true, |guard| guard.is_some())
+    }
+
     async fn write_ctrl(&self, data: &[u8]) -> Result<(), BackendError> {
         self.write_ctrl_with_timeout(data, Duration::from_millis(CONTROL_WRITE_TIMEOUT_MS))
             .await
@@ -1037,18 +1180,20 @@ impl ScrcpyStreamState {
         Ok(seq)
     }
 
-    /// Per scrcpy 5.0.1 `POINTER_ID_GENERIC_FINGER`, `action_button` and `buttons` MUST be 0.
+    /// Per scrcpy 5.0.1 `POINTER_ID_GENERIC_FINGER`, `action_button` and `buttons` MUST be 0,
+    /// and `width`/`height` MUST match the live scrcpy video stream dimensions (`SessionMeta`).
     async fn send_touch(&self, action: u8, x: i32, y: i32, down: bool) -> Result<(), BackendError> {
-        let w = *self.width.read().await as u16;
-        let h = *self.height.read().await as u16;
+        let w = *self.width.read().await;
+        let h = *self.height.read().await;
+        let (cx, cy) = clamp_touch_point(x, y, w, h);
         let pressure = if down { 0xffff } else { 0 };
         let pkt = encode_inject_touch(
             action,
             POINTER_ID_GENERIC_FINGER,
-            x,
-            y,
-            w,
-            h,
+            cx,
+            cy,
+            w as u16,
+            h as u16,
             pressure,
             0,
             0,
@@ -1057,20 +1202,11 @@ impl ScrcpyStreamState {
     }
 
     async fn send_keycode_tap(&self, keycode: u32) -> Result<(), BackendError> {
-        let mut combined = [0u8; 28];
-        combined[0..14].copy_from_slice(&encode_inject_keycode(
-            AKEY_EVENT_ACTION_DOWN,
-            keycode,
-            0,
-            0,
-        ));
-        combined[14..28].copy_from_slice(&encode_inject_keycode(
-            AKEY_EVENT_ACTION_UP,
-            keycode,
-            0,
-            0,
-        ));
-        self.write_ctrl(&combined).await
+        let down = encode_inject_keycode(AKEY_EVENT_ACTION_DOWN, keycode, 0, 0);
+        let up = encode_inject_keycode(AKEY_EVENT_ACTION_UP, keycode, 0, 0);
+        self.write_ctrl(&down).await?;
+        sleep(Duration::from_millis(ANDROID_KEYCODE_TAP_HOLD_MS)).await;
+        self.write_ctrl(&up).await
     }
 
     async fn send_scroll(
@@ -1081,9 +1217,10 @@ impl ScrcpyStreamState {
         vscroll: f32,
         buttons: i32,
     ) -> Result<(), BackendError> {
-        let w = *self.width.read().await as u16;
-        let h = *self.height.read().await as u16;
-        let pkt = encode_inject_scroll_event(x, y, w, h, hscroll, vscroll, buttons);
+        let w = *self.width.read().await;
+        let h = *self.height.read().await;
+        let (cx, cy) = clamp_touch_point(x, y, w, h);
+        let pkt = encode_inject_scroll_event(cx, cy, w as u16, h as u16, hscroll, vscroll, buttons);
         self.write_ctrl(&pkt).await
     }
 
@@ -1098,11 +1235,16 @@ impl ScrcpyStreamState {
         }
     }
 
-    async fn shutdown(&self) {
+    async fn shutdown_internal(&self, abort_reader: bool) {
+        self.alive.store(false, Ordering::Release);
         if self.cleaned_up.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.reader_task.abort();
+        // Drop the broadcast sender immediately so every WebSocket receiver wakes up with Closed.
+        let _ = self.tx.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if abort_reader && let Some(handle) = self.reader_task.lock().await.take() {
+            handle.abort();
+        }
         self.control_reader_task.abort();
         if let Ok(mut writer) = self.control_writer.try_lock() {
             *writer = None;
@@ -1118,14 +1260,28 @@ impl ScrcpyStreamState {
         let _ = self.adb.run_adb(&args).await;
         self.allocation.release();
     }
+
+    async fn shutdown(&self) {
+        self.shutdown_internal(true).await;
+    }
+
+    async fn shutdown_from_reader(&self) {
+        self.shutdown_internal(false).await;
+    }
 }
 
 impl Drop for ScrcpyStreamState {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
         if self.cleaned_up.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.reader_task.abort();
+        let _ = self.tx.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Ok(mut guard) = self.reader_task.try_lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
+        }
         self.control_reader_task.abort();
         if let Ok(mut child) = self.child.try_lock() {
             child.try_kill_sync();
@@ -1143,9 +1299,10 @@ pub struct AndroidBackend {
     ffmpeg_bin: Option<PathBuf>,
     startup_timeout: Duration,
     allocator: Arc<ScidPortAllocator>,
-    streams: RwLock<HashMap<String, Arc<ScrcpyStreamState>>>,
+    streams: Arc<RwLock<HashMap<String, Arc<ScrcpyStreamState>>>>,
     serial_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     display_meta_cache: RwLock<HashMap<String, AndroidDisplayMeta>>,
+    pointer_starts: std::sync::Mutex<HashMap<String, AndroidPointerDragStart>>,
 }
 
 impl AndroidBackend {
@@ -1159,9 +1316,10 @@ impl AndroidBackend {
             ffmpeg_bin: discover_ffmpeg_binary(),
             startup_timeout: Duration::from_millis(SCRCPY_VIDEO_SOCKET_TIMEOUT_MS),
             allocator: Arc::new(ScidPortAllocator::new()),
-            streams: RwLock::new(HashMap::new()),
+            streams: Arc::new(RwLock::new(HashMap::new())),
             serial_locks: Mutex::new(HashMap::new()),
             display_meta_cache: RwLock::new(HashMap::new()),
+            pointer_starts: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -1178,9 +1336,10 @@ impl AndroidBackend {
             ffmpeg_bin: None,
             startup_timeout: Duration::from_millis(SCRCPY_VIDEO_SOCKET_TIMEOUT_MS),
             allocator: Arc::new(ScidPortAllocator::new()),
-            streams: RwLock::new(HashMap::new()),
+            streams: Arc::new(RwLock::new(HashMap::new())),
             serial_locks: Mutex::new(HashMap::new()),
             display_meta_cache: RwLock::new(HashMap::new()),
+            pointer_starts: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -1210,7 +1369,133 @@ impl AndroidBackend {
     }
 
     async fn active_stream(&self, serial: &str) -> Option<Arc<ScrcpyStreamState>> {
-        self.streams.read().await.get(serial).cloned()
+        let candidate = self.streams.read().await.get(serial).cloned()?;
+        if candidate.is_alive() {
+            return Some(candidate);
+        }
+        let mut map = self.streams.write().await;
+        if let Some(cur) = map.get(serial) {
+            if cur.is_alive() {
+                return Some(Arc::clone(cur));
+            }
+            if let Some(stale) = map.remove(serial) {
+                drop(map);
+                stale.shutdown().await;
+            }
+        }
+        None
+    }
+
+    fn format_adb_input_error(op: &str, out: &AdbOutput) -> BackendError {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let combined = format!("{stderr} {stdout}");
+        if detect_scrcpy_inject_permission_denied(&combined) {
+            return BackendError::Unavailable(format!(
+                "adb {op} failed: {ANDROID_OEM_PERMISSION_HINT}"
+            ));
+        }
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else {
+            stdout.trim().to_string()
+        };
+        BackendError::Unavailable(format!("adb {op} failed: {detail}"))
+    }
+
+    fn adb_output_denied(out: &AdbOutput) -> bool {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        detect_scrcpy_inject_permission_denied(&stderr)
+            || detect_scrcpy_inject_permission_denied(&stdout)
+    }
+
+    async fn stream_to_physical_coords(
+        &self,
+        serial: &str,
+        x: i32,
+        y: i32,
+        stream_dims: Option<(u32, u32)>,
+    ) -> (i32, i32) {
+        let Some((sw, sh)) = stream_dims.filter(|&(w, h)| w > 0 && h > 0) else {
+            return (x.max(0), y.max(0));
+        };
+        let meta = self.probe_display_meta_cached(serial).await;
+        match (meta.width, meta.height) {
+            (Some(pw), Some(ph)) if pw > 0 && ph > 0 => {
+                scale_stream_to_physical_point(x, y, sw, sh, pw, ph)
+            }
+            _ => clamp_touch_point(x, y, sw, sh),
+        }
+    }
+
+    async fn adb_input_tap(&self, serial: &str, x: i32, y: i32) -> Result<(), BackendError> {
+        let args = vec![
+            "-s".to_string(),
+            serial.to_string(),
+            "shell".to_string(),
+            "input".to_string(),
+            "tap".to_string(),
+            x.max(0).to_string(),
+            y.max(0).to_string(),
+        ];
+        let out = self.adb.run_adb(&args).await?;
+        if !out.success || Self::adb_output_denied(&out) {
+            return Err(Self::format_adb_input_error("input tap", &out));
+        }
+        Ok(())
+    }
+
+    async fn adb_input_swipe(
+        &self,
+        serial: &str,
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        duration_ms: u32,
+    ) -> Result<(), BackendError> {
+        let args = vec![
+            "-s".to_string(),
+            serial.to_string(),
+            "shell".to_string(),
+            "input".to_string(),
+            "swipe".to_string(),
+            x1.max(0).to_string(),
+            y1.max(0).to_string(),
+            x2.max(0).to_string(),
+            y2.max(0).to_string(),
+            duration_ms.clamp(50, 2_000).to_string(),
+        ];
+        let out = self.adb.run_adb(&args).await?;
+        if !out.success || Self::adb_output_denied(&out) {
+            return Err(Self::format_adb_input_error("input swipe", &out));
+        }
+        Ok(())
+    }
+
+    async fn inject_keycode_with_fallback(
+        &self,
+        serial: &str,
+        keycode: u32,
+    ) -> Result<&'static str, BackendError> {
+        if let Some(stream) = self.active_stream(serial).await
+            && stream.is_control_usable()
+        {
+            let t0 = now_ms();
+            if stream.send_keycode_tap(keycode).await.is_ok()
+                && !stream.inject_events_denied.load(Ordering::Acquire)
+            {
+                stream
+                    .latency
+                    .lock()
+                    .await
+                    .record(now_ms().saturating_sub(t0));
+                return Ok("scrcpy");
+            }
+        }
+        self.adb_input_keyevent(serial, keycode).await?;
+        Ok("adb")
     }
 
     /// Injects a verified scrcpy 5.0.1 `TYPE_INJECT_SCROLL_EVENT` (21B) over the
@@ -1253,11 +1538,11 @@ impl AndroidBackend {
             keycode.to_string(),
         ];
         let out = self.adb.run_adb(&args).await?;
-        if !out.success {
-            return Err(BackendError::Unavailable(format!(
-                "adb input keyevent {keycode} failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
+        if !out.success || Self::adb_output_denied(&out) {
+            return Err(Self::format_adb_input_error(
+                &format!("input keyevent {keycode}"),
+                &out,
+            ));
         }
         Ok(())
     }
@@ -1326,7 +1611,7 @@ impl AndroidBackend {
         let serial = Self::parse_serial(device_id).to_string();
         let existing_fast = { self.streams.read().await.get(&serial).cloned() };
         if let Some(existing) = existing_fast
-            && !existing.reader_task.is_finished()
+            && existing.is_alive()
         {
             return Ok(existing);
         }
@@ -1337,7 +1622,7 @@ impl AndroidBackend {
         let _serial_guard = serial_lock.lock().await;
         let existing = { self.streams.read().await.get(&serial).cloned() };
         if let Some(existing) = existing {
-            if !existing.reader_task.is_finished() {
+            if existing.is_alive() {
                 return Ok(existing);
             }
             let stale = { self.streams.write().await.remove(&serial) };
@@ -1381,12 +1666,18 @@ impl AndroidBackend {
                 format!("tcp:{}", candidate.local_port),
                 format!("localabstract:scrcpy_{:08x}", candidate.scid),
             ];
-            let fwd = self.adb.run_adb(&fwd_args).await?;
-            if fwd.success {
-                reservation_opt = Some(candidate);
-                break;
+            match self.adb.run_adb(&fwd_args).await {
+                Ok(fwd) if fwd.success => {
+                    reservation_opt = Some(candidate);
+                    break;
+                }
+                Ok(fwd) => {
+                    last_fwd_err = String::from_utf8_lossy(&fwd.stderr).trim().to_string();
+                }
+                Err(err) => {
+                    last_fwd_err = err.to_string();
+                }
             }
-            last_fwd_err = String::from_utf8_lossy(&fwd.stderr).trim().to_string();
             // `candidate` drops here and releases its (scid, local_port)
         }
         let allocation = reservation_opt.ok_or_else(|| {
@@ -1396,7 +1687,10 @@ impl AndroidBackend {
         let local_port = allocation.local_port;
         let mut fwd_guard = ForwardGuard::new(Arc::clone(&self.adb), serial.clone(), local_port);
 
-        let server_args = build_scrcpy_server_args(scid, 0, 30);
+        let max_size =
+            parse_android_max_size(std::env::var("MGO_ANDROID_MAX_SIZE").ok().as_deref());
+        let max_fps = parse_android_max_fps(std::env::var("MGO_ANDROID_MAX_FPS").ok().as_deref());
+        let server_args = build_scrcpy_server_args(scid, max_size, max_fps);
         let mut child = match self
             .adb
             .spawn_scrcpy_server(&serial, scid, local_port, &server_args)
@@ -1409,6 +1703,8 @@ impl AndroidBackend {
                 return Err(err);
             }
         };
+        let inject_events_denied = child.inject_events_denied_flag();
+        let server_diag = child.last_server_diag();
 
         let mut video_stream = None;
         let connect_deadline = Instant::now() + self.startup_timeout;
@@ -1445,11 +1741,13 @@ impl AndroidBackend {
         let mut video_stream = match video_stream {
             Some(s) => s,
             None => {
+                let diag = server_diag.lock().ok().and_then(|g| g.clone());
                 child.kill().await;
                 fwd_guard.disarm();
                 self.remove_forward(&serial, local_port).await;
+                let suffix = diag.map(|d| format!(" ({d})")).unwrap_or_default();
                 return Err(BackendError::Unavailable(format!(
-                    "timed out waiting for scrcpy-server video socket after {}ms",
+                    "timed out waiting for scrcpy-server video socket after {}ms{suffix}",
                     self.startup_timeout.as_millis()
                 )));
             }
@@ -1651,76 +1949,7 @@ impl AndroidBackend {
         let last_clipboard = Arc::new(RwLock::new(None));
         let last_clipboard_ack = Arc::new(AtomicU64::new(0));
         let clipboard_ack_notify = Arc::new(Notify::new());
-
-        let (tx_c, w_c, h_c, cfg_c, gop_c, lat_c) = (
-            tx.clone(),
-            Arc::clone(&width),
-            Arc::clone(&height),
-            Arc::clone(&cached_config),
-            Arc::clone(&gop_frames),
-            Arc::clone(&latency),
-        );
-        let reader_task = tokio::spawn(async move {
-            let mut seq = init_seq;
-            let mut hdr = [0u8; 12];
-            while video_stream.read_exact(&mut hdr).await.is_ok() {
-                match parse_video_packet_header(&hdr) {
-                    VideoHeaderPacket::SessionMeta {
-                        width: w,
-                        height: h,
-                        ..
-                    } => {
-                        *w_c.write().await = w;
-                        *h_c.write().await = h;
-                    }
-                    VideoHeaderPacket::FrameMeta {
-                        is_config,
-                        is_keyframe,
-                        payload_size,
-                        ..
-                    } => {
-                        let size = payload_size as usize;
-                        if size > MAX_INITIAL_PACKET_BYTES {
-                            warn!(
-                                payload_size = payload_size,
-                                max = MAX_INITIAL_PACKET_BYTES,
-                                "scrcpy video packet exceeds maximum allowed size; closing reader"
-                            );
-                            break;
-                        }
-                        let t0 = now_ms();
-                        let mut payload = vec![0u8; size];
-                        if video_stream.read_exact(&mut payload).await.is_err() {
-                            break;
-                        }
-                        seq = seq.wrapping_add(1);
-                        let pkt = FramePacket {
-                            seq,
-                            timestamp_ms: now_ms(),
-                            codec: VideoCodecKind::H264,
-                            is_config,
-                            is_keyframe,
-                            width: *w_c.read().await,
-                            height: *h_c.read().await,
-                            payload: Bytes::from(payload),
-                        };
-                        if is_config {
-                            *cfg_c.write().await = Some(pkt.clone());
-                        } else {
-                            let mut gop = gop_c.write().await;
-                            if is_keyframe {
-                                gop.clear();
-                                gop.push(pkt.clone());
-                            } else if !gop.is_empty() && gop.len() < MAX_GOP_PACKETS {
-                                gop.push(pkt.clone());
-                            }
-                        }
-                        lat_c.lock().await.record(now_ms().saturating_sub(t0));
-                        let _ = tx_c.send(pkt);
-                    }
-                }
-            }
-        });
+        let alive = Arc::new(AtomicBool::new(true));
 
         let (mut ctrl_read, ctrl_write) = control_stream.into_split();
         let (clip_store, clip_ack, clip_notify) = (
@@ -1778,26 +2007,127 @@ impl AndroidBackend {
             serial: serial.clone(),
             adb: Arc::clone(&self.adb),
             allocation,
-            width,
-            height,
-            tx,
-            cached_config,
-            gop_frames,
+            width: Arc::clone(&width),
+            height: Arc::clone(&height),
+            tx: std::sync::Mutex::new(Some(tx.clone())),
+            cached_config: Arc::clone(&cached_config),
+            gop_frames: Arc::clone(&gop_frames),
             control_writer: Arc::new(Mutex::new(Some(ctrl_write))),
+            inject_events_denied,
             last_clipboard,
             last_clipboard_ack,
             clipboard_ack_notify,
             clipboard_seq: Arc::new(AtomicU64::new(1)),
-            latency,
+            latency: Arc::clone(&latency),
             child: Mutex::new(child),
-            reader_task,
+            reader_task: Mutex::new(None),
             control_reader_task,
+            alive: Arc::clone(&alive),
             cleaned_up: AtomicBool::new(false),
         });
+
+        // Insert into the active stream map before starting `reader_task` so an immediate EOF
+        // still prunes its exact `scid` slot cleanly without leaving a dead/zombie stream behind.
         self.streams
             .write()
             .await
-            .insert(serial, Arc::clone(&state));
+            .insert(serial.clone(), Arc::clone(&state));
+
+        let (tx_c, w_c, h_c, cfg_c, gop_c, lat_c) = (
+            tx,
+            Arc::clone(&width),
+            Arc::clone(&height),
+            Arc::clone(&cached_config),
+            Arc::clone(&gop_frames),
+            Arc::clone(&latency),
+        );
+        let streams_c = Arc::clone(&self.streams);
+        let state_weak = Arc::downgrade(&state);
+        let serial_c = serial;
+        let reader_handle = tokio::spawn(async move {
+            let mut seq = init_seq;
+            let mut hdr = [0u8; 12];
+            while video_stream.read_exact(&mut hdr).await.is_ok() {
+                match parse_video_packet_header(&hdr) {
+                    VideoHeaderPacket::SessionMeta {
+                        width: w,
+                        height: h,
+                        ..
+                    } => {
+                        if w > 0 && h > 0 {
+                            *w_c.write().await = w;
+                            *h_c.write().await = h;
+                        }
+                    }
+                    VideoHeaderPacket::FrameMeta {
+                        is_config,
+                        is_keyframe,
+                        payload_size,
+                        ..
+                    } => {
+                        let size = payload_size as usize;
+                        if size > MAX_INITIAL_PACKET_BYTES {
+                            warn!(
+                                payload_size = payload_size,
+                                max = MAX_INITIAL_PACKET_BYTES,
+                                "scrcpy video packet exceeds maximum allowed size; closing reader"
+                            );
+                            break;
+                        }
+                        let t0 = now_ms();
+                        let mut payload = vec![0u8; size];
+                        if video_stream.read_exact(&mut payload).await.is_err() {
+                            break;
+                        }
+                        seq = seq.wrapping_add(1);
+                        let pkt = FramePacket {
+                            seq,
+                            timestamp_ms: now_ms(),
+                            codec: VideoCodecKind::H264,
+                            is_config,
+                            is_keyframe,
+                            width: *w_c.read().await,
+                            height: *h_c.read().await,
+                            payload: Bytes::from(payload),
+                        };
+                        if is_config {
+                            *cfg_c.write().await = Some(pkt.clone());
+                        } else {
+                            let mut gop = gop_c.write().await;
+                            if is_keyframe {
+                                gop.clear();
+                                gop.push(pkt.clone());
+                            } else if !gop.is_empty() && gop.len() < MAX_GOP_PACKETS {
+                                gop.push(pkt.clone());
+                            }
+                        }
+                        lat_c.lock().await.record(now_ms().saturating_sub(t0));
+                        let _ = tx_c.send(pkt);
+                    }
+                }
+            }
+            // P0-1 fix: immediately drop local broadcast sender, remove our matching SCID slot
+            // from `streams`, reap child, and remove stale adb forward so any mirror WebSocket
+            // receives `RecvError::Closed` immediately and triggers auto-reconnect instead of
+            // freezing permanently!
+            drop(tx_c);
+            alive.store(false, Ordering::Release);
+            let removed = {
+                let mut map = streams_c.write().await;
+                if map
+                    .get(&serial_c)
+                    .is_some_and(|s| s.allocation.scid == scid)
+                {
+                    map.remove(&serial_c)
+                } else {
+                    None
+                }
+            };
+            if let Some(dead) = removed.or_else(|| state_weak.upgrade()) {
+                dead.shutdown_from_reader().await;
+            }
+        });
+        *state.reader_task.lock().await = Some(reader_handle);
         Ok(state)
     }
 
@@ -1916,40 +2246,44 @@ impl AndroidBackend {
         let serial = Self::parse_serial(device_id);
         self.check_device_ready(serial).await?;
 
-        let stream_opt = { self.streams.read().await.get(serial).cloned() };
+        let stream_opt = self.active_stream(serial).await;
         if let Some(stream) = stream_opt
-            && !stream.reader_task.is_finished()
+            && stream.is_alive()
         {
             if let Some(min_ts) = min_timestamp_ms {
                 let target_ts = now_ms()
                     .max(min_ts)
                     .saturating_add(SCRCPY_POST_ACTION_SETTLE_MS);
-                let mut rx = stream.tx.subscribe();
-                let deadline = Instant::now() + Duration::from_millis(SCRCPY_FRESH_FRAME_WAIT_MS);
-                loop {
-                    let latest_ts = {
-                        stream
-                            .gop_frames
-                            .read()
-                            .await
-                            .last()
-                            .map(|p| p.timestamp_ms)
-                            .unwrap_or(0)
-                    };
-                    if latest_ts >= target_ts {
-                        break;
-                    }
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    match timeout(remaining, rx.recv()).await {
-                        Ok(Ok(pkt)) if !pkt.is_config && pkt.timestamp_ms >= target_ts => {
+                if let Some(mut rx) = stream.subscribe() {
+                    let deadline =
+                        Instant::now() + Duration::from_millis(SCRCPY_FRESH_FRAME_WAIT_MS);
+                    loop {
+                        let latest_ts = {
+                            stream
+                                .gop_frames
+                                .read()
+                                .await
+                                .last()
+                                .map(|p| p.timestamp_ms)
+                                .unwrap_or(0)
+                        };
+                        if latest_ts >= target_ts {
                             break;
                         }
-                        Ok(Ok(_))
-                        | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
-                        _ => break,
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        match timeout(remaining, rx.recv()).await {
+                            Ok(Ok(pkt)) if !pkt.is_config && pkt.timestamp_ms >= target_ts => {
+                                break;
+                            }
+                            Ok(Ok(_))
+                            | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                                continue;
+                            }
+                            _ => break,
+                        }
                     }
                 }
             } else {
@@ -1958,8 +2292,7 @@ impl AndroidBackend {
                         now_ms().saturating_sub(p.timestamp_ms) > SCRCPY_BEFORE_MAX_AGE_MS
                     })
                 };
-                if is_stale {
-                    let mut rx = stream.tx.subscribe();
+                if is_stale && let Some(mut rx) = stream.subscribe() {
                     let deadline = Instant::now() + Duration::from_millis(750);
                     while Instant::now() < deadline {
                         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -2110,6 +2443,14 @@ impl ControlBackend for AndroidBackend {
                     Some(format!("adb state: {}", d.raw_state))
                 } else if !has_scrcpy {
                     Some("scrcpy-server jar not found".into())
+                } else if self
+                    .streams
+                    .read()
+                    .await
+                    .get(&d.serial)
+                    .is_some_and(|s| s.inject_events_denied.load(Ordering::Acquire))
+                {
+                    Some(ANDROID_OEM_PERMISSION_HINT.to_string())
                 } else {
                     None
                 },
@@ -2121,10 +2462,15 @@ impl ControlBackend for AndroidBackend {
 
     async fn start_stream(&self, device_id: &str) -> Result<StreamHandle, BackendError> {
         let stream = self.ensure_stream(device_id).await?;
+        let rx = stream.subscribe().ok_or_else(|| {
+            BackendError::Unavailable(format!(
+                "scrcpy stream for {device_id} closed during startup"
+            ))
+        })?;
         let initial_config = stream.cached_config.read().await.clone();
         let initial_keyframe = stream.gop_frames.read().await.first().cloned();
         Ok(StreamHandle {
-            rx: stream.tx.subscribe(),
+            rx,
             width: *stream.width.read().await,
             height: *stream.height.read().await,
             codec: VideoCodecKind::H264,
@@ -2135,6 +2481,10 @@ impl ControlBackend for AndroidBackend {
 
     async fn stop_stream(&self, device_id: &str) -> Result<(), BackendError> {
         let serial = Self::parse_serial(device_id);
+        self.pointer_starts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(serial);
         let serial_lock = self.serial_lock(serial).await;
         let _guard = serial_lock.lock().await;
         let stream = { self.streams.write().await.remove(serial) };
@@ -2145,6 +2495,10 @@ impl ControlBackend for AndroidBackend {
     }
 
     async fn stop_all_streams(&self) -> usize {
+        self.pointer_starts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         let streams: Vec<_> = { self.streams.write().await.drain().map(|(_, s)| s).collect() };
         let count = streams.len();
         for stream in streams {
@@ -2186,24 +2540,9 @@ impl ControlBackend for AndroidBackend {
         device_id: &str,
         event: &HumanInputEvent,
     ) -> Result<(), BackendError> {
-        let stream = self.ensure_stream(device_id).await?;
+        let serial = Self::parse_serial(device_id);
         let t0 = now_ms();
         match event {
-            HumanInputEvent::PointerDown { x, y } => {
-                stream
-                    .send_touch(AMOTION_EVENT_ACTION_DOWN, *x, *y, true)
-                    .await?;
-            }
-            HumanInputEvent::PointerMove { x, y } => {
-                stream
-                    .send_touch(AMOTION_EVENT_ACTION_MOVE, *x, *y, true)
-                    .await?;
-            }
-            HumanInputEvent::PointerUp { x, y } => {
-                stream
-                    .send_touch(AMOTION_EVENT_ACTION_UP, *x, *y, false)
-                    .await?;
-            }
             HumanInputEvent::KeyPress { key } => {
                 let code = map_key_to_android_keycode(key);
                 if code == 0 {
@@ -2211,15 +2550,129 @@ impl ControlBackend for AndroidBackend {
                         "unsupported android key: {key}"
                     )));
                 }
-                stream.send_keycode_tap(code).await?;
+                self.inject_keycode_with_fallback(serial, code).await?;
+                Ok(())
+            }
+            HumanInputEvent::PointerDown { x, y } => {
+                let stream_opt = match self.active_stream(serial).await {
+                    Some(s) => Some(s),
+                    None => self.ensure_stream(device_id).await.ok(),
+                };
+                let mut used_scrcpy = false;
+                if let Some(ref stream) = stream_opt
+                    && stream.is_control_usable()
+                    && stream
+                        .send_touch(AMOTION_EVENT_ACTION_DOWN, *x, *y, true)
+                        .await
+                        .is_ok()
+                {
+                    used_scrcpy = true;
+                    stream
+                        .latency
+                        .lock()
+                        .await
+                        .record(now_ms().saturating_sub(t0));
+                }
+                if !used_scrcpy {
+                    self.check_device_ready(serial).await?;
+                }
+                self.pointer_starts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(
+                        serial.to_string(),
+                        AndroidPointerDragStart {
+                            x: *x,
+                            y: *y,
+                            started_at_ms: now_ms(),
+                            fallback_mode: !used_scrcpy,
+                        },
+                    );
+                Ok(())
+            }
+            HumanInputEvent::PointerMove { x, y } => {
+                let in_fallback = self
+                    .pointer_starts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(serial)
+                    .is_some_and(|st| st.fallback_mode);
+                if in_fallback {
+                    return Ok(());
+                }
+                if let Some(stream) = self.active_stream(serial).await
+                    && stream.is_control_usable()
+                {
+                    if stream
+                        .send_touch(AMOTION_EVENT_ACTION_MOVE, *x, *y, true)
+                        .await
+                        .is_ok()
+                    {
+                        stream
+                            .latency
+                            .lock()
+                            .await
+                            .record(now_ms().saturating_sub(t0));
+                        return Ok(());
+                    }
+                    // Control socket dropped mid-drag: switch cleanly to adb fallback on PointerUp.
+                    if let Some(st) = self
+                        .pointer_starts
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_mut(serial)
+                    {
+                        st.fallback_mode = true;
+                    }
+                    return Ok(());
+                }
+                Ok(())
+            }
+            HumanInputEvent::PointerUp { x, y } => {
+                let start = self
+                    .pointer_starts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(serial);
+                let stream_opt = self.active_stream(serial).await;
+                let fallback_needed = start.is_some_and(|st| st.fallback_mode);
+                if !fallback_needed
+                    && let Some(ref stream) = stream_opt
+                    && stream.is_control_usable()
+                    && stream
+                        .send_touch(AMOTION_EVENT_ACTION_UP, *x, *y, false)
+                        .await
+                        .is_ok()
+                {
+                    stream
+                        .latency
+                        .lock()
+                        .await
+                        .record(now_ms().saturating_sub(t0));
+                    return Ok(());
+                }
+                let stream_dims = match stream_opt {
+                    Some(ref s) => Some((*s.width.read().await, *s.height.read().await)),
+                    None => None,
+                };
+                let (px2, py2) = self
+                    .stream_to_physical_coords(serial, *x, *y, stream_dims)
+                    .await;
+                if let Some(st) = start
+                    && (st.x - *x).abs() + (st.y - *y).abs() >= 18
+                {
+                    let (px1, py1) = self
+                        .stream_to_physical_coords(serial, st.x, st.y, stream_dims)
+                        .await;
+                    let dur = now_ms().saturating_sub(st.started_at_ms).clamp(80, 600) as u32;
+                    self.adb_input_swipe(serial, px1, py1, px2, py2, dur)
+                        .await?;
+                } else {
+                    self.adb_input_tap(serial, px2, py2).await?;
+                }
+                Ok(())
             }
         }
-        stream
-            .latency
-            .lock()
-            .await
-            .record(now_ms().saturating_sub(t0));
-        Ok(())
     }
 
     async fn execute_action(
@@ -2265,51 +2718,30 @@ impl ControlBackend for AndroidBackend {
                         "unsupported android key: {key}"
                     )));
                 }
-                if let Some(stream) = self.active_stream(serial).await {
-                    let t0 = now_ms();
-                    stream.send_keycode_tap(code).await?;
-                    stream
-                        .latency
-                        .lock()
-                        .await
-                        .record(now_ms().saturating_sub(t0));
+                let transport = self.inject_keycode_with_fallback(serial, code).await?;
+                if transport == "scrcpy" {
                     Ok(ActionExecResult::ok(format!(
                         "scrcpy keycode {code} injected"
                     )))
                 } else {
-                    self.adb_input_keyevent(serial, code).await?;
                     Ok(ActionExecResult::ok(format!(
                         "adb keyevent {code} injected"
                     )))
                 }
             }
             Action::Home => {
-                if let Some(stream) = self.active_stream(serial).await {
-                    let t0 = now_ms();
-                    stream.send_keycode_tap(3).await?;
-                    stream
-                        .latency
-                        .lock()
-                        .await
-                        .record(now_ms().saturating_sub(t0));
+                let transport = self.inject_keycode_with_fallback(serial, 3).await?;
+                if transport == "scrcpy" {
                     Ok(ActionExecResult::ok("scrcpy home injected"))
                 } else {
-                    self.adb_input_keyevent(serial, 3).await?;
                     Ok(ActionExecResult::ok("adb home injected"))
                 }
             }
             Action::Back => {
-                if let Some(stream) = self.active_stream(serial).await {
-                    let t0 = now_ms();
-                    stream.send_keycode_tap(4).await?;
-                    stream
-                        .latency
-                        .lock()
-                        .await
-                        .record(now_ms().saturating_sub(t0));
+                let transport = self.inject_keycode_with_fallback(serial, 4).await?;
+                if transport == "scrcpy" {
                     Ok(ActionExecResult::ok("scrcpy back injected"))
                 } else {
-                    self.adb_input_keyevent(serial, 4).await?;
                     Ok(ActionExecResult::ok("adb back injected"))
                 }
             }
@@ -2322,7 +2754,18 @@ impl ControlBackend for AndroidBackend {
                         "text exceeds maximum safe payload of {SAFE_CLIPBOARD_TEXT_MAX_BYTES} bytes"
                     )));
                 }
-                if let Some(stream) = self.active_stream(serial).await {
+                let needs_scrcpy_clipboard =
+                    !is_scrcpy_injectable_ascii(text) || text.contains("%s");
+                let stream_opt = match self.active_stream(serial).await {
+                    Some(s) if s.is_control_usable() => Some(s),
+                    _ if needs_scrcpy_clipboard => {
+                        // P0-9 fix: auto-start scrcpy stream for non-ASCII/Chinese/multiline text
+                        // so AI / REST callers succeed even before opening a mirror window.
+                        Some(self.ensure_stream(device_id).await?)
+                    }
+                    _ => None,
+                };
+                if let Some(stream) = stream_opt {
                     let t0 = now_ms();
                     if is_scrcpy_injectable_ascii(text) {
                         stream.write_ctrl(&encode_inject_text(text)).await?;
@@ -2376,15 +2819,36 @@ impl ControlBackend for AndroidBackend {
                 }
             }
             Action::Tap { x, y } => {
-                let stream = self.ensure_stream(device_id).await?;
-                stream
-                    .send_touch(AMOTION_EVENT_ACTION_DOWN, *x, *y, true)
-                    .await?;
-                sleep(Duration::from_millis(25)).await;
-                stream
-                    .send_touch(AMOTION_EVENT_ACTION_UP, *x, *y, false)
-                    .await?;
-                Ok(ActionExecResult::ok("scrcpy tap injected"))
+                let stream_opt = match self.active_stream(serial).await {
+                    Some(s) => Some(s),
+                    None => self.ensure_stream(device_id).await.ok(),
+                };
+                if let Some(ref stream) = stream_opt
+                    && stream.is_control_usable()
+                    && stream
+                        .send_touch(AMOTION_EVENT_ACTION_DOWN, *x, *y, true)
+                        .await
+                        .is_ok()
+                {
+                    sleep(Duration::from_millis(25)).await;
+                    if stream
+                        .send_touch(AMOTION_EVENT_ACTION_UP, *x, *y, false)
+                        .await
+                        .is_ok()
+                        && !stream.inject_events_denied.load(Ordering::Acquire)
+                    {
+                        return Ok(ActionExecResult::ok("scrcpy tap injected"));
+                    }
+                }
+                let stream_dims = match stream_opt {
+                    Some(ref s) => Some((*s.width.read().await, *s.height.read().await)),
+                    None => None,
+                };
+                let (px, py) = self
+                    .stream_to_physical_coords(serial, *x, *y, stream_dims)
+                    .await;
+                self.adb_input_tap(serial, px, py).await?;
+                Ok(ActionExecResult::ok("adb tap injected"))
             }
             Action::Swipe {
                 x1,
@@ -2393,24 +2857,57 @@ impl ControlBackend for AndroidBackend {
                 y2,
                 duration_ms,
             } => {
-                let stream = self.ensure_stream(device_id).await?;
-                let steps = ((*duration_ms / 16).clamp(4, 30)) as i32;
-                let delay = Duration::from_millis((*duration_ms as u64 / steps as u64).max(5));
-                stream
-                    .send_touch(AMOTION_EVENT_ACTION_DOWN, *x1, *y1, true)
-                    .await?;
-                for i in 1..=steps {
-                    sleep(delay).await;
-                    let nx = x1 + (x2 - x1) * i / steps;
-                    let ny = y1 + (y2 - y1) * i / steps;
-                    stream
-                        .send_touch(AMOTION_EVENT_ACTION_MOVE, nx, ny, true)
-                        .await?;
+                let stream_opt = match self.active_stream(serial).await {
+                    Some(s) => Some(s),
+                    None => self.ensure_stream(device_id).await.ok(),
+                };
+                if let Some(ref stream) = stream_opt
+                    && stream.is_control_usable()
+                {
+                    let steps = ((*duration_ms / 16).clamp(4, 30)) as i32;
+                    let delay = Duration::from_millis((*duration_ms as u64 / steps as u64).max(5));
+                    let mut ok = stream
+                        .send_touch(AMOTION_EVENT_ACTION_DOWN, *x1, *y1, true)
+                        .await
+                        .is_ok();
+                    if ok {
+                        for i in 1..=steps {
+                            sleep(delay).await;
+                            let nx = x1 + (x2 - x1) * i / steps;
+                            let ny = y1 + (y2 - y1) * i / steps;
+                            if stream
+                                .send_touch(AMOTION_EVENT_ACTION_MOVE, nx, ny, true)
+                                .await
+                                .is_err()
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok
+                        && stream
+                            .send_touch(AMOTION_EVENT_ACTION_UP, *x2, *y2, false)
+                            .await
+                            .is_ok()
+                        && !stream.inject_events_denied.load(Ordering::Acquire)
+                    {
+                        return Ok(ActionExecResult::ok("scrcpy swipe injected"));
+                    }
                 }
-                stream
-                    .send_touch(AMOTION_EVENT_ACTION_UP, *x2, *y2, false)
+                let stream_dims = match stream_opt {
+                    Some(ref s) => Some((*s.width.read().await, *s.height.read().await)),
+                    None => None,
+                };
+                let (px1, py1) = self
+                    .stream_to_physical_coords(serial, *x1, *y1, stream_dims)
+                    .await;
+                let (px2, py2) = self
+                    .stream_to_physical_coords(serial, *x2, *y2, stream_dims)
+                    .await;
+                self.adb_input_swipe(serial, px1, py1, px2, py2, *duration_ms)
                     .await?;
-                Ok(ActionExecResult::ok("scrcpy swipe injected"))
+                Ok(ActionExecResult::ok("adb swipe injected"))
             }
         }
     }
@@ -3648,10 +4145,11 @@ mod tests {
             allocation: reservation,
             width: Arc::new(RwLock::new(1080)),
             height: Arc::new(RwLock::new(2400)),
-            tx,
+            tx: std::sync::Mutex::new(Some(tx)),
             cached_config: Arc::new(RwLock::new(None)),
             gop_frames: Arc::new(RwLock::new(Vec::new())),
             control_writer: Arc::new(Mutex::new(Some(write_half))),
+            inject_events_denied: Arc::new(AtomicBool::new(false)),
             last_clipboard: Arc::new(RwLock::new(None)),
             last_clipboard_ack: Arc::new(AtomicU64::new(0)),
             clipboard_ack_notify: Arc::new(Notify::new()),
@@ -3661,8 +4159,9 @@ mod tests {
                 killed: Arc::new(AtomicBool::new(false)),
                 shutdown_tx,
             })),
-            reader_task: tokio::spawn(async {}),
+            reader_task: Mutex::new(Some(tokio::spawn(async {}))),
             control_reader_task: tokio::spawn(async {}),
+            alive: Arc::new(AtomicBool::new(true)),
             cleaned_up: AtomicBool::new(false),
         };
 
@@ -3939,15 +4438,28 @@ mod tests {
 
         // 2. Simulate an abrupt video reader exit so the cached stream is dead
         let cached = { backend.streams.read().await.get(&serial).cloned().unwrap() };
-        cached.reader_task.abort();
+        if let Some(handle) = cached.reader_task.lock().await.as_ref() {
+            handle.abort();
+        }
         for _ in 0..50 {
-            if cached.reader_task.is_finished() {
+            let finished = cached
+                .reader_task
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished);
+            if finished {
                 break;
             }
             sleep(Duration::from_millis(5)).await;
         }
         assert!(
-            cached.reader_task.is_finished(),
+            cached
+                .reader_task
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished),
             "reader_task must be finished before recovery"
         );
         drop(cached);
@@ -4454,5 +4966,183 @@ __MGO_PROP__ro.oplus.display.rc.size=102,102,102,102
             keyevent_codes,
             vec!["187", "187", "187", "187", "187", "187", "3", "4"]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dead_video_stream_immediately_closes_rx_and_prunes_slot_and_forward() {
+        let serial = "ANDROID-EOF-01".to_string();
+        let dev_id = format!("android:{serial}");
+        let runner = Arc::new(MockAdbRunner::new(vec![serial.clone()]));
+        let backend = AndroidBackend::with_adb_runner(
+            "node-eof-test",
+            Arc::clone(&runner) as Arc<dyn AdbRunner>,
+            Some(PathBuf::from("/fake/scrcpy-server")),
+        );
+
+        let mut handle = backend.start_stream(&dev_id).await.expect("start stream");
+        assert_eq!(backend.active_stream_allocations().await.len(), 1);
+
+        // Simulate abrupt USB/scrcpy server exit by triggering the mock server's shutdown watch
+        // (closes video TCP socket -> reader_task hits EOF).
+        {
+            let st = backend.active_stream(&serial).await.expect("active stream");
+            st.child.lock().await.kill().await;
+        }
+
+        // Wait for handle.rx to immediately observe RecvError::Closed (never hang!).
+        let closed = timeout(Duration::from_secs(3), async {
+            loop {
+                match handle.rx.recv().await {
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return true,
+                }
+            }
+        })
+        .await
+        .expect("dead stream MUST close rx promptly instead of freezing");
+        assert!(closed);
+
+        // Stream slot, SCID/port allocation, and adb forward are all cleaned up automatically.
+        for _ in 0..50 {
+            if backend.active_stream_allocations().await.is_empty()
+                && backend.allocator.active_counts() == (0, 0)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(backend.active_stream_allocations().await.is_empty());
+        assert_eq!(backend.allocator.active_counts(), (0, 0));
+        assert!(
+            !runner.removals.lock().await.is_empty(),
+            "stale adb forward must be removed when reader_task exits"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unicode_text_action_auto_starts_scrcpy_stream_when_jar_present() {
+        let serial = "ANDROID-CJK-AUTO-01".to_string();
+        let dev_id = format!("android:{serial}");
+        let runner = Arc::new(MockAdbRunner::new(vec![serial.clone()]));
+        let backend = AndroidBackend::with_adb_runner(
+            "node-cjk-auto",
+            Arc::clone(&runner) as Arc<dyn AdbRunner>,
+            Some(PathBuf::from("/fake/scrcpy-server")),
+        );
+
+        assert!(backend.active_stream_allocations().await.is_empty());
+        let res = backend
+            .execute_action(
+                &dev_id,
+                &Action::Text {
+                    text: "你好世界".into(),
+                },
+                false,
+            )
+            .await
+            .expect("non-ASCII text must auto-start scrcpy and succeed");
+        assert!(!res.unknown_outcome);
+        assert_eq!(res.detail, "scrcpy clipboard paste acked");
+        assert_eq!(backend.active_stream_allocations().await.len(), 1);
+        backend.stop_stream(&dev_id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inject_events_denied_falls_back_to_adb_input_and_surfaces_oem_hint() {
+        let serial = "ANDROID-OEM-DENY-01".to_string();
+        let dev_id = format!("android:{serial}");
+        let runner = Arc::new(MockAdbRunner::new(vec![serial.clone()]));
+        let backend = AndroidBackend::with_adb_runner(
+            "node-oem-deny",
+            Arc::clone(&runner) as Arc<dyn AdbRunner>,
+            Some(PathBuf::from("/fake/scrcpy-server")),
+        );
+
+        let _handle = backend.start_stream(&dev_id).await.expect("start stream");
+        {
+            let st = backend.active_stream(&serial).await.expect("active stream");
+            // Simulate scaled 576x1280 stream on 1080x2400 phone + OEM INJECT_EVENTS denial.
+            *st.width.write().await = 576;
+            *st.height.write().await = 1280;
+            st.inject_events_denied.store(true, Ordering::SeqCst);
+        }
+        backend.display_meta_cache.write().await.insert(
+            serial.clone(),
+            AndroidDisplayMeta {
+                width: Some(1080),
+                height: Some(2400),
+                corner_radii_px: [102.0; 4],
+            },
+        );
+
+        // 1. discover() surfaces OEM permission hint in detail.
+        let devs = backend.discover().await;
+        let desc = devs.iter().find(|d| d.id == dev_id).expect("device found");
+        assert!(
+            desc.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("INJECT_EVENTS")),
+            "expected OEM hint in discover detail, got {:?}",
+            desc.detail
+        );
+
+        // 2. Human KeyPress + PointerDown/Up tap + PointerDown/Up swipe fall back to adb shell input
+        //    with scaled physical coordinates (288,640 in 576x1280 -> 540,1200 in 1080x2400).
+        backend
+            .inject_human_input(
+                &dev_id,
+                &HumanInputEvent::KeyPress {
+                    key: "AppSwitch".into(),
+                },
+            )
+            .await
+            .expect("key fallback ok");
+        backend
+            .inject_human_input(&dev_id, &HumanInputEvent::PointerDown { x: 288, y: 640 })
+            .await
+            .expect("pointer down fallback ok");
+        backend
+            .inject_human_input(&dev_id, &HumanInputEvent::PointerUp { x: 288, y: 640 })
+            .await
+            .expect("pointer up tap fallback ok");
+        backend
+            .inject_human_input(&dev_id, &HumanInputEvent::PointerDown { x: 288, y: 960 })
+            .await
+            .expect("swipe down fallback ok");
+        backend
+            .inject_human_input(&dev_id, &HumanInputEvent::PointerUp { x: 288, y: 320 })
+            .await
+            .expect("swipe up fallback ok");
+
+        let cmds = runner.shell_commands.lock().await.clone();
+        assert!(
+            cmds.iter()
+                .any(|c| c.ends_with(&["input".into(), "keyevent".into(), "187".into()])),
+            "expected adb keyevent 187 fallback, got {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| c.ends_with(&[
+                "input".into(),
+                "tap".into(),
+                "540".into(),
+                "1200".into()
+            ])),
+            "expected scaled adb tap 540 1200 fallback, got {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| {
+                c.len() >= 10
+                    && c[3] == "input"
+                    && c[4] == "swipe"
+                    && c[5] == "540"
+                    && c[6] == "1800"
+                    && c[7] == "540"
+                    && c[8] == "600"
+            }),
+            "expected scaled adb swipe 540 1800 -> 540 600 fallback, got {cmds:?}"
+        );
+
+        backend.stop_stream(&dev_id).await.unwrap();
     }
 }

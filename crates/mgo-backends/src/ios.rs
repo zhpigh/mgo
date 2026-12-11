@@ -43,6 +43,9 @@ use tracing::{debug, info, warn};
 pub const MAX_RUNNER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Default TCP port inside the iPhone listened on by the MIT Apple XCUITest runner.
 pub const DEFAULT_IOS_RUNNER_PORT: u16 = 8187;
+/// Actionable remediation hint surfaced whenever iOS XCUITest control fails closed because the
+/// runner is not listening on port 8187 (or `MGO_IOS_RUNNER_URL`).
+pub const IOS_RUNNER_REMEDIATION_HINT: &str = "Start the Apple XCUITest runner on this iPhone (xcodebuild test-without-building for ios-runner/MgoRunner.xcodeproj on port 8187) or set MGO_IOS_RUNNER_URL.";
 /// Unix domain socket path for `usbmuxd` on macOS / Linux.
 pub const USBMUXD_SOCKET_PATH: &str = "/var/run/usbmuxd";
 /// Loopback TCP address for Apple Mobile Device Service (`usbmuxd`) on Windows.
@@ -184,6 +187,146 @@ pub fn resolve_ios_display_corner_radii_px(
                 .and_then(|h| h.product_type.as_deref())
                 .and_then(ios_display_corner_radii_px_for_product_type)
         })
+}
+
+/// Maps an Apple hardware `ProductType` (e.g. `"iPhone13,3"` -> iPhone 12 Pro) to its exact
+/// native physical pixel dimensions `(width, height)` in portrait orientation so device discovery
+/// reports real aspect ratios even when the XCUITest runner is not running yet.
+pub fn ios_display_dimensions_px_for_product_type(product_type: &str) -> Option<(u32, u32)> {
+    let pt = product_type.trim();
+    if pt.is_empty() {
+        return None;
+    }
+    match pt {
+        // iPhone X / XS / 11 Pro
+        "iPhone10,3" | "iPhone10,6" | "iPhone11,2" | "iPhone12,3" => Some((1125, 2436)),
+        // iPhone XS Max / 11 Pro Max
+        "iPhone11,4" | "iPhone11,6" | "iPhone12,5" => Some((1242, 2688)),
+        // iPhone XR / 11
+        "iPhone11,8" | "iPhone12,1" => Some((828, 1792)),
+        // iPhone 12 mini / 13 mini
+        "iPhone13,1" | "iPhone14,4" => Some((1080, 2340)),
+        // iPhone 12 / 12 Pro / 13 / 13 Pro / 14 / 16e
+        "iPhone13,2" | "iPhone13,3" | "iPhone14,2" | "iPhone14,5" | "iPhone14,7" | "iPhone17,5" => {
+            Some((1170, 2532))
+        }
+        // iPhone 12 Pro Max / 13 Pro Max / 14 Plus
+        "iPhone13,4" | "iPhone14,3" | "iPhone14,8" => Some((1284, 2778)),
+        // iPhone 14 Pro / 15 / 15 Pro / 16
+        "iPhone15,2" | "iPhone15,4" | "iPhone16,1" | "iPhone17,3" => Some((1179, 2556)),
+        // iPhone 14 Pro Max / 15 Plus / 15 Pro Max / 16 Plus
+        "iPhone15,3" | "iPhone15,5" | "iPhone16,2" | "iPhone17,4" => Some((1290, 2796)),
+        // iPhone 16 Pro / 17 Pro
+        "iPhone17,1" | "iPhone18,1" => Some((1206, 2622)),
+        // iPhone 16 Pro Max / 17 Pro Max
+        "iPhone17,2" | "iPhone18,2" => Some((1320, 2868)),
+        // iPhone 8 / SE 2nd gen / SE 3rd gen
+        "iPhone10,1" | "iPhone10,4" | "iPhone12,8" | "iPhone14,6" => Some((750, 1334)),
+        // iPhone 8 Plus
+        "iPhone10,2" | "iPhone10,5" => Some((1080, 1920)),
+        _ => None,
+    }
+}
+
+/// Resolves iOS physical display `(width, height)`, preferring live XCUITest runner measurements
+/// and falling back to Apple's hardware `ProductType` table when the runner is offline.
+pub fn resolve_ios_display_dimensions_px(
+    product_type: Option<&str>,
+    runner: Option<&RunnerHealth>,
+) -> Option<(u32, u32)> {
+    if let Some(px) = runner
+        .and_then(|h| h.screen_pixels.as_ref())
+        .filter(|d| d.width > 0 && d.height > 0)
+    {
+        return Some((px.width, px.height));
+    }
+    product_type
+        .and_then(ios_display_dimensions_px_for_product_type)
+        .or_else(|| {
+            runner
+                .and_then(|h| h.product_type.as_deref())
+                .and_then(ios_display_dimensions_px_for_product_type)
+        })
+}
+
+/// Resolves a pre-bundled sibling `mgo-ios-capture` binary next to `current_exe()`
+/// (e.g. `mgo.app/Contents/MacOS/mgo-ios-capture`).
+pub fn resolve_bundled_capture_binary(
+    exe_path: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let sibling = exe_path?.parent()?.join("mgo-ios-capture");
+    sibling.is_file().then_some(sibling)
+}
+
+/// Returns persistent cache directory candidates for compiling `mgo-ios-capture` so deleted
+/// subshell `TMPDIR` paths can never break iOS capture permanently.
+pub fn resolve_capture_cache_dirs(home: Option<&str>) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        dirs.push(
+            std::path::PathBuf::from(h)
+                .join("Library")
+                .join("Caches")
+                .join("mgo"),
+        );
+    }
+    #[cfg(unix)]
+    {
+        dirs.push(std::path::PathBuf::from("/tmp/mgo-cache"));
+    }
+    #[cfg(not(unix))]
+    {
+        dirs.push(std::env::temp_dir().join("mgo-cache"));
+    }
+    dirs
+}
+
+/// Ensures one of the candidate persistent cache directories exists (creating parent directories
+/// as needed) and returns the first writable directory.
+pub async fn prepare_capture_cache_dir(
+    candidates: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, BackendError> {
+    let mut last_err: Option<String> = None;
+    for dir in candidates {
+        match tokio::fs::create_dir_all(dir).await {
+            Ok(()) => return Ok(dir.clone()),
+            Err(e) => {
+                last_err = Some(format!("{}: {e}", dir.display()));
+            }
+        }
+    }
+    Err(BackendError::Internal(format!(
+        "failed to create persistent mgo-ios-capture cache directory ({})",
+        last_err.unwrap_or_else(|| "no candidates".to_string())
+    )))
+}
+
+/// Parses `ps -eo comm=` output to detect macOS apps known to hold exclusive CoreMediaIO USB
+/// screen-capture locks (`iPhone Mirroring`, `QuickTime Player`).
+pub fn parse_ios_capture_conflict_apps(ps_output: &str) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    let mut has_mirroring = false;
+    let mut has_quicktime = false;
+    for line in ps_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("iphone mirroring") {
+            has_mirroring = true;
+        }
+        if lower.contains("quicktime player") {
+            has_quicktime = true;
+        }
+    }
+    if has_mirroring {
+        found.push("iPhone Mirroring");
+    }
+    if has_quicktime {
+        found.push("QuickTime Player");
+    }
+    found
 }
 
 /// Default per-UDID TTL for caching positive `/health` responses (1500ms) so rapid or
@@ -833,7 +976,7 @@ pub async fn usbmux_connect_tcp_with_timeout(
         let code = parse_usbmux_result_code(&conn_xml).unwrap_or(-1);
         if code != 0 {
             return Err(BackendError::Unavailable(format!(
-                "iOS XCUITest runner on {udid}:{port} refused usbmuxd connect (code={code})"
+                "iOS XCUITest runner on {udid}:{port} refused usbmuxd connect (code={code}). {IOS_RUNNER_REMEDIATION_HINT}"
             )));
         }
         Ok(conn_sock)
@@ -1859,6 +2002,13 @@ impl IosBackend {
                 let name = e.name.unwrap_or_else(|| e.identifier.clone());
                 let mut desc =
                     build_ios_device_descriptor(&e.identifier, &name, node_id, avail, false, None);
+                if desc.width == 0
+                    && let Some((w, h)) =
+                        resolve_ios_display_dimensions_px(e.model_code.as_deref(), None)
+                {
+                    desc.width = w;
+                    desc.height = h;
+                }
                 desc.display_corner_radii_px =
                     resolve_ios_display_corner_radii_px(e.model_code.as_deref(), None);
                 desc
@@ -1900,9 +2050,28 @@ impl IosBackend {
         {
             return true;
         }
+        if resolve_bundled_capture_binary(std::env::current_exe().ok().as_deref()).is_some() {
+            return true;
+        }
         PathBuf::from("/usr/bin/swiftc").is_file()
             || std::env::var_os("PATH")
                 .is_some_and(|pv| std::env::split_paths(&pv).any(|d| d.join("swiftc").is_file()))
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn detect_capture_conflict_apps() -> Vec<&'static str> {
+        let Ok(Ok(out)) = timeout(
+            Duration::from_millis(500),
+            Command::new("/bin/ps").args(["-eo", "comm="]).output(),
+        )
+        .await
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        parse_ios_capture_conflict_apps(&String::from_utf8_lossy(&out.stdout))
     }
 
     #[cfg(target_os = "macos")]
@@ -1920,27 +2089,50 @@ impl IosBackend {
             return Ok(existing.clone());
         }
 
+        // Priority 1: Pre-bundled sibling binary next to `current_exe()` (e.g.
+        // `mgo.app/Contents/MacOS/mgo-ios-capture`), avoiding runtime swiftc compilation and
+        // ephemeral TMPDIR failures completely.
+        if let Some(bundled) =
+            resolve_bundled_capture_binary(std::env::current_exe().ok().as_deref())
+        {
+            *guard = Some(bundled.clone());
+            return Ok(bundled);
+        }
+
+        // Priority 2: Persistent cache directory (`$HOME/Library/Caches/mgo`, fallback
+        // `/tmp/mgo-cache`) with explicit `create_dir_all` so deleted subshell `TMPDIR` never
+        // causes ENOENT black screens.
         let digest = sha256_hex(CAPTURE_HELPER_SWIFT.as_bytes());
         let short = &digest[..12];
-        let tmp_dir = std::env::temp_dir();
-        let bin_path = tmp_dir.join(format!("mgo-ios-capture-{short}"));
+        let cache_dirs = resolve_capture_cache_dirs(std::env::var("HOME").ok().as_deref());
+        let cache_dir = prepare_capture_cache_dir(&cache_dirs).await?;
+        let bin_path = cache_dir.join(format!("mgo-ios-capture-{short}"));
         if bin_path.is_file() {
             *guard = Some(bin_path.clone());
             return Ok(bin_path);
         }
 
-        let src_path = tmp_dir.join(format!("mgo-ios-capture-{short}.swift"));
-        let tmp_bin = tmp_dir.join(format!(
+        let src_path = cache_dir.join(format!("mgo-ios-capture-{short}.swift"));
+        let tmp_bin = cache_dir.join(format!(
             "mgo-ios-capture-{short}-{}.tmp",
             std::process::id()
         ));
         tokio::fs::write(&src_path, CAPTURE_HELPER_SWIFT)
             .await
             .map_err(|e| {
-                BackendError::Internal(format!("write swift capture helper failed: {e}"))
+                BackendError::Internal(format!(
+                    "write swift capture helper to {} failed: {e}",
+                    src_path.display()
+                ))
             })?;
 
-        let out = Command::new("swiftc")
+        let swiftc_bin = if PathBuf::from("/usr/bin/swiftc").is_file() {
+            "/usr/bin/swiftc"
+        } else {
+            "swiftc"
+        };
+        let out = Command::new(swiftc_bin)
+            .env("TMPDIR", &cache_dir)
             .arg("-O")
             .arg(&src_path)
             .arg("-o")
@@ -2052,7 +2244,7 @@ impl IosBackend {
         let code = parse_usbmux_result_code(&conn_xml).unwrap_or(-1);
         if code != 0 {
             return Err(BackendError::Unavailable(format!(
-                "iOS XCUITest runner on {udid}:{port} refused usbmuxd connect (code={code})"
+                "iOS XCUITest runner on {udid}:{port} refused usbmuxd connect (code={code}). {IOS_RUNNER_REMEDIATION_HINT}"
             )));
         }
         Ok(conn_sock)
@@ -2357,7 +2549,7 @@ impl ControlBackend for IosBackend {
         #[cfg(target_os = "macos")]
         {
             let Ok(Ok(out)) = timeout(
-                Duration::from_secs(4),
+                Duration::from_secs(6),
                 Command::new("xcrun")
                     .args(["xcdevice", "list", "--timeout", "1"])
                     .output(),
@@ -2405,11 +2597,17 @@ impl ControlBackend for IosBackend {
             // over USB; macOS CoreMediaIO screen capture requires real USB attachment.
             let usb_udids = Self::list_usbmux_usb_udids().await;
             let has_runner_override = Self::runner_url_override().is_some();
+            let conflict_apps = if physical.is_empty() {
+                Vec::new()
+            } else {
+                Self::detect_capture_conflict_apps().await
+            };
 
             // Probe all attached iPhones concurrently so a stalled iPhone #2 NEVER delays
             // discovery of iPhones #1, #3, #4, #5.
             let futures = physical.into_iter().map(|e| {
                 let usb_udids_ref = &usb_udids;
+                let conflict_apps_ref = &conflict_apps;
                 async move {
                     let avail = e.available.unwrap_or(false);
                     let usb_attached = resolve_usbmux_usb_attachment(&e.identifier, usb_udids_ref);
@@ -2454,6 +2652,25 @@ impl ControlBackend for IosBackend {
                         let (w, h) = st.dimensions();
                         desc.width = w;
                         desc.height = h;
+                    }
+                    if (desc.width == 0 || desc.height == 0)
+                        && let Some((w, h)) = resolve_ios_display_dimensions_px(
+                            e.model_code.as_deref(),
+                            runner_health.as_ref(),
+                        )
+                    {
+                        desc.width = w;
+                        desc.height = h;
+                    }
+                    if usb_attached && !conflict_apps_ref.is_empty() {
+                        let apps = conflict_apps_ref.join(", ");
+                        let note = format!(
+                            " Note: {apps} is running and may hold an exclusive CoreMediaIO USB capture lock."
+                        );
+                        desc.detail = Some(match desc.detail {
+                            Some(prev) => format!("{prev}{note}"),
+                            None => note.trim().to_string(),
+                        });
                     }
                     desc
                 }
@@ -2534,7 +2751,13 @@ impl ControlBackend for IosBackend {
                 });
             }
 
-            let capture_bin = self.ensure_capture_binary().await.ok();
+            let (capture_bin, capture_compile_err) = match self.ensure_capture_binary().await {
+                Ok(bin) => (Some(bin), None),
+                Err(err) => {
+                    warn!(device_id = %device_id, error = %err, "failed to prepare mgo-ios-capture binary");
+                    (None, Some(err.to_string()))
+                }
+            };
             let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
             let (tx, _) = broadcast::channel::<FramePacket>(128);
             let (dims_tx, dims_rx) = watch::channel::<(u32, u32)>((0, 0));
@@ -2547,7 +2770,8 @@ impl ControlBackend for IosBackend {
             let last_h264_ms = Arc::new(AtomicU64::new(0));
             let last_runner_frame_ms = Arc::new(AtomicU64::new(0));
             let coremedia_fallback_mode = Arc::new(AtomicBool::new(capture_bin.is_none()));
-            let last_capture_diag: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let last_capture_diag: Arc<Mutex<Option<String>>> =
+                Arc::new(Mutex::new(capture_compile_err));
             let active_producers =
                 Arc::new(AtomicUsize::new(if capture_bin.is_some() { 2 } else { 1 }));
             let seq_counter = Arc::new(AtomicU32::new(0));
@@ -3070,10 +3294,10 @@ impl ControlBackend for IosBackend {
             });
 
             // Wait for the first non-black frame (typically ~250ms from runner PNG warm-up
-            // or immediate H.264 IDR if CoreMediaIO is already warm; bounded at 8s total).
+            // or ~2.5s H.264 IDR from CoreMediaIO; bounded at 12s to exceed helper 4.5s+5.0s watchdogs).
             let got_first = tokio::select! {
                 res = timeout(
-                    Duration::from_secs(8),
+                    Duration::from_secs(12),
                     startup_dims_rx.wait_for(|&(w, h)| w > 0 && h > 0),
                 ) => matches!(res, Ok(Ok(_))),
                 _ = async {
@@ -3101,12 +3325,23 @@ impl ControlBackend for IosBackend {
             if !got_first || w == 0 || h == 0 || !state.is_alive() {
                 state.shutdown().await;
                 let diag = last_capture_diag.lock().await.clone();
+                let conflicts = Self::detect_capture_conflict_apps().await;
+                let conflict_hint = if conflicts.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " Detected conflicting app(s) running: {} (quit them to release CoreMediaIO USB capture).",
+                        conflicts.join(", ")
+                    )
+                };
                 let err_msg = match diag {
                     Some(reason) => {
-                        format!("live iOS video stream unavailable for {device_id}: {reason}")
+                        format!(
+                            "live iOS video stream unavailable for {device_id}: {reason}{conflict_hint}"
+                        )
                     }
                     None => format!(
-                        "timed out waiting for live iOS video frame from {device_id} (CoreMediaIO USB capture produced 0 frames and XCUITest runner /screenshot unavailable)"
+                        "timed out waiting for live iOS video frame from {device_id} (CoreMediaIO USB capture produced 0 frames and XCUITest runner /screenshot unavailable){conflict_hint}"
                     ),
                 };
                 warn!(device_id = %device_id, error = %err_msg, "iOS start_stream failed");
@@ -3297,7 +3532,7 @@ impl ControlBackend for IosBackend {
                             .is_none()
                     {
                         return Err(BackendError::Unavailable(format!(
-                            "iOS human input for {device_id} fails closed: XCUITest runner not connected"
+                            "iOS human input for {device_id} fails closed: XCUITest runner not connected. {IOS_RUNNER_REMEDIATION_HINT}"
                         )));
                     }
                     self.pointer_starts
@@ -3414,7 +3649,7 @@ impl ControlBackend for IosBackend {
                 .is_none()
             {
                 return Err(BackendError::Unavailable(format!(
-                    "iOS control action for {device_id} fails closed: Apple XCUITest runner not connected"
+                    "iOS control action for {device_id} fails closed: Apple XCUITest runner not connected. {IOS_RUNNER_REMEDIATION_HINT}"
                 )));
             }
             if simulate_unknown {
@@ -5530,5 +5765,85 @@ mod tests {
                 "iOS key {input:?} should normalize to {expected:?}"
             );
         }
+    }
+
+    #[test]
+    fn ios_product_type_dimensions_and_conflict_detection_work_when_runner_offline() {
+        assert_eq!(
+            ios_display_dimensions_px_for_product_type("iPhone13,3"),
+            Some((1170, 2532))
+        );
+        assert_eq!(
+            ios_display_dimensions_px_for_product_type("iPhone17,1"),
+            Some((1206, 2622))
+        );
+        assert_eq!(
+            ios_display_dimensions_px_for_product_type("iPhone14,6"),
+            Some((750, 1334))
+        );
+        assert_eq!(ios_display_dimensions_px_for_product_type(""), None);
+
+        // xcdevice JSON populates ProductType width/height even when runner is not running.
+        let json = r#"[{
+            "identifier":"00008101-000D0D9622B9003A",
+            "name":"iPhone 12 Pro",
+            "platform":"com.apple.platform.iphoneos",
+            "modelCode":"iPhone13,3",
+            "available":true,
+            "simulator":false
+        }]"#;
+        let devs = IosBackend::parse_xcdevice_json(json, "node-mac");
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].width, 1170);
+        assert_eq!(devs[0].height, 2532);
+
+        // Conflict app detector identifies iPhone Mirroring & QuickTime Player deterministically.
+        let ps_out = "/System/Applications/iPhone Mirroring.app/Contents/MacOS/iPhone Mirroring\n\
+                      /System/Applications/QuickTime Player.app/Contents/MacOS/QuickTime Player\n\
+                      /usr/sbin/usbmuxd\n";
+        assert_eq!(
+            parse_ios_capture_conflict_apps(ps_out),
+            vec!["iPhone Mirroring", "QuickTime Player"]
+        );
+        assert!(parse_ios_capture_conflict_apps("/usr/sbin/usbmuxd\n").is_empty());
+    }
+
+    #[tokio::test]
+    async fn ios_capture_cache_dir_creates_persistent_dir_and_prefers_bundled_sibling() {
+        let base =
+            std::env::temp_dir().join(format!("mgo-ios-cache-unit-{}", uuid::Uuid::new_v4()));
+        // 1. Sibling bundled binary detection next to current_exe().
+        let macos_dir = base.join("mgo.app").join("Contents").join("MacOS");
+        tokio::fs::create_dir_all(&macos_dir).await.unwrap();
+        let fake_exe = macos_dir.join("mgo");
+        let bundled_helper = macos_dir.join("mgo-ios-capture");
+        tokio::fs::write(&fake_exe, b"bin").await.unwrap();
+        assert_eq!(resolve_bundled_capture_binary(Some(&fake_exe)), None);
+        tokio::fs::write(&bundled_helper, b"helper").await.unwrap();
+        assert_eq!(
+            resolve_bundled_capture_binary(Some(&fake_exe)),
+            Some(bundled_helper.clone())
+        );
+
+        // 2. Persistent cache dir resolution prefers $HOME/Library/Caches/mgo and falls back.
+        let fake_home = base.join("home");
+        let dirs = resolve_capture_cache_dirs(Some(fake_home.to_str().unwrap()));
+        assert_eq!(
+            dirs[0],
+            fake_home.join("Library").join("Caches").join("mgo")
+        );
+        assert!(dirs.len() >= 2);
+
+        // 3. prepare_capture_cache_dir creates missing directories and falls back when first fails.
+        let file_blocker = base.join("not-a-dir");
+        tokio::fs::write(&file_blocker, b"x").await.unwrap();
+        let fallback_dir = base.join("fallback-cache");
+        let chosen = prepare_capture_cache_dir(&[file_blocker.clone(), fallback_dir.clone()])
+            .await
+            .expect("must fall back and create second cache candidate");
+        assert_eq!(chosen, fallback_dir);
+        assert!(chosen.is_dir());
+
+        let _ = tokio::fs::remove_dir_all(&base).await;
     }
 }

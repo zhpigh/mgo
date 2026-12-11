@@ -484,6 +484,9 @@ sign_bundle() {
   log "Ad-hoc signing Mach-O binaries and mgo.app bundle..."
   codesign --force --sign - "$app_dir/Contents/MacOS/mgo"
   codesign --force --sign - "$app_dir/Contents/MacOS/mgo-desktop"
+  if [[ -f "$app_dir/Contents/MacOS/mgo-ios-capture" ]]; then
+    codesign --force --sign - "$app_dir/Contents/MacOS/mgo-ios-capture"
+  fi
   codesign --force --sign - --identifier "dev.mgo.desktop" "$app_dir"
   codesign --verify --deep --strict "$app_dir"
 }
@@ -522,6 +525,13 @@ main() {
   cp -f "$mgo_bin" "$stage_app/Contents/MacOS/mgo"
   cp -f "$desktop_bin" "$stage_app/Contents/MacOS/mgo-desktop"
   chmod 0755 "$stage_app/Contents/MacOS/mgo" "$stage_app/Contents/MacOS/mgo-desktop"
+
+  local ios_capture_src="$REPO_ROOT/crates/mgo-backends/ios_capture/mgo_ios_capture.swift"
+  if [[ "$(uname -s)" == "Darwin" && -f "$ios_capture_src" ]] && command -v swiftc >/dev/null 2>&1; then
+    log "Compiling bundled mgo-ios-capture helper into Contents/MacOS/mgo-ios-capture..."
+    swiftc -O "$ios_capture_src" -o "$stage_app/Contents/MacOS/mgo-ios-capture"
+    chmod 0755 "$stage_app/Contents/MacOS/mgo-ios-capture"
+  fi
 
   write_launcher "$stage_app/Contents/MacOS/mgo-launcher"
   write_info_plist "$stage_app/Contents/Info.plist" "$short_version" "$bundle_version"

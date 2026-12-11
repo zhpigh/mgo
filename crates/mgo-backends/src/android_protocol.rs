@@ -16,9 +16,33 @@
 use mgo_core::{ConnectionState, UiNode};
 
 pub const SCRCPY_VERSION: &str = "5.0.1";
-pub const SCRCPY_REMOTE_JAR_PATH: &str = "/data/local/tmp/mgo-scrcpy-server.jar";
+/// Stable versioned remote jar path used with `cleanup=false` to eliminate `ClassNotFoundException`
+/// races when restarting or running concurrent streams on the same Android phone.
+pub const SCRCPY_REMOTE_JAR_PATH: &str = "/data/local/tmp/mgo-scrcpy-server-5.0.1.jar";
 pub const DEVICE_NAME_FIELD_LENGTH: usize = 64;
 pub const VIDEO_CODEC_ID_H264: u32 = 0x6832_3634; // "h264"
+
+/// Default Android scrcpy video frame rate (configurable via `MGO_ANDROID_MAX_FPS`).
+pub const DEFAULT_ANDROID_MAX_FPS: u32 = 60;
+/// Minimum allowed `MGO_ANDROID_MAX_FPS` value.
+pub const MIN_ANDROID_MAX_FPS: u32 = 1;
+/// Maximum allowed `MGO_ANDROID_MAX_FPS` value.
+pub const MAX_ANDROID_MAX_FPS: u32 = 120;
+/// Default Android scrcpy maximum video dimension in pixels (configurable via `MGO_ANDROID_MAX_SIZE`).
+/// Keeps MediaTek / Snapdragon hardware H.264 encoders at smooth ~60fps without stalling full-res
+/// 1080x2400@60fps encoders (verified live: OPPO PDYM20 MediaTek `c2.mtk.avc.encoder` stalls at
+/// 0fps for 1072x2400@60fps, while 576x1280@60fps sustains 53.7fps).
+pub const DEFAULT_ANDROID_MAX_SIZE: u32 = 1280;
+/// Minimum non-zero `MGO_ANDROID_MAX_SIZE` value (0 explicitly requests unscaled native resolution).
+pub const MIN_ANDROID_MAX_SIZE: u32 = 240;
+/// Maximum allowed `MGO_ANDROID_MAX_SIZE` value.
+pub const MAX_ANDROID_MAX_SIZE: u32 = 4096;
+/// Brief hold duration (ms) between `ACTION_DOWN` and `ACTION_UP` for scrcpy keycode taps so
+/// Android `InputDispatcher` and OEM ROMs never coalesce/drop 0ms key pairs.
+pub const ANDROID_KEYCODE_TAP_HOLD_MS: u64 = 25;
+/// Actionable OEM permission remediation hint surfaced when ColorOS/MIUI/OriginOS blocks
+/// `INJECT_EVENTS` for `app_process` / `adb shell input`.
+pub const ANDROID_OEM_PERMISSION_HINT: &str = "Android rejected input injection (INJECT_EVENTS permission denied). Enable 'Disable permission monitoring' (OPPO/OnePlus/Realme ColorOS) or 'USB debugging (Security Settings)' (Xiaomi MIUI/HyperOS, Vivo OriginOS) in Developer Options.";
 
 pub const PACKET_FLAG_SESSION: u64 = 1u64 << 63;
 pub const PACKET_FLAG_CONFIG: u64 = 1u64 << 62;
@@ -108,14 +132,87 @@ pub fn build_scrcpy_server_args(scid: u32, max_size: u32, max_fps: u32) -> Vec<S
         "video_codec=h264".to_string(),
         format!("max_size={max_size}"),
         format!("max_fps={max_fps}"),
-        "video_codec_options=i-frame-interval:int=2,repeat-previous-frame-after:long=500000"
+        "video_codec_options=i-frame-interval:int=2,repeat-previous-frame-after:long=5000000"
             .to_string(),
         "send_device_meta=true".to_string(),
         "send_stream_meta=true".to_string(),
         "send_frame_meta=true".to_string(),
         "send_dummy_byte=true".to_string(),
-        "cleanup=true".to_string(),
+        "cleanup=false".to_string(),
     ]
+}
+
+/// Parses `MGO_ANDROID_MAX_FPS`, defaulting to [`DEFAULT_ANDROID_MAX_FPS`] (60) and clamping to
+/// `[MIN_ANDROID_MAX_FPS, MAX_ANDROID_MAX_FPS]`.
+pub fn parse_android_max_fps(raw: Option<&str>) -> u32 {
+    raw.and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&v| v > 0)
+        .map(|v| v.clamp(MIN_ANDROID_MAX_FPS, MAX_ANDROID_MAX_FPS))
+        .unwrap_or(DEFAULT_ANDROID_MAX_FPS)
+}
+
+/// Parses `MGO_ANDROID_MAX_SIZE`, defaulting to [`DEFAULT_ANDROID_MAX_SIZE`] (1280).
+/// `0` is preserved to explicitly request unscaled native resolution; positive values are clamped
+/// to `[MIN_ANDROID_MAX_SIZE, MAX_ANDROID_MAX_SIZE]`.
+pub fn parse_android_max_size(raw: Option<&str>) -> u32 {
+    match raw.and_then(|s| s.trim().parse::<u32>().ok()) {
+        Some(0) => 0,
+        Some(v) => v.clamp(MIN_ANDROID_MAX_SIZE, MAX_ANDROID_MAX_SIZE),
+        None => DEFAULT_ANDROID_MAX_SIZE,
+    }
+}
+
+/// Clamps touch coordinates into `[0, width - 1]` x `[0, height - 1]` so scrcpy's
+/// `Device.getPhysicalPoint` never silently drops edge/boundary clicks.
+pub fn clamp_touch_point(x: i32, y: i32, width: u32, height: u32) -> (i32, i32) {
+    let cx = if width > 0 {
+        x.clamp(0, width.saturating_sub(1).min(i32::MAX as u32) as i32)
+    } else {
+        x.max(0)
+    };
+    let cy = if height > 0 {
+        y.clamp(0, height.saturating_sub(1).min(i32::MAX as u32) as i32)
+    } else {
+        y.max(0)
+    };
+    (cx, cy)
+}
+
+/// Scales a coordinate in video stream space (`stream_w x stream_h`, e.g. `576x1280` when
+/// `max_size=1280`) into physical display pixels (`phys_w x phys_h`, e.g. `1080x2400`) for
+/// `adb shell input tap` / `swipe` fallback, preserving landscape/portrait orientation.
+pub fn scale_stream_to_physical_point(
+    x: i32,
+    y: i32,
+    stream_w: u32,
+    stream_h: u32,
+    phys_w: u32,
+    phys_h: u32,
+) -> (i32, i32) {
+    if stream_w == 0 || stream_h == 0 || phys_w == 0 || phys_h == 0 {
+        return (x.max(0), y.max(0));
+    }
+    let (target_w, target_h) = if (stream_w > stream_h) != (phys_w > phys_h) {
+        (phys_h, phys_w)
+    } else {
+        (phys_w, phys_h)
+    };
+    let (cx, cy) = clamp_touch_point(x, y, stream_w, stream_h);
+    let sx = ((cx as f64) * (target_w as f64) / (stream_w as f64)).round() as i32;
+    let sy = ((cy as f64) * (target_h as f64) / (stream_h as f64)).round() as i32;
+    clamp_touch_point(sx, sy, target_w, target_h)
+}
+
+/// Returns `true` if a `scrcpy-server` stdout/stderr diagnostic indicates Android rejected
+/// `INJECT_EVENTS` (e.g. ColorOS/MIUI/OriginOS security restriction).
+pub fn detect_scrcpy_inject_permission_denied(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("inject_events")
+        || lower.contains("usb debugging (security settings)")
+        || (lower.contains("securityexception")
+            && (lower.contains("inject")
+                || lower.contains("permission")
+                || lower.contains("input")))
 }
 
 pub fn parse_device_meta_name(buf: &[u8; DEVICE_NAME_FIELD_LENGTH]) -> String {
@@ -367,7 +464,13 @@ pub fn parse_uiautomator_xml(xml: &str) -> Vec<UiNode> {
         rest = &rest[end + 1..];
 
         let id = extract_xml_attr(attrs, "resource-id").unwrap_or_default();
-        let text = extract_xml_attr(attrs, "text").unwrap_or_default();
+        let raw_text = extract_xml_attr(attrs, "text").unwrap_or_default();
+        let content_desc = extract_xml_attr(attrs, "content-desc").unwrap_or_default();
+        let text = if !raw_text.is_empty() {
+            raw_text
+        } else {
+            content_desc
+        };
         let class_name = extract_xml_attr(attrs, "class").unwrap_or_default();
         let clickable = extract_xml_attr(attrs, "clickable")
             .map(|v| v == "true")
@@ -512,25 +615,78 @@ R5CW10ABCD             unauthorized usb:1-1 transport_id:2
 
     #[test]
     fn parses_uiautomator_xml_nodes() {
-        let xml = r#"<hierarchy><node index="0" text="Submit" resource-id="com.demo:id/btn" class="android.widget.Button" clickable="true" bounds="[10,20][110,80]" /></hierarchy>"#;
+        let xml = concat!(
+            r#"<hierarchy>"#,
+            r#"<node index="0" text="Submit" content-desc="Submit Button" resource-id="com.demo:id/btn" class="android.widget.Button" clickable="true" bounds="[10,20][110,80]" />"#,
+            r#"<node index="1" text="" content-desc="Search" resource-id="" class="android.widget.ImageView" clickable="true" bounds="[975,75][1065,165]" />"#,
+            r#"<node index="2" text="" content-desc="Settings Icon" resource-id="" class="android.widget.ImageView" clickable="false" bounds="[0,0][50,50]" />"#,
+            r#"</hierarchy>"#,
+        );
         let nodes = parse_uiautomator_xml(xml);
-        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes.len(), 3);
         assert_eq!(nodes[0].text, "Submit");
         assert_eq!(nodes[0].bounds, [10, 20, 110, 80]);
         assert!(nodes[0].clickable);
+        // Empty `text` falls back to `content-desc` so icon buttons remain visible to AI.
+        assert_eq!(nodes[1].text, "Search");
+        assert!(nodes[1].clickable);
+        assert_eq!(nodes[2].text, "Settings Icon");
+        assert!(!nodes[2].clickable);
     }
 
     #[test]
     fn builds_scrcpy_501_server_args_with_keyframe_and_repeat_options() {
-        let args = build_scrcpy_server_args(0x1234_abcd, 0, 30);
+        let args = build_scrcpy_server_args(0x1234_abcd, 1280, 60);
         assert!(args.iter().any(|a| a == "5.0.1"));
         assert!(args.iter().any(|a| a == "scid=1234abcd"));
-        assert!(args.iter().any(|a| a == "max_size=0"));
-        assert!(args.iter().any(|a| a == "max_fps=30"));
+        assert!(args.iter().any(|a| a == "max_size=1280"));
+        assert!(args.iter().any(|a| a == "max_fps=60"));
+        assert!(args.iter().any(|a| a == "cleanup=false"));
+        assert!(args.iter().any(|a| a.contains(SCRCPY_REMOTE_JAR_PATH)));
         assert!(
             args.iter().any(|a| {
-                a == "video_codec_options=i-frame-interval:int=2,repeat-previous-frame-after:long=500000"
+                a == "video_codec_options=i-frame-interval:int=2,repeat-previous-frame-after:long=5000000"
             })
         );
+    }
+
+    #[test]
+    fn parses_android_stream_defaults_clamps_touch_and_detects_oem_permission_denial() {
+        assert_eq!(parse_android_max_fps(None), 60);
+        assert_eq!(parse_android_max_fps(Some("bad")), 60);
+        assert_eq!(parse_android_max_fps(Some("0")), 60);
+        assert_eq!(parse_android_max_fps(Some("30")), 30);
+        assert_eq!(parse_android_max_fps(Some("240")), 120);
+
+        assert_eq!(parse_android_max_size(None), 1280);
+        assert_eq!(parse_android_max_size(Some("0")), 0);
+        assert_eq!(parse_android_max_size(Some("100")), 240);
+        assert_eq!(parse_android_max_size(Some("1440")), 1440);
+        assert_eq!(parse_android_max_size(Some("9999")), 4096);
+
+        assert_eq!(clamp_touch_point(-5, 2000, 576, 1280), (0, 1279));
+        assert_eq!(clamp_touch_point(576, 1280, 576, 1280), (575, 1279));
+        assert_eq!(clamp_touch_point(288, 640, 576, 1280), (288, 640));
+
+        // Portrait scaling: 576x1280 stream -> 1080x2400 physical
+        assert_eq!(
+            scale_stream_to_physical_point(288, 640, 576, 1280, 1080, 2400),
+            (540, 1200)
+        );
+        // Rotated landscape stream (1280x576) with portrait cached physical dims (1080x2400)
+        assert_eq!(
+            scale_stream_to_physical_point(640, 288, 1280, 576, 1080, 2400),
+            (1200, 540)
+        );
+
+        assert!(detect_scrcpy_inject_permission_denied(
+            "java.lang.SecurityException: Injecting to another application requires INJECT_EVENTS permission"
+        ));
+        assert!(detect_scrcpy_inject_permission_denied(
+            "Make sure you have enabled \"USB debugging (Security Settings)\" and then rebooted your device."
+        ));
+        assert!(!detect_scrcpy_inject_permission_denied(
+            "[server] DEBUG: Display: using SurfaceControl API"
+        ));
     }
 }
