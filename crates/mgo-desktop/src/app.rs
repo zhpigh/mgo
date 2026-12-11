@@ -10,9 +10,10 @@
 //! - Every `WindowEvent` (`CursorMoved`, `CursorLeft`, `MouseInput`, `MouseWheel`, `KeyboardInput`,
 //!   `ModifiersChanged`, `Focused`, `Resized`, `ScaleFactorChanged`, `RedrawRequested`,
 //!   `CloseRequested`) routes strictly by `WindowId` to `windows.get_mut(&window_id)`.
-//! - Hovering Window A reveals ONLY Window A's dark obsidian outer shell and top-left macOS
-//!   traffic lights (`160ms` ease-out cubic reveal, `180ms` ease-in-out hide, zero idle redraws
-//!   once settled); Window B remains completely idle (`hover_chrome_alpha == 0.0`).
+//! - Hovering Window A's top 36pt header band or 5pt top bezel lip smoothly extends ONLY Window A's
+//!   single phone bezel upward from `y = 36.0` to `y = 0.0` while fading in macOS traffic lights
+//!   (`160ms` ease-out cubic reveal, `180ms` ease-in-out hide, zero idle redraws once settled,
+//!   ZERO second outer wrapper layer); Window B remains completely idle (`hover_progress == 0.0`).
 //! - Clicking Red close (or `CloseRequested` / `Cmd+W`) closes ONLY that phone window, detaches
 //!   its session, suppresses hotplug reopening while still plugged in (reopening cleanly after
 //!   physical unplug + replug), leaves all other phone windows untouched, and exits the app cleanly
@@ -3497,5 +3498,77 @@ mod tests {
 
         // Calling reset_for_placeholder() again while already restored is an idempotent no-op.
         assert_eq!(st.reset_for_placeholder(t0), CursorSyncEffects::default());
+    }
+
+    #[test]
+    fn top_lip_and_header_hover_drives_single_bezel_upward_extend_and_retract_cleanly() {
+        use crate::layout::{OUTER_HEADER_HEIGHT, OUTER_SHELL_MARGIN, OUTER_SHELL_TOP_RADIUS};
+
+        assert_eq!(OUTER_SHELL_MARGIN, 0.0);
+        let t0 = Instant::now();
+        let (vw, vh, wl) = single_phone_layout("ios:15pro", 1179, 2556);
+        let tile = wl.tile.as_ref().expect("phone tile");
+        let chrome = &wl.chrome;
+
+        // Single-bezel layout invariants: zero side/bottom outer margin!
+        assert_eq!(tile.bezel_rect.x, 0.0);
+        assert!((tile.bezel_rect.w - vw).abs() < 1e-4);
+        assert!((tile.bezel_rect.y - OUTER_HEADER_HEIGHT).abs() < 1e-4);
+        assert!((tile.bezel_rect.bottom() - vh).abs() < 1e-4);
+
+        let mut st = InteractionState {
+            window_focused: true,
+            cursor_inside_window: true,
+            ..Default::default()
+        };
+
+        // 1. Idle -> unified bezel sits flush at bezel_rect (y == 36, uniform bezel_radius).
+        let idle = chrome.unified_bezel_at(st.hover_chrome().alpha());
+        assert_eq!(idle.rect, tile.bezel_rect);
+        assert_eq!(idle.radii.top_left, tile.bezel_radius);
+        assert_eq!(idle.radii.bottom_left, tile.bezel_radius);
+
+        // 2. Hover the 5pt top-bezel hysteresis lip (strictly above screen_rect.y) -> triggers
+        //    upward extension without overlapping any phone screen pixel!
+        let lip_pt = (
+            (tile.bezel_rect.x + tile.bezel_rect.w * 0.5) as f64 * 2.0,
+            (tile.bezel_rect.y + 2.0) as f64 * 2.0,
+        );
+        assert!(st.sync_hover_chrome(chrome, lip_pt, 2.0, t0));
+        let (p_mid, anim_mid) = st.hover_chrome.advance(t0 + Duration::from_millis(40));
+        assert!(anim_mid && p_mid > 0.0 && p_mid < 1.0);
+        let mid = chrome.unified_bezel_at(p_mid);
+        assert_eq!(mid.rect.x, 0.0);
+        assert!((mid.rect.w - vw).abs() < 1e-4);
+        assert!((mid.rect.bottom() - vh).abs() < 1e-4);
+        assert!(mid.rect.y > 0.0 && mid.rect.y < OUTER_HEADER_HEIGHT);
+        assert!((mid.radii.bottom_left - tile.bezel_radius).abs() < 1e-4);
+
+        // 3. Settled at 160ms+ -> single bezel extends all the way to y == 0.0 with 12pt top corners!
+        let (p_full, anim_full) = st.hover_chrome.advance(t0 + Duration::from_millis(200));
+        assert_eq!(p_full, 1.0);
+        assert!(!anim_full);
+        let full = chrome.unified_bezel_at(p_full);
+        assert_eq!(full.rect.x, 0.0);
+        assert_eq!(full.rect.y, 0.0);
+        assert!((full.rect.w - vw).abs() < 1e-4);
+        assert!((full.rect.h - vh).abs() < 1e-4);
+        assert!((full.radii.top_left - OUTER_SHELL_TOP_RADIUS).abs() < 1e-4);
+        assert!((full.radii.bottom_left - tile.bezel_radius).abs() < 1e-4);
+
+        // 4. Moving pointer down onto the topmost pixel of screen_rect smoothly retracts back to
+        //    the exact bare phone bezel!
+        let top_screen_pt = (
+            (tile.screen_rect.x + tile.screen_rect.w * 0.5) as f64 * 2.0,
+            tile.screen_rect.y as f64 * 2.0,
+        );
+        assert!(st.sync_hover_chrome(chrome, top_screen_pt, 2.0, t0 + Duration::from_millis(210)));
+        let (p_retracted, anim_ret) = st.hover_chrome.advance(t0 + Duration::from_millis(420));
+        assert_eq!(p_retracted, 0.0);
+        assert!(!anim_ret);
+        let retracted = chrome.unified_bezel_at(p_retracted);
+        assert_eq!(retracted.rect, tile.bezel_rect);
+        assert_eq!(retracted.radii.top_left, tile.bezel_radius);
+        assert_eq!(retracted.radii.bottom_left, tile.bezel_radius);
     }
 }

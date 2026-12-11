@@ -401,7 +401,7 @@ pub fn resolve_cursor_target_with_context(
         }
     }
 
-    // Outer shell margins (left/right/bottom 8pt gutter) -> normal OS arrow cursor.
+    // Extended single-bezel silhouette (e.g. top cap corners) -> normal OS arrow cursor.
     if let Some(outer) = chrome
         && outer.contains_rounded_shell(lx, ly)
     {
