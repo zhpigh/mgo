@@ -29,8 +29,8 @@
 use crate::client::{TileSnapshot, is_pending_approval_active};
 use crate::cursor::SdfTouchCursor;
 use crate::layout::{
-    BEZEL_PAD, OUTER_HEADER_HEIGHT, OUTER_SHELL_MARGIN, OuterChromeLayout, Rect,
-    TRAFFIC_LIGHT_SPACING, TileLayout, WindowLayout,
+    BEZEL_PAD, OuterChromeLayout, Rect, TRAFFIC_LIGHT_SPACING, TileLayout, WindowLayout,
+    placeholder_bezel_geometry,
 };
 use bytemuck::{Pod, Zeroable};
 use mgo_core::{ControlOwner, now_ms};
@@ -56,6 +56,7 @@ struct QuadUniform {
     border_color: vec4<f32>, // linear/srgb rgba (mode 4: amber alert; mode 5: cursor rim)
     params: vec4<f32>,       // mode (0=bezel, 1=textured, 2=backdrop, 3=outer_shell, 4=approval_pill, 5=sdf_cursor), ...
     extra: vec4<f32>,        // mode-specific parameters
+    corner_radii: vec4<f32>, // per-corner logical radii: (top_right, bottom_right, top_left, bottom_left)
 };
 
 @group(0) @binding(0) var<uniform> u: QuadUniform;
@@ -94,6 +95,16 @@ fn sd_rounded_box(p: vec2<f32>, half_size: vec2<f32>, r: f32) -> f32 {
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - r;
 }
 
+// Exact Inigo Quilez per-corner 4-radius rounded-box SDF in Y-down screen coordinates
+// (`p.y < 0.0` is top, `p.y > 0.0` is bottom):
+// `r = vec4<f32>(top_right, bottom_right, top_left, bottom_left)`.
+fn sd_rounded_box_4r(p: vec2<f32>, b: vec2<f32>, r: vec4<f32>) -> f32 {
+    let rx = select(r.zw, r.xy, p.x > 0.0);
+    let rad = select(rx.x, rx.y, p.y > 0.0);
+    let q = abs(p) - b + vec2<f32>(rad, rad);
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - rad;
+}
+
 fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     let pa = p - a;
     let ba = b - a;
@@ -113,8 +124,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let half_size = size * 0.5;
     let pos = in.uv * size;
     let local = pos - half_size;
-    let radius = min(u.viewport.z, min(half_size.x, half_size.y));
-    let dist = sd_rounded_box(local, half_size, radius);
+    let max_r = min(half_size.x, half_size.y);
+    let radius = min(u.viewport.z, max_r);
+    let radii = clamp(u.corner_radii, vec4<f32>(0.0), vec4<f32>(max_r));
+    let dist = sd_rounded_box_4r(local, half_size, radii);
 
     if (mode > 2.5 && mode < 3.5) {
         // Mode 3: Authentic Apple macOS iPhone Mirroring dark translucent outer hover shell,
@@ -372,31 +385,46 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     if (mode > 0.5) {
         let texel = textureSample(t_diffuse, s_diffuse, in.uv);
-        return vec4<f32>(texel.rgb, texel.a * aa * u.params.z);
+        let sf = max(u.extra.x, 1.0);
+        let px_aa = 0.5 / sf;
+        let screen_aa = 1.0 - smoothstep(-px_aa, px_aa, dist);
+        if (screen_aa <= 0.001) {
+            discard;
+        }
+        return vec4<f32>(texel.rgb, texel.a * screen_aa * u.params.z);
     }
 
-    // Mode 0: Sleek dark metallic phone bezel with crisp anti-aliased hairline rim, plus a subtle
-    // 1.0pt inner bezel hairline (`rgba(255, 255, 255, 0.10 * hover_chrome_alpha)`) around the
-    // phone screen edge when the outer hover chrome shell is revealed.
-    let border_w = max(u.viewport.w, 1.0);
-    let border_mix = smoothstep(-border_w - 0.75, -border_w + 0.45, dist);
+    // Mode 0: Sleek dark metallic phone bezel with crisp Retina-AA hairline outer rim (1.0pt idle,
+    // 1.25pt active focus accent) and an always-refined subtle 1.0pt inner hairline framing the
+    // phone screen edge (softening cleanly from 6% idle to 11% when outer hover chrome is revealed).
+    let sf = max(u.extra.x, 1.0);
+    let px_aa = 0.5 / sf;
+    let bezel_aa = 1.0 - smoothstep(-px_aa, px_aa, dist);
+    if (bezel_aa <= 0.001) {
+        discard;
+    }
+    let border_w = max(u.viewport.w, 0.0);
+    let border_mix = select(
+        0.0,
+        smoothstep(-border_w - px_aa, -border_w + px_aa, dist),
+        border_w > 0.01
+    );
     let sheen = (1.0 - in.uv.y) * 0.004;
     let body_rgb = u.fill_color.rgb + vec3<f32>(sheen, sheen, sheen);
     var rgb = mix(body_rgb, u.border_color.rgb, border_mix * u.border_color.a);
 
     let bezel_pad = u.params.y;
     let chrome_a = clamp(u.params.w, 0.0, 1.0);
-    if (chrome_a > 0.001 && bezel_pad > 0.5) {
-        let sf = max(u.extra.x, 1.0);
-        let px_aa = 0.5 / sf;
+    if (bezel_pad > 0.5) {
         let inner_half = max(half_size - vec2<f32>(bezel_pad, bezel_pad), vec2<f32>(1.0, 1.0));
         let inner_r = max(radius - bezel_pad, 0.0);
         let inner_d = sd_rounded_box(local, inner_half, inner_r);
         let inner_rim = 1.0 - smoothstep(-px_aa, px_aa, abs(inner_d - 0.5) - 0.5);
-        rgb = mix(rgb, vec3<f32>(1.0, 1.0, 1.0), inner_rim * 0.10 * chrome_a);
+        let inner_rim_a = mix(0.06, 0.11, chrome_a);
+        rgb = mix(rgb, vec3<f32>(1.0, 1.0, 1.0), inner_rim * inner_rim_a);
     }
 
-    let alpha = max(u.fill_color.a, border_mix * u.border_color.a) * aa * u.params.z;
+    let alpha = max(u.fill_color.a, border_mix * u.border_color.a) * bezel_aa * u.params.z;
     return vec4<f32>(rgb, alpha);
 }
 "#;
@@ -410,6 +438,7 @@ struct QuadUniform {
     border_color: [f32; 4],
     params: [f32; 4],
     extra: [f32; 4],
+    corner_radii: [f32; 4],
 }
 
 /// Parameters controlling the external macOS iPhone Mirroring outer hover chrome shell rendering
@@ -830,8 +859,7 @@ impl SurfaceRenderer {
             let (rim, border_w) =
                 resolve_bezel_rim_style(&tile.owner, tile.reconnecting, self.surface_is_srgb);
 
-            // Outer metallic titanium bezel (#16171c) + subtle 1.0pt inner bezel hairline
-            // rgba(255, 255, 255, 0.10 * chrome_alpha) around the phone screen when revealed.
+            // Outer metallic titanium bezel (#16171c) + subtle 1.0pt inner screen hairline.
             draws.push((
                 QuadUniform {
                     rect: rect_arr(tile_layout.bezel_rect),
@@ -840,11 +868,12 @@ impl SurfaceRenderer {
                     border_color: rim,
                     params: [0.0, BEZEL_PAD, 1.0, chrome_alpha],
                     extra: [chrome.scale_factor.max(1.0), 0.0, 0.0, 0.0],
+                    corner_radii: [tile_layout.bezel_radius; 4],
                 },
                 TexKind::Dummy,
             ));
 
-            // Inner 100% unobstructed live video screen with concentric rounded corners.
+            // Inner 100% unobstructed live video screen with platform-accurate rounded corners.
             let screen_tex = if self.video_texture.is_some() {
                 TexKind::Video
             } else {
@@ -857,7 +886,8 @@ impl SurfaceRenderer {
                     fill_color: [0.0, 0.0, 0.0, 1.0],
                     border_color: [0.0, 0.0, 0.0, 0.0],
                     params: [1.0, 0.0, 1.0, 0.0],
-                    extra: [0.0; 4],
+                    extra: [chrome.scale_factor.max(1.0), 0.0, 0.0, 0.0],
+                    corner_radii: [tile_layout.screen_radius; 4],
                 },
                 screen_tex,
             ));
@@ -880,19 +910,16 @@ impl SurfaceRenderer {
             // Sleek on-demand translucent rounded-glass bottom approval pill ONLY when THIS phone
             // has an active unexpired pending high-risk approval (ZERO chrome when None!).
             if should_render_approval_pill(tile, now) {
+                let pill_r = tile_layout.approval_pill_rect.h * 0.5;
                 draws.push((
                     QuadUniform {
                         rect: rect_arr(tile_layout.approval_pill_rect),
-                        viewport: [
-                            logical_w,
-                            logical_h,
-                            tile_layout.approval_pill_rect.h * 0.5,
-                            1.0,
-                        ],
+                        viewport: [logical_w, logical_h, pill_r, 1.0],
                         fill_color: self.color(18, 20, 26, 0.90),
                         border_color: self.color(245, 158, 11, 1.0),
                         params: [4.0, srgb_flag, 1.0, 0.0],
                         extra: [0.0; 4],
+                        corner_radii: [pill_r; 4],
                     },
                     TexKind::Dummy,
                 ));
@@ -900,25 +927,22 @@ impl SurfaceRenderer {
         } else {
             // 2. Minimalist 0-device waiting placeholder floating rounded phone silhouette
             //    positioned cleanly beneath the external 36pt outer header gutter.
-            let header_h = OUTER_HEADER_HEIGHT.min((logical_h * 0.25).max(0.0));
-            let bx = OUTER_SHELL_MARGIN;
-            let by = header_h;
-            let bw = (logical_w - OUTER_SHELL_MARGIN * 2.0).max(48.0);
-            let bh = (logical_h - header_h - OUTER_SHELL_MARGIN).max(80.0);
-            let br = (bw.min(bh) * 0.13).clamp(14.0, 44.0);
+            let (placeholder_rect, br) = placeholder_bezel_geometry(logical_w, logical_h);
             draws.push((
                 QuadUniform {
-                    rect: [bx, by, bw, bh],
-                    viewport: [logical_w, logical_h, br, 1.3],
+                    rect: rect_arr(placeholder_rect),
+                    viewport: [logical_w, logical_h, br, 1.0],
                     fill_color: self.color(16, 17, 21, 1.0),
-                    border_color: self.color(54, 58, 68, 0.55),
+                    border_color: self.color(120, 124, 134, 0.36),
                     params: [0.0, 0.0, 1.0, 0.0],
                     extra: [chrome.scale_factor.max(1.0), 0.0, 0.0, 0.0],
+                    corner_radii: [br; 4],
                 },
                 TexKind::Dummy,
             ));
 
             let dot_sz = 8.0f32;
+            let dot_r = dot_sz * 0.5;
             let dot_col = if daemon_connected {
                 self.color(16, 185, 129, 0.85)
             } else {
@@ -927,16 +951,17 @@ impl SurfaceRenderer {
             draws.push((
                 QuadUniform {
                     rect: [
-                        bx + (bw - dot_sz) * 0.5,
-                        by + (bh - dot_sz) * 0.5,
+                        placeholder_rect.x + (placeholder_rect.w - dot_sz) * 0.5,
+                        placeholder_rect.y + (placeholder_rect.h - dot_sz) * 0.5,
                         dot_sz,
                         dot_sz,
                     ],
-                    viewport: [logical_w, logical_h, dot_sz * 0.5, 0.0],
+                    viewport: [logical_w, logical_h, dot_r, 0.0],
                     fill_color: dot_col,
                     border_color: dot_col,
                     params: [0.0, 0.0, 1.0, 0.0],
-                    extra: [0.0; 4],
+                    extra: [chrome.scale_factor.max(1.0), 0.0, 0.0, 0.0],
+                    corner_radii: [dot_r; 4],
                 },
                 TexKind::Dummy,
             ));
@@ -1014,8 +1039,10 @@ pub fn should_render_approval_pill(tile: &TileSnapshot, now: u64) -> bool {
 
 /// Resolves the bezel rim RGBA color and logical stroke width for an independent phone window.
 ///
-/// Idle windows keep an ultra-clean Apple iPhone Mirroring dark metallic hairline rim with zero
-/// distracting chrome; active AI/Human/Reconnecting states tint the slim rim cleanly.
+/// Follows Apple minimalist polish:
+/// - Idle: refined `1.0pt` subtle anodized titanium hairline with zero distracting chrome.
+/// - Human-focused / AI-controlled / Reconnecting: crisp, thin `1.25pt` tasteful accent ring
+///   rather than a thick garish neon band.
 pub fn resolve_bezel_rim_style(
     owner: &ControlOwner,
     reconnecting: bool,
@@ -1026,13 +1053,13 @@ pub fn resolve_bezel_rim_style(
     };
 
     if reconnecting {
-        return (color(245, 158, 11, 0.88), 2.0);
+        return (color(245, 176, 65, 0.68), 1.25);
     }
 
     match owner {
-        ControlOwner::Idle => (color(68, 72, 82, 0.58), 1.2),
-        ControlOwner::Ai { .. } => (color(56, 189, 248, 0.92), 2.0),
-        ControlOwner::Human { .. } => (color(16, 185, 129, 0.92), 2.0),
+        ControlOwner::Idle => (color(120, 124, 134, 0.36), 1.0),
+        ControlOwner::Ai { .. } => (color(96, 184, 244, 0.62), 1.25),
+        ControlOwner::Human { .. } => (color(52, 199, 138, 0.62), 1.25),
     }
 }
 
@@ -1094,7 +1121,7 @@ fn build_outer_chrome_uniform(
         viewport: [
             logical_w,
             logical_h,
-            c.shell_radius,
+            c.shell_radii.top_left,
             chrome.scale_factor.max(1.0),
         ],
         // Dark obsidian charcoal rgba(34, 34, 36, 0.94 * alpha)
@@ -1108,6 +1135,7 @@ fn build_outer_chrome_uniform(
             close_cy_local,
             TRAFFIC_LIGHT_SPACING,
         ],
+        corner_radii: c.shell_radii.to_wgsl_vec4(),
     }
 }
 
@@ -1140,6 +1168,7 @@ fn build_sdf_cursor_uniform(
             cursor.shadow_max_alpha,
             1.0,
         ],
+        corner_radii: [layout.screen_radius; 4],
     }
 }
 
@@ -1350,10 +1379,16 @@ mod tests {
             true,
         );
         let reconnecting = resolve_bezel_rim_style(&ControlOwner::Idle, true, true);
-        assert_eq!(idle.1, 1.2);
-        assert_eq!(ai.1, 2.0);
-        assert_eq!(human.1, 2.0);
-        assert_eq!(reconnecting.1, 2.0);
+        assert_eq!(idle.1, 1.0);
+        assert_eq!(ai.1, 1.25);
+        assert_eq!(human.1, 1.25);
+        assert_eq!(reconnecting.1, 1.25);
+        assert!(idle.0[3] <= 0.45, "idle hairline must stay subtle");
+        assert!(ai.0[3] <= 0.72, "AI ring must stay tasteful, not neon");
+        assert!(
+            human.0[3] <= 0.72,
+            "Human ring must stay tasteful, not neon"
+        );
         assert_ne!(idle.0, ai.0);
         assert_ne!(ai.0, human.0);
         assert_ne!(human.0, reconnecting.0);
@@ -1366,7 +1401,7 @@ mod tests {
             "QuadUniform ({} bytes) must fit inside UNIFORM_STRIDE ({UNIFORM_STRIDE})",
             std::mem::size_of::<QuadUniform>()
         );
-        assert_eq!(std::mem::size_of::<QuadUniform>(), 96);
+        assert_eq!(std::mem::size_of::<QuadUniform>(), 112);
 
         let module = wgpu::naga::front::wgsl::parse_str(QUAD_WGSL)
             .expect("QUAD_WGSL must parse without WGSL syntax errors");
@@ -1377,6 +1412,16 @@ mod tests {
         let info = validator
             .validate(&module)
             .expect("QUAD_WGSL must pass full naga semantic validation");
+
+        let fn_names: Vec<&str> = module
+            .functions
+            .iter()
+            .filter_map(|(_, f)| f.name.as_deref())
+            .collect();
+        assert!(
+            fn_names.contains(&"sd_rounded_box_4r"),
+            "QUAD_WGSL must define sd_rounded_box_4r"
+        );
 
         let entry_names: Vec<&str> = module
             .entry_points
@@ -1398,34 +1443,76 @@ mod tests {
     }
 
     #[test]
-    fn outer_chrome_uniform_encodes_authentic_palette_and_geometry() {
-        let spec = TileSpec {
-            device_id: "ios:1".to_string(),
-            device_width: 1170,
-            device_height: 2532,
-            is_desktop: false,
-        };
-        let (vw, vh) = compute_ideal_window_size(Some(&spec), 1440.0, 900.0);
-        let wl = compute_window_layout(vw, vh, Some(&spec));
-        let state = OuterChromeRenderState {
-            layout: &wl.chrome,
-            alpha: 0.75,
-            scale_factor: 2.0,
-            hovering_traffic_lights: true,
-        };
-        let u = build_outer_chrome_uniform(vw, vh, state, false);
-        assert_eq!(u.params[0], 3.0);
-        assert_eq!(u.params[1], 0.0);
-        assert!((u.params[2] - 0.75).abs() < 1e-6);
-        assert_eq!(u.params[3], 1.0);
-        assert!((u.fill_color[0] - 34.0 / 255.0).abs() < 1e-5);
-        assert!((u.fill_color[1] - 34.0 / 255.0).abs() < 1e-5);
-        assert!((u.fill_color[2] - 36.0 / 255.0).abs() < 1e-5);
-        assert!((u.fill_color[3] - 0.94).abs() < 1e-6);
-        assert!((u.border_color[3] - 0.14).abs() < 1e-6);
-        assert!((u.extra[0] - OUTER_HEADER_HEIGHT).abs() < 0.5);
-        assert_eq!(u.extra[3], TRAFFIC_LIGHT_SPACING);
-        assert_eq!(u.viewport[3], 2.0);
+    fn outer_chrome_uniform_encodes_authentic_palette_and_asymmetric_four_corners() {
+        for (spec, expected_screen_range) in [
+            (
+                TileSpec {
+                    device_id: "ios:1".to_string(),
+                    device_width: 1170,
+                    device_height: 2532,
+                    platform: Some(Platform::Ios),
+                    is_desktop: false,
+                },
+                34.0_f32..=38.0_f32,
+            ),
+            (
+                TileSpec {
+                    device_id: "android:oppo".to_string(),
+                    device_width: 1080,
+                    device_height: 2400,
+                    platform: Some(Platform::Android),
+                    is_desktop: false,
+                },
+                18.0_f32..=22.0_f32,
+            ),
+        ] {
+            let (vw, vh) = compute_ideal_window_size(Some(&spec), 1440.0, 900.0);
+            let wl = compute_window_layout(vw, vh, Some(&spec));
+            let tile = wl.tile.as_ref().expect("phone tile");
+            assert!(expected_screen_range.contains(&tile.screen_radius));
+            assert!(!wl.chrome.header_rect.intersects(tile.screen_rect));
+            assert!(
+                !wl.chrome
+                    .traffic_light_cluster_rect
+                    .intersects(tile.screen_rect)
+            );
+
+            let state = OuterChromeRenderState {
+                layout: &wl.chrome,
+                alpha: 0.75,
+                scale_factor: 2.0,
+                hovering_traffic_lights: true,
+            };
+            let u = build_outer_chrome_uniform(vw, vh, state, false);
+            assert_eq!(u.params[0], 3.0);
+            assert_eq!(u.params[1], 0.0);
+            assert!((u.params[2] - 0.75).abs() < 1e-6);
+            assert_eq!(u.params[3], 1.0);
+            assert!((u.fill_color[0] - 34.0 / 255.0).abs() < 1e-5);
+            assert!((u.fill_color[1] - 34.0 / 255.0).abs() < 1e-5);
+            assert!((u.fill_color[2] - 36.0 / 255.0).abs() < 1e-5);
+            assert!((u.fill_color[3] - 0.94).abs() < 1e-6);
+            assert!((u.border_color[3] - 0.14).abs() < 1e-6);
+            assert!((u.extra[0] - OUTER_HEADER_HEIGHT).abs() < 0.5);
+            assert_eq!(u.extra[3], TRAFFIC_LIGHT_SPACING);
+            assert_eq!(u.viewport[3], 2.0);
+
+            // Asymmetric 4-corner WGSL vector: [top_right, bottom_right, top_left, bottom_left].
+            let [tr, br, tl, bl] = u.corner_radii;
+            assert_eq!(tl, tr);
+            assert_eq!(bl, br);
+            assert!(
+                (10.0..=12.0).contains(&tl),
+                "{}: top corners must be crisp <=12pt, got {tl}",
+                spec.device_id
+            );
+            assert!(
+                bl > tl + 10.0,
+                "{}: bottom corners ({bl}) must stay smoothly concentric and larger than top ({tl})",
+                spec.device_id
+            );
+            assert!((bl - (tile.bezel_radius + crate::layout::OUTER_SHELL_MARGIN)).abs() < 1e-3);
+        }
     }
 
     #[test]
@@ -1434,6 +1521,7 @@ mod tests {
             device_id: "android:2".to_string(),
             device_width: 1080,
             device_height: 2400,
+            platform: Some(Platform::Android),
             is_desktop: false,
         };
         let (vw, vh) = compute_ideal_window_size(Some(&spec), 1440.0, 900.0);

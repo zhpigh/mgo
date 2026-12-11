@@ -17,6 +17,8 @@
 //!   external macOS traffic lights smoothly animate in around this phone without overlapping a
 //!   single pixel of its screen.
 
+use mgo_core::Platform;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
     pub x: f32,
@@ -55,6 +57,10 @@ impl Rect {
 pub const OUTER_HEADER_HEIGHT: f32 = 36.0;
 /// Left, right, and bottom outer shell margin around the phone bezel in logical points.
 pub const OUTER_SHELL_MARGIN: f32 = 8.0;
+/// Crisp macOS standard titlebar top corner radius for the outer hover shell (`12.0pt`).
+/// Intentionally small and independent of the phone display corner radius so the top header bar
+/// stays clean and never curves around or crowds the top-left red close button.
+pub const OUTER_SHELL_TOP_RADIUS: f32 = 12.0;
 /// Subtle top-edge reveal/hysteresis lip along the top bezel rim strictly ABOVE `screen_rect.y`.
 /// Strictly smaller than `BEZEL_PAD` (`6.0pt`) so it NEVER intersects any phone screen pixel.
 pub const OUTER_TOP_TRIGGER_LIP: f32 = 5.0;
@@ -73,8 +79,68 @@ pub const WINDOW_CASCADE_STEP_X: f32 = 28.0;
 /// Vertical cascade step when spawning additional windows after a row overflows monitor width.
 pub const WINDOW_CASCADE_STEP_Y: f32 = 28.0;
 
-const TRAFFIC_LIGHT_MIN_LEFT_INSET: f32 = 18.0;
+/// Authentic Apple iPhone display corner radius ratio (`~0.112 * screen_w`, ~34–38pt at 307–372pt).
+const IOS_SCREEN_CORNER_RATIO: f32 = 0.112;
+const IOS_SCREEN_CORNER_MIN: f32 = 10.0;
+const IOS_SCREEN_CORNER_MAX: f32 = 38.0;
+
+/// Realistic modern Android / HarmonyOS mobile display corner radius ratio (`~0.062 * screen_w`,
+/// ~18–22pt at 299–362pt) — refined and NEVER over-clips status bar or bottom navigation icons.
+const ANDROID_SCREEN_CORNER_RATIO: f32 = 0.062;
+const ANDROID_SCREEN_CORNER_MIN: f32 = 8.0;
+const ANDROID_SCREEN_CORNER_MAX: f32 = 22.0;
+
+/// Clean subtle display corner radius for desktop targets and unknown-platform fallbacks.
+const DESKTOP_OR_FALLBACK_SCREEN_RADIUS: f32 = 14.0;
+
+/// First traffic-light (red close) horizontal center inset from the outer shell left edge (`19.0pt`),
+/// giving generous 13pt left / 12pt top / 12pt bottom macOS breathing room away from the crisp 12pt
+/// top-left outer shell corner.
+const TRAFFIC_LIGHT_MIN_LEFT_INSET: f32 = 19.0;
 const TRAFFIC_LIGHT_HIT_SLOP: f32 = 1.0;
+
+/// Independent per-corner rounded-rectangle radii in logical points.
+///
+/// Matches the WGSL `sd_rounded_box_4r` convention via [`CornerRadii::to_wgsl_vec4`], where
+/// `r = vec4<f32>(top_right, bottom_right, top_left, bottom_left)` in Y-down screen coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CornerRadii {
+    pub top_left: f32,
+    pub top_right: f32,
+    pub bottom_right: f32,
+    pub bottom_left: f32,
+}
+
+impl CornerRadii {
+    pub const fn uniform(r: f32) -> Self {
+        Self {
+            top_left: r,
+            top_right: r,
+            bottom_right: r,
+            bottom_left: r,
+        }
+    }
+
+    pub const fn symmetric_vertical(top: f32, bottom: f32) -> Self {
+        Self {
+            top_left: top,
+            top_right: top,
+            bottom_right: bottom,
+            bottom_left: bottom,
+        }
+    }
+
+    /// Encodes corners in the exact Inigo Quilez WGSL `sd_rounded_box_4r` vector order:
+    /// `[top_right, bottom_right, top_left, bottom_left]`.
+    pub const fn to_wgsl_vec4(self) -> [f32; 4] {
+        [
+            self.top_right,
+            self.bottom_right,
+            self.top_left,
+            self.bottom_left,
+        ]
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CircleButton {
@@ -120,12 +186,17 @@ pub enum HeaderAction {
 /// Geometry of the external macOS iPhone Mirroring hover shell & top traffic-light header
 /// for a single independent floating phone window.
 ///
+/// The outer shell uses asymmetric vertical corners just like Apple iPhone Mirroring:
+/// - Top-left & top-right: crisp macOS standard window titlebar radius (`<= 12.0pt`).
+/// - Bottom-left & bottom-right: smoothly concentric with the phone bottom bezel
+///   (`bezel_radius + OUTER_SHELL_MARGIN`).
+///
 /// Every header rect and button is guaranteed to sit strictly above the phone bezel and
 /// have ZERO pixel intersection with `screen_rect`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OuterChromeLayout {
     pub shell_rect: Rect,
-    pub shell_radius: f32,
+    pub shell_radii: CornerRadii,
     pub header_rect: Rect,
     pub top_trigger_lip: Rect,
     pub close_button: CircleButton,
@@ -135,9 +206,19 @@ pub struct OuterChromeLayout {
 }
 
 impl OuterChromeLayout {
-    /// Returns `true` iff `(lx, ly)` lies inside the rounded outer wrapper shell silhouette.
+    /// Returns the top corner radius (top-left == top-right, crisp macOS titlebar curve `<= 12.0pt`).
+    pub fn top_corner_radius(&self) -> f32 {
+        self.shell_radii.top_left
+    }
+
+    /// Returns the bottom corner radius (bottom-left == bottom-right, concentric with phone bottom bezel).
+    pub fn bottom_corner_radius(&self) -> f32 {
+        self.shell_radii.bottom_left
+    }
+
+    /// Returns `true` iff `(lx, ly)` lies inside the asymmetric 4-corner rounded outer shell silhouette.
     pub fn contains_rounded_shell(&self, lx: f32, ly: f32) -> bool {
-        point_in_rounded_rect(self.shell_rect, self.shell_radius, lx, ly)
+        point_in_rounded_rect_4r(self.shell_rect, self.shell_radii, lx, ly)
     }
 
     /// Returns `true` iff `(lx, ly)` lies inside the strictly external top header strip
@@ -206,6 +287,7 @@ pub struct TileSpec {
     pub device_id: String,
     pub device_width: u32,
     pub device_height: u32,
+    pub platform: Option<Platform>,
     pub is_desktop: bool,
 }
 
@@ -219,6 +301,7 @@ pub struct TileLayout {
     pub screen_radius: f32,
     pub device_width: u32,
     pub device_height: u32,
+    pub platform: Option<Platform>,
     pub is_desktop: bool,
 }
 
@@ -278,24 +361,93 @@ impl TileLayout {
     }
 }
 
-/// Signed-distance rounded-rectangle containment check matching `sd_rounded_box` in `renderer.rs`.
-pub fn point_in_rounded_rect(r: Rect, radius: f32, px: f32, py: f32) -> bool {
+/// Exact CPU mirror of Inigo Quilez's WGSL `sd_rounded_box_4r` in Y-down screen coordinates
+/// (`py < 0` is top, `py > 0` is bottom), using `r = [top_right, bottom_right, top_left, bottom_left]`.
+///
+/// Negative values lie inside the rounded rectangle, `0.0` lies on the exact boundary, and
+/// positive values lie outside.
+pub fn sd_rounded_box_4r(px: f32, py: f32, half_w: f32, half_h: f32, radii: CornerRadii) -> f32 {
+    let max_r = half_w.min(half_h).max(0.0);
+    let r = radii.to_wgsl_vec4();
+    let (rx_top, rx_bottom) = if px > 0.0 { (r[0], r[1]) } else { (r[2], r[3]) };
+    let rad = (if py > 0.0 { rx_bottom } else { rx_top }).clamp(0.0, max_r);
+    let qx = px.abs() - half_w + rad;
+    let qy = py.abs() - half_h + rad;
+    let outside = qx.max(0.0).hypot(qy.max(0.0));
+    let inside = qx.max(qy).min(0.0);
+    inside + outside - rad
+}
+
+/// Signed-distance 4-corner rounded-rectangle containment check matching `sd_rounded_box_4r`
+/// in `renderer.rs`.
+pub fn point_in_rounded_rect_4r(r: Rect, radii: CornerRadii, px: f32, py: f32) -> bool {
     if !r.contains(px, py) {
         return false;
     }
     let half_w = r.w * 0.5;
     let half_h = r.h * 0.5;
-    let rad = radius.clamp(0.0, half_w.min(half_h));
-    // Clamp local offsets to `[0, half_size]` so 1-ULP float rounding on exact rect edges
+    // Clamp local offsets to `[-half_size, half_size]` so 1-ULP float rounding on exact rect edges
     // (`py == r.y` or `px == r.x`) never falsely rejects flat boundary pixels.
-    let lx = (px - (r.x + half_w)).abs().min(half_w);
-    let ly = (py - (r.y + half_h)).abs().min(half_h);
-    let qx = (lx - (half_w - rad)).max(0.0);
-    let qy = (ly - (half_h - rad)).max(0.0);
-    if qx == 0.0 || qy == 0.0 {
-        return true;
+    let lx = (px - (r.x + half_w)).clamp(-half_w, half_w);
+    let ly = (py - (r.y + half_h)).clamp(-half_h, half_h);
+    sd_rounded_box_4r(lx, ly, half_w, half_h, radii) <= 1e-3
+}
+
+/// Signed-distance uniform rounded-rectangle containment check matching `sd_rounded_box` in `renderer.rs`.
+pub fn point_in_rounded_rect(r: Rect, radius: f32, px: f32, py: f32) -> bool {
+    point_in_rounded_rect_4r(r, CornerRadii::uniform(radius), px, py)
+}
+
+/// Computes the platform-accurate phone/desktop inner screen corner radius in logical points:
+/// - iOS (iPhone): authentic Apple display corner ratio (`~0.112 * short_edge`, ~34–38pt at 307–372pt).
+/// - Android / HarmonyOS mobile: refined modern Android display corner ratio (`~0.062 * short_edge`,
+///   ~18–22pt at 299–362pt) that never clips status-bar or bottom navigation icons.
+/// - Desktop (`macos` / `windows` / `linux` / `harmonyos-desktop`) or unknown platform (`None`):
+///   clean subtle `14.0pt` radius.
+pub fn compute_screen_corner_radius(
+    short_edge: f32,
+    platform: Option<Platform>,
+    is_desktop: bool,
+) -> f32 {
+    let max_r = (short_edge * 0.25).max(0.0);
+    if is_desktop {
+        return DESKTOP_OR_FALLBACK_SCREEN_RADIUS.min(max_r);
     }
-    qx * qx + qy * qy <= rad * rad + 1e-3
+    match platform {
+        Some(Platform::Ios) => (short_edge * IOS_SCREEN_CORNER_RATIO)
+            .clamp(IOS_SCREEN_CORNER_MIN.min(max_r), IOS_SCREEN_CORNER_MAX)
+            .min(max_r),
+        Some(Platform::Android | Platform::HarmonyOs) => (short_edge * ANDROID_SCREEN_CORNER_RATIO)
+            .clamp(
+                ANDROID_SCREEN_CORNER_MIN.min(max_r),
+                ANDROID_SCREEN_CORNER_MAX,
+            )
+            .min(max_r),
+        Some(
+            Platform::Macos | Platform::Windows | Platform::Linux | Platform::HarmonyOsDesktop,
+        )
+        | None => DESKTOP_OR_FALLBACK_SCREEN_RADIUS.min(max_r),
+    }
+}
+
+/// Computes the 0-device waiting placeholder bezel silhouette `(rect, bezel_radius)` beneath the
+/// external `36pt` outer header gutter so `layout.rs` and `renderer.rs` stay geometrically identical.
+pub fn placeholder_bezel_geometry(viewport_w: f32, viewport_h: f32) -> (Rect, f32) {
+    let header_h = OUTER_HEADER_HEIGHT.min((viewport_h * 0.25).max(0.0));
+    let bw = (viewport_w - OUTER_SHELL_MARGIN * 2.0).max(48.0);
+    let bh = (viewport_h - header_h - OUTER_SHELL_MARGIN).max(80.0);
+    let screen_short = (bw.min(bh) - BEZEL_PAD * 2.0).max(16.0);
+    let screen_r = compute_screen_corner_radius(screen_short, Some(Platform::Ios), false);
+    let bezel_r = (screen_r + BEZEL_PAD).min(bw.min(bh) * 0.5);
+    (
+        Rect {
+            x: OUTER_SHELL_MARGIN,
+            y: header_h,
+            w: bw,
+            h: bh,
+        },
+        bezel_r,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -607,13 +759,10 @@ pub fn compute_window_layout(
         h: approval_pill_h,
     };
 
-    // Concentric modern iPhone corner radii (~12% of screen short edge).
-    let (screen_radius, bezel_radius) = if spec.is_desktop {
-        (8.0, 8.0 + BEZEL_PAD * 0.7)
-    } else {
-        let sr = (screen_w.min(screen_h) * 0.12).clamp(10.0, 42.0);
-        (sr, sr + BEZEL_PAD)
-    };
+    // Platform-accurate inner display corner radius + smoothly concentric outer metallic bezel.
+    let screen_radius =
+        compute_screen_corner_radius(screen_w.min(screen_h), spec.platform, spec.is_desktop);
+    let bezel_radius = (screen_radius + BEZEL_PAD).min(bezel_w.min(bezel_h) * 0.5);
 
     let tile = TileLayout {
         device_id: spec.device_id.clone(),
@@ -624,6 +773,7 @@ pub fn compute_window_layout(
         screen_radius,
         device_width: dev_w,
         device_height: dev_h,
+        platform: spec.platform,
         is_desktop: spec.is_desktop,
     };
 
@@ -642,13 +792,9 @@ fn build_empty_outer_chrome(viewport_w: f32, viewport_h: f32) -> OuterChromeLayo
         w: viewport_w,
         h: viewport_h,
     };
-    let placeholder_w = (viewport_w - OUTER_SHELL_MARGIN * 2.0).max(48.0);
-    let placeholder_h = (viewport_h - header_h - OUTER_SHELL_MARGIN).max(80.0);
-    let placeholder_radius = (placeholder_w.min(placeholder_h) * 0.13).clamp(14.0, 44.0);
-    let shell_radius = (placeholder_radius + OUTER_SHELL_MARGIN)
-        .min(shell_rect.w * 0.22)
-        .min(shell_rect.h * 0.22)
-        .clamp(12.0, 46.0);
+    let (placeholder_rect, placeholder_bezel_radius) =
+        placeholder_bezel_geometry(viewport_w, viewport_h);
+    let shell_radii = compute_outer_shell_radii(shell_rect, placeholder_bezel_radius);
     let header_rect = Rect {
         x: shell_rect.x,
         y: shell_rect.y,
@@ -659,14 +805,14 @@ fn build_empty_outer_chrome(viewport_w: f32, viewport_h: f32) -> OuterChromeLayo
         x: shell_rect.x + OUTER_SHELL_MARGIN,
         y: header_rect.bottom(),
         w: (shell_rect.w - OUTER_SHELL_MARGIN * 2.0).max(0.0),
-        h: OUTER_TOP_TRIGGER_LIP.min(placeholder_h * 0.2),
+        h: OUTER_TOP_TRIGGER_LIP.min(placeholder_rect.h * 0.2),
     };
     let (close_button, minimize_button, zoom_button, traffic_light_cluster_rect) =
-        compute_traffic_lights(shell_rect, shell_radius, header_rect);
+        compute_traffic_lights(shell_rect, shell_radii.top_left, header_rect);
 
     OuterChromeLayout {
         shell_rect,
-        shell_radius,
+        shell_radii,
         header_rect,
         top_trigger_lip,
         close_button,
@@ -693,12 +839,11 @@ fn build_outer_chrome_for_tile(
         h: (shell_b - shell_y).max(0.0),
     };
 
-    // Concentric outer corner radius matching the phone bezel radius + outer shell margin,
-    // clamped cleanly so top-left traffic lights always sit comfortably inside the corner arc.
-    let shell_radius = (tile.bezel_radius + OUTER_SHELL_MARGIN)
-        .min(shell_rect.w * 0.22)
-        .min(shell_rect.h * 0.22)
-        .clamp(12.0, 46.0);
+    // Asymmetric Apple iPhone Mirroring outer wrapper corners:
+    // - Top-left & top-right: crisp macOS window titlebar corner (<= 12.0pt).
+    // - Bottom-left & bottom-right: smoothly concentric with the phone bottom bezel
+    //   (`tile.bezel_radius + OUTER_SHELL_MARGIN == tile.screen_radius + BEZEL_PAD + OUTER_SHELL_MARGIN`).
+    let shell_radii = compute_outer_shell_radii(shell_rect, tile.bezel_radius);
 
     // Strictly above the phone's bezel_rect.y (and therefore >= BEZEL_PAD above screen_rect.y).
     let header_rect = Rect {
@@ -719,11 +864,11 @@ fn build_outer_chrome_for_tile(
     };
 
     let (close_button, minimize_button, zoom_button, traffic_light_cluster_rect) =
-        compute_traffic_lights(shell_rect, shell_radius, header_rect);
+        compute_traffic_lights(shell_rect, shell_radii.top_left, header_rect);
 
     OuterChromeLayout {
         shell_rect,
-        shell_radius,
+        shell_radii,
         header_rect,
         top_trigger_lip,
         close_button,
@@ -733,15 +878,31 @@ fn build_outer_chrome_for_tile(
     }
 }
 
+/// Computes asymmetric 4-corner radii for the dark translucent outer hover wrapper shell:
+/// - Top corners: crisp macOS standard window titlebar radius (`OUTER_SHELL_TOP_RADIUS = 12.0pt`).
+/// - Bottom corners: smoothly concentric with the phone bottom bezel (`bezel_radius + OUTER_SHELL_MARGIN`).
+fn compute_outer_shell_radii(shell_rect: Rect, bezel_radius: f32) -> CornerRadii {
+    let top_cap = (shell_rect.w * 0.25).min(shell_rect.h * 0.25).max(0.0);
+    let top_radius = OUTER_SHELL_TOP_RADIUS.min(top_cap);
+    let bottom_cap = (shell_rect.w * 0.35)
+        .min((shell_rect.h - top_radius).max(0.0))
+        .min(shell_rect.h * 0.35)
+        .max(0.0);
+    let bottom_radius = (bezel_radius + OUTER_SHELL_MARGIN)
+        .max(top_radius)
+        .min(bottom_cap);
+    CornerRadii::symmetric_vertical(top_radius, bottom_radius)
+}
+
 /// Computes the 3 macOS traffic light circles (12pt diameter, 20pt center-to-center spacing,
-/// vertically centered in the 36pt outer header) with concentric corner-arc clearance.
+/// vertically centered in the 36pt outer header) comfortably inside the crisp 12pt top-left corner.
 fn compute_traffic_lights(
     shell_rect: Rect,
-    shell_radius: f32,
+    top_left_radius: f32,
     header_rect: Rect,
 ) -> (CircleButton, CircleButton, CircleButton, Rect) {
     let cy_local = header_rect.h * 0.5;
-    let r = shell_radius;
+    let r = top_left_radius;
     let corner_inset = if r > cy_local {
         let dy = r - cy_local;
         let safe_arc_r = (r - TRAFFIC_LIGHT_RADIUS - 5.0).max(0.0);
@@ -853,10 +1014,20 @@ mod tests {
     use super::*;
 
     fn sample_phone(id: &str, w: u32, h: u32) -> TileSpec {
+        let platform = if id.starts_with("ios:") {
+            Some(Platform::Ios)
+        } else if id.starts_with("android:") {
+            Some(Platform::Android)
+        } else if id.starts_with("harmony:") {
+            Some(Platform::HarmonyOs)
+        } else {
+            Some(Platform::Android)
+        };
         TileSpec {
             device_id: id.to_string(),
             device_width: w,
             device_height: h,
+            platform,
             is_desktop: false,
         }
     }
@@ -909,6 +1080,7 @@ mod tests {
                 device_id: "desktop:mac".to_string(),
                 device_width: 1440,
                 device_height: 900,
+                platform: Some(Platform::Macos),
                 is_desktop: true,
             },
         ];
@@ -1226,5 +1398,311 @@ mod tests {
         let screen_cx = tile.screen_rect.x + tile.screen_rect.w * 0.5;
         let screen_cy = tile.screen_rect.y + tile.screen_rect.h * 0.35;
         assert_eq!(tile.hit_test_approval_pill(screen_cx, screen_cy), None);
+    }
+
+    #[test]
+    fn outer_shell_has_asymmetric_crisp_top_and_concentric_bottom_corners_across_platforms() {
+        let cases = [
+            sample_phone("ios:12pro", 1170, 2532),
+            sample_phone("ios:16promax", 1290, 2796),
+            sample_phone("android:oppo", 1080, 2412),
+            sample_phone("android:pixel", 1080, 2400),
+            sample_phone("harmony:mate", 1260, 2720),
+            TileSpec {
+                device_id: "desktop:mac".to_string(),
+                device_width: 1440,
+                device_height: 900,
+                platform: Some(Platform::Macos),
+                is_desktop: true,
+            },
+        ];
+
+        for spec in &cases {
+            for &(mon_w, mon_h) in &[(1440.0_f32, 900.0_f32), (1920.0, 1080.0), (1280.0, 720.0)] {
+                let (vw, vh) = compute_ideal_window_size(Some(spec), mon_w, mon_h);
+                let wl = compute_window_layout(vw, vh, Some(spec));
+                let tile = wl.tile.as_ref().expect("tile");
+                let r = wl.chrome.shell_radii;
+
+                // Top-left & top-right corners MUST be small crisp macOS titlebar corners <= 12.0pt,
+                // completely independent of the phone display corner radius!
+                assert_eq!(r.top_left, r.top_right);
+                assert!(
+                    (10.0..=12.0).contains(&r.top_left),
+                    "{} on {mon_w}x{mon_h}: expected top corner in [10, 12], got {}",
+                    spec.device_id,
+                    r.top_left
+                );
+                assert_eq!(wl.chrome.top_corner_radius(), r.top_left);
+
+                // Bottom-left & bottom-right corners MUST stay smoothly concentric with the phone
+                // bottom bezel (`bezel_radius + OUTER_SHELL_MARGIN == screen_radius + BEZEL_PAD + OUTER_SHELL_MARGIN`)!
+                assert_eq!(r.bottom_left, r.bottom_right);
+                let expected_bottom = tile.bezel_radius + OUTER_SHELL_MARGIN;
+                assert!(
+                    (r.bottom_left - expected_bottom).abs() < 1e-3,
+                    "{} on {mon_w}x{mon_h}: bottom radius {} != concentric {}",
+                    spec.device_id,
+                    r.bottom_left,
+                    expected_bottom
+                );
+                assert!(
+                    (r.bottom_left - (tile.screen_radius + BEZEL_PAD + OUTER_SHELL_MARGIN)).abs()
+                        < 1e-3,
+                    "{} on {mon_w}x{mon_h}: bottom radius must equal screen_radius + BEZEL_PAD + OUTER_SHELL_MARGIN",
+                    spec.device_id
+                );
+                assert!(
+                    r.bottom_left > r.top_left + 10.0,
+                    "{} on {mon_w}x{mon_h}: bottom radius {} should be organically larger than crisp top {}",
+                    spec.device_id,
+                    r.bottom_left,
+                    r.top_left
+                );
+
+                // Verify WGSL vector order: [top_right, bottom_right, top_left, bottom_left].
+                assert_eq!(
+                    r.to_wgsl_vec4(),
+                    [r.top_right, r.bottom_right, r.top_left, r.bottom_left]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn platform_accurate_phone_screen_radii_ios_vs_android_vs_desktop() {
+        let ios = sample_phone("ios:15pro", 1179, 2556);
+        let android = sample_phone("android:oppo", 1080, 2400);
+        let harmony = sample_phone("harmony:mate60", 1260, 2720);
+        let desktop = TileSpec {
+            device_id: "desktop:mac".to_string(),
+            device_width: 1440,
+            device_height: 900,
+            platform: Some(Platform::Macos),
+            is_desktop: true,
+        };
+        let unknown = TileSpec {
+            device_id: "unknown:dev".to_string(),
+            device_width: 1080,
+            device_height: 2400,
+            platform: None,
+            is_desktop: false,
+        };
+
+        for &(mon_w, mon_h) in &[(1440.0_f32, 900.0_f32), (1920.0, 1080.0)] {
+            let (iw, ih) = compute_ideal_window_size(Some(&ios), mon_w, mon_h);
+            let ios_tile = compute_window_layout(iw, ih, Some(&ios)).tile.unwrap();
+
+            let (aw, ah) = compute_ideal_window_size(Some(&android), mon_w, mon_h);
+            let android_tile = compute_window_layout(aw, ah, Some(&android)).tile.unwrap();
+
+            let (hw, hh) = compute_ideal_window_size(Some(&harmony), mon_w, mon_h);
+            let harmony_tile = compute_window_layout(hw, hh, Some(&harmony)).tile.unwrap();
+
+            let (dw, dh) = compute_ideal_window_size(Some(&desktop), mon_w, mon_h);
+            let desktop_tile = compute_window_layout(dw, dh, Some(&desktop)).tile.unwrap();
+
+            let (uw, uh) = compute_ideal_window_size(Some(&unknown), mon_w, mon_h);
+            let unknown_tile = compute_window_layout(uw, uh, Some(&unknown)).tile.unwrap();
+
+            // iOS: authentic ~34..38pt display corner radius.
+            assert!(
+                (34.0..=38.0).contains(&ios_tile.screen_radius),
+                "mon {mon_w}x{mon_h}: iOS screen_radius {} outside 34..=38pt",
+                ios_tile.screen_radius
+            );
+
+            // Android / HarmonyOS: refined ~18..22pt display corner radius (strictly smaller than iOS!).
+            assert!(
+                (18.0..=22.0).contains(&android_tile.screen_radius),
+                "mon {mon_w}x{mon_h}: Android screen_radius {} outside 18..=22pt",
+                android_tile.screen_radius
+            );
+            assert!(
+                (18.0..=22.0).contains(&harmony_tile.screen_radius),
+                "mon {mon_w}x{mon_h}: HarmonyOS screen_radius {} outside 18..=22pt",
+                harmony_tile.screen_radius
+            );
+            assert!(ios_tile.screen_radius > android_tile.screen_radius + 10.0);
+
+            // Desktop & unknown fallback: clean subtle 14pt radius.
+            assert!((desktop_tile.screen_radius - 14.0).abs() < 1e-4);
+            assert!((unknown_tile.screen_radius - 14.0).abs() < 1e-4);
+
+            // Verify Android status-bar corner icon (~10pt inset from left/top edges) and bottom
+            // 3-button nav bar corner icon (~10pt inset from left/bottom edges) are NEVER clipped!
+            let r = android_tile.screen_rect;
+            assert!(
+                android_tile.contains_rounded_screen(r.x + 10.0, r.y + 10.0),
+                "Android top-left status bar corner must remain unclipped"
+            );
+            assert!(
+                android_tile.contains_rounded_screen(r.right() - 10.0, r.y + 10.0),
+                "Android top-right status bar corner must remain unclipped"
+            );
+            assert!(
+                android_tile.contains_rounded_screen(r.x + 10.0, r.bottom() - 10.0),
+                "Android bottom-left nav corner must remain unclipped"
+            );
+            assert!(
+                android_tile.contains_rounded_screen(r.right() - 10.0, r.bottom() - 10.0),
+                "Android bottom-right nav corner must remain unclipped"
+            );
+        }
+    }
+
+    #[test]
+    fn traffic_light_has_generous_clearance_from_crisp_12pt_top_left_corner() {
+        for spec in [
+            sample_phone("ios:15pro", 1179, 2556),
+            sample_phone("android:oppo", 1080, 2412),
+        ] {
+            let (vw, vh) = compute_ideal_window_size(Some(&spec), 1440.0, 900.0);
+            let wl = compute_window_layout(vw, vh, Some(&spec));
+            let chrome = &wl.chrome;
+            let red = chrome.close_button;
+
+            let local_cx = red.cx - chrome.shell_rect.x;
+            let local_cy = red.cy - chrome.shell_rect.y;
+            assert!(
+                (18.0..=20.0).contains(&local_cx),
+                "red button center x={local_cx} should sit comfortably in 18..=20pt"
+            );
+            assert!(
+                (local_cy - 18.0).abs() < 0.25,
+                "red button center y={local_cy} should sit vertically centered at 18pt"
+            );
+
+            // Exact SDF distance from red dot center to outer shell boundary MUST be <= -18.0pt
+            // (so the 6pt-radius dot has >= 12.0pt clearance all around from shell edges & corner!).
+            let half_w = chrome.shell_rect.w * 0.5;
+            let half_h = chrome.shell_rect.h * 0.5;
+            let sd_center = sd_rounded_box_4r(
+                local_cx - half_w,
+                local_cy - half_h,
+                half_w,
+                half_h,
+                chrome.shell_radii,
+            );
+            let rim_clearance = -sd_center - red.radius;
+            assert!(
+                rim_clearance >= 11.9,
+                "{}: red dot clearance to top-left corner/edge was only {rim_clearance}pt",
+                spec.device_id
+            );
+
+            // Even the top-left-most point on the red button's circumference lies strictly inside
+            // the shell with generous margin away from the 12pt corner curve!
+            let diag = red.radius * std::f32::consts::FRAC_1_SQRT_2;
+            let sd_tl_rim = sd_rounded_box_4r(
+                (local_cx - diag) - half_w,
+                (local_cy - diag) - half_h,
+                half_w,
+                half_h,
+                chrome.shell_radii,
+            );
+            assert!(
+                sd_tl_rim <= -12.0,
+                "{}: red dot top-left rim must sit >= 12pt inside 12pt corner, got sd={sd_tl_rim}",
+                spec.device_id
+            );
+        }
+    }
+
+    #[test]
+    fn sd_rounded_box_4r_handles_each_quadrant_independently_and_continuously() {
+        let half_w = 160.0_f32;
+        let half_h = 340.0_f32;
+        // Distinct radius on every single corner to prove zero quadrant mixups!
+        let radii = CornerRadii {
+            top_left: 10.0,
+            top_right: 14.0,
+            bottom_right: 36.0,
+            bottom_left: 48.0,
+        };
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: half_w * 2.0,
+            h: half_h * 2.0,
+        };
+
+        // For each corner with radius R, the 45-degree boundary point sits at inset
+        // d = R * (1 - 1/sqrt(2)) from both corner edges:
+        // - Just inside (d + 1.0) -> sd < 0 (inside)
+        // - Just outside (d - 1.0) -> sd > 0 (outside)
+        let diag_inset = |r: f32| r * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
+
+        // Top-left (R = 10)
+        let d_tl = diag_inset(radii.top_left);
+        assert!(point_in_rounded_rect_4r(
+            rect,
+            radii,
+            d_tl + 1.0,
+            d_tl + 1.0
+        ));
+        assert!(!point_in_rounded_rect_4r(
+            rect,
+            radii,
+            d_tl - 1.0,
+            d_tl - 1.0
+        ));
+
+        // Top-right (R = 14)
+        let d_tr = diag_inset(radii.top_right);
+        assert!(point_in_rounded_rect_4r(
+            rect,
+            radii,
+            rect.w - (d_tr + 1.0),
+            d_tr + 1.0
+        ));
+        assert!(!point_in_rounded_rect_4r(
+            rect,
+            radii,
+            rect.w - (d_tr - 1.0),
+            d_tr - 1.0
+        ));
+
+        // Bottom-right (R = 36)
+        let d_br = diag_inset(radii.bottom_right);
+        assert!(point_in_rounded_rect_4r(
+            rect,
+            radii,
+            rect.w - (d_br + 1.0),
+            rect.h - (d_br + 1.0)
+        ));
+        assert!(!point_in_rounded_rect_4r(
+            rect,
+            radii,
+            rect.w - (d_br - 1.0),
+            rect.h - (d_br - 1.0)
+        ));
+
+        // Bottom-left (R = 48)
+        let d_bl = diag_inset(radii.bottom_left);
+        assert!(point_in_rounded_rect_4r(
+            rect,
+            radii,
+            d_bl + 1.0,
+            rect.h - (d_bl + 1.0)
+        ));
+        assert!(!point_in_rounded_rect_4r(
+            rect,
+            radii,
+            d_bl - 1.0,
+            rect.h - (d_bl - 1.0)
+        ));
+
+        // Continuity across py == 0 (left & right vertical hairline border seam check!):
+        // At 1.0pt inside the left edge across py = -0.01 and py = +0.01, sd must match -1.0pt exactly!
+        let sd_left_above = sd_rounded_box_4r(-half_w + 1.0, -0.01, half_w, half_h, radii);
+        let sd_left_below = sd_rounded_box_4r(-half_w + 1.0, 0.01, half_w, half_h, radii);
+        assert!((sd_left_above - (-1.0)).abs() < 1e-4);
+        assert!((sd_left_below - (-1.0)).abs() < 1e-4);
+
+        let sd_right_above = sd_rounded_box_4r(half_w - 1.0, -0.01, half_w, half_h, radii);
+        let sd_right_below = sd_rounded_box_4r(half_w - 1.0, 0.01, half_w, half_h, radii);
+        assert!((sd_right_above - (-1.0)).abs() < 1e-4);
+        assert!((sd_right_below - (-1.0)).abs() < 1e-4);
     }
 }
