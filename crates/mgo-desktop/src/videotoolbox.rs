@@ -28,8 +28,9 @@ type CVPixelBufferRef = *mut c_void;
 const K_CF_NUMBER_SINT32_TYPE: isize = 3;
 const K_CV_PIXEL_FORMAT_TYPE_32BGRA: i32 = 0x4247_5241; // 'BGRA'
 const K_CV_PIXEL_BUFFER_LOCK_READ_ONLY: u64 = 1;
-/// `kVTDecodeFrame_DoNotOutputFrame`: decode reference frames into DPB without emitting pixels.
-const K_VT_DECODE_FRAME_DO_NOT_OUTPUT_FRAME: u32 = 1 << 2;
+/// `kVTDecodeFrame_DoNotOutputFrame` (`1 << 1` in macOS SDK `VTErrors.h`): decode reference frames
+/// into DPB without emitting pixels.
+const K_VT_DECODE_FRAME_DO_NOT_OUTPUT_FRAME: u32 = 1 << 1;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -519,5 +520,19 @@ impl VideoToolboxDecoder {
 impl Drop for VideoToolboxDecoder {
     fn drop(&mut self) {
         self.teardown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::K_VT_DECODE_FRAME_DO_NOT_OUTPUT_FRAME;
+
+    #[test]
+    fn do_not_output_frame_flag_matches_macos_sdk_bit() {
+        // macOS SDK VideoToolbox/VTErrors.h:
+        //   kVTDecodeFrame_EnableAsynchronousDecompression = 1 << 0
+        //   kVTDecodeFrame_DoNotOutputFrame                = 1 << 1
+        //   kVTDecodeFrame_1xRealTimePlayback              = 1 << 2
+        assert_eq!(K_VT_DECODE_FRAME_DO_NOT_OUTPUT_FRAME, 1 << 1);
     }
 }

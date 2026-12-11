@@ -1575,12 +1575,15 @@ async fn run_device_worker(
                         }
                     }
                     Some(Ok(WsMsg::Binary(bin))) => {
-                        let dropped = frame_queue.push(bin.to_vec());
-                        if dropped > 0 {
-                            let mut guard = store.lock().expect("tile store lock");
-                            if let Some(tile) = guard.tiles.get_mut(&device_id) {
-                                tile.telemetry.record_dropped(dropped);
-                            }
+                        // Intentional latest-frame coalescing keeps display latency bounded without
+                        // counting healthy coalesced frames as decoder/wire errors.
+                        let coalesced = frame_queue.push(bin.to_vec());
+                        if coalesced > 0 {
+                            debug!(
+                                device = %device_id,
+                                coalesced,
+                                "coalesced superseded video frames in bounded decode queue"
+                            );
                         }
                     }
                     Some(Ok(WsMsg::Close(_))) | Some(Err(_)) | None => {

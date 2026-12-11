@@ -41,7 +41,7 @@ use crate::renderer::{GpuContext, OuterChromeRenderState, SurfaceRenderer};
 use mgo_core::{ControlOwner, HumanInputEvent, now_ms};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration as StdDuration, Instant};
 use tokio::time::Duration;
 use tracing::{error, info, warn};
@@ -84,6 +84,125 @@ const TRACKPAD_END_MIN_PT: f32 = 12.0;
 const TRACKPAD_COOLDOWN_MS: u128 = 220;
 const TRACKPAD_SWIPE_STEPS: usize = 7;
 const TRACKPAD_SWIPE_STEP_MS: u64 = 14;
+const TRACKPAD_SWIPE_TAIL_MS: u64 = 10;
+
+const SCROLL_STATE_ACTIVE: u8 = 0;
+const SCROLL_STATE_FINISHED: u8 = 1;
+const SCROLL_STATE_CANCELLED: u8 = 2;
+
+fn pack_xy(x: i32, y: i32) -> u64 {
+    ((x as u32 as u64) << 32) | (y as u32 as u64)
+}
+
+fn unpack_xy(packed: u64) -> (i32, i32) {
+    (
+        (packed >> 32) as u32 as i32,
+        (packed & 0xFFFF_FFFF) as u32 as i32,
+    )
+}
+
+/// Race-free atomic handle for an in-flight async paced trackpad scroll swipe.
+///
+/// Guarantees via `compare_exchange` that either the background swipe finishes naturally with its
+/// final `PointerUp` OR a preempting caller (`PhoneTouch`, overlapping scroll, window close) takes
+/// ownership synchronously — a cancelled scroll task can NEVER emit a delayed `PointerMove` or
+/// `PointerUp` on top of a new `PhoneTouch`!
+#[derive(Debug)]
+pub(crate) struct ActiveScrollHandle {
+    state: AtomicU8,
+    last_xy: AtomicU64,
+}
+
+impl ActiveScrollHandle {
+    pub(crate) fn new(start_x: i32, start_y: i32) -> Self {
+        Self {
+            state: AtomicU8::new(SCROLL_STATE_ACTIVE),
+            last_xy: AtomicU64::new(pack_xy(start_x, start_y)),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.state.load(Ordering::Acquire) == SCROLL_STATE_ACTIVE
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        !self.is_active()
+    }
+
+    fn record_xy(&self, x: i32, y: i32) {
+        self.last_xy.store(pack_xy(x, y), Ordering::Release);
+    }
+
+    /// Atomically transitions `ACTIVE -> FINISHED`. Returns `true` iff this swipe has NOT been
+    /// preempted/cancelled and therefore owns emitting the final `PointerUp`.
+    fn try_finish(&self) -> bool {
+        self.state
+            .compare_exchange(
+                SCROLL_STATE_ACTIVE,
+                SCROLL_STATE_FINISHED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Atomically transitions `ACTIVE -> CANCELLED` for synchronous preemption (e.g. `PhoneTouch`
+    /// or a new scroll gesture). Returns `Some((last_x, last_y))` iff the scroll was still active
+    /// (so the preemptor can immediately emit `PointerUp(last_x, last_y)` BEFORE its own
+    /// `PointerDown`), and guarantees the background task will emit ZERO further events.
+    pub(crate) fn cancel_for_takeover(&self) -> Option<(i32, i32)> {
+        self.state
+            .compare_exchange(
+                SCROLL_STATE_ACTIVE,
+                SCROLL_STATE_CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| unpack_xy(self.last_xy.load(Ordering::Acquire)))
+    }
+}
+
+/// Runs a smooth multi-step paced touch swipe (`PointerDown -> N eased PointerMoves -> PointerUp`)
+/// guarded by [`ActiveScrollHandle`] so cancellation/preemption can never emit delayed `PointerMove`
+/// or `PointerUp` events after a new `PhoneTouch` takes over.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_paced_trackpad_swipe<F>(
+    handle: Arc<ActiveScrollHandle>,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    steps: Vec<(i32, i32)>,
+    step_delay: Duration,
+    tail_delay: Duration,
+    send: F,
+) where
+    F: Fn(HumanInputEvent) -> bool,
+{
+    if !handle.is_active() {
+        return;
+    }
+    if !send(HumanInputEvent::PointerDown { x: x1, y: y1 }) {
+        let _ = handle.try_finish();
+        return;
+    }
+    handle.record_xy(x1, y1);
+
+    for (mx, my) in steps {
+        tokio::time::sleep(step_delay).await;
+        if !handle.is_active() {
+            return;
+        }
+        handle.record_xy(mx, my);
+        let _ = send(HumanInputEvent::PointerMove { x: mx, y: my });
+    }
+
+    tokio::time::sleep(tail_delay).await;
+    if handle.try_finish() {
+        let _ = send(HumanInputEvent::PointerUp { x: x2, y: y2 });
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub enum UserWakeEvent {
@@ -1654,7 +1773,7 @@ struct MirrorApp {
     title: String,
     window_order: Vec<WindowId>,
     user_dismissed_devices: HashSet<String>,
-    active_scroll_cancels: HashMap<String, Arc<AtomicBool>>,
+    active_scroll_cancels: HashMap<String, Arc<ActiveScrollHandle>>,
     cleaned_up: bool,
 }
 
@@ -1907,6 +2026,11 @@ impl MirrorApp {
             && let (Some(pw), Some(gpu)) = (self.windows.get_mut(&wid), self.gpu.as_ref())
         {
             let prev = pw.device_id.take();
+            if let Some(ref dev_id) = prev
+                && let Some(scroll) = self.active_scroll_cancels.remove(dev_id)
+            {
+                let _ = scroll.cancel_for_takeover();
+            }
             pw.surface_renderer.clear_video_texture();
             pw.last_device_dims = None;
             pw.optimistically_cleared_approval = None;
@@ -1922,6 +2046,11 @@ impl MirrorApp {
         // 4. Close ONLY unplugged phone windows (leaving all remaining phone windows untouched).
         for wid in plan.close_windows {
             if let Some(mut pw) = self.windows.remove(&wid) {
+                if let Some(ref dev_id) = pw.device_id
+                    && let Some(scroll) = self.active_scroll_cancels.remove(dev_id)
+                {
+                    let _ = scroll.cancel_for_takeover();
+                }
                 let effects = pw.input.on_shutdown(pw.cursor_phys);
                 pw.apply_os_cursor_effects(effects);
                 info!(?wid, device_id = ?pw.device_id, "closed unplugged phone window");
@@ -1999,6 +2128,13 @@ impl MirrorApp {
             let effects = pw.input.on_shutdown(pw.cursor_phys);
             pw.apply_os_cursor_effects(effects);
             if let Some(dev_id) = pw.device_id.take() {
+                if let Some(scroll) = self.active_scroll_cancels.remove(&dev_id)
+                    && let Some((ux, uy)) = scroll.cancel_for_takeover()
+                {
+                    let _ = self
+                        .client
+                        .send_input(&dev_id, HumanInputEvent::PointerUp { x: ux, y: uy });
+                }
                 self.user_dismissed_devices.insert(dev_id.clone());
                 self.client.dismiss_device(&dev_id);
                 info!(?window_id, device_id = %dev_id, remaining = self.windows.len(), "user closed independent phone window");
@@ -2154,8 +2290,16 @@ impl MirrorApp {
                         device_x,
                         device_y,
                     } => {
-                        if let Some(cancel) = self.active_scroll_cancels.remove(&device_id) {
-                            cancel.store(true, Ordering::Release);
+                        if let Some(prev_scroll) = self.active_scroll_cancels.remove(&device_id)
+                            && let Some((ux, uy)) = prev_scroll.cancel_for_takeover()
+                        {
+                            // Close the preempted scroll synchronously BEFORE sending PointerDown
+                            // so the cancelled task can never emit a delayed PointerUp on top of
+                            // this new PhoneTouch!
+                            let _ = self.client.send_input(
+                                &device_id,
+                                HumanInputEvent::PointerUp { x: ux, y: uy },
+                            );
                         }
                         pw.input.begin_drag(device_x, device_y, now_inst);
                         let effects = pw.input.sync_tile_and_cursor(
@@ -2286,36 +2430,33 @@ impl MirrorApp {
         let device_id = tile.device_id.clone();
         let (x1, y1, x2, y2) = compute_trackpad_swipe_points(tile, lx, ly, sx, sy);
         let steps = compute_trackpad_swipe_steps(x1, y1, x2, y2, TRACKPAD_SWIPE_STEPS);
-        if let Some(prev_cancel) = self.active_scroll_cancels.remove(&device_id) {
-            prev_cancel.store(true, Ordering::Release);
+        if let Some(prev_scroll) = self.active_scroll_cancels.remove(&device_id)
+            && let Some((ux, uy)) = prev_scroll.cancel_for_takeover()
+        {
+            let _ = self
+                .client
+                .send_input(&device_id, HumanInputEvent::PointerUp { x: ux, y: uy });
         }
-        let cancel = Arc::new(AtomicBool::new(false));
+        let scroll_handle = Arc::new(ActiveScrollHandle::new(x1, y1));
         self.active_scroll_cancels
-            .insert(device_id.clone(), Arc::clone(&cancel));
+            .insert(device_id.clone(), Arc::clone(&scroll_handle));
         let client = self.client.clone();
         // Inject a smooth multi-step paced touch swipe (PointerDown -> 7 eased PointerMoves over
         // ~100ms -> PointerUp) off the winit main thread so scrolling lists/TikTok/Settings works
         // reliably on both Android and iOS without ever blocking the UI event loop.
         self.rt.spawn(async move {
-            if !client.send_input(&device_id, HumanInputEvent::PointerDown { x: x1, y: y1 }) {
-                return;
-            }
-            let mut cur = (x1, y1);
-            for (mx, my) in steps {
-                tokio::time::sleep(Duration::from_millis(TRACKPAD_SWIPE_STEP_MS)).await;
-                if cancel.load(Ordering::Acquire) {
-                    let _ = client.send_input(
-                        &device_id,
-                        HumanInputEvent::PointerUp { x: cur.0, y: cur.1 },
-                    );
-                    return;
-                }
-                cur = (mx, my);
-                let _ =
-                    client.send_input(&device_id, HumanInputEvent::PointerMove { x: mx, y: my });
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            let _ = client.send_input(&device_id, HumanInputEvent::PointerUp { x: x2, y: y2 });
+            run_paced_trackpad_swipe(
+                scroll_handle,
+                x1,
+                y1,
+                x2,
+                y2,
+                steps,
+                Duration::from_millis(TRACKPAD_SWIPE_STEP_MS),
+                Duration::from_millis(TRACKPAD_SWIPE_TAIL_MS),
+                move |ev| client.send_input(&device_id, ev),
+            )
+            .await;
         });
     }
 
@@ -2479,8 +2620,8 @@ impl MirrorApp {
     }
 
     fn ensure_cleanup(&mut self) {
-        for cancel in self.active_scroll_cancels.values() {
-            cancel.store(true, Ordering::Release);
+        for scroll in self.active_scroll_cancels.values() {
+            let _ = scroll.cancel_for_takeover();
         }
         self.active_scroll_cancels.clear();
         for pw in self.windows.values_mut() {
@@ -2526,10 +2667,11 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
         let mut flushed_moves: Vec<(String, i32, i32)> = Vec::new();
         let mut pruned_any_input_error = false;
 
-        for cancel in self.active_scroll_cancels.values() {
-            cancel.store(true, Ordering::Release);
-        }
-        self.active_scroll_cancels.clear();
+        // Prune only already-finished scroll handles; NEVER cancel active in-flight scroll swipes
+        // during normal event-loop turns!
+        self.active_scroll_cancels
+            .retain(|_, handle| !handle.is_done());
+
         for pw in self.windows.values_mut() {
             // 1. Flush any coalesced 60Hz drag move whose 16ms cadence just came due.
             if let Some((mx, my)) = pw.input.flush_due_drag_move(now_inst)
@@ -2862,15 +3004,16 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        APP_DISPLAY_NAME, ApprovalClickOutcome, CloseWindowOutcome, CursorSyncEffects,
-        HEADER_INTERACTIVE_MIN_ALPHA, HOVER_CHROME_HIDE_SECS, HOVER_CHROME_REVEAL_SECS,
-        HoverChromeAnimation, InteractionState, KeyDispatchAction, MultiWindowCoordinator,
-        NAV_BUTTON_PRESS_FLASH_MS, POINTER_MOVE_COALESCE_INTERVAL, PointerPressOutcome,
-        TrackpadSwipeState, active_pending_approval_for_window, compute_trackpad_swipe_points,
+        APP_DISPLAY_NAME, ActiveScrollHandle, ApprovalClickOutcome, CloseWindowOutcome,
+        CursorSyncEffects, HEADER_INTERACTIVE_MIN_ALPHA, HOVER_CHROME_HIDE_SECS,
+        HOVER_CHROME_REVEAL_SECS, HoverChromeAnimation, InteractionState, KeyDispatchAction,
+        MultiWindowCoordinator, NAV_BUTTON_PRESS_FLASH_MS, POINTER_MOVE_COALESCE_INTERVAL,
+        PointerPressOutcome, TRACKPAD_SWIPE_STEPS, TrackpadSwipeState,
+        active_pending_approval_for_window, compute_trackpad_swipe_points,
         compute_trackpad_swipe_steps, ease_in_out_cubic, ease_out_cubic, rescale_cursor_physical,
         resolve_key_action, resolve_key_action_with_approval, resolve_window_title,
-        route_approval_pill_click, route_pointer_press, sanitize_ime_commit_text,
-        should_skip_redraw,
+        route_approval_pill_click, route_pointer_press, run_paced_trackpad_swipe,
+        sanitize_ime_commit_text, should_skip_redraw,
     };
     use crate::client::TileSnapshot;
     use crate::cursor::{CursorState, TouchCursorStyle, resolve_cursor_state_with_approvals};
@@ -4485,5 +4628,124 @@ mod tests {
         );
         assert_eq!(sanitize_ime_commit_text(""), None);
         assert_eq!(sanitize_ime_commit_text("\0\x01\u{F701}"), None);
+    }
+
+    #[tokio::test]
+    async fn paced_trackpad_swipe_completes_all_pointer_moves_across_event_loop_ticks() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let steps = compute_trackpad_swipe_steps(540, 1700, 540, 600, TRACKPAD_SWIPE_STEPS);
+        let handle = Arc::new(ActiveScrollHandle::new(540, 1700));
+        let mut active_scrolls: HashMap<String, Arc<ActiveScrollHandle>> = HashMap::new();
+        active_scrolls.insert("android:oppo".to_string(), Arc::clone(&handle));
+
+        let events: Arc<Mutex<Vec<HumanInputEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        let swipe_task = tokio::spawn(run_paced_trackpad_swipe(
+            Arc::clone(&handle),
+            540,
+            1700,
+            540,
+            600,
+            steps.clone(),
+            Duration::from_millis(4),
+            Duration::from_millis(4),
+            move |ev| {
+                events_sink.lock().unwrap().push(ev);
+                true
+            },
+        ));
+
+        // Simulate multiple `about_to_wait` event-loop ticks while the scroll is in flight:
+        // pruning finished handles MUST NOT cancel an active scroll swipe!
+        for _ in 0..5 {
+            active_scrolls.retain(|_, h| !h.is_done());
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        swipe_task.await.expect("swipe task completed cleanly");
+        assert!(handle.is_done());
+        active_scrolls.retain(|_, h| !h.is_done());
+        assert!(active_scrolls.is_empty());
+
+        let recorded = events.lock().unwrap();
+        assert_eq!(recorded.len(), 2 + TRACKPAD_SWIPE_STEPS);
+        assert_eq!(
+            recorded[0],
+            HumanInputEvent::PointerDown { x: 540, y: 1700 }
+        );
+        for (idx, &(mx, my)) in steps.iter().enumerate() {
+            assert_eq!(
+                recorded[1 + idx],
+                HumanInputEvent::PointerMove { x: mx, y: my }
+            );
+        }
+        assert_eq!(
+            *recorded.last().unwrap(),
+            HumanInputEvent::PointerUp { x: 540, y: 600 }
+        );
+    }
+
+    #[tokio::test]
+    async fn phone_touch_preemption_closes_scroll_before_down_and_blocks_delayed_pointer_up() {
+        use std::sync::{Arc, Mutex};
+
+        let steps = compute_trackpad_swipe_steps(540, 1700, 540, 600, TRACKPAD_SWIPE_STEPS);
+        let handle = Arc::new(ActiveScrollHandle::new(540, 1700));
+        let events: Arc<Mutex<Vec<HumanInputEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+
+        let swipe_task = tokio::spawn(run_paced_trackpad_swipe(
+            Arc::clone(&handle),
+            540,
+            1700,
+            540,
+            600,
+            steps,
+            Duration::from_millis(8),
+            Duration::from_millis(12),
+            move |ev| {
+                events_sink.lock().unwrap().push(ev);
+                true
+            },
+        ));
+
+        // Wait until the scroll has started (PointerDown + ~1-2 PointerMoves).
+        tokio::time::sleep(Duration::from_millis(18)).await;
+
+        // Preempt with a fresh PhoneTouch at (200, 300):
+        // 1) Synchronously cancel scroll and emit PointerUp(last_xy) BEFORE PhoneTouch PointerDown.
+        let preempted_xy = handle
+            .cancel_for_takeover()
+            .expect("scroll should still be active when preempted");
+        {
+            let mut guard = events.lock().unwrap();
+            guard.push(HumanInputEvent::PointerUp {
+                x: preempted_xy.0,
+                y: preempted_xy.1,
+            });
+            guard.push(HumanInputEvent::PointerDown { x: 200, y: 300 });
+        }
+
+        // Wait well past the cancelled swipe's remaining step + tail duration.
+        swipe_task.await.expect("cancelled swipe exited cleanly");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // The LAST event MUST be PhoneTouch's PointerDown(200, 300) — ZERO delayed PointerMove or
+        // PointerUp from the cancelled scroll may ever arrive on top of the new PhoneTouch!
+        let recorded = events.lock().unwrap();
+        assert_eq!(
+            *recorded.last().unwrap(),
+            HumanInputEvent::PointerDown { x: 200, y: 300 },
+            "cancelled scroll must never emit delayed PointerMove/PointerUp after PhoneTouch PointerDown: {recorded:?}"
+        );
+        let phone_down_idx = recorded.len() - 1;
+        assert!(
+            matches!(
+                recorded[phone_down_idx - 1],
+                HumanInputEvent::PointerUp { .. }
+            ),
+            "preempted scroll must be closed with PointerUp immediately before new PhoneTouch PointerDown"
+        );
     }
 }
