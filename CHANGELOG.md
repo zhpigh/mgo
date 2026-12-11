@@ -6,9 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [Unreleased] — Phase 2 Hardening, Native Packaging & Governance (PR #52–#55 + Release/Docs Sync)
+## [Unreleased] — Phase 2 Hardening, Native Packaging, Governance & Real Android/D10 Verification
 
 ### Added
+- **Real-Hardware Verification — B1 (`#60`), C1 (`#61`), and Full Unlocked-Mac D10 (`Android → macOS`, this PR)**:
+  - **B1 (`macOS → Android`, `#60`)**: Verified end-to-end on physical OPPO `PDYM20` (Android 12) over wired USB `scrcpy 5.0.1` (`1072×2400` live H.264 stream, `frames_dropped: 0`), native binary control, high-risk approval, 0ms preemption, and audit ([`evidence/b1-mac-android-2026-12-11.md`](evidence/b1-mac-android-2026-12-11.md)).
+  - **C1 (`Android → Android`, `#61`)**: Verified natively on physical OPPO `PDYM20` via cross-compiled static `aarch64-unknown-linux-musl` `mgo` + loopback self-bridge (`1080×2400` live mirror/observe, approval gate, `LaunchApp`/`Home` `EffectVerdict::Confirmed`, 0ms preemption, and redacted audit; [`evidence/c1-android-self-2026-12-11.md`](evidence/c1-android-self-2026-12-11.md)).
+  - **D10 (`Android → macOS`, this PR)**: Completed full unlocked-Mac real-hardware verification (`is_mock: false`) from physical OPPO `PDYM20` to macOS 15.8.1 via [`examples/scripts/verify-android-d10-to-mac.py`](examples/scripts/verify-android-d10-to-mac.py): 6-digit X25519 pairing + 4-channel `PairedUnauth` fail-closed (`403`), ChaCha20-Poly1305 AEAD live mirror/observe (`1440×900`, `non_black_ratio: 0.997`), remote Tap (with dedup replay) & Text (`"mgo-d10-android"`) with genuine isolated Cocoa scratch-window receipts (`mouse_down_count: 1` @ `[330, 250]`, `key_down_count: 15`, `received_text: "mgo-d10-android"`) and `EffectVerdict::Confirmed`, 0ms Mac human preemption (`409 HUMAN_CONTROL_ACTIVE`), 0ms peer revocation (`6 ms` active stream termination + `403 PEER_REVOKED`), and complete dual-node redacted JSONL audit ([`evidence/d10-android-to-mac-2026-12-11.md`](evidence/d10-android-to-mac-2026-12-11.md)).
 - **5-iPhone Concurrent UDID Isolation & On-Demand Desktop Approval Bar (`#53`)**:
   - Added per-UDID isolation across up to 5 concurrent iOS devices in `IosBackend` (isolated runner ports, capture pipelines, and session lifecycles).
   - Added a minimalist on-demand high-risk approval bar in `mgo-desktop` with strict per-session approval isolation and cursor resynchronization when the bar opens or closes.
@@ -26,8 +30,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Added root [`LICENSE`](LICENSE) (Apache-2.0), [`SECURITY.md`](SECURITY.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), and [`CHANGELOG.md`](CHANGELOG.md).
 
 ### Changed
-- **Documentation Sync to `origin/master` (`4a16d66`) (this PR)**:
-  - Synced [`README.md`](README.md) with honest `3/56` real-hardware verification status (`A1`, `B2`, `C2` via `8.5 MiB` arm64 `MgoApp.app`; `D13` partial real-hardware verified and kept `awaiting_hardware` pending unlocked Mac receipt; `53/56` `awaiting_hardware`), all landed Phase 2 capabilities, native packaging scripts, and OSS governance links.
+- **Documentation & Matrix Sync to `6/56` Real Hardware Verified (this PR)**:
+  - Promoted **`D10` (`Android → macOS`)** to `verified` in [`docs/phase1-matrix.md`](docs/phase1-matrix.md) and synced [`README.md`](README.md) and [`CHANGELOG.md`](CHANGELOG.md) to **`6/56`** real-hardware verified (`A1`, `B1`, `B2`, `C1`, `C2`, `D10`; P0 `2/4`, Local `3/7`, Cross-Device `3/49`; all 4 directions A / B / C / D now real-hardware verified; **`50/56`** `awaiting_hardware`, keeping `D13` honestly `awaiting_hardware` until iPhone is reconnected on an unlocked Mac).
 
 ### Fixed
 - **Windows `mgo doctor` & CI Script Stability (`#52`, `#54`)**:
