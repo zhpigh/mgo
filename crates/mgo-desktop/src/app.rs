@@ -670,7 +670,7 @@ impl<W: Copy + Ord> MultiWindowCoordinator<W> {
             && let Some(win) = self.windows.get_mut(&wid)
         {
             win.device_id = None;
-            win.input.reset_for_placeholder(Instant::now());
+            let _ = win.input.reset_for_placeholder(Instant::now());
         }
 
         for wid in &plan.close_windows {
@@ -785,6 +785,7 @@ impl TrackpadSwipeState {
 
 /// Side-effect commands emitted by [`InteractionState`] when OS cursor visibility,
 /// OS cursor icon, or GPU SDF touch-circle rendering state changes on THIS window.
+#[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CursorSyncEffects {
     pub set_os_cursor_visible: Option<bool>,
@@ -857,7 +858,7 @@ impl InteractionState {
         &self.hover_chrome
     }
 
-    pub fn reset_for_placeholder(&mut self, now: Instant) {
+    pub fn reset_for_placeholder(&mut self, now: Instant) -> CursorSyncEffects {
         self.dragging = false;
         self.last_sent_move = None;
         self.has_active_approval = false;
@@ -865,8 +866,7 @@ impl InteractionState {
         self.trackpad.reset();
         self.hover_chrome.reset_hidden(now);
         self.hovering_traffic_lights = false;
-        let _ =
-            self.apply_resolved_cursor(ResolvedCursorTarget::os(CursorState::Outside), (0.0, 0.0));
+        self.apply_resolved_cursor(ResolvedCursorTarget::os(CursorState::Outside), (0.0, 0.0))
     }
 
     /// Transitions OS cursor visibility, OS cursor icon, and GPU SDF touch-circle state
@@ -1618,9 +1618,9 @@ impl MirrorApp {
             let prev = pw.device_id.take();
             pw.surface_renderer.clear_video_texture();
             pw.last_device_dims = None;
-            pw.input.reset_for_placeholder(Instant::now());
-            let effects = pw.input.on_shutdown(pw.cursor_phys);
-            pw.apply_os_cursor_effects(effects);
+            pw.optimistically_cleared_approval = None;
+            let effects = pw.input.reset_for_placeholder(Instant::now());
+            pw.apply_cursor_effects(effects);
             pw.resize_to_ideal(gpu, None);
             pw.last_rendered_sig = None;
             info!(?wid, previous_device = ?prev, "all phones unplugged; transitioned window back to waiting placeholder");
@@ -3445,5 +3445,45 @@ mod tests {
         let eff_dup = st.on_shutdown(center);
         vis.record(eff_dup);
         assert_eq!(vis.counts(), (6, 6));
+    }
+
+    #[test]
+    fn reset_for_placeholder_returns_os_cursor_restore_effects_when_hidden() {
+        let now = 12_000_000u64;
+        let t0 = Instant::now();
+        let (_, _, wl) = single_phone_layout("ios:phone-1", 1170, 2532);
+        let tile = wl.tile.as_ref().expect("tile");
+        let snap = make_tile_snapshot("ios:phone-1", None);
+        let center = (
+            (tile.screen_rect.x + tile.screen_rect.w * 0.5) as f64 * 2.0,
+            (tile.screen_rect.y + tile.screen_rect.h * 0.5) as f64 * 2.0,
+        );
+
+        let mut st = InteractionState {
+            window_focused: true,
+            cursor_inside_window: true,
+            ..Default::default()
+        };
+
+        // Hover inside the live phone screen -> OS cursor is hidden and GPU SDF touch circle is active.
+        let eff_enter = st.sync_tile_and_cursor(Some(&snap), &wl, center, 2.0, now);
+        assert_eq!(eff_enter.set_os_cursor_visible, Some(false));
+        assert!(!st.os_cursor_visible);
+        assert_eq!(st.cursor_state, CursorState::TouchHover);
+        assert!(st.active_sdf_cursor(center, 2.0).is_some());
+
+        // Last phone physically unplugs while pointer is inside the phone screen:
+        // reset_for_placeholder() MUST return CursorSyncEffects restoring the OS cursor and Default icon!
+        let eff_reset = st.reset_for_placeholder(t0);
+        assert_eq!(eff_reset.set_os_cursor_visible, Some(true));
+        assert_eq!(eff_reset.set_os_cursor_icon, Some(CursorIcon::Default));
+        assert!(eff_reset.request_redraw);
+        assert!(st.os_cursor_visible);
+        assert_eq!(st.os_cursor_icon, CursorIcon::Default);
+        assert_eq!(st.cursor_state, CursorState::Outside);
+        assert!(st.active_sdf_cursor(center, 2.0).is_none());
+
+        // Calling reset_for_placeholder() again while already restored is an idempotent no-op.
+        assert_eq!(st.reset_for_placeholder(t0), CursorSyncEffects::default());
     }
 }
