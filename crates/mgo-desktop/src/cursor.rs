@@ -199,7 +199,7 @@ impl SdfTouchCursor {
 pub enum CursorState {
     Outside,
     /// Pointer is over the external outer hover shell, top header strip, traffic lights,
-    /// per-tile close dot, or metallic phone bezel rim -> normal OS arrow cursor visible,
+    /// or metallic phone bezel rim -> normal OS arrow cursor visible,
     /// GPU SDF touch circle hidden.
     OuterChromeHover,
     /// Pointer is over an active on-demand bottom approval pill Approve / Dismiss button.
@@ -495,7 +495,7 @@ mod tests {
 
     #[test]
     fn cursor_state_transitions_outside_touch_pressed_busy_and_outer_chrome() {
-        let specs = vec![
+        let specs = [
             TileSpec {
                 device_id: "ios:test".to_string(),
                 device_width: 1170,
@@ -515,25 +515,24 @@ mod tests {
                 is_desktop: false,
             },
         ];
-        let (vw, vh) = compute_ideal_window_size(&specs, 1440.0, 900.0);
-        let wl = compute_window_layout(vw, vh, &specs);
-        let layouts = &wl.tiles;
-        let chrome = &wl.chrome;
-        let ios_tile = &layouts[0];
-        let android_tile = &layouts[1];
-        let harmony_tile = &layouts[2];
 
-        // 1. Transparent corner outside rounded outer shell -> Outside (OS Default visible)
-        let outside =
-            resolve_cursor_target_with_context(layouts, Some(chrome), None, &[], &[], 0.5, 0.5);
-        assert_eq!(outside.state, CursorState::Outside);
-        assert!(outside.touch_device_id.is_none());
-        assert!(!outside.state.uses_gpu_sdf());
-        assert_eq!(outside.state.os_cursor_icon(), CursorIcon::Default);
+        for spec in &specs {
+            let (vw, vh) = compute_ideal_window_size(Some(spec), 1440.0, 900.0);
+            let wl = compute_window_layout(vw, vh, Some(spec));
+            let layouts = wl.tile_slice();
+            let tile = wl.tile.as_ref().expect("phone tile");
+            let chrome = &wl.chrome;
 
-        // 2. Center AND very top pixel (status bar / Dynamic Island) of iOS, Android, and HarmonyOS
-        //    tiles all resolve to TouchHover with tile ID (zero in-screen chrome interference!).
-        for tile in [ios_tile, android_tile, harmony_tile] {
+            // 1. Transparent corner outside rounded outer shell -> Outside (OS Default visible)
+            let outside =
+                resolve_cursor_target_with_context(layouts, Some(chrome), None, &[], &[], 0.5, 0.5);
+            assert_eq!(outside.state, CursorState::Outside);
+            assert!(outside.touch_device_id.is_none());
+            assert!(!outside.state.uses_gpu_sdf());
+            assert_eq!(outside.state.os_cursor_icon(), CursorIcon::Default);
+
+            // 2. Center AND very top pixel (status bar / Dynamic Island) of this independent
+            //    phone window both resolve to TouchHover (zero in-screen chrome interference!).
             let cx = tile.screen_rect.x + tile.screen_rect.w * 0.5;
             for cy in [
                 tile.screen_rect.y,
@@ -555,88 +554,84 @@ mod tests {
                 );
                 assert!(resolved.state.uses_gpu_sdf());
             }
-        }
 
-        // 3. Hovering an AI-controlled (busy) Android tile -> TouchBusy; idle iOS tile stays TouchHover.
-        let ax = android_tile.screen_rect.x + android_tile.screen_rect.w * 0.5;
-        let ay = android_tile.screen_rect.y + android_tile.screen_rect.h * 0.5;
-        let ix = ios_tile.screen_rect.x + ios_tile.screen_rect.w * 0.5;
-        let iy = ios_tile.screen_rect.y + ios_tile.screen_rect.h * 0.5;
-        let busy = resolve_cursor_target_with_context(
-            layouts,
-            Some(chrome),
-            None,
-            &[],
-            &["android:test"],
-            ax,
-            ay,
-        );
-        assert_eq!(busy.state, CursorState::TouchBusy);
-        assert_eq!(busy.touch_device_id.as_deref(), Some("android:test"));
-
-        assert_eq!(
-            resolve_cursor_state_with_context(
+            // 3. Hovering when AI owns this phone -> TouchBusy.
+            let mid_y = tile.screen_rect.y + tile.screen_rect.h * 0.5;
+            let busy = resolve_cursor_target_with_context(
                 layouts,
                 Some(chrome),
                 None,
                 &[],
-                &["android:test"],
-                ix,
-                iy
-            ),
-            CursorState::TouchHover
-        );
+                &[tile.device_id.as_str()],
+                cx,
+                mid_y,
+            );
+            assert_eq!(busy.state, CursorState::TouchBusy);
+            assert_eq!(
+                busy.touch_device_id.as_deref(),
+                Some(tile.device_id.as_str())
+            );
 
-        // 4. Active pointer press/drag inside tile screen transitions to TouchPressed (even when preempting Busy).
-        let pressed = resolve_cursor_target_with_context(
-            layouts,
-            Some(chrome),
-            Some("android:test"),
-            &[],
-            &["android:test"],
-            ax,
-            ay,
-        );
-        assert_eq!(pressed.state, CursorState::TouchPressed);
-        assert_eq!(pressed.touch_device_id.as_deref(), Some("android:test"));
+            // 4. Active pointer press/drag inside phone screen -> TouchPressed (even when preempting Busy).
+            let pressed = resolve_cursor_target_with_context(
+                layouts,
+                Some(chrome),
+                Some(tile.device_id.as_str()),
+                &[],
+                &[tile.device_id.as_str()],
+                cx,
+                mid_y,
+            );
+            assert_eq!(pressed.state, CursorState::TouchPressed);
+            assert_eq!(
+                pressed.touch_device_id.as_deref(),
+                Some(tile.device_id.as_str())
+            );
 
-        // 4b. Dragging outside the active tile's rounded screen restores a visible OS cursor
-        //     instead of leaving the pointer invisible outside the clipped screen viewport.
-        let drag_off = resolve_cursor_target_with_context(
-            layouts,
-            Some(chrome),
-            Some("android:test"),
-            &[],
-            &[],
-            0.5,
-            0.5,
-        );
-        assert_eq!(drag_off.state, CursorState::Outside);
-        assert!(drag_off.touch_device_id.is_none());
-        assert!(!drag_off.state.uses_gpu_sdf());
+            // 4b. Dragging outside the rounded screen restores a visible OS cursor.
+            let drag_off = resolve_cursor_target_with_context(
+                layouts,
+                Some(chrome),
+                Some(tile.device_id.as_str()),
+                &[],
+                &[],
+                0.5,
+                0.5,
+            );
+            assert_eq!(drag_off.state, CursorState::Outside);
+            assert!(drag_off.touch_device_id.is_none());
+            assert!(!drag_off.state.uses_gpu_sdf());
 
-        // 5. Hovering external top header, red/yellow/grey traffic lights, and top bezel rim ->
-        //    ALWAYS normal OS arrow cursor (CursorIcon::Default) & GPU SDF hidden!
-        let header_points = [
-            (chrome.close_button.cx, chrome.close_button.cy),
-            (chrome.minimize_button.cx, chrome.minimize_button.cy),
-            (chrome.zoom_button.cx, chrome.zoom_button.cy),
-            (
-                chrome.header_rect.x + chrome.header_rect.w * 0.5,
-                chrome.header_rect.y + chrome.header_rect.h * 0.5,
-            ),
-            (
-                ios_tile.bezel_rect.x + ios_tile.bezel_rect.w * 0.5,
-                ios_tile.bezel_rect.y + 2.0,
-            ),
-        ];
-        for (hx, hy) in header_points {
-            let res =
-                resolve_cursor_target_with_context(layouts, Some(chrome), None, &[], &[], hx, hy);
-            assert_eq!(res.state, CursorState::OuterChromeHover);
-            assert!(res.touch_device_id.is_none());
-            assert!(!res.state.uses_gpu_sdf());
-            assert_eq!(res.state.os_cursor_icon(), CursorIcon::Default);
+            // 5. Hovering external top header, red/yellow/grey traffic lights, and top bezel rim ->
+            //    ALWAYS normal OS arrow cursor (CursorIcon::Default) & GPU SDF hidden!
+            let header_points = [
+                (chrome.close_button.cx, chrome.close_button.cy),
+                (chrome.minimize_button.cx, chrome.minimize_button.cy),
+                (chrome.zoom_button.cx, chrome.zoom_button.cy),
+                (
+                    chrome.header_rect.x + chrome.header_rect.w * 0.5,
+                    chrome.header_rect.y + chrome.header_rect.h * 0.5,
+                ),
+                (
+                    tile.bezel_rect.x + tile.bezel_rect.w * 0.5,
+                    tile.bezel_rect.y + 2.0,
+                ),
+            ];
+            for (hx, hy) in header_points {
+                let res = resolve_cursor_target_with_context(
+                    layouts,
+                    Some(chrome),
+                    None,
+                    &[],
+                    &[],
+                    hx,
+                    hy,
+                );
+                assert_eq!(res.state, CursorState::OuterChromeHover);
+                assert!(res.touch_device_id.is_none());
+                assert!(!res.state.uses_gpu_sdf());
+                assert_eq!(res.state.os_cursor_icon(), CursorIcon::Default);
+            }
         }
     }
 }

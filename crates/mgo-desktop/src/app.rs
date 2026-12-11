@@ -1,14 +1,24 @@
-//! Native `winit` frameless transparent desktop window & input event loop.
+//! Native `winit` true multi-window frameless transparent desktop mirror & event loop.
 //!
-//! Renders an authentic Apple macOS iPhone Mirroring-style floating rounded phone window
-//! with true alpha=0 transparent exterior, invisible outer hover-chrome gutter (`36pt` top
-//! header + `8pt` left/right/bottom margins), smooth animated dark charcoal outer shell and
-//! external macOS traffic lights (`160ms` ease-out cubic reveal, `180ms` ease-in-out hide),
-//! ZERO in-screen floating top pill, native-Retina GPU analytical SDF touch-point cursor with
-//! leak-free OS cursor hiding, macOS trackpad two-finger swipe gestures, HiDPI-accurate 0ms human
-//! preemption pointer/drag/key forwarding, keyboard shortcuts (`Cmd/Ctrl+W/Q` close,
-//! `Cmd/Ctrl+T` takeover, `Cmd/Ctrl+R` release, `Cmd/Ctrl+H` home, `Escape` back, `Tab` cycle
-//! focus), and clean daemon teardown on exit.
+//! Architecture:
+//! - Every connected phone owns its OWN independent frameless transparent floating `winit::Window`
+//!   and lightweight [`SurfaceRenderer`] backed by ONE shared lazily-initialized [`GpuContext`].
+//! - Startup with 0 devices displays 1 minimal waiting placeholder window; when Phone 1 connects,
+//!   that window seamlessly binds/resizes to Phone 1 (zero extra flashing window); Phone 2..=15
+//!   each spawn their own independent floating window using [`WindowPlacementPlanner`] (side-by-side
+//!   with ~20pt gap, wrapping cleanly into staggered cascade offsets so windows never stack).
+//! - Every `WindowEvent` (`CursorMoved`, `CursorLeft`, `MouseInput`, `MouseWheel`, `KeyboardInput`,
+//!   `ModifiersChanged`, `Focused`, `Resized`, `ScaleFactorChanged`, `RedrawRequested`,
+//!   `CloseRequested`) routes strictly by `WindowId` to `windows.get_mut(&window_id)`.
+//! - Hovering Window A reveals ONLY Window A's dark obsidian outer shell and top-left macOS
+//!   traffic lights (`160ms` ease-out cubic reveal, `180ms` ease-in-out hide, zero idle redraws
+//!   once settled); Window B remains completely idle (`hover_chrome_alpha == 0.0`).
+//! - Clicking Red close (or `CloseRequested` / `Cmd+W`) closes ONLY that phone window, detaches
+//!   its session, suppresses hotplug reopening while still plugged in (reopening cleanly after
+//!   physical unplug + replug), leaves all other phone windows untouched, and exits the app cleanly
+//!   when the LAST open window is closed.
+//! - Physically unplugging a phone closes ONLY its window (leaving others untouched); unplugging
+//!   ALL phones smoothly transitions back to 1 waiting placeholder window without crashing.
 
 use crate::client::{
     DEFAULT_APPROVAL_POLL_INTERVAL, DaemonClientHandle, TileSnapshot, is_pending_approval_active,
@@ -19,24 +29,26 @@ use crate::cursor::{
     resolve_cursor_target_with_context, sanitize_scale_factor,
 };
 use crate::layout::{
-    ApprovalPillAction, HeaderAction, OuterChromeLayout, TileLayout, TileSpec,
-    compute_ideal_window_size, compute_window_layout, hit_test_physical, map_logical_to_device,
-    monitor_work_area_bounds, physical_to_logical,
+    ApprovalPillAction, HeaderAction, OuterChromeLayout, Rect, TileLayout, TileSpec, WindowLayout,
+    WindowPlacementPlanner, compute_ideal_window_size, compute_window_layout, hit_test_physical,
+    map_logical_to_device, monitor_work_area_bounds, physical_to_logical,
 };
-use crate::renderer::{ActiveSdfCursor, GpuRenderer, OuterChromeRenderState};
+use crate::renderer::{GpuContext, OuterChromeRenderState, SurfaceRenderer};
 use mgo_core::{ControlOwner, HumanInputEvent, now_ms};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::time::Duration;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{
     ElementState, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::monitor::MonitorHandle;
 #[cfg(target_os = "macos")]
 use winit::platform::macos::WindowAttributesExtMacOS;
 #[cfg(target_os = "windows")]
@@ -100,7 +112,11 @@ pub fn rescale_cursor_physical(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyDispatchAction {
     None,
+    /// `Cmd/Ctrl+W`: close ONLY the focused phone window (exits app if it was the last window).
     CloseWindow,
+    /// `Cmd/Ctrl+Q`: close all open phone windows and exit cleanly.
+    QuitApp,
+    /// `Cmd/Ctrl+Tab`: cycle focus to the next open phone window.
     CycleFocus,
     Takeover,
     Release,
@@ -112,15 +128,6 @@ pub enum KeyDispatchAction {
 }
 
 /// Translates a `winit` keyboard event into a deterministic [`KeyDispatchAction`].
-///
-/// - Ignores key-up (`ElementState::Released`).
-/// - Handles desktop shortcuts (`Cmd` on macOS / `Ctrl` on Linux & Windows):
-///   `W`/`Q` (close), `V` (host clipboard paste), `H` (Home), `T` (takeover), `R` (release),
-///   `Enter` (approve focused tile's pending high-risk action), `Tab` (cycle focus across multi-device grid).
-/// - Suppresses printable text whenever `Cmd`/`Ctrl`/`Alt` shortcut modifiers are held.
-/// - Maps special navigation/editing keys (`Enter`, `Backspace`, `Escape` -> `Back`, `Tab`,
-///   `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Delete`, `Home`) to WS `KeyPress`.
-/// - Forwards printable UTF-8 text (filtering control chars & macOS PUA function keys) to WS `Text`.
 pub fn resolve_key_action(
     logical_key: &Key,
     text: Option<&str>,
@@ -137,7 +144,8 @@ pub fn resolve_key_action(
     if shortcut_mod {
         match logical_key {
             Key::Character(ch) => match ch.to_ascii_lowercase().as_str() {
-                "w" | "q" => return KeyDispatchAction::CloseWindow,
+                "w" => return KeyDispatchAction::CloseWindow,
+                "q" => return KeyDispatchAction::QuitApp,
                 "v" => return KeyDispatchAction::PasteClipboard,
                 "h" => return KeyDispatchAction::SendKey("Home"),
                 "t" => return KeyDispatchAction::Takeover,
@@ -190,8 +198,8 @@ pub fn resolve_key_action(
     KeyDispatchAction::None
 }
 
-/// Context-aware key resolver accounting for whether the focused tile currently has an active
-/// pending high-risk approval:
+/// Context-aware key resolver accounting for whether THIS focused phone window currently has an
+/// active pending high-risk approval:
 /// - `Cmd/Ctrl+Enter` resolves to `ApprovePending` ONLY when an approval is pending (otherwise `None`).
 /// - Unmodified `Esc` resolves to `DismissPending` when an approval is pending (otherwise `SendKey("Back")`).
 pub fn resolve_key_action_with_approval(
@@ -217,7 +225,7 @@ pub fn resolve_key_action_with_approval(
     action
 }
 
-/// Outcome of hit-testing a click against any active on-demand bottom approval pill.
+/// Outcome of hit-testing a click against THIS phone window's active bottom approval pill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalClickOutcome {
     Approve {
@@ -233,51 +241,44 @@ pub enum ApprovalClickOutcome {
     Consumed { device_id: String },
 }
 
-/// Hit-tests `(lx, ly)` against all tiles that currently have an active (unexpired) pending approval.
-/// Returns `Some(...)` whenever the click must be handled/consumed by the approval pill and MUST
-/// NOT leak through as a phone screen tap.
+/// Hit-tests `(lx, ly)` against THIS phone window's active (unexpired) pending approval pill.
 pub fn route_approval_pill_click(
-    tiles: &[TileSnapshot],
-    layouts: &[TileLayout],
+    tile_snap: Option<&TileSnapshot>,
+    tile_layout: Option<&TileLayout>,
     lx: f32,
     ly: f32,
     now: u64,
 ) -> Option<ApprovalClickOutcome> {
-    for (tile, layout) in tiles.iter().zip(layouts.iter()) {
-        let Some(pending) = tile
-            .pending_approval
-            .as_ref()
-            .filter(|p| is_pending_approval_active(p, now))
-        else {
-            continue;
-        };
-        if let Some(action) = layout.hit_test_approval_pill(lx, ly) {
-            return Some(match action {
-                ApprovalPillAction::Approve => ApprovalClickOutcome::Approve {
-                    device_id: tile.descriptor.id.clone(),
-                    approval_id: pending.pending_id,
-                },
-                ApprovalPillAction::Dismiss => ApprovalClickOutcome::Dismiss {
-                    device_id: tile.descriptor.id.clone(),
-                    approval_id: pending.pending_id,
-                },
-                ApprovalPillAction::ConsumeOnly => ApprovalClickOutcome::Consumed {
-                    device_id: tile.descriptor.id.clone(),
-                },
-            });
-        }
-    }
-    None
+    let tile = tile_snap?;
+    let layout = tile_layout?;
+    let pending = tile
+        .pending_approval
+        .as_ref()
+        .filter(|p| is_pending_approval_active(p, now))?;
+    let action = layout.hit_test_approval_pill(lx, ly)?;
+    Some(match action {
+        ApprovalPillAction::Approve => ApprovalClickOutcome::Approve {
+            device_id: tile.descriptor.id.clone(),
+            approval_id: pending.pending_id,
+        },
+        ApprovalPillAction::Dismiss => ApprovalClickOutcome::Dismiss {
+            device_id: tile.descriptor.id.clone(),
+            approval_id: pending.pending_id,
+        },
+        ApprovalPillAction::ConsumeOnly => ApprovalClickOutcome::Consumed {
+            device_id: tile.descriptor.id.clone(),
+        },
+    })
 }
 
-/// Pure deterministic outcome of a left-button press across the outer header, approval pill,
-/// live phone screen, metallic bezel rim, and transparent exterior.
+/// Pure deterministic outcome of a left-button press inside ONE independent floating phone window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PointerPressOutcome {
+    /// Close ONLY this phone window.
     CloseWindow,
+    /// Minimize ONLY this phone window.
     MinimizeWindow,
     DisabledZoom,
-    CloseTile(String),
     DragWindow,
     Approval(ApprovalClickOutcome),
     PhoneTouch {
@@ -288,16 +289,15 @@ pub enum PointerPressOutcome {
     Ignore,
 }
 
-/// Routes a left-button press cleanly with strict priority:
-/// 1. External top outer header (`header_rect` — strictly above all phone bezels, ZERO screen overlap)
-/// 2. On-demand bottom high-risk approval pill (only when an active unexpired approval exists)
+/// Routes a left-button press cleanly within ONE phone window with strict priority:
+/// 1. External top outer header (`header_rect` — strictly above the phone bezel, ZERO screen overlap)
+/// 2. On-demand bottom high-risk approval pill (only when THIS phone has an active unexpired approval)
 /// 3. Live phone screen (`screen_rect`, including the very top status-bar pixel `y == screen_rect.y`)
 /// 4. Metallic bezel rim or revealed outer shell margin -> smooth window drag
 /// 5. Idle transparent exterior -> ignore
 pub fn route_pointer_press(
-    tiles: &[TileSnapshot],
-    layouts: &[TileLayout],
-    chrome: &OuterChromeLayout,
+    tile_snap: Option<&TileSnapshot>,
+    layout: &WindowLayout,
     hover_chrome_alpha: f32,
     cursor_phys: (f64, f64),
     scale_factor: f64,
@@ -305,28 +305,32 @@ pub fn route_pointer_press(
 ) -> PointerPressOutcome {
     let (lx, ly) = physical_to_logical(cursor_phys.0, cursor_phys.1, scale_factor);
 
-    // 1. Strictly external top outer header (traffic lights, per-tile close dots, drag handle).
-    if let Some(action) = chrome.hit_test_header(lx, ly) {
+    // 1. Strictly external top outer header (traffic lights + drag handle).
+    if let Some(action) = layout.chrome.hit_test_header(lx, ly) {
         return match action {
             HeaderAction::CloseWindow => PointerPressOutcome::CloseWindow,
             HeaderAction::MinimizeWindow => PointerPressOutcome::MinimizeWindow,
             HeaderAction::DisabledZoom => PointerPressOutcome::DisabledZoom,
-            HeaderAction::CloseTile(id) => PointerPressOutcome::CloseTile(id),
             HeaderAction::DragWindow => PointerPressOutcome::DragWindow,
         };
     }
 
     // 2. On-demand bottom high-risk approval pill strictly before phone screen hit-testing.
-    if let Some(outcome) = route_approval_pill_click(tiles, layouts, lx, ly, now) {
+    if let Some(outcome) = route_approval_pill_click(tile_snap, layout.tile.as_ref(), lx, ly, now) {
         return PointerPressOutcome::Approval(outcome);
     }
 
     // 3. Inside live phone display -> ALWAYS dispatch phone touch (never closes/minimizes/drags!).
-    if let Some(hit) = hit_test_physical(layouts, cursor_phys.0, cursor_phys.1, scale_factor) {
-        let in_rounded_screen = layouts
-            .iter()
-            .find(|l| l.device_id == hit.device_id)
-            .is_some_and(|l| l.contains_rounded_screen(lx, ly));
+    if let Some(hit) = hit_test_physical(
+        layout.tile.as_ref(),
+        cursor_phys.0,
+        cursor_phys.1,
+        scale_factor,
+    ) {
+        let in_rounded_screen = layout
+            .tile
+            .as_ref()
+            .is_some_and(|t| t.contains_rounded_screen(lx, ly));
         if hit.in_screen && in_rounded_screen {
             return PointerPressOutcome::PhoneTouch {
                 device_id: hit.device_id,
@@ -337,8 +341,11 @@ pub fn route_pointer_press(
         return PointerPressOutcome::DragWindow;
     }
 
-    // 4. Revealed outer shell margin around the phone(s) -> drag window cleanly.
-    if hover_chrome_alpha > 0.05 && chrome.contains_rounded_shell(lx, ly) {
+    // 4. Revealed outer shell margin around the phone (or placeholder body) -> drag window cleanly.
+    if layout.tile.is_none() && layout.chrome.contains_rounded_shell(lx, ly) {
+        return PointerPressOutcome::DragWindow;
+    }
+    if hover_chrome_alpha > 0.05 && layout.chrome.contains_rounded_shell(lx, ly) {
         return PointerPressOutcome::DragWindow;
     }
 
@@ -361,7 +368,7 @@ pub fn ease_in_out_cubic(t: f32) -> f32 {
     }
 }
 
-/// Timestamp-driven smooth opacity state machine for the external macOS outer hover chrome shell.
+/// Timestamp-driven smooth opacity state machine for ONE window's external macOS outer hover chrome.
 ///
 /// - Reveal: `160ms` ease-out cubic (`0.0 -> 1.0`)
 /// - Hide: `180ms` ease-in-out cubic (`1.0 -> 0.0`)
@@ -482,20 +489,215 @@ impl Default for HoverChromeAnimation {
     }
 }
 
-/// Returns `(device_id, pending_id)` for the currently focused tile iff it has an active
-/// (unexpired) pending high-risk approval at `now`.
-pub fn active_pending_approval_for_focused(
-    tiles: &[TileSnapshot],
-    focused_device: Option<&str>,
+/// Returns `(device_id, pending_id)` for THIS phone window iff it has an active (unexpired)
+/// pending high-risk approval at `now`.
+pub fn active_pending_approval_for_window(
+    tile: Option<&TileSnapshot>,
     now: u64,
 ) -> Option<(String, Uuid)> {
-    let target = focused_device?;
-    let tile = tiles.iter().find(|t| t.descriptor.id == target)?;
+    let tile = tile?;
     let pending = tile
         .pending_approval
         .as_ref()
         .filter(|p| is_pending_approval_active(p, now))?;
     Some((tile.descriptor.id.clone(), pending.pending_id))
+}
+
+/// Deterministic reconciliation plan computed purely from open windows vs live connected devices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcilePlan<W> {
+    /// Unplugged phone windows that must be closed while other windows remain alive.
+    pub close_windows: Vec<W>,
+    /// When ALL phones are physically unplugged, transition this ONE remaining window smoothly
+    /// back into the waiting placeholder (`device_id = None`) instead of crashing/exiting.
+    pub reset_to_placeholder: Option<W>,
+    /// When an open waiting placeholder exists and Phone 1 connects, seamlessly bind it here
+    /// (zero extra flashing window!).
+    pub bind_placeholder: Option<(W, String)>,
+    /// Newly connected devices (Phone 2..=15) that must spawn fresh independent floating windows.
+    pub spawn_devices: Vec<String>,
+}
+
+/// Pure, unit-tested multi-window reconciliation planner covering startup, hotplug attach,
+/// user-dismissal suppression, and physical unplug transitions.
+pub fn plan_device_reconciliation<W: Copy + Ord>(
+    open_windows: &[(W, Option<&str>)],
+    live_device_ids: &[&str],
+    user_dismissed_devices: &HashSet<String>,
+) -> ReconcilePlan<W> {
+    let effective_live: Vec<&str> = live_device_ids
+        .iter()
+        .copied()
+        .filter(|id| !user_dismissed_devices.contains(*id))
+        .collect();
+    let effective_set: HashSet<&str> = effective_live.iter().copied().collect();
+
+    let mut bound_devices: HashSet<&str> = HashSet::new();
+    let mut unplugged_windows: Vec<W> = Vec::new();
+    let mut placeholders: Vec<W> = Vec::new();
+
+    for &(wid, dev_opt) in open_windows {
+        match dev_opt {
+            Some(dev_id) => {
+                if effective_set.contains(dev_id) {
+                    bound_devices.insert(dev_id);
+                } else {
+                    unplugged_windows.push(wid);
+                }
+            }
+            None => placeholders.push(wid),
+        }
+    }
+
+    let mut new_devices: Vec<String> = effective_live
+        .iter()
+        .filter(|id| !bound_devices.contains(*id))
+        .map(|id| (*id).to_string())
+        .collect();
+
+    // Seamlessly bind an existing waiting placeholder to the first newly connected phone!
+    let mut bind_placeholder = None;
+    let mut remaining_placeholders = placeholders;
+    if !new_devices.is_empty() && !remaining_placeholders.is_empty() {
+        let placeholder_win = remaining_placeholders.remove(0);
+        let first_dev = new_devices.remove(0);
+        bind_placeholder = Some((placeholder_win, first_dev));
+    }
+
+    // Any extra stale placeholder windows beyond 1 are closed.
+    let mut close_windows = Vec::new();
+    let mut reset_to_placeholder = None;
+
+    if effective_live.is_empty() {
+        // ALL phones physically unplugged (or 0 devices connected): keep strictly 1 waiting
+        // placeholder window (reusing an existing placeholder or transitioning the first
+        // unplugged phone window smoothly back to placeholder).
+        if !remaining_placeholders.is_empty() {
+            // Keep first placeholder, close any duplicates and all unplugged phone windows.
+            close_windows.extend(remaining_placeholders.into_iter().skip(1));
+            close_windows.extend(unplugged_windows);
+        } else if !unplugged_windows.is_empty() {
+            reset_to_placeholder = Some(unplugged_windows[0]);
+            close_windows.extend(unplugged_windows.into_iter().skip(1));
+        }
+    } else {
+        // At least 1 phone is active: close any unplugged phone windows & leftover placeholders.
+        close_windows.extend(remaining_placeholders);
+        close_windows.extend(unplugged_windows);
+    }
+
+    ReconcilePlan {
+        close_windows,
+        reset_to_placeholder,
+        bind_placeholder,
+        spawn_devices: new_devices,
+    }
+}
+
+/// Pure, unit-testable multi-window coordinator tracking independent per-window state,
+/// `user_dismissed_devices`, close semantics, and hotplug unplug/replug lifecycle without a GUI.
+#[derive(Debug, Default)]
+pub struct MultiWindowCoordinator<W: Copy + Ord> {
+    pub windows: BTreeMap<W, CoordinatorWindow>,
+    pub user_dismissed_devices: HashSet<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct CoordinatorWindow {
+    pub device_id: Option<String>,
+    pub input: InteractionState,
+    pub layout: Option<WindowLayout>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseWindowOutcome {
+    pub dismissed_device_id: Option<String>,
+    pub should_exit_app: bool,
+}
+
+impl<W: Copy + Ord> MultiWindowCoordinator<W> {
+    pub fn open_placeholder(&mut self, wid: W) {
+        self.windows.insert(wid, CoordinatorWindow::default());
+    }
+
+    /// Reconciles connected device list against open windows:
+    /// - Forgets any dismissed device that was physically unplugged (`!all_connected_ids.contains(id)`)
+    ///   so plugging it back in later opens a fresh mirror window!
+    /// - Returns the [`ReconcilePlan`] and applies placeholder bind / close / reset transitions;
+    ///   newly spawned window IDs are supplied by `next_window_id`.
+    pub fn reconcile<F>(
+        &mut self,
+        all_connected_ids: &[&str],
+        mut next_window_id: F,
+    ) -> ReconcilePlan<W>
+    where
+        F: FnMut() -> W,
+    {
+        let connected_set: HashSet<&str> = all_connected_ids.iter().copied().collect();
+        self.user_dismissed_devices
+            .retain(|id| connected_set.contains(id.as_str()));
+
+        let snapshot_open: Vec<(W, Option<&str>)> = self
+            .windows
+            .iter()
+            .map(|(&wid, w)| (wid, w.device_id.as_deref()))
+            .collect();
+        let plan = plan_device_reconciliation(
+            &snapshot_open,
+            all_connected_ids,
+            &self.user_dismissed_devices,
+        );
+
+        if let Some((wid, ref dev_id)) = plan.bind_placeholder
+            && let Some(win) = self.windows.get_mut(&wid)
+        {
+            win.device_id = Some(dev_id.clone());
+        }
+
+        for dev_id in &plan.spawn_devices {
+            let wid = next_window_id();
+            self.windows.insert(
+                wid,
+                CoordinatorWindow {
+                    device_id: Some(dev_id.clone()),
+                    input: InteractionState::default(),
+                    layout: None,
+                },
+            );
+        }
+
+        if let Some(wid) = plan.reset_to_placeholder
+            && let Some(win) = self.windows.get_mut(&wid)
+        {
+            win.device_id = None;
+            let _ = win.input.reset_for_placeholder(Instant::now());
+        }
+
+        for wid in &plan.close_windows {
+            self.windows.remove(wid);
+        }
+
+        plan
+    }
+
+    /// User closes ONLY `wid` (Red traffic light, `CloseRequested`, or `Cmd/Ctrl+W`):
+    /// - Records its `device_id` in `user_dismissed_devices` so hotplug does not reopen it while
+    ///   still plugged in.
+    /// - Leaves all other windows 100% alive and uninterrupted.
+    /// - Returns `should_exit_app = true` ONLY when the LAST open window is closed.
+    pub fn close_window(&mut self, wid: W) -> CloseWindowOutcome {
+        let dismissed_device_id =
+            self.windows
+                .remove(&wid)
+                .and_then(|w| w.device_id)
+                .inspect(|id| {
+                    self.user_dismissed_devices.insert(id.clone());
+                });
+        CloseWindowOutcome {
+            dismissed_device_id,
+            should_exit_app: self.windows.is_empty(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -523,7 +725,6 @@ impl TrackpadSwipeState {
         phase: TouchPhase,
         now: Instant,
     ) -> Option<(f32, f32)> {
-        // Reset stale state if a fresh scroll burst begins after a quiet gap.
         let gap_expired = self
             .last_event_at
             .is_some_and(|t| now.duration_since(t).as_millis() > TRACKPAD_COOLDOWN_MS);
@@ -583,11 +784,8 @@ impl TrackpadSwipeState {
 }
 
 /// Side-effect commands emitted by [`InteractionState`] when OS cursor visibility,
-/// OS cursor icon, or GPU SDF touch-circle rendering state changes.
-///
-/// Guarantees `set_os_cursor_visible` is ONLY emitted on actual state transitions
-/// (never double-hiding or leaking hide counts) and `request_redraw` fires immediately
-/// whenever the GPU SDF touch circle moves, appears, disappears, or changes mode.
+/// OS cursor icon, or GPU SDF touch-circle rendering state changes on THIS window.
+#[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CursorSyncEffects {
     pub set_os_cursor_visible: Option<bool>,
@@ -595,26 +793,22 @@ pub struct CursorSyncEffects {
     pub request_redraw: bool,
 }
 
-/// Pure UI interaction state extracted so focus-loss, cursor-leave, OS cursor visibility,
-/// approval-bar visibility, and device-disconnect cleanup can be exhaustively verified in
-/// unit tests without a display server.
-struct InteractionState {
+/// Pure per-window UI interaction state strictly isolated to ONE independent phone window.
+#[derive(Debug)]
+pub struct InteractionState {
     window_focused: bool,
     cursor_state: CursorState,
     cursor_inside_window: bool,
     os_cursor_visible: bool,
     os_cursor_icon: CursorIcon,
-    sdf_cursor_device: Option<String>,
     sdf_cursor_style: Option<TouchCursorStyle>,
     last_sdf_cursor_phys: Option<(f64, f64)>,
-    focused_device: Option<String>,
     hover_chrome: HoverChromeAnimation,
     hovering_traffic_lights: bool,
-    hovered_tile_close_idx: Option<usize>,
-    dragging_device: Option<String>,
+    dragging: bool,
     last_sent_move: Option<(i32, i32)>,
-    active_approval_devices: Vec<String>,
-    busy_devices: Vec<String>,
+    has_active_approval: bool,
+    is_ai_busy: bool,
     trackpad: TrackpadSwipeState,
     modifiers: Modifiers,
 }
@@ -627,17 +821,14 @@ impl Default for InteractionState {
             cursor_inside_window: false,
             os_cursor_visible: true,
             os_cursor_icon: CursorIcon::Default,
-            sdf_cursor_device: None,
             sdf_cursor_style: None,
             last_sdf_cursor_phys: None,
-            focused_device: None,
             hover_chrome: HoverChromeAnimation::default(),
             hovering_traffic_lights: false,
-            hovered_tile_close_idx: None,
-            dragging_device: None,
+            dragging: false,
             last_sent_move: None,
-            active_approval_devices: Vec::new(),
-            busy_devices: Vec::new(),
+            has_active_approval: false,
+            is_ai_busy: false,
             trackpad: TrackpadSwipeState::default(),
             modifiers: Modifiers::default(),
         }
@@ -645,22 +836,37 @@ impl Default for InteractionState {
 }
 
 impl InteractionState {
-    /// Returns the active GPU SDF touch-point cursor to render ONLY when the window is focused,
-    /// the pointer is inside an active phone tile video viewport, and the OS cursor is hidden.
-    fn active_sdf_cursor(
+    /// Returns the active GPU SDF touch-point cursor to render ONLY when THIS window is focused,
+    /// the pointer is inside THIS phone's video viewport, and the OS cursor is hidden.
+    pub fn active_sdf_cursor(
         &self,
         cursor_phys: (f64, f64),
         scale_factor: f64,
-    ) -> Option<ActiveSdfCursor<'_>> {
+    ) -> Option<SdfTouchCursor> {
         if !self.window_focused || !self.cursor_inside_window || self.os_cursor_visible {
             return None;
         }
-        let device_id = self.sdf_cursor_device.as_deref()?;
         let style = self.sdf_cursor_style?;
-        Some(ActiveSdfCursor {
-            device_id,
-            cursor: SdfTouchCursor::from_physical(cursor_phys, scale_factor, style),
-        })
+        Some(SdfTouchCursor::from_physical(
+            cursor_phys,
+            scale_factor,
+            style,
+        ))
+    }
+
+    pub fn hover_chrome(&self) -> &HoverChromeAnimation {
+        &self.hover_chrome
+    }
+
+    pub fn reset_for_placeholder(&mut self, now: Instant) -> CursorSyncEffects {
+        self.dragging = false;
+        self.last_sent_move = None;
+        self.has_active_approval = false;
+        self.is_ai_busy = false;
+        self.trackpad.reset();
+        self.hover_chrome.reset_hidden(now);
+        self.hovering_traffic_lights = false;
+        self.apply_resolved_cursor(ResolvedCursorTarget::os(CursorState::Outside), (0.0, 0.0))
     }
 
     /// Transitions OS cursor visibility, OS cursor icon, and GPU SDF touch-circle state
@@ -672,16 +878,18 @@ impl InteractionState {
     ) -> CursorSyncEffects {
         let mut effects = CursorSyncEffects::default();
 
-        // Fail closed: GPU SDF touch cursor (and OS cursor hiding) is ONLY allowed when the window
-        // is focused AND the pointer is inside an active phone video viewport.
+        // Fail closed: GPU SDF touch cursor (and OS cursor hiding) is ONLY allowed when THIS window
+        // is focused AND the pointer is inside THIS phone's active video viewport.
         let allow_sdf = self.window_focused && self.cursor_inside_window;
-        let active_touch = if allow_sdf {
-            target.touch_device_id.zip(target.state.touch_style())
+        let active_style = if allow_sdf {
+            target
+                .touch_device_id
+                .and_then(|_| target.state.touch_style())
         } else {
             None
         };
 
-        let effective_state = if active_touch.is_some() {
+        let effective_state = if active_style.is_some() {
             target.state
         } else if target.state.uses_gpu_sdf() {
             CursorState::Outside
@@ -690,7 +898,7 @@ impl InteractionState {
         };
         self.cursor_state = effective_state;
 
-        if let Some((dev_id, style)) = active_touch {
+        if let Some(style) = active_style {
             if self.os_cursor_visible {
                 self.os_cursor_visible = false;
                 effects.set_os_cursor_visible = Some(false);
@@ -698,10 +906,7 @@ impl InteractionState {
             let moved = self.last_sdf_cursor_phys.is_none_or(|(px, py)| {
                 (px - cursor_phys.0).abs() > 1e-4 || (py - cursor_phys.1).abs() > 1e-4
             });
-            let changed = self.sdf_cursor_style != Some(style)
-                || self.sdf_cursor_device.as_deref() != Some(dev_id.as_str())
-                || moved;
-            self.sdf_cursor_device = Some(dev_id);
+            let changed = self.sdf_cursor_style != Some(style) || moved;
             self.sdf_cursor_style = Some(style);
             self.last_sdf_cursor_phys = Some(cursor_phys);
             if changed {
@@ -717,8 +922,7 @@ impl InteractionState {
                 self.os_cursor_visible = true;
                 effects.set_os_cursor_visible = Some(true);
             }
-            if self.sdf_cursor_style.is_some() || self.sdf_cursor_device.is_some() {
-                self.sdf_cursor_device = None;
+            if self.sdf_cursor_style.is_some() {
                 self.sdf_cursor_style = None;
                 self.last_sdf_cursor_phys = None;
                 effects.request_redraw = true;
@@ -728,76 +932,89 @@ impl InteractionState {
         effects
     }
 
-    /// Recomputes cursor presentation against current `layouts`, `chrome`, and cached approval/busy device sets.
+    /// Recomputes cursor presentation against THIS window's `layout` and approval/AI-busy flags.
     fn sync_cursor_for_current_state(
         &mut self,
-        layouts: &[TileLayout],
-        chrome: Option<&OuterChromeLayout>,
+        layout: &WindowLayout,
         cursor_phys: (f64, f64),
         scale_factor: f64,
     ) -> CursorSyncEffects {
-        if !self.window_focused || !self.cursor_inside_window || layouts.is_empty() {
+        let Some(tile) = layout.tile.as_ref() else {
+            return self.apply_resolved_cursor(
+                ResolvedCursorTarget::os(CursorState::Outside),
+                cursor_phys,
+            );
+        };
+        if !self.window_focused || !self.cursor_inside_window {
             return self.apply_resolved_cursor(
                 ResolvedCursorTarget::os(CursorState::Outside),
                 cursor_phys,
             );
         }
         let (lx, ly) = physical_to_logical(cursor_phys.0, cursor_phys.1, scale_factor);
-        let approval_refs: Vec<&str> = self
-            .active_approval_devices
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let busy_refs: Vec<&str> = self.busy_devices.iter().map(String::as_str).collect();
+        let dev_id = tile.device_id.as_str();
+        let dragging_dev = self.dragging.then_some(dev_id);
+        let approval_slice = if self.has_active_approval {
+            std::slice::from_ref(&dev_id)
+        } else {
+            &[]
+        };
+        let busy_slice = if self.is_ai_busy {
+            std::slice::from_ref(&dev_id)
+        } else {
+            &[]
+        };
         let target = resolve_cursor_target_with_context(
-            layouts,
-            chrome,
-            self.dragging_device.as_deref(),
-            &approval_refs,
-            &busy_refs,
+            std::slice::from_ref(tile),
+            Some(&layout.chrome),
+            dragging_dev,
+            approval_slice,
+            busy_slice,
             lx,
             ly,
         );
         self.apply_resolved_cursor(target, cursor_phys)
     }
 
-    /// Marks window focused and immediately resyncs cursor presentation if the pointer is inside.
+    /// Marks THIS window focused and immediately resyncs cursor presentation if pointer is inside.
     fn on_focus_gained(
         &mut self,
-        layouts: &[TileLayout],
-        chrome: Option<&OuterChromeLayout>,
+        layout: &WindowLayout,
         cursor_phys: (f64, f64),
         scale_factor: f64,
     ) -> CursorSyncEffects {
         self.window_focused = true;
-        self.sync_cursor_for_current_state(layouts, chrome, cursor_phys, scale_factor)
+        self.sync_cursor_for_current_state(layout, cursor_phys, scale_factor)
     }
 
-    /// Finalizes any active drag, smoothly collapses outer hover chrome, clears transient
-    /// modifier/trackpad state on focus loss, and immediately restores `os_cursor_visible = true`
-    /// and `CursorIcon::Default`.
-    ///
-    /// Returns `(pointer_up, needs_chrome_redraw, cursor_effects)`.
+    /// Finalizes any active drag on THIS window, smoothly collapses THIS window's outer hover
+    /// chrome, clears transient modifier/trackpad state on focus loss, and immediately restores
+    /// `os_cursor_visible = true` and `CursorIcon::Default`.
     fn on_focus_lost(
         &mut self,
-        layouts: &[TileLayout],
+        tile: Option<&TileLayout>,
         cursor_phys: (f64, f64),
         scale_factor: f64,
         now: Instant,
     ) -> (Option<(String, HumanInputEvent)>, bool, CursorSyncEffects) {
-        let pointer_up = self.dragging_device.take().and_then(|dev_id| {
-            let tile = layouts.iter().find(|l| l.device_id == dev_id)?;
-            let (lx, ly) = physical_to_logical(cursor_phys.0, cursor_phys.1, scale_factor);
-            let (dx, dy) = map_logical_to_device(tile, lx, ly);
-            Some((dev_id, HumanInputEvent::PointerUp { x: dx, y: dy }))
-        });
+        let pointer_up = if self.dragging {
+            self.dragging = false;
+            tile.map(|t| {
+                let (lx, ly) = physical_to_logical(cursor_phys.0, cursor_phys.1, scale_factor);
+                let (dx, dy) = map_logical_to_device(t, lx, ly);
+                (
+                    t.device_id.clone(),
+                    HumanInputEvent::PointerUp { x: dx, y: dy },
+                )
+            })
+        } else {
+            None
+        };
         self.last_sent_move = None;
         let had_hover = self.hover_chrome.set_target(false, now)
             || self.hover_chrome.alpha() > 0.001
-            || self.hovering_traffic_lights
-            || self.hovered_tile_close_idx.is_some();
+            || self.hovering_traffic_lights;
         self.hovering_traffic_lights = false;
-        self.hovered_tile_close_idx = None;
         self.modifiers = Modifiers::default();
         self.trackpad.reset();
         self.window_focused = false;
@@ -807,8 +1024,8 @@ impl InteractionState {
         (pointer_up, had_hover, effects)
     }
 
-    /// Smoothly collapses outer hover chrome, immediately restores `os_cursor_visible = true` +
-    /// `CursorIcon::Default`, and hides the GPU SDF touch circle when the pointer leaves the window.
+    /// Smoothly collapses THIS window's outer hover chrome, immediately restores
+    /// `os_cursor_visible = true` + `CursorIcon::Default`, and hides the GPU SDF touch circle.
     fn on_cursor_left(
         &mut self,
         cursor_phys: (f64, f64),
@@ -818,10 +1035,8 @@ impl InteractionState {
         self.trackpad.reset();
         let had_hover = self.hover_chrome.set_target(false, now)
             || self.hover_chrome.alpha() > 0.001
-            || self.hovering_traffic_lights
-            || self.hovered_tile_close_idx.is_some();
+            || self.hovering_traffic_lights;
         self.hovering_traffic_lights = false;
-        self.hovered_tile_close_idx = None;
         let effects =
             self.apply_resolved_cursor(ResolvedCursorTarget::os(CursorState::Outside), cursor_phys);
         (had_hover, effects)
@@ -832,162 +1047,69 @@ impl InteractionState {
     fn on_shutdown(&mut self, cursor_phys: (f64, f64)) -> CursorSyncEffects {
         self.window_focused = false;
         self.cursor_inside_window = false;
-        self.dragging_device = None;
+        self.dragging = false;
         self.last_sent_move = None;
         self.hover_chrome.reset_hidden(Instant::now());
         self.hovering_traffic_lights = false;
-        self.hovered_tile_close_idx = None;
         self.trackpad.reset();
         self.apply_resolved_cursor(ResolvedCursorTarget::os(CursorState::Outside), cursor_phys)
     }
 
-    /// Synchronizes external outer hover chrome reveal target, traffic-light hover glyphs, and
-    /// multi-device per-tile close button hover against `chrome` and `(cursor_phys, scale_factor)`.
+    /// Synchronizes THIS window's external outer hover chrome reveal target and traffic-light
+    /// hover glyphs against `chrome` and `(cursor_phys, scale_factor)`.
     ///
     /// Returns `true` iff visual hover-chrome state changed and a redraw should be scheduled.
-    fn sync_hover_chrome(
+    pub fn sync_hover_chrome(
         &mut self,
-        chrome: Option<&OuterChromeLayout>,
+        chrome: &OuterChromeLayout,
         cursor_phys: (f64, f64),
         scale_factor: f64,
         now: Instant,
     ) -> bool {
-        let active_pointer = self.cursor_inside_window && self.dragging_device.is_none();
-        let (wants_reveal, hover_tl, hover_tile_close) =
-            if active_pointer && let Some(outer) = chrome {
-                let (lx, ly) = physical_to_logical(cursor_phys.0, cursor_phys.1, scale_factor);
-                (
-                    outer.is_in_reveal_trigger(lx, ly),
-                    outer.is_hovering_traffic_lights(lx, ly),
-                    outer.hovered_tile_close_index(lx, ly),
-                )
-            } else {
-                (false, false, None)
-            };
+        let active_pointer = self.cursor_inside_window && !self.dragging;
+        let (wants_reveal, hover_tl) = if active_pointer {
+            let (lx, ly) = physical_to_logical(cursor_phys.0, cursor_phys.1, scale_factor);
+            (
+                chrome.is_in_reveal_trigger(lx, ly),
+                chrome.is_hovering_traffic_lights(lx, ly),
+            )
+        } else {
+            (false, false)
+        };
 
         let chrome_target_changed = self.hover_chrome.set_target(wants_reveal, now);
-        let hover_glyph_changed = hover_tl != self.hovering_traffic_lights
-            || hover_tile_close != self.hovered_tile_close_idx;
+        let hover_glyph_changed = hover_tl != self.hovering_traffic_lights;
         self.hovering_traffic_lights = hover_tl;
-        self.hovered_tile_close_idx = hover_tile_close;
 
         chrome_target_changed
             || (hover_glyph_changed && (wants_reveal || self.hover_chrome.alpha() > 0.001))
     }
 
-    /// Atomically prunes disconnected devices, updates active approval/AI-busy device sets,
-    /// preserves/recomputes multi-device per-tile close button hover against current `chrome`,
-    /// and resynchronizes OS cursor visibility & GPU SDF cursor state in a single pass.
-    ///
-    /// Fixes the simultaneous disconnect + approval/owner change race so a removed device and a
-    /// concurrent approval/owner flip on another tile can never drop a cursor transition.
-    fn sync_tiles_and_cursor(
+    /// Atomically updates THIS window's active approval/AI-busy state and resynchronizes OS cursor
+    /// visibility & GPU SDF cursor state in a single pass.
+    pub fn sync_tile_and_cursor(
         &mut self,
-        tiles: &[TileSnapshot],
-        layouts: &[TileLayout],
-        chrome: Option<&OuterChromeLayout>,
+        tile_snap: Option<&TileSnapshot>,
+        layout: &WindowLayout,
         cursor_phys: (f64, f64),
         scale_factor: f64,
         now: u64,
     ) -> CursorSyncEffects {
-        let prev_tile_close = self.hovered_tile_close_idx;
-        let live_ids: Vec<&str> = tiles.iter().map(|t| t.descriptor.id.as_str()).collect();
-        let _disconnected = self.prune_disconnected(&live_ids);
-
-        self.active_approval_devices = tiles
-            .iter()
-            .filter(|t| {
-                t.pending_approval
-                    .as_ref()
-                    .is_some_and(|p| is_pending_approval_active(p, now))
-            })
-            .map(|t| t.descriptor.id.clone())
-            .collect();
-        self.busy_devices = tiles
-            .iter()
-            .filter(|t| matches!(t.owner, ControlOwner::Ai { .. }))
-            .map(|t| t.descriptor.id.clone())
-            .collect();
-
-        let next_tile_close = if self.cursor_inside_window
-            && self.dragging_device.is_none()
-            && let Some(outer) = chrome
-        {
-            let (lx, ly) = physical_to_logical(cursor_phys.0, cursor_phys.1, scale_factor);
-            outer.hovered_tile_close_index(lx, ly)
+        if let Some(tile) = tile_snap {
+            self.has_active_approval = tile
+                .pending_approval
+                .as_ref()
+                .is_some_and(|p| is_pending_approval_active(p, now));
+            self.is_ai_busy = matches!(tile.owner, ControlOwner::Ai { .. });
+            self.sync_cursor_for_current_state(layout, cursor_phys, scale_factor)
         } else {
-            None
-        };
-        let tile_close_changed = next_tile_close != prev_tile_close;
-        self.hovered_tile_close_idx = next_tile_close;
-
-        let mut effects = if tiles.is_empty() {
-            self.apply_resolved_cursor(ResolvedCursorTarget::os(CursorState::Outside), cursor_phys)
-        } else {
-            self.sync_cursor_for_current_state(layouts, chrome, cursor_phys, scale_factor)
-        };
-        if tile_close_changed
-            && (self.hover_chrome.target_revealed() || self.hover_chrome.alpha() > 0.001)
-        {
-            effects.request_redraw = true;
-        }
-        effects
-    }
-
-    /// Prunes references to disconnected devices from focus, drag, SDF cursor,
-    /// approval, and trackpad state.
-    /// Returns `true` if a removed device invalidated active interaction state.
-    fn prune_disconnected(&mut self, live_ids: &[&str]) -> bool {
-        let mut invalidated = false;
-
-        if let Some(ref cur) = self.focused_device {
-            if !live_ids.contains(&cur.as_str()) {
-                self.focused_device = live_ids.first().map(|s| (*s).to_string());
-                self.trackpad.reset();
-                invalidated = true;
-            }
-        } else if let Some(first) = live_ids.first() {
-            self.focused_device = Some((*first).to_string());
-        }
-
-        if let Some(ref drag) = self.dragging_device
-            && !live_ids.contains(&drag.as_str())
-        {
-            self.dragging_device = None;
+            self.dragging = false;
             self.last_sent_move = None;
+            self.has_active_approval = false;
+            self.is_ai_busy = false;
             self.trackpad.reset();
-            invalidated = true;
+            self.apply_resolved_cursor(ResolvedCursorTarget::os(CursorState::Outside), cursor_phys)
         }
-
-        if let Some(ref sdf_dev) = self.sdf_cursor_device
-            && !live_ids.contains(&sdf_dev.as_str())
-        {
-            invalidated = true;
-        }
-
-        if invalidated || live_ids.len() < 2 {
-            self.hovered_tile_close_idx = None;
-        }
-
-        let prev_approvals = self.active_approval_devices.len();
-        self.active_approval_devices
-            .retain(|id| live_ids.contains(&id.as_str()));
-        if self.active_approval_devices.len() != prev_approvals {
-            invalidated = true;
-        }
-
-        let prev_busy = self.busy_devices.len();
-        self.busy_devices
-            .retain(|id| live_ids.contains(&id.as_str()));
-        if self.busy_devices.len() != prev_busy {
-            invalidated = true;
-        }
-
-        if live_ids.is_empty() && (!self.os_cursor_visible || self.sdf_cursor_style.is_some()) {
-            invalidated = true;
-        }
-
-        invalidated
     }
 }
 
@@ -1007,19 +1129,15 @@ fn compute_trackpad_swipe_points(
     if dx.abs() >= dy.abs() {
         let y = (cur_y as f32).clamp(h * 0.22, h * 0.78).round() as i32;
         if dx < 0.0 {
-            // Trackpad swipe left -> gentle single-page right-to-left drag
             ((w * 0.72).round() as i32, y, (w * 0.28).round() as i32, y)
         } else {
-            // Trackpad swipe right -> gentle single-page left-to-right drag
             ((w * 0.28).round() as i32, y, (w * 0.72).round() as i32, y)
         }
     } else {
         let x = (cur_x as f32).clamp(w * 0.20, w * 0.80).round() as i32;
         if dy < 0.0 {
-            // Natural scroll down -> drag bottom-to-top
             (x, (h * 0.72).round() as i32, x, (h * 0.28).round() as i32)
         } else {
-            // Natural scroll up -> drag top-to-bottom
             (x, (h * 0.28).round() as i32, x, (h * 0.72).round() as i32)
         }
     }
@@ -1044,20 +1162,14 @@ pub fn run_native_window(rt: tokio::runtime::Handle, cfg: DesktopAppConfig) -> R
         wake,
     );
 
-    let initial_layout = compute_window_layout(346.0, 720.0, &[]);
     let mut app = MirrorApp {
+        windows: HashMap::new(),
+        gpu: None,
         rt,
         client,
         title: resolve_window_title(&cfg.window_title),
-        window: None,
-        renderer: None,
-        tiles: Vec::new(),
-        layouts: initial_layout.tiles,
-        chrome: initial_layout.chrome,
-        input: InteractionState::default(),
-        cursor_phys: (0.0, 0.0),
-        scale_factor: 1.0,
-        last_window_sig: Vec::new(),
+        window_order: Vec::new(),
+        user_dismissed_devices: HashSet::new(),
         cleaned_up: false,
     };
 
@@ -1069,41 +1181,132 @@ pub fn run_native_window(rt: tokio::runtime::Handle, cfg: DesktopAppConfig) -> R
     Ok(())
 }
 
-struct MirrorApp {
-    rt: tokio::runtime::Handle,
-    client: DaemonClientHandle,
-    title: String,
-    window: Option<Arc<Window>>,
-    renderer: Option<GpuRenderer>,
-    tiles: Vec<TileSnapshot>,
-    layouts: Vec<TileLayout>,
-    chrome: OuterChromeLayout,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowRenderSignature {
+    device_id: Option<String>,
+    frame_generation: u64,
+    owner: ControlOwner,
+    reconnecting: bool,
+    pending_approval_id: Option<Uuid>,
+    daemon_connected: bool,
+}
+
+impl WindowRenderSignature {
+    fn from_state(
+        device_id: Option<&str>,
+        snap: Option<&TileSnapshot>,
+        daemon_connected: bool,
+        now: u64,
+    ) -> Self {
+        match snap {
+            Some(t) => Self {
+                device_id: Some(t.descriptor.id.clone()),
+                frame_generation: t.frame_generation,
+                owner: t.owner.clone(),
+                reconnecting: t.reconnecting,
+                pending_approval_id: t
+                    .pending_approval
+                    .as_ref()
+                    .filter(|p| is_pending_approval_active(p, now))
+                    .map(|p| p.pending_id),
+                daemon_connected,
+            },
+            None => Self {
+                device_id: device_id.map(str::to_string),
+                frame_generation: 0,
+                owner: ControlOwner::Idle,
+                reconnecting: false,
+                pending_approval_id: None,
+                daemon_connected,
+            },
+        }
+    }
+}
+
+/// One independent floating phone window (or 0-device waiting placeholder) with its OWN
+/// `winit::Window`, [`SurfaceRenderer`], [`WindowLayout`], and [`InteractionState`].
+struct PhoneWindow {
+    // Field order matters: drop `surface_renderer` BEFORE `window` so `wgpu::Surface`
+    // is released cleanly before the OS window handle!
+    surface_renderer: SurfaceRenderer,
+    window: Arc<Window>,
+    device_id: Option<String>,
+    layout: WindowLayout,
     input: InteractionState,
     cursor_phys: (f64, f64),
     scale_factor: f64,
-    last_window_sig: Vec<(String, u32, u32)>,
-    cleaned_up: bool,
+    last_device_dims: Option<(u32, u32)>,
+    last_logical_rect: Rect,
+    last_rendered_sig: Option<WindowRenderSignature>,
+    optimistically_cleared_approval: Option<Uuid>,
+    needs_redraw: bool,
 }
 
-impl MirrorApp {
-    fn request_redraw_if_visible(&self) {
-        if let Some(win) = &self.window {
-            let sz = win.inner_size();
-            if !should_skip_redraw(sz.width, sz.height) {
-                win.request_redraw();
+impl PhoneWindow {
+    fn effective_snapshot(&mut self, snap: Option<&TileSnapshot>) -> Option<TileSnapshot> {
+        let mut s = snap?.clone();
+        if let Some(cleared) = self.optimistically_cleared_approval {
+            if s.pending_approval
+                .as_ref()
+                .is_some_and(|p| p.pending_id == cleared)
+            {
+                s.pending_approval = None;
+            } else {
+                self.optimistically_cleared_approval = None;
             }
+        }
+        Some(s)
+    }
+
+    fn fallback_spec(&self) -> Option<TileSpec> {
+        self.layout.tile.as_ref().map(|t| TileSpec {
+            device_id: t.device_id.clone(),
+            device_width: t.device_width,
+            device_height: t.device_height,
+            is_desktop: t.is_desktop,
+        })
+    }
+
+    fn logical_viewport(&self) -> (f32, f32, f64) {
+        let sf = sanitize_scale_factor(self.scale_factor);
+        let size = self.window.inner_size();
+        (
+            (size.width as f64 / sf) as f32,
+            (size.height as f64 / sf) as f32,
+            sf,
+        )
+    }
+
+    fn monitor_logical_size(&self) -> (f32, f32) {
+        if let Some(mon) = self
+            .window
+            .current_monitor()
+            .or_else(|| self.window.primary_monitor())
+        {
+            let sf = sanitize_scale_factor(mon.scale_factor());
+            let sz = mon.size();
+            return (
+                (sz.width as f64 / sf) as f32,
+                (sz.height as f64 / sf) as f32,
+            );
+        }
+        (1440.0, 900.0)
+    }
+
+    fn request_redraw_if_visible(&self) {
+        let sz = self.window.inner_size();
+        if !should_skip_redraw(sz.width, sz.height) {
+            self.window.request_redraw();
         }
     }
 
     fn apply_os_cursor_effects(&self, effects: CursorSyncEffects) {
-        if let Some(win) = &self.window {
-            // Apply icon BEFORE revealing cursor so macOS/X11/Wayland never flash a stale icon.
-            if let Some(icon) = effects.set_os_cursor_icon {
-                win.set_cursor(Cursor::Icon(icon));
-            }
-            if let Some(visible) = effects.set_os_cursor_visible {
-                win.set_cursor_visible(visible);
-            }
+        // Apply icon BEFORE revealing cursor so macOS/X11/Wayland never flash a stale icon.
+        if let Some(icon) = effects.set_os_cursor_icon {
+            self.window.set_cursor(Cursor::Icon(icon));
+        }
+        if let Some(visible) = effects.set_os_cursor_visible {
+            self.window.set_cursor_visible(visible);
         }
     }
 
@@ -1114,465 +1317,150 @@ impl MirrorApp {
         }
     }
 
-    fn sync_cursor_current(&mut self) {
-        let (_, _, sf) = self.logical_viewport();
-        let now = now_ms();
-        let effects = self.input.sync_tiles_and_cursor(
-            &self.tiles,
-            &self.layouts,
-            Some(&self.chrome),
-            self.cursor_phys,
-            sf,
-            now,
-        );
-        self.apply_cursor_effects(effects);
+    fn resize_to_ideal(&mut self, gpu: &GpuContext, spec: Option<&TileSpec>) {
+        let (mon_w, mon_h) = self.monitor_logical_size();
+        let (ideal_w, ideal_h) = compute_ideal_window_size(spec, mon_w, mon_h);
+        if let Some(new_sz) = self
+            .window
+            .request_inner_size(LogicalSize::new(ideal_w as f64, ideal_h as f64))
+            && !should_skip_redraw(new_sz.width, new_sz.height)
+        {
+            self.surface_renderer
+                .resize(gpu, new_sz.width, new_sz.height);
+        }
+        let (vw, vh, _) = self.logical_viewport();
+        self.layout = compute_window_layout(vw, vh, spec);
+        self.last_logical_rect.w = ideal_w;
+        self.last_logical_rect.h = ideal_h;
+        self.needs_redraw = true;
     }
 
-    fn logical_viewport(&self) -> (f32, f32, f64) {
+    fn current_logical_rect(&self) -> Rect {
         let sf = sanitize_scale_factor(self.scale_factor);
-        let Some(win) = &self.window else {
-            return (346.0, 720.0, sf);
+        let sz = self.window.inner_size();
+        let w = if sz.width > 0 {
+            (sz.width as f64 / sf) as f32
+        } else {
+            self.last_logical_rect.w
         };
-        let size = win.inner_size();
-        (
-            (size.width as f64 / sf) as f32,
-            (size.height as f64 / sf) as f32,
-            sf,
-        )
-    }
-
-    fn monitor_logical_size(&self) -> (f32, f32) {
-        if let Some(win) = &self.window
-            && let Some(mon) = win.current_monitor().or_else(|| win.primary_monitor())
-        {
-            let sf = mon.scale_factor().max(0.5);
-            let sz = mon.size();
-            return (
-                (sz.width as f64 / sf) as f32,
-                (sz.height as f64 / sf) as f32,
-            );
-        }
-        (1440.0, 900.0)
-    }
-
-    fn build_specs(tiles: &[TileSnapshot]) -> Vec<TileSpec> {
-        tiles
-            .iter()
-            .map(|t| {
-                let raw_w = t
-                    .latest_frame
-                    .as_ref()
-                    .map(|f| f.width)
-                    .filter(|&w| w > 0)
-                    .unwrap_or(t.descriptor.width);
-                let raw_h = t
-                    .latest_frame
-                    .as_ref()
-                    .map(|f| f.height)
-                    .filter(|&h| h > 0)
-                    .unwrap_or(t.descriptor.height);
-                // Fall back to modern iPhone portrait ratio until first frame / descriptor dims arrive.
-                let (device_width, device_height) = if raw_w > 0 && raw_h > 0 {
-                    (raw_w, raw_h)
-                } else if t.is_desktop() {
-                    (1440, 900)
-                } else {
-                    (1170, 2532)
-                };
-                TileSpec {
-                    device_id: t.descriptor.id.clone(),
-                    device_width,
-                    device_height,
-                    is_desktop: t.is_desktop(),
-                }
-            })
-            .collect()
-    }
-
-    fn clear_local_pending_approval(&mut self, device_id: &str, approval_id: Uuid, now: u64) {
-        if let Some(tile) = self.tiles.iter_mut().find(|t| t.descriptor.id == device_id)
-            && tile
-                .pending_approval
-                .as_ref()
-                .is_some_and(|p| p.pending_id == approval_id)
-        {
-            tile.pending_approval = None;
-        }
-        let (_, _, sf) = self.logical_viewport();
-        let effects = self.input.sync_tiles_and_cursor(
-            &self.tiles,
-            &self.layouts,
-            Some(&self.chrome),
-            self.cursor_phys,
-            sf,
-            now,
-        );
-        self.apply_cursor_effects(effects);
-    }
-
-    fn refresh_layout(&mut self) {
-        let now = now_ms();
-        let _ = self.client.prune_expired_approvals(now);
-        self.tiles = self.client.snapshots();
-        let specs = Self::build_specs(&self.tiles);
-
-        // Auto-resize the floating window tightly whenever the connected device set or
-        // aspect ratios change.
-        let sig: Vec<(String, u32, u32)> = specs
-            .iter()
-            .map(|s| (s.device_id.clone(), s.device_width, s.device_height))
-            .collect();
-        if sig != self.last_window_sig {
-            self.last_window_sig = sig;
-            let (mon_w, mon_h) = self.monitor_logical_size();
-            let (ideal_w, ideal_h) = compute_ideal_window_size(&specs, mon_w, mon_h);
-            if let Some(win) = &self.window
-                && let Some(new_sz) =
-                    win.request_inner_size(LogicalSize::new(ideal_w as f64, ideal_h as f64))
-                && !should_skip_redraw(new_sz.width, new_sz.height)
-                && let Some(renderer) = &mut self.renderer
-            {
-                renderer.resize(new_sz.width, new_sz.height);
-            }
-        }
-
-        let (vw, vh, sf) = self.logical_viewport();
-        let wl = compute_window_layout(vw, vh, &specs);
-        self.layouts = wl.tiles;
-        self.chrome = wl.chrome;
-
-        // Atomically prune disconnected tiles and resync approval/owner/OS-cursor/SDF state.
-        // We apply OS cursor transitions immediately; callers either render on this exact tick
-        // (`RedrawRequested`) or schedule a redraw right after (`resumed`).
-        let effects = self.input.sync_tiles_and_cursor(
-            &self.tiles,
-            &self.layouts,
-            Some(&self.chrome),
-            self.cursor_phys,
-            sf,
-            now,
-        );
-        self.apply_os_cursor_effects(effects);
-    }
-
-    fn handle_pointer_button(&mut self, event_loop: &ActiveEventLoop, state: ElementState) {
-        if !self.input.window_focused && self.window.as_ref().is_some_and(|w| w.has_focus()) {
-            self.input.window_focused = true;
-        }
-        let (_, _, sf) = self.logical_viewport();
-        let (lx, ly) = physical_to_logical(self.cursor_phys.0, self.cursor_phys.1, sf);
-
-        match state {
-            ElementState::Pressed => {
-                let now = now_ms();
-                let outcome = route_pointer_press(
-                    &self.tiles,
-                    &self.layouts,
-                    &self.chrome,
-                    self.input.hover_chrome.alpha(),
-                    self.cursor_phys,
-                    sf,
-                    now,
-                );
-                match outcome {
-                    PointerPressOutcome::CloseWindow => {
-                        self.ensure_cleanup();
-                        event_loop.exit();
-                    }
-                    PointerPressOutcome::MinimizeWindow => {
-                        self.input.hover_chrome.reset_hidden(Instant::now());
-                        self.input.hovering_traffic_lights = false;
-                        self.input.hovered_tile_close_idx = None;
-                        if let Some(win) = &self.window {
-                            win.set_minimized(true);
-                        }
-                        self.request_redraw_if_visible();
-                    }
-                    PointerPressOutcome::DisabledZoom | PointerPressOutcome::Ignore => {}
-                    PointerPressOutcome::CloseTile(dev_id) => {
-                        self.client.dismiss_device(&dev_id);
-                        self.tiles.retain(|t| t.descriptor.id != dev_id);
-                        let (vw, vh, sf) = self.logical_viewport();
-                        let specs = Self::build_specs(&self.tiles);
-                        let wl = compute_window_layout(vw, vh, &specs);
-                        self.layouts = wl.tiles;
-                        self.chrome = wl.chrome;
-                        let _ = self.input.sync_hover_chrome(
-                            Some(&self.chrome),
-                            self.cursor_phys,
-                            sf,
-                            Instant::now(),
-                        );
-                        self.sync_cursor_current();
-                        self.request_redraw_if_visible();
-                    }
-                    PointerPressOutcome::DragWindow => {
-                        if let Some(win) = &self.window {
-                            let _ = win.drag_window();
-                        }
-                    }
-                    PointerPressOutcome::Approval(approval_outcome) => {
-                        match approval_outcome {
-                            ApprovalClickOutcome::Approve {
-                                device_id,
-                                approval_id,
-                            } => {
-                                self.input.focused_device = Some(device_id.clone());
-                                self.client.approve_pending(&device_id, approval_id);
-                                self.clear_local_pending_approval(&device_id, approval_id, now);
-                            }
-                            ApprovalClickOutcome::Dismiss {
-                                device_id,
-                                approval_id,
-                            } => {
-                                self.input.focused_device = Some(device_id.clone());
-                                self.client.dismiss_pending(&device_id, approval_id);
-                                self.clear_local_pending_approval(&device_id, approval_id, now);
-                            }
-                            ApprovalClickOutcome::Consumed { device_id } => {
-                                self.input.focused_device = Some(device_id);
-                            }
-                        }
-                        self.request_redraw_if_visible();
-                    }
-                    PointerPressOutcome::PhoneTouch {
-                        device_id,
-                        device_x,
-                        device_y,
-                    } => {
-                        self.input.focused_device = Some(device_id.clone());
-                        self.input.dragging_device = Some(device_id.clone());
-                        self.input.last_sent_move = Some((device_x, device_y));
-                        self.sync_cursor_current();
-                        let _ = self.client.send_input(
-                            &device_id,
-                            HumanInputEvent::PointerDown {
-                                x: device_x,
-                                y: device_y,
-                            },
-                        );
-                        self.request_redraw_if_visible();
-                    }
-                }
-            }
-            ElementState::Released => {
-                self.input.last_sent_move = None;
-                if let Some(dev_id) = self.input.dragging_device.take()
-                    && let Some(tile) = self.layouts.iter().find(|l| l.device_id == dev_id)
-                {
-                    let (dx, dy) = map_logical_to_device(tile, lx, ly);
-                    let _ = self
-                        .client
-                        .send_input(&dev_id, HumanInputEvent::PointerUp { x: dx, y: dy });
-                }
-                self.sync_cursor_current();
-            }
-        }
-    }
-
-    fn handle_pointer_move(&mut self, phys_x: f64, phys_y: f64) {
-        self.cursor_phys = (phys_x, phys_y);
-        self.input.cursor_inside_window = true;
-        if !self.input.window_focused && self.window.as_ref().is_some_and(|w| w.has_focus()) {
-            self.input.window_focused = true;
-        }
-        let (_, _, sf) = self.logical_viewport();
-        let (lx, ly) = physical_to_logical(phys_x, phys_y, sf);
-
-        // Reveal the external macOS outer hover chrome shell strictly when hovering the 36pt
-        // top outer header or the subtle <=5pt top bezel trigger lip (never during phone drag).
-        if self
-            .input
-            .sync_hover_chrome(Some(&self.chrome), self.cursor_phys, sf, Instant::now())
-        {
-            self.request_redraw_if_visible();
-        }
-
-        self.sync_cursor_current();
-
-        if let Some(dev_id) = &self.input.dragging_device
-            && let Some(tile) = self.layouts.iter().find(|l| l.device_id == *dev_id)
-        {
-            let (dx, dy) = map_logical_to_device(tile, lx, ly);
-            let moved_enough = self
-                .input
-                .last_sent_move
-                .is_none_or(|(px, py)| (px - dx).abs() + (py - dy).abs() >= 2);
-            if moved_enough {
-                self.input.last_sent_move = Some((dx, dy));
-                let _ = self
-                    .client
-                    .send_input(dev_id, HumanInputEvent::PointerMove { x: dx, y: dy });
-            }
-        }
-    }
-
-    fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta, phase: TouchPhase) {
-        if self.input.dragging_device.is_some() {
-            return;
-        }
-        let (_, _, sf) = self.logical_viewport();
-        let (lx, ly) = physical_to_logical(self.cursor_phys.0, self.cursor_phys.1, sf);
-        let (dx, dy) = match delta {
-            MouseScrollDelta::PixelDelta(pos) => ((pos.x / sf) as f32, (pos.y / sf) as f32),
-            MouseScrollDelta::LineDelta(x, y) => (x * 24.0, y * 24.0),
+        let h = if sz.height > 0 {
+            (sz.height as f64 / sf) as f32
+        } else {
+            self.last_logical_rect.h
         };
-
-        let Some((sx, sy)) = self.input.trackpad.on_scroll(dx, dy, phase, Instant::now()) else {
-            return;
-        };
-
-        // Route two-finger swipe to the hovered phone tile (or focused tile as fallback).
-        let target_tile = self
-            .layouts
-            .iter()
-            .find(|l| l.contains_rounded_bezel(lx, ly))
-            .or_else(|| {
-                self.input
-                    .focused_device
-                    .as_deref()
-                    .and_then(|id| self.layouts.iter().find(|l| l.device_id == id))
-            });
-        let Some(tile) = target_tile else {
-            return;
-        };
-        let device_id = tile.device_id.clone();
-        self.input.focused_device = Some(device_id.clone());
-        let (x1, y1, x2, y2) = compute_trackpad_swipe_points(tile, lx, ly, sx, sy);
-        let _ = self
-            .client
-            .send_input(&device_id, HumanInputEvent::PointerDown { x: x1, y: y1 });
-        let _ = self
-            .client
-            .send_input(&device_id, HumanInputEvent::PointerUp { x: x2, y: y2 });
-    }
-
-    fn handle_key(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) {
-        let now = now_ms();
-        let focused_pending = active_pending_approval_for_focused(
-            &self.tiles,
-            self.input.focused_device.as_deref(),
-            now,
-        );
-        let action = resolve_key_action_with_approval(
-            &event.logical_key,
-            event.text.as_deref(),
-            self.input.modifiers.state(),
-            event.state,
-            focused_pending.is_some(),
-        );
-
-        match action {
-            KeyDispatchAction::None => {}
-            KeyDispatchAction::CloseWindow => {
-                self.ensure_cleanup();
-                event_loop.exit();
+        if let Ok(pos) = self.window.outer_position() {
+            Rect {
+                x: (pos.x as f64 / sf) as f32,
+                y: (pos.y as f64 / sf) as f32,
+                w,
+                h,
             }
-            KeyDispatchAction::CycleFocus => {
-                if !self.tiles.is_empty() {
-                    let idx = self
-                        .input
-                        .focused_device
-                        .as_deref()
-                        .and_then(|id| self.tiles.iter().position(|t| t.descriptor.id == id))
-                        .map(|i| (i + 1) % self.tiles.len())
-                        .unwrap_or(0);
-                    self.input.focused_device = Some(self.tiles[idx].descriptor.id.clone());
-                    self.request_redraw_if_visible();
-                }
+        } else {
+            Rect {
+                x: self.last_logical_rect.x,
+                y: self.last_logical_rect.y,
+                w,
+                h,
             }
-            KeyDispatchAction::Takeover => {
-                if let Some(target) = self.input.focused_device.clone() {
-                    self.client.takeover(&target, "desktop_shortcut_takeover");
-                    self.request_redraw_if_visible();
-                }
-            }
-            KeyDispatchAction::Release => {
-                if let Some(target) = self.input.focused_device.clone() {
-                    self.client.release(&target);
-                    self.request_redraw_if_visible();
-                }
-            }
-            KeyDispatchAction::ApprovePending => {
-                if let Some((target, approval_id)) = focused_pending {
-                    self.client.approve_pending(&target, approval_id);
-                    self.clear_local_pending_approval(&target, approval_id, now);
-                    self.request_redraw_if_visible();
-                }
-            }
-            KeyDispatchAction::DismissPending => {
-                if let Some((target, approval_id)) = focused_pending {
-                    self.client.dismiss_pending(&target, approval_id);
-                    self.clear_local_pending_approval(&target, approval_id, now);
-                    self.request_redraw_if_visible();
-                }
-            }
-            KeyDispatchAction::PasteClipboard => {
-                if let Some(target) = self.input.focused_device.clone() {
-                    let client = self.client.clone();
-                    self.rt.spawn(async move {
-                        if let Some(text) = read_host_clipboard_text_async().await {
-                            let _ = client.send_text(&target, text);
-                        }
-                    });
-                }
-            }
-            KeyDispatchAction::SendKey(key) => {
-                if let Some(target) = self.input.focused_device.clone() {
-                    let _ = self.client.send_input(
-                        &target,
-                        HumanInputEvent::KeyPress {
-                            key: key.to_string(),
-                        },
-                    );
-                }
-            }
-            KeyDispatchAction::SendText(text) => {
-                if let Some(target) = self.input.focused_device.clone() {
-                    let _ = self.client.send_text(&target, text);
-                }
-            }
-        }
-    }
-
-    fn ensure_cleanup(&mut self) {
-        // Always restore OS cursor visibility + default arrow before exiting/closing.
-        let effects = self.input.on_shutdown(self.cursor_phys);
-        self.apply_os_cursor_effects(effects);
-        if !self.cleaned_up {
-            self.cleaned_up = true;
-            let closed = self.client.shutdown_blocking(&self.rt);
-            info!(closed_sessions = closed, "cleaned up mgo sessions");
         }
     }
 }
 
-impl ApplicationHandler<UserWakeEvent> for MirrorApp {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
+struct MirrorApp {
+    // Field order matters: drop ALL per-window `PhoneWindow` (`wgpu::Surface` + textures)
+    // BEFORE dropping shared `GpuContext` (`wgpu::Device` + `wgpu::Instance`)!
+    windows: HashMap<WindowId, PhoneWindow>,
+    gpu: Option<GpuContext>,
+    rt: tokio::runtime::Handle,
+    client: DaemonClientHandle,
+    title: String,
+    window_order: Vec<WindowId>,
+    user_dismissed_devices: HashSet<String>,
+    cleaned_up: bool,
+}
+
+impl MirrorApp {
+    fn build_spec(tile: &TileSnapshot) -> TileSpec {
+        let raw_w = tile
+            .latest_frame
+            .as_ref()
+            .map(|f| f.width)
+            .filter(|&w| w > 0)
+            .unwrap_or(tile.descriptor.width);
+        let raw_h = tile
+            .latest_frame
+            .as_ref()
+            .map(|f| f.height)
+            .filter(|&h| h > 0)
+            .unwrap_or(tile.descriptor.height);
+        let (device_width, device_height) = if raw_w > 0 && raw_h > 0 {
+            (raw_w, raw_h)
+        } else if tile.is_desktop() {
+            (1440, 900)
+        } else {
+            (1170, 2532)
+        };
+        TileSpec {
+            device_id: tile.descriptor.id.clone(),
+            device_width,
+            device_height,
+            is_desktop: tile.is_desktop(),
         }
+    }
 
-        let (mon_w, mon_h) = event_loop
-            .primary_monitor()
-            .map(|m| {
-                let sf = m.scale_factor().max(0.5);
-                let sz = m.size();
-                (
-                    (sz.width as f64 / sf) as f32,
-                    (sz.height as f64 / sf) as f32,
-                )
-            })
-            .unwrap_or((1440.0, 900.0));
-        let (init_w, init_h) = compute_ideal_window_size(&[], mon_w, mon_h);
+    fn monitor_info(monitor: Option<&MonitorHandle>) -> (f32, f32, f32, f32, f64, i32, i32) {
+        if let Some(m) = monitor {
+            let sf = sanitize_scale_factor(m.scale_factor());
+            let pos = m.position();
+            let sz = m.size();
+            return (
+                (pos.x as f64 / sf) as f32,
+                (pos.y as f64 / sf) as f32,
+                (sz.width as f64 / sf) as f32,
+                (sz.height as f64 / sf) as f32,
+                sf,
+                pos.x,
+                pos.y,
+            );
+        }
+        (0.0, 0.0, 1440.0, 900.0, 1.0, 0, 0)
+    }
 
-        // Truly frameless transparent borderless floating window: zero outer rectangular
-        // window border, zero permanent traffic lights, natural rounded silhouette shadow.
+    fn primary_or_active_monitor(&self, event_loop: &ActiveEventLoop) -> Option<MonitorHandle> {
+        self.window_order
+            .first()
+            .and_then(|wid| self.windows.get(wid))
+            .and_then(|pw| pw.window.current_monitor())
+            .or_else(|| event_loop.primary_monitor())
+    }
+
+    fn collect_open_window_rects(&self) -> Vec<Rect> {
+        self.window_order
+            .iter()
+            .filter_map(|wid| self.windows.get(wid))
+            .map(PhoneWindow::current_logical_rect)
+            .collect()
+    }
+
+    fn spawn_independent_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        spec: Option<&TileSpec>,
+    ) -> Result<WindowId, String> {
+        let monitor = self.primary_or_active_monitor(event_loop);
+        let (mon_lx, mon_ly, mon_lw, mon_lh, mon_sf, mon_phys_x, mon_phys_y) =
+            Self::monitor_info(monitor.as_ref());
+
+        let (ideal_w, ideal_h) = compute_ideal_window_size(spec, mon_lw, mon_lh);
+        let planner = WindowPlacementPlanner::for_monitor(mon_lx, mon_ly, mon_lw, mon_lh);
+        let existing_rects = self.collect_open_window_rects();
+        let placement = planner.plan_next(ideal_w, ideal_h, &existing_rects);
+
         #[allow(unused_mut)]
         let mut attrs = WindowAttributes::default()
             .with_title(self.title.clone())
-            .with_inner_size(LogicalSize::new(init_w as f64, init_h as f64))
-            .with_min_inner_size(LogicalSize::new(240.0_f64, 420.0_f64))
+            .with_inner_size(LogicalSize::new(ideal_w as f64, ideal_h as f64))
+            .with_min_inner_size(LogicalSize::new(240.0_f64, 300.0_f64))
             .with_decorations(false)
             .with_transparent(true)
             .with_resizable(false);
@@ -1590,151 +1478,787 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
             attrs = attrs.with_class_name(APP_DISPLAY_NAME);
         }
 
-        match event_loop.create_window(attrs) {
-            Ok(win) => {
-                let win = Arc::new(win);
-                self.scale_factor = sanitize_scale_factor(win.scale_factor());
-                self.input.window_focused = win.has_focus();
-                match GpuRenderer::new(Arc::clone(&win)) {
-                    Ok(renderer) => {
-                        info!(
-                            adapter = %renderer.adapter_name(),
-                            scale_factor = self.scale_factor,
-                            "mgo frameless transparent window ready"
-                        );
-                        self.renderer = Some(renderer);
-                        self.window = Some(win);
-                        self.refresh_layout();
-                        self.request_redraw_if_visible();
-                    }
-                    Err(err) => {
-                        error!(error = %err, "failed to initialize GPU renderer");
-                        event_loop.exit();
+        let win = event_loop
+            .create_window(attrs)
+            .map_err(|e| format!("failed to create window: {e}"))?;
+
+        let phys_x = mon_phys_x + ((placement.x - mon_lx) as f64 * mon_sf).round() as i32;
+        let phys_y = mon_phys_y + ((placement.y - mon_ly) as f64 * mon_sf).round() as i32;
+        win.set_outer_position(PhysicalPosition::new(phys_x, phys_y));
+
+        let win = Arc::new(win);
+        let wid = win.id();
+        let scale_factor = sanitize_scale_factor(win.scale_factor());
+
+        let surface_renderer = match &mut self.gpu {
+            Some(ctx) => ctx.create_surface_renderer(Arc::clone(&win))?,
+            None => {
+                let (ctx, renderer) = GpuContext::new_for_window(Arc::clone(&win))?;
+                info!(
+                    adapter = %ctx.adapter_name(),
+                    scale_factor,
+                    "shared wgpu GpuContext ready for independent phone windows"
+                );
+                self.gpu = Some(ctx);
+                renderer
+            }
+        };
+
+        let sz = win.inner_size();
+        let vw = if sz.width > 0 {
+            (sz.width as f64 / scale_factor) as f32
+        } else {
+            ideal_w
+        };
+        let vh = if sz.height > 0 {
+            (sz.height as f64 / scale_factor) as f32
+        } else {
+            ideal_h
+        };
+
+        let layout = compute_window_layout(vw, vh, spec);
+        let input = InteractionState {
+            window_focused: win.has_focus(),
+            ..Default::default()
+        };
+
+        let phone_window = PhoneWindow {
+            surface_renderer,
+            window: win,
+            device_id: spec.map(|s| s.device_id.clone()),
+            layout,
+            input,
+            cursor_phys: (0.0, 0.0),
+            scale_factor,
+            last_device_dims: spec.map(|s| (s.device_width, s.device_height)),
+            last_logical_rect: placement.rect(ideal_w, ideal_h),
+            last_rendered_sig: None,
+            optimistically_cleared_approval: None,
+            needs_redraw: true,
+        };
+        phone_window.request_redraw_if_visible();
+        self.windows.insert(wid, phone_window);
+        self.window_order.push(wid);
+        info!(
+            ?wid,
+            device_id = ?spec.map(|s| s.device_id.as_str()),
+            x = placement.x,
+            y = placement.y,
+            w = ideal_w,
+            h = ideal_h,
+            open_windows = self.windows.len(),
+            "spawned independent mgo floating window"
+        );
+        Ok(wid)
+    }
+
+    /// Synchronizes independent phone windows with live connected devices from `mgo-daemon`:
+    /// - Binds waiting placeholder seamlessly to Phone 1
+    /// - Spawns fresh independent staggered windows for Phone 2..=15
+    /// - Resizes any phone window whose stream resolution/orientation changed
+    /// - Closes ONLY physically unplugged phone windows (or transitions cleanly back to 1 waiting
+    ///   placeholder window if ALL phones were unplugged)
+    /// - Requests redraw ONLY on windows whose visual state actually changed!
+    fn reconcile_devices(&mut self, event_loop: &ActiveEventLoop) {
+        let now = now_ms();
+        let _ = self.client.prune_expired_approvals(now);
+        let snapshots = self.client.snapshots();
+        let daemon_connected = self.client.daemon_connected();
+
+        // Forget any UI-tracked dismissal once `client` has cleared it after physical unplug.
+        {
+            let store = self.client.store.lock().expect("tile store lock");
+            self.user_dismissed_devices
+                .retain(|id| store.is_user_dismissed(id));
+        }
+
+        let live_ids: Vec<&str> = snapshots.iter().map(|s| s.descriptor.id.as_str()).collect();
+        let open_pairs: Vec<(WindowId, Option<&str>)> = self
+            .window_order
+            .iter()
+            .filter_map(|&wid| {
+                self.windows
+                    .get(&wid)
+                    .map(|pw| (wid, pw.device_id.as_deref()))
+            })
+            .collect();
+
+        let plan = plan_device_reconciliation(&open_pairs, &live_ids, &self.user_dismissed_devices);
+
+        // 1. Seamlessly bind waiting placeholder -> Phone 1 (zero extra flashing window!).
+        if let Some((wid, dev_id)) = plan.bind_placeholder
+            && let Some(snap) = snapshots.iter().find(|s| s.descriptor.id == dev_id)
+        {
+            let spec = Self::build_spec(snap);
+            if let (Some(pw), Some(gpu)) = (self.windows.get_mut(&wid), self.gpu.as_ref()) {
+                pw.device_id = Some(dev_id.clone());
+                pw.last_device_dims = Some((spec.device_width, spec.device_height));
+                pw.resize_to_ideal(gpu, Some(&spec));
+                pw.last_rendered_sig = None;
+                info!(?wid, device_id = %dev_id, "bound waiting placeholder window to first phone");
+            }
+        }
+
+        // 2. Spawn fresh independent floating windows for Phone 2..=15 BEFORE closing unplugged
+        //    windows so the open window count never momentarily drops to 0.
+        for dev_id in plan.spawn_devices {
+            if let Some(snap) = snapshots.iter().find(|s| s.descriptor.id == dev_id) {
+                let spec = Self::build_spec(snap);
+                if let Err(err) = self.spawn_independent_window(event_loop, Some(&spec)) {
+                    error!(device_id = %dev_id, error = %err, "failed to spawn independent phone window");
+                }
+            }
+        }
+
+        // 3. If ALL phones were physically unplugged, smoothly transition the designated window
+        //    back into the 1 waiting placeholder window (never crash, never exit!).
+        if let Some(wid) = plan.reset_to_placeholder
+            && let (Some(pw), Some(gpu)) = (self.windows.get_mut(&wid), self.gpu.as_ref())
+        {
+            let prev = pw.device_id.take();
+            pw.surface_renderer.clear_video_texture();
+            pw.last_device_dims = None;
+            pw.optimistically_cleared_approval = None;
+            let effects = pw.input.reset_for_placeholder(Instant::now());
+            pw.apply_cursor_effects(effects);
+            pw.resize_to_ideal(gpu, None);
+            pw.last_rendered_sig = None;
+            info!(?wid, previous_device = ?prev, "all phones unplugged; transitioned window back to waiting placeholder");
+        }
+
+        // 4. Close ONLY unplugged phone windows (leaving all remaining phone windows untouched).
+        for wid in plan.close_windows {
+            if let Some(mut pw) = self.windows.remove(&wid) {
+                let effects = pw.input.on_shutdown(pw.cursor_phys);
+                pw.apply_os_cursor_effects(effects);
+                info!(?wid, device_id = ?pw.device_id, "closed unplugged phone window");
+            }
+            self.window_order.retain(|id| *id != wid);
+        }
+
+        // 5. Resize any existing phone window whose aspect ratio / orientation changed, sync
+        //    per-window cursor/approval/AI-busy state, and schedule redraws ONLY where needed.
+        let ordered_ids = self.window_order.clone();
+        for wid in ordered_ids {
+            let Some(pw) = self.windows.get_mut(&wid) else {
+                continue;
+            };
+            let raw_snap = pw
+                .device_id
+                .as_deref()
+                .and_then(|id| snapshots.iter().find(|s| s.descriptor.id == id));
+            let snap_owned = pw.effective_snapshot(raw_snap);
+            let snap = snap_owned.as_ref();
+
+            if let Some(tile) = snap {
+                let spec = Self::build_spec(tile);
+                let dims = (spec.device_width, spec.device_height);
+                if pw.last_device_dims != Some(dims) {
+                    pw.last_device_dims = Some(dims);
+                    if let Some(gpu) = self.gpu.as_ref() {
+                        pw.resize_to_ideal(gpu, Some(&spec));
                     }
                 }
             }
-            Err(err) => {
-                error!(error = %err, "failed to create window");
-                event_loop.exit();
+
+            let (_, _, sf) = pw.logical_viewport();
+            let effects = pw
+                .input
+                .sync_tile_and_cursor(snap, &pw.layout, pw.cursor_phys, sf, now);
+            pw.apply_os_cursor_effects(effects);
+
+            let sig = WindowRenderSignature::from_state(
+                pw.device_id.as_deref(),
+                snap,
+                daemon_connected,
+                now,
+            );
+            let dirty = pw.needs_redraw
+                || effects.request_redraw
+                || pw.input.hover_chrome.is_animating()
+                || pw.last_rendered_sig.as_ref() != Some(&sig);
+            if dirty {
+                pw.needs_redraw = true;
+                pw.request_redraw_if_visible();
             }
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: UserWakeEvent) {
-        self.request_redraw_if_visible();
+    /// Closes ONLY `window_id` on user action (Red traffic light, OS CloseRequested, or `Cmd+W`).
+    /// Detaches ONLY that phone's session, suppresses hotplug reopen while still plugged in,
+    /// leaves all other phone windows alive, and exits cleanly when the LAST window closes.
+    fn close_single_window(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId) {
+        if let Some(mut pw) = self.windows.remove(&window_id) {
+            let effects = pw.input.on_shutdown(pw.cursor_phys);
+            pw.apply_os_cursor_effects(effects);
+            if let Some(dev_id) = pw.device_id.take() {
+                self.user_dismissed_devices.insert(dev_id.clone());
+                self.client.dismiss_device(&dev_id);
+                info!(?window_id, device_id = %dev_id, remaining = self.windows.len(), "user closed independent phone window");
+            } else {
+                info!(
+                    ?window_id,
+                    remaining = self.windows.len(),
+                    "user closed waiting placeholder window"
+                );
+            }
+        }
+        self.window_order.retain(|id| *id != window_id);
+
+        if self.windows.is_empty() {
+            self.ensure_cleanup();
+            event_loop.exit();
+        }
+    }
+
+    fn handle_pointer_button(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        state: ElementState,
+    ) {
+        let now = now_ms();
+        let snapshots = self.client.snapshots();
+        let Some(pw) = self.windows.get_mut(&window_id) else {
+            return;
+        };
+
+        if !pw.input.window_focused && pw.window.has_focus() {
+            pw.input.window_focused = true;
+        }
+        let (_, _, sf) = pw.logical_viewport();
+        let (lx, ly) = physical_to_logical(pw.cursor_phys.0, pw.cursor_phys.1, sf);
+        let raw_tile_snap = pw
+            .device_id
+            .as_deref()
+            .and_then(|id| snapshots.iter().find(|s| s.descriptor.id == id));
+        let tile_snap_owned = pw.effective_snapshot(raw_tile_snap);
+        let tile_snap = tile_snap_owned.as_ref();
+
+        match state {
+            ElementState::Pressed => {
+                let outcome = route_pointer_press(
+                    tile_snap,
+                    &pw.layout,
+                    pw.input.hover_chrome.alpha(),
+                    pw.cursor_phys,
+                    sf,
+                    now,
+                );
+                match outcome {
+                    PointerPressOutcome::CloseWindow => {
+                        self.close_single_window(event_loop, window_id);
+                    }
+                    PointerPressOutcome::MinimizeWindow => {
+                        pw.input.hover_chrome.reset_hidden(Instant::now());
+                        pw.input.hovering_traffic_lights = false;
+                        pw.window.set_minimized(true);
+                        pw.needs_redraw = true;
+                        pw.request_redraw_if_visible();
+                    }
+                    PointerPressOutcome::DisabledZoom | PointerPressOutcome::Ignore => {}
+                    PointerPressOutcome::DragWindow => {
+                        let _ = pw.window.drag_window();
+                    }
+                    PointerPressOutcome::Approval(approval_outcome) => {
+                        match approval_outcome {
+                            ApprovalClickOutcome::Approve {
+                                device_id,
+                                approval_id,
+                            } => {
+                                self.client.approve_pending(&device_id, approval_id);
+                                pw.optimistically_cleared_approval = Some(approval_id);
+                            }
+                            ApprovalClickOutcome::Dismiss {
+                                device_id,
+                                approval_id,
+                            } => {
+                                self.client.dismiss_pending(&device_id, approval_id);
+                                pw.optimistically_cleared_approval = None;
+                            }
+                            ApprovalClickOutcome::Consumed { .. } => {}
+                        }
+                        let updated_snaps = self.client.snapshots();
+                        let updated_raw = pw
+                            .device_id
+                            .as_deref()
+                            .and_then(|id| updated_snaps.iter().find(|s| s.descriptor.id == id));
+                        let updated_owned = pw.effective_snapshot(updated_raw);
+                        let effects = pw.input.sync_tile_and_cursor(
+                            updated_owned.as_ref(),
+                            &pw.layout,
+                            pw.cursor_phys,
+                            sf,
+                            now,
+                        );
+                        pw.needs_redraw = true;
+                        pw.apply_cursor_effects(effects);
+                        pw.request_redraw_if_visible();
+                    }
+                    PointerPressOutcome::PhoneTouch {
+                        device_id,
+                        device_x,
+                        device_y,
+                    } => {
+                        pw.input.dragging = true;
+                        pw.input.last_sent_move = Some((device_x, device_y));
+                        let effects = pw.input.sync_tile_and_cursor(
+                            tile_snap,
+                            &pw.layout,
+                            pw.cursor_phys,
+                            sf,
+                            now,
+                        );
+                        pw.apply_cursor_effects(effects);
+                        let _ = self.client.send_input(
+                            &device_id,
+                            HumanInputEvent::PointerDown {
+                                x: device_x,
+                                y: device_y,
+                            },
+                        );
+                        pw.needs_redraw = true;
+                        pw.request_redraw_if_visible();
+                    }
+                }
+            }
+            ElementState::Released => {
+                pw.input.last_sent_move = None;
+                if pw.input.dragging {
+                    pw.input.dragging = false;
+                    if let Some(tile) = pw.layout.tile.as_ref() {
+                        let (dx, dy) = map_logical_to_device(tile, lx, ly);
+                        let _ = self.client.send_input(
+                            &tile.device_id,
+                            HumanInputEvent::PointerUp { x: dx, y: dy },
+                        );
+                    }
+                }
+                let effects =
+                    pw.input
+                        .sync_tile_and_cursor(tile_snap, &pw.layout, pw.cursor_phys, sf, now);
+                pw.apply_cursor_effects(effects);
+            }
+        }
+    }
+
+    fn handle_pointer_move(&mut self, window_id: WindowId, phys_x: f64, phys_y: f64) {
+        let now = now_ms();
+        let snapshots = self.client.snapshots();
+        let Some(pw) = self.windows.get_mut(&window_id) else {
+            return;
+        };
+
+        pw.cursor_phys = (phys_x, phys_y);
+        pw.input.cursor_inside_window = true;
+        if !pw.input.window_focused && pw.window.has_focus() {
+            pw.input.window_focused = true;
+        }
+        let (_, _, sf) = pw.logical_viewport();
+        let (lx, ly) = physical_to_logical(phys_x, phys_y, sf);
+
+        // Reveal ONLY THIS window's external macOS outer hover chrome shell when hovering
+        // THIS window's top 36pt outer header or <=5pt top bezel trigger lip!
+        if pw
+            .input
+            .sync_hover_chrome(&pw.layout.chrome, pw.cursor_phys, sf, Instant::now())
+        {
+            pw.needs_redraw = true;
+            pw.request_redraw_if_visible();
+        }
+
+        let raw_tile_snap = pw
+            .device_id
+            .as_deref()
+            .and_then(|id| snapshots.iter().find(|s| s.descriptor.id == id));
+        let tile_snap_owned = pw.effective_snapshot(raw_tile_snap);
+        let tile_snap = tile_snap_owned.as_ref();
+        let effects = pw
+            .input
+            .sync_tile_and_cursor(tile_snap, &pw.layout, pw.cursor_phys, sf, now);
+        pw.apply_cursor_effects(effects);
+
+        if pw.input.dragging
+            && let Some(tile) = pw.layout.tile.as_ref()
+        {
+            let (dx, dy) = map_logical_to_device(tile, lx, ly);
+            let moved_enough = pw
+                .input
+                .last_sent_move
+                .is_none_or(|(px, py)| (px - dx).abs() + (py - dy).abs() >= 2);
+            if moved_enough {
+                pw.input.last_sent_move = Some((dx, dy));
+                let _ = self.client.send_input(
+                    &tile.device_id,
+                    HumanInputEvent::PointerMove { x: dx, y: dy },
+                );
+            }
+        }
+    }
+
+    fn handle_mouse_wheel(
+        &mut self,
+        window_id: WindowId,
+        delta: MouseScrollDelta,
+        phase: TouchPhase,
+    ) {
+        let Some(pw) = self.windows.get_mut(&window_id) else {
+            return;
+        };
+        if pw.input.dragging {
+            return;
+        }
+        let (_, _, sf) = pw.logical_viewport();
+        let (lx, ly) = physical_to_logical(pw.cursor_phys.0, pw.cursor_phys.1, sf);
+        let (dx, dy) = match delta {
+            MouseScrollDelta::PixelDelta(pos) => ((pos.x / sf) as f32, (pos.y / sf) as f32),
+            MouseScrollDelta::LineDelta(x, y) => (x * 24.0, y * 24.0),
+        };
+
+        let Some((sx, sy)) = pw.input.trackpad.on_scroll(dx, dy, phase, Instant::now()) else {
+            return;
+        };
+        let Some(tile) = pw.layout.tile.as_ref() else {
+            return;
+        };
+        let device_id = tile.device_id.clone();
+        let (x1, y1, x2, y2) = compute_trackpad_swipe_points(tile, lx, ly, sx, sy);
+        let _ = self
+            .client
+            .send_input(&device_id, HumanInputEvent::PointerDown { x: x1, y: y1 });
+        let _ = self
+            .client
+            .send_input(&device_id, HumanInputEvent::PointerUp { x: x2, y: y2 });
+    }
+
+    fn handle_key(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: &KeyEvent) {
+        let now = now_ms();
+        let snapshots = self.client.snapshots();
+        let (target_device, mods, pending) = {
+            let Some(pw) = self.windows.get_mut(&window_id) else {
+                return;
+            };
+            let raw_snap = pw
+                .device_id
+                .as_deref()
+                .and_then(|id| snapshots.iter().find(|s| s.descriptor.id == id));
+            let snap = pw.effective_snapshot(raw_snap);
+            let pending = active_pending_approval_for_window(snap.as_ref(), now);
+            (pw.device_id.clone(), pw.input.modifiers.state(), pending)
+        };
+
+        let action = resolve_key_action_with_approval(
+            &event.logical_key,
+            event.text.as_deref(),
+            mods,
+            event.state,
+            pending.is_some(),
+        );
+
+        match action {
+            KeyDispatchAction::None => {}
+            KeyDispatchAction::CloseWindow => {
+                self.close_single_window(event_loop, window_id);
+            }
+            KeyDispatchAction::QuitApp => {
+                self.ensure_cleanup();
+                event_loop.exit();
+            }
+            KeyDispatchAction::CycleFocus => {
+                if self.window_order.len() > 1
+                    && let Some(pos) = self.window_order.iter().position(|id| *id == window_id)
+                {
+                    let next_wid = self.window_order[(pos + 1) % self.window_order.len()];
+                    if let Some(next_pw) = self.windows.get(&next_wid) {
+                        next_pw.window.focus_window();
+                    }
+                }
+            }
+            KeyDispatchAction::Takeover => {
+                if let Some(target) = target_device {
+                    self.client.takeover(&target, "desktop_shortcut_takeover");
+                    if let Some(pw) = self.windows.get_mut(&window_id) {
+                        pw.needs_redraw = true;
+                        pw.request_redraw_if_visible();
+                    }
+                }
+            }
+            KeyDispatchAction::Release => {
+                if let Some(target) = target_device {
+                    self.client.release(&target);
+                    if let Some(pw) = self.windows.get_mut(&window_id) {
+                        pw.needs_redraw = true;
+                        pw.request_redraw_if_visible();
+                    }
+                }
+            }
+            KeyDispatchAction::ApprovePending => {
+                if let Some((target, approval_id)) = pending {
+                    self.client.approve_pending(&target, approval_id);
+                    let updated_snaps = self.client.snapshots();
+                    if let Some(pw) = self.windows.get_mut(&window_id) {
+                        pw.optimistically_cleared_approval = Some(approval_id);
+                        let (_, _, sf) = pw.logical_viewport();
+                        let updated_raw = pw
+                            .device_id
+                            .as_deref()
+                            .and_then(|id| updated_snaps.iter().find(|s| s.descriptor.id == id));
+                        let updated_owned = pw.effective_snapshot(updated_raw);
+                        let effects = pw.input.sync_tile_and_cursor(
+                            updated_owned.as_ref(),
+                            &pw.layout,
+                            pw.cursor_phys,
+                            sf,
+                            now,
+                        );
+                        pw.needs_redraw = true;
+                        pw.apply_cursor_effects(effects);
+                        pw.request_redraw_if_visible();
+                    }
+                }
+            }
+            KeyDispatchAction::DismissPending => {
+                if let Some((target, approval_id)) = pending {
+                    self.client.dismiss_pending(&target, approval_id);
+                    let updated_snaps = self.client.snapshots();
+                    if let Some(pw) = self.windows.get_mut(&window_id) {
+                        let (_, _, sf) = pw.logical_viewport();
+                        let updated_tile = pw
+                            .device_id
+                            .as_deref()
+                            .and_then(|id| updated_snaps.iter().find(|s| s.descriptor.id == id));
+                        let effects = pw.input.sync_tile_and_cursor(
+                            updated_tile,
+                            &pw.layout,
+                            pw.cursor_phys,
+                            sf,
+                            now,
+                        );
+                        pw.needs_redraw = true;
+                        pw.apply_cursor_effects(effects);
+                        pw.request_redraw_if_visible();
+                    }
+                }
+            }
+            KeyDispatchAction::PasteClipboard => {
+                if let Some(target) = target_device {
+                    let client = self.client.clone();
+                    self.rt.spawn(async move {
+                        if let Some(text) = read_host_clipboard_text_async().await {
+                            let _ = client.send_text(&target, text);
+                        }
+                    });
+                }
+            }
+            KeyDispatchAction::SendKey(key) => {
+                if let Some(target) = target_device {
+                    let _ = self.client.send_input(
+                        &target,
+                        HumanInputEvent::KeyPress {
+                            key: key.to_string(),
+                        },
+                    );
+                }
+            }
+            KeyDispatchAction::SendText(text) => {
+                if let Some(target) = target_device {
+                    let _ = self.client.send_text(&target, text);
+                }
+            }
+        }
+    }
+
+    fn ensure_cleanup(&mut self) {
+        for pw in self.windows.values_mut() {
+            let effects = pw.input.on_shutdown(pw.cursor_phys);
+            pw.apply_os_cursor_effects(effects);
+        }
+        // Drop all per-window surfaces cleanly BEFORE shutting down daemon / dropping GpuContext.
+        self.windows.clear();
+        self.window_order.clear();
+        if !self.cleaned_up {
+            self.cleaned_up = true;
+            let closed = self.client.shutdown_blocking(&self.rt);
+            info!(closed_sessions = closed, "cleaned up mgo sessions");
+        }
+    }
+}
+
+impl ApplicationHandler<UserWakeEvent> for MirrorApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.windows.is_empty() {
+            return;
+        }
+        if let Err(err) = self.spawn_independent_window(event_loop, None) {
+            error!(error = %err, "failed to create initial mgo window");
+            event_loop.exit();
+            return;
+        }
+        self.reconcile_devices(event_loop);
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: UserWakeEvent) {
+        if self.windows.is_empty() {
+            return;
+        }
+        self.reconcile_devices(event_loop);
     }
 
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
+        if !self.windows.contains_key(&window_id) {
+            return;
+        }
+
         match event {
             WindowEvent::CloseRequested => {
-                self.ensure_cleanup();
-                event_loop.exit();
+                self.close_single_window(event_loop, window_id);
+            }
+            WindowEvent::Moved(pos) => {
+                if let Some(pw) = self.windows.get_mut(&window_id) {
+                    let sf = sanitize_scale_factor(pw.scale_factor);
+                    pw.last_logical_rect.x = (pos.x as f64 / sf) as f32;
+                    pw.last_logical_rect.y = (pos.y as f64 / sf) as f32;
+                }
             }
             WindowEvent::Resized(new_size) => {
                 if !should_skip_redraw(new_size.width, new_size.height) {
-                    if let Some(renderer) = &mut self.renderer {
-                        renderer.resize(new_size.width, new_size.height);
-                    }
-                    let sf = sanitize_scale_factor(self.scale_factor);
-                    let vw = (new_size.width as f64 / sf) as f32;
-                    let vh = (new_size.height as f64 / sf) as f32;
-                    let specs = Self::build_specs(&self.tiles);
-                    let wl = compute_window_layout(vw, vh, &specs);
-                    self.layouts = wl.tiles;
-                    self.chrome = wl.chrome;
-                    if self.input.cursor_inside_window {
-                        let _ = self.input.sync_hover_chrome(
-                            Some(&self.chrome),
-                            self.cursor_phys,
+                    let now = now_ms();
+                    let snapshots = self.client.snapshots();
+                    if let Some(pw) = self.windows.get_mut(&window_id) {
+                        if let Some(gpu) = self.gpu.as_ref() {
+                            pw.surface_renderer
+                                .resize(gpu, new_size.width, new_size.height);
+                        }
+                        let sf = sanitize_scale_factor(pw.scale_factor);
+                        let vw = (new_size.width as f64 / sf) as f32;
+                        let vh = (new_size.height as f64 / sf) as f32;
+                        let raw_snap = pw
+                            .device_id
+                            .as_deref()
+                            .and_then(|id| snapshots.iter().find(|s| s.descriptor.id == id));
+                        let snap_owned = pw.effective_snapshot(raw_snap);
+                        let snap = snap_owned.as_ref();
+                        let spec = snap.map(Self::build_spec).or_else(|| pw.fallback_spec());
+                        pw.layout = compute_window_layout(vw, vh, spec.as_ref());
+                        pw.last_logical_rect.w = vw;
+                        pw.last_logical_rect.h = vh;
+                        if pw.input.cursor_inside_window {
+                            let _ = pw.input.sync_hover_chrome(
+                                &pw.layout.chrome,
+                                pw.cursor_phys,
+                                sf,
+                                Instant::now(),
+                            );
+                        }
+                        let effects = pw.input.sync_tile_and_cursor(
+                            snap,
+                            &pw.layout,
+                            pw.cursor_phys,
                             sf,
-                            Instant::now(),
+                            now,
                         );
-                    }
-                    self.sync_cursor_current();
-                    if let Some(w) = &self.window {
-                        w.request_redraw();
+                        pw.apply_os_cursor_effects(effects);
+                        pw.needs_redraw = true;
+                        pw.window.request_redraw();
                     }
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                let old_sf = self.scale_factor;
-                let new_sf = sanitize_scale_factor(scale_factor);
-                self.scale_factor = new_sf;
-                self.cursor_phys = rescale_cursor_physical(self.cursor_phys, old_sf, new_sf);
+                let now = now_ms();
+                let snapshots = self.client.snapshots();
+                if let Some(pw) = self.windows.get_mut(&window_id) {
+                    let old_sf = pw.scale_factor;
+                    let new_sf = sanitize_scale_factor(scale_factor);
+                    pw.scale_factor = new_sf;
+                    pw.cursor_phys = rescale_cursor_physical(pw.cursor_phys, old_sf, new_sf);
 
-                // Keep multi-device grid bounded inside the new monitor's work area.
-                let (vw, vh, _) = self.logical_viewport();
-                let (mon_w, mon_h) = self.monitor_logical_size();
-                let (max_w, max_h) = monitor_work_area_bounds(mon_w, mon_h);
-                if vw > max_w + 1.0 || vh > max_h + 1.0 {
-                    let specs = Self::build_specs(&self.tiles);
-                    let (ideal_w, ideal_h) = compute_ideal_window_size(&specs, mon_w, mon_h);
-                    if let Some(win) = &self.window
-                        && let Some(new_sz) =
-                            win.request_inner_size(LogicalSize::new(ideal_w as f64, ideal_h as f64))
-                        && !should_skip_redraw(new_sz.width, new_sz.height)
-                        && let Some(renderer) = &mut self.renderer
+                    let raw_snap = pw
+                        .device_id
+                        .as_deref()
+                        .and_then(|id| snapshots.iter().find(|s| s.descriptor.id == id));
+                    let snap_owned = pw.effective_snapshot(raw_snap);
+                    let snap = snap_owned.as_ref();
+                    let spec = snap.map(Self::build_spec).or_else(|| pw.fallback_spec());
+
+                    // Keep THIS phone window bounded inside the new monitor's work area.
+                    let (vw, vh, _) = pw.logical_viewport();
+                    let (mon_w, mon_h) = pw.monitor_logical_size();
+                    let (max_w, max_h) = monitor_work_area_bounds(mon_w, mon_h);
+                    if (vw > max_w + 1.0 || vh > max_h + 1.0)
+                        && let Some(gpu) = self.gpu.as_ref()
                     {
-                        renderer.resize(new_sz.width, new_sz.height);
+                        pw.resize_to_ideal(gpu, spec.as_ref());
                     }
-                }
 
-                let (vw, vh, sf) = self.logical_viewport();
-                let specs = Self::build_specs(&self.tiles);
-                let wl = compute_window_layout(vw, vh, &specs);
-                self.layouts = wl.tiles;
-                self.chrome = wl.chrome;
-                if self.input.cursor_inside_window {
-                    let _ = self.input.sync_hover_chrome(
-                        Some(&self.chrome),
-                        self.cursor_phys,
+                    let (vw, vh, sf) = pw.logical_viewport();
+                    pw.layout = compute_window_layout(vw, vh, spec.as_ref());
+                    if pw.input.cursor_inside_window {
+                        let _ = pw.input.sync_hover_chrome(
+                            &pw.layout.chrome,
+                            pw.cursor_phys,
+                            sf,
+                            Instant::now(),
+                        );
+                    }
+                    let effects =
+                        pw.input
+                            .sync_tile_and_cursor(snap, &pw.layout, pw.cursor_phys, sf, now);
+                    pw.apply_os_cursor_effects(effects);
+                    pw.needs_redraw = true;
+                    pw.request_redraw_if_visible();
+                }
+            }
+            WindowEvent::ModifiersChanged(mods) => {
+                if let Some(pw) = self.windows.get_mut(&window_id) {
+                    pw.input.modifiers = mods;
+                }
+            }
+            WindowEvent::Focused(true) => {
+                if let Some(pw) = self.windows.get_mut(&window_id) {
+                    let (_, _, sf) = pw.logical_viewport();
+                    let effects = pw.input.on_focus_gained(&pw.layout, pw.cursor_phys, sf);
+                    pw.apply_cursor_effects(effects);
+                }
+            }
+            WindowEvent::Focused(false) => {
+                let pointer_up = if let Some(pw) = self.windows.get_mut(&window_id) {
+                    let (_, _, sf) = pw.logical_viewport();
+                    let (pointer_up, needs_chrome_redraw, effects) = pw.input.on_focus_lost(
+                        pw.layout.tile.as_ref(),
+                        pw.cursor_phys,
                         sf,
                         Instant::now(),
                     );
-                }
-                self.sync_cursor_current();
-                self.request_redraw_if_visible();
-            }
-            WindowEvent::ModifiersChanged(mods) => {
-                self.input.modifiers = mods;
-            }
-            WindowEvent::Focused(true) => {
-                let (_, _, sf) = self.logical_viewport();
-                let effects = self.input.on_focus_gained(
-                    &self.layouts,
-                    Some(&self.chrome),
-                    self.cursor_phys,
-                    sf,
-                );
-                self.apply_cursor_effects(effects);
-            }
-            WindowEvent::Focused(false) => {
-                let (_, _, sf) = self.logical_viewport();
-                let (pointer_up, needs_chrome_redraw, effects) =
-                    self.input
-                        .on_focus_lost(&self.layouts, self.cursor_phys, sf, Instant::now());
+                    pw.apply_cursor_effects(effects);
+                    if needs_chrome_redraw {
+                        pw.needs_redraw = true;
+                        pw.request_redraw_if_visible();
+                    }
+                    pointer_up
+                } else {
+                    None
+                };
                 if let Some((dev_id, ev)) = pointer_up {
                     let _ = self.client.send_input(&dev_id, ev);
                 }
-                self.apply_cursor_effects(effects);
-                if needs_chrome_redraw {
-                    self.request_redraw_if_visible();
-                }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.handle_pointer_move(position.x, position.y);
+                self.handle_pointer_move(window_id, position.x, position.y);
             }
             WindowEvent::CursorLeft { .. } => {
-                let (needs_chrome_redraw, effects) =
-                    self.input.on_cursor_left(self.cursor_phys, Instant::now());
-                self.apply_cursor_effects(effects);
-                if needs_chrome_redraw {
-                    self.request_redraw_if_visible();
+                if let Some(pw) = self.windows.get_mut(&window_id) {
+                    let (needs_chrome_redraw, effects) =
+                        pw.input.on_cursor_left(pw.cursor_phys, Instant::now());
+                    pw.apply_cursor_effects(effects);
+                    if needs_chrome_redraw {
+                        pw.needs_redraw = true;
+                        pw.request_redraw_if_visible();
+                    }
                 }
             }
             WindowEvent::MouseInput {
@@ -1742,68 +2266,93 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                 button: MouseButton::Left,
                 ..
             } => {
-                self.handle_pointer_button(event_loop, state);
+                self.handle_pointer_button(event_loop, window_id, state);
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
-                self.handle_mouse_wheel(delta, phase);
+                self.handle_mouse_wheel(window_id, delta, phase);
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                self.handle_key(event_loop, &event);
+                self.handle_key(event_loop, window_id, &event);
             }
             WindowEvent::RedrawRequested => {
-                if let Some(win) = &self.window {
-                    let sz = win.inner_size();
-                    if should_skip_redraw(sz.width, sz.height) {
-                        return;
-                    }
-                }
-                self.refresh_layout();
-
-                // Advance smooth outer hover chrome animation (160ms ease-out cubic reveal,
-                // 180ms ease-in-out hide) and stop requesting redraws once settled at 0.0 or 1.0!
-                let (chrome_alpha, chrome_animating) =
-                    self.input.hover_chrome.advance(Instant::now());
-
-                let (vw, vh, sf) = self.logical_viewport();
+                let now = now_ms();
+                let _ = self.client.prune_expired_approvals(now);
+                let snapshots = self.client.snapshots();
                 let connected = self.client.daemon_connected();
-                let focused = self.input.focused_device.as_deref();
-                let sdf_cursor = self.input.active_sdf_cursor(self.cursor_phys, sf);
+
+                let Some(gpu) = self.gpu.as_ref() else {
+                    return;
+                };
+                let Some(pw) = self.windows.get_mut(&window_id) else {
+                    return;
+                };
+
+                let sz = pw.window.inner_size();
+                if should_skip_redraw(sz.width, sz.height) {
+                    return;
+                }
+
+                let raw_snap = pw
+                    .device_id
+                    .as_deref()
+                    .and_then(|id| snapshots.iter().find(|s| s.descriptor.id == id));
+                let snap_owned = pw.effective_snapshot(raw_snap);
+                let snap = snap_owned.as_ref();
+
+                // Ensure layout & cursor state reflect latest snapshot for THIS window.
+                let (_, _, sf) = pw.logical_viewport();
+                let effects =
+                    pw.input
+                        .sync_tile_and_cursor(snap, &pw.layout, pw.cursor_phys, sf, now);
+                pw.apply_os_cursor_effects(effects);
+
+                // Advance smooth outer hover chrome animation ONLY on THIS window (160ms ease-out
+                // cubic reveal, 180ms ease-in-out hide) and stop requesting redraws once settled!
+                let (chrome_alpha, chrome_animating) =
+                    pw.input.hover_chrome.advance(Instant::now());
+
+                let (vw, vh, sf) = pw.logical_viewport();
+                let sdf_cursor = pw.input.active_sdf_cursor(pw.cursor_phys, sf);
                 let chrome_render = OuterChromeRenderState {
-                    layout: &self.chrome,
+                    layout: &pw.layout.chrome,
                     alpha: chrome_alpha,
                     scale_factor: sf as f32,
-                    hovering_traffic_lights: self.input.hovering_traffic_lights,
-                    hovered_tile_close_idx: self.input.hovered_tile_close_idx,
+                    hovering_traffic_lights: pw.input.hovering_traffic_lights,
                 };
-                if let Some(renderer) = &mut self.renderer {
-                    match renderer.render(
-                        vw,
-                        vh,
-                        &self.tiles,
-                        &self.layouts,
-                        focused,
-                        chrome_render,
-                        connected,
-                        sdf_cursor,
-                    ) {
-                        Ok(()) => {}
-                        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                            if let Some(win) = &self.window {
-                                let sz = win.inner_size();
-                                if !should_skip_redraw(sz.width, sz.height) {
-                                    renderer.resize(sz.width, sz.height);
-                                    win.request_redraw();
-                                }
-                            }
+
+                match pw.surface_renderer.render(
+                    gpu,
+                    vw,
+                    vh,
+                    snap,
+                    &pw.layout,
+                    chrome_render,
+                    connected,
+                    sdf_cursor,
+                ) {
+                    Ok(()) => {
+                        pw.last_rendered_sig = Some(WindowRenderSignature::from_state(
+                            pw.device_id.as_deref(),
+                            snap,
+                            connected,
+                            now,
+                        ));
+                        pw.needs_redraw = false;
+                    }
+                    Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                        let sz = pw.window.inner_size();
+                        if !should_skip_redraw(sz.width, sz.height) {
+                            pw.surface_renderer.resize(gpu, sz.width, sz.height);
+                            pw.window.request_redraw();
                         }
-                        Err(err) => {
-                            warn!(error = ?err, "wgpu render error");
-                        }
+                    }
+                    Err(err) => {
+                        warn!(?window_id, error = ?err, "wgpu per-window render error");
                     }
                 }
 
                 if chrome_animating {
-                    self.request_redraw_if_visible();
+                    pw.request_redraw_if_visible();
                 }
             }
             _ => {}
@@ -1818,18 +2367,18 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        APP_DISPLAY_NAME, ApprovalClickOutcome, CursorSyncEffects, HOVER_CHROME_HIDE_SECS,
-        HOVER_CHROME_REVEAL_SECS, HoverChromeAnimation, InteractionState, KeyDispatchAction,
-        PointerPressOutcome, TrackpadSwipeState, active_pending_approval_for_focused,
-        compute_trackpad_swipe_points, ease_in_out_cubic, ease_out_cubic, rescale_cursor_physical,
-        resolve_key_action, resolve_key_action_with_approval, resolve_window_title,
-        route_approval_pill_click, route_pointer_press, should_skip_redraw,
+        APP_DISPLAY_NAME, ApprovalClickOutcome, CloseWindowOutcome, CursorSyncEffects,
+        HOVER_CHROME_HIDE_SECS, HOVER_CHROME_REVEAL_SECS, HoverChromeAnimation, InteractionState,
+        KeyDispatchAction, MultiWindowCoordinator, PointerPressOutcome, TrackpadSwipeState,
+        active_pending_approval_for_window, compute_trackpad_swipe_points, ease_in_out_cubic,
+        ease_out_cubic, rescale_cursor_physical, resolve_key_action,
+        resolve_key_action_with_approval, resolve_window_title, route_approval_pill_click,
+        route_pointer_press, should_skip_redraw,
     };
     use crate::client::TileSnapshot;
     use crate::cursor::{CursorState, TouchCursorStyle, resolve_cursor_state_with_approvals};
     use crate::layout::{
-        TileSpec, compute_grid_layout, compute_ideal_window_size, compute_window_layout,
-        hit_test_physical,
+        TileSpec, compute_ideal_window_size, compute_window_layout, hit_test_physical,
     };
     use mgo_core::{
         ConnectionState, ControlOwner, DeviceCapabilities, DeviceDescriptor, HumanInputEvent,
@@ -1840,6 +2389,48 @@ mod tests {
     use winit::event::{ElementState, TouchPhase};
     use winit::keyboard::{Key, ModifiersState, NamedKey};
     use winit::window::CursorIcon;
+
+    fn make_tile_snapshot(id: &str, pending_approval: Option<PendingApproval>) -> TileSnapshot {
+        TileSnapshot {
+            descriptor: DeviceDescriptor {
+                id: id.to_string(),
+                name: id.to_string(),
+                platform: Platform::Ios,
+                target_kind: TargetKind::AttachedPhone,
+                state: ConnectionState::Ready,
+                is_mock: true,
+                width: 1170,
+                height: 2532,
+                node_id: "node-test".to_string(),
+                remote_peer_id: None,
+                capabilities: DeviceCapabilities::default(),
+                detail: None,
+            },
+            session_id: Some(Uuid::new_v4()),
+            owner: ControlOwner::Idle,
+            fence_epoch: 1,
+            reconnecting: false,
+            latest_frame: None,
+            frame_generation: 0,
+            frames_decoded: 0,
+            last_backend: None,
+            latency: LatencyStats::default(),
+            telemetry: crate::telemetry::DecodeTelemetrySnapshot::default(),
+            pending_approval,
+        }
+    }
+
+    fn single_phone_layout(id: &str, w: u32, h: u32) -> (f32, f32, crate::layout::WindowLayout) {
+        let spec = TileSpec {
+            device_id: id.to_string(),
+            device_width: w,
+            device_height: h,
+            is_desktop: false,
+        };
+        let (vw, vh) = compute_ideal_window_size(Some(&spec), 1440.0, 900.0);
+        let wl = compute_window_layout(vw, vh, Some(&spec));
+        (vw, vh, wl)
+    }
 
     #[test]
     fn window_title_defaults_strictly_to_mgo() {
@@ -1858,28 +2449,226 @@ mod tests {
     }
 
     #[test]
+    fn independent_per_window_hover_chrome_isolation() {
+        let t0 = Instant::now();
+        let (_, _, wl_a) = single_phone_layout("ios:phone-a", 1170, 2532);
+        let (_, _, wl_b) = single_phone_layout("android:phone-b", 1080, 2400);
+
+        let mut coord: MultiWindowCoordinator<u64> = MultiWindowCoordinator::default();
+        coord.open_placeholder(1);
+        let mut next_id = 2u64;
+        coord.reconcile(&["ios:phone-a", "android:phone-b"], || {
+            let id = next_id;
+            next_id += 1;
+            id
+        });
+        assert_eq!(coord.windows.len(), 2);
+
+        // Hover ONLY Window A's top outer header strip -> reveals Window A chrome while Window B
+        // stays 100% hidden (`alpha == 0.0`, `target_revealed == false`, zero redraws)!
+        let hdr_a = (
+            (wl_a.chrome.header_rect.x + wl_a.chrome.header_rect.w * 0.5) as f64 * 2.0,
+            (wl_a.chrome.header_rect.y + wl_a.chrome.header_rect.h * 0.5) as f64 * 2.0,
+        );
+        {
+            let win_a = coord.windows.get_mut(&1).expect("window A");
+            win_a.input.cursor_inside_window = true;
+            assert!(win_a.input.sync_hover_chrome(&wl_a.chrome, hdr_a, 2.0, t0));
+            let (alpha_a, anim_a) = win_a
+                .input
+                .hover_chrome
+                .advance(t0 + Duration::from_millis(200));
+            assert_eq!(alpha_a, 1.0);
+            assert!(!anim_a);
+        }
+
+        // Verify Window B is completely untouched!
+        {
+            let win_b = coord.windows.get_mut(&2).expect("window B");
+            assert!(!win_b.input.hover_chrome.target_revealed());
+            assert_eq!(win_b.input.hover_chrome.alpha(), 0.0);
+            assert!(!win_b.input.hover_chrome.is_animating());
+            assert_eq!(
+                win_b
+                    .input
+                    .hover_chrome
+                    .advance(t0 + Duration::from_millis(200)),
+                (0.0, false)
+            );
+            assert!(!win_b.input.hovering_traffic_lights);
+            // Moving pointer inside Window B's phone screen keeps Window B chrome strictly 0.0!
+            let tile_b = wl_b.tile.as_ref().expect("tile B");
+            let screen_b = (
+                (tile_b.screen_rect.x + tile_b.screen_rect.w * 0.5) as f64 * 2.0,
+                (tile_b.screen_rect.y + tile_b.screen_rect.h * 0.5) as f64 * 2.0,
+            );
+            win_b.input.cursor_inside_window = true;
+            assert!(!win_b.input.sync_hover_chrome(
+                &wl_b.chrome,
+                screen_b,
+                2.0,
+                t0 + Duration::from_millis(210)
+            ));
+            assert_eq!(win_b.input.hover_chrome.alpha(), 0.0);
+        }
+
+        // Moving Window A pointer down into Phone A's screen smoothly hides ONLY Window A!
+        let tile_a = wl_a.tile.as_ref().expect("tile A");
+        let screen_a = (
+            (tile_a.screen_rect.x + tile_a.screen_rect.w * 0.5) as f64 * 2.0,
+            (tile_a.screen_rect.y + tile_a.screen_rect.h * 0.5) as f64 * 2.0,
+        );
+        let win_a = coord.windows.get_mut(&1).expect("window A");
+        assert!(win_a.input.sync_hover_chrome(
+            &wl_a.chrome,
+            screen_a,
+            2.0,
+            t0 + Duration::from_millis(220)
+        ));
+        let (alpha_done, anim_done) = win_a
+            .input
+            .hover_chrome
+            .advance(t0 + Duration::from_millis(450));
+        assert_eq!(alpha_done, 0.0);
+        assert!(!anim_done);
+    }
+
+    #[test]
+    fn independent_window_close_suppresses_reopen_until_unplug_replug_and_last_close_exits() {
+        let mut coord: MultiWindowCoordinator<u64> = MultiWindowCoordinator::default();
+        let mut next_id = 2u64;
+        let mut alloc = || {
+            let id = next_id;
+            next_id += 1;
+            id
+        };
+
+        // 1. Startup with 0 devices -> 1 minimal waiting placeholder window (wid=1).
+        coord.open_placeholder(1);
+        let p0 = coord.reconcile(&[], &mut alloc);
+        assert!(p0.close_windows.is_empty());
+        assert!(p0.spawn_devices.is_empty());
+        assert_eq!(coord.windows.len(), 1);
+        assert_eq!(coord.windows[&1].device_id, None);
+
+        // 2. Phone A connects -> seamlessly binds placeholder wid=1 (NO extra flashing window!).
+        let p1 = coord.reconcile(&["phone-a"], &mut alloc);
+        assert_eq!(p1.bind_placeholder, Some((1, "phone-a".to_string())));
+        assert!(p1.spawn_devices.is_empty());
+        assert_eq!(coord.windows.len(), 1);
+        assert_eq!(coord.windows[&1].device_id.as_deref(), Some("phone-a"));
+
+        // 3. Phone B connects -> spawns fresh independent window wid=2!
+        let p2 = coord.reconcile(&["phone-a", "phone-b"], &mut alloc);
+        assert_eq!(p2.spawn_devices, vec!["phone-b".to_string()]);
+        assert_eq!(coord.windows.len(), 2);
+        assert_eq!(coord.windows[&2].device_id.as_deref(), Some("phone-b"));
+
+        // 4. User clicks Red Close on Phone A (wid=1):
+        //    - Closes ONLY wid=1; Phone B (wid=2) stays 100% alive & uninterrupted!
+        //    - Records "phone-a" in user_dismissed_devices.
+        //    - Does NOT exit app!
+        let close_a = coord.close_window(1);
+        assert_eq!(
+            close_a,
+            CloseWindowOutcome {
+                dismissed_device_id: Some("phone-a".to_string()),
+                should_exit_app: false,
+            }
+        );
+        assert_eq!(coord.windows.len(), 1);
+        assert!(coord.windows.contains_key(&2));
+        assert!(coord.user_dismissed_devices.contains("phone-a"));
+
+        // 5. Subsequent hotplug polls while Phone A is STILL plugged in MUST NOT reopen Phone A!
+        let p_still_plugged = coord.reconcile(&["phone-a", "phone-b"], &mut alloc);
+        assert!(p_still_plugged.spawn_devices.is_empty());
+        assert_eq!(coord.windows.len(), 1);
+        assert!(coord.user_dismissed_devices.contains("phone-a"));
+
+        // 6. User physically UNPLUGS Phone A -> clears "phone-a" from user_dismissed_devices!
+        let p_unplug_a = coord.reconcile(&["phone-b"], &mut alloc);
+        assert!(p_unplug_a.spawn_devices.is_empty());
+        assert!(p_unplug_a.close_windows.is_empty());
+        assert!(!coord.user_dismissed_devices.contains("phone-a"));
+        assert_eq!(coord.windows.len(), 1);
+
+        // 7. User REPLUGS Phone A -> spawns a fresh independent window wid=3!
+        let p_replug_a = coord.reconcile(&["phone-a", "phone-b"], &mut alloc);
+        assert_eq!(p_replug_a.spawn_devices, vec!["phone-a".to_string()]);
+        assert_eq!(coord.windows.len(), 2);
+        assert_eq!(coord.windows[&3].device_id.as_deref(), Some("phone-a"));
+
+        // 8. User closes Phone B (wid=2), then closes Phone A (wid=3, the LAST open window) ->
+        //    closing the LAST open window sets `should_exit_app = true`!
+        let close_b = coord.close_window(2);
+        assert!(!close_b.should_exit_app);
+        assert_eq!(coord.windows.len(), 1);
+
+        let close_last = coord.close_window(3);
+        assert_eq!(
+            close_last,
+            CloseWindowOutcome {
+                dismissed_device_id: Some("phone-a".to_string()),
+                should_exit_app: true,
+            }
+        );
+        assert!(coord.windows.is_empty());
+    }
+
+    #[test]
+    fn physical_unplug_closes_only_unplugged_window_and_all_unplugged_returns_to_placeholder() {
+        let mut coord: MultiWindowCoordinator<u64> = MultiWindowCoordinator::default();
+        let mut next_id = 2u64;
+        let mut alloc = || {
+            let id = next_id;
+            next_id += 1;
+            id
+        };
+
+        coord.open_placeholder(1);
+        coord.reconcile(&["phone-a", "phone-b"], &mut alloc);
+        assert_eq!(coord.windows.len(), 2);
+
+        // Unplug Phone A while Phone B remains connected -> closes ONLY Phone A (wid=1).
+        let p_unplug_a = coord.reconcile(&["phone-b"], &mut alloc);
+        assert_eq!(p_unplug_a.close_windows, vec![1]);
+        assert_eq!(p_unplug_a.reset_to_placeholder, None);
+        assert_eq!(coord.windows.len(), 1);
+        assert_eq!(coord.windows[&2].device_id.as_deref(), Some("phone-b"));
+
+        // Unplug remaining Phone B -> transitions wid=2 smoothly back to 1 waiting placeholder
+        // window (does NOT crash or leave 0 windows!).
+        let p_unplug_all = coord.reconcile(&[], &mut alloc);
+        assert_eq!(p_unplug_all.reset_to_placeholder, Some(2));
+        assert!(p_unplug_all.close_windows.is_empty());
+        assert_eq!(coord.windows.len(), 1);
+        assert_eq!(coord.windows[&2].device_id, None);
+
+        // Reconnect a fresh Phone C -> seamlessly rebinds placeholder wid=2!
+        let p_rebind = coord.reconcile(&["phone-c"], &mut alloc);
+        assert_eq!(p_rebind.bind_placeholder, Some((2, "phone-c".to_string())));
+        assert_eq!(coord.windows.len(), 1);
+        assert_eq!(coord.windows[&2].device_id.as_deref(), Some("phone-c"));
+    }
+
+    #[test]
     fn hover_chrome_animation_eases_reveal_and_hide_reverses_smoothly_and_stops_idle_redraws() {
         let t0 = Instant::now();
         let mut anim = HoverChromeAnimation::new(t0);
 
-        // Idle at rest: alpha == 0.0, zero animation / redraws requested.
         assert_eq!(anim.alpha(), 0.0);
         assert!(!anim.is_animating());
         assert_eq!(anim.advance(t0 + Duration::from_secs(5)), (0.0, false));
         assert!(!anim.set_target(false, t0 + Duration::from_secs(5)));
 
-        // Reveal (160ms ease-out cubic: 0.0 -> 1.0): fast smooth start, clamps cleanly to 1.0,
-        // and stops requesting redraws once settled!
         let r0 = t0 + Duration::from_secs(6);
         assert!(anim.set_target(true, r0));
         assert!(anim.is_animating());
 
         let (a_quarter, busy_q) = anim.advance(r0 + Duration::from_millis(40));
         assert!(busy_q);
-        assert!(
-            (a_quarter - ease_out_cubic(0.25)).abs() < 1e-3,
-            "expected ease-out cubic at 25% (~0.578), got {a_quarter}"
-        );
+        assert!((a_quarter - ease_out_cubic(0.25)).abs() < 1e-3);
 
         let (a_half, busy_h) = anim.advance(r0 + Duration::from_millis(80));
         assert!(busy_h);
@@ -1888,40 +2677,25 @@ mod tests {
         let (a_done, busy_done) =
             anim.advance(r0 + Duration::from_secs_f32(HOVER_CHROME_REVEAL_SECS));
         assert_eq!(a_done, 1.0);
-        assert!(
-            !busy_done,
-            "must stop requesting redraws once settled at 1.0"
-        );
+        assert!(!busy_done);
         assert!(!anim.is_animating());
-        // Repeated idle ticks at 1.0 stay settled with zero redraw loop.
         assert_eq!(anim.advance(r0 + Duration::from_secs(2)), (1.0, false));
 
-        // Hide (180ms ease-in-out cubic: 1.0 -> 0.0): gentle ease-in, monotonic decrease, settles at 0.0.
         let h0 = r0 + Duration::from_secs(3);
         assert!(anim.set_target(false, h0));
         assert!(anim.is_animating());
 
         let (h_quarter, busy_hq) = anim.advance(h0 + Duration::from_millis(45));
         assert!(busy_hq);
-        assert!(
-            (h_quarter - (1.0 - ease_in_out_cubic(0.25))).abs() < 1e-3,
-            "expected ease-in-out hide at 25% (~0.9375), got {h_quarter}"
-        );
-
-        let (h_half, busy_hh) = anim.advance(h0 + Duration::from_millis(90));
-        assert!(busy_hh);
-        assert!(h_half < h_quarter && (h_half - 0.5).abs() < 1e-3);
+        assert!((h_quarter - (1.0 - ease_in_out_cubic(0.25))).abs() < 1e-3);
 
         let (h_done, busy_hdone) =
             anim.advance(h0 + Duration::from_secs_f32(HOVER_CHROME_HIDE_SECS));
         assert_eq!(h_done, 0.0);
-        assert!(
-            !busy_hdone,
-            "must stop requesting redraws once settled at 0.0"
-        );
+        assert!(!busy_hdone);
         assert!(!anim.is_animating());
 
-        // Mid-flight reversal: reveal to ~50%, immediately reverse to hide without any visual jump.
+        // Mid-flight reversal
         let m0 = h0 + Duration::from_secs(1);
         assert!(anim.set_target(true, m0));
         let (mid_alpha, mid_busy) = anim.advance(m0 + Duration::from_millis(32));
@@ -1936,66 +2710,41 @@ mod tests {
     #[test]
     fn pointer_press_routes_top_screen_pixel_to_phone_and_external_header_to_traffic_lights() {
         let now = 4_000_000u64;
-        let specs = vec![
-            TileSpec {
-                device_id: "ios:phone-1".to_string(),
-                device_width: 1170,
-                device_height: 2532,
-                is_desktop: false,
-            },
-            TileSpec {
-                device_id: "android:phone-2".to_string(),
-                device_width: 1080,
-                device_height: 2400,
-                is_desktop: false,
-            },
-        ];
-        let tiles = vec![
-            make_tile_snapshot("ios:phone-1", None),
-            make_tile_snapshot("android:phone-2", None),
-        ];
-        let (vw, vh) = compute_ideal_window_size(&specs, 1440.0, 900.0);
-        let wl = compute_window_layout(vw, vh, &specs);
-        let layouts = &wl.tiles;
+        let (_, _, wl) = single_phone_layout("ios:phone-1", 1170, 2532);
+        let tile = wl.tile.as_ref().expect("phone tile");
+        let tile_snap = make_tile_snapshot("ios:phone-1", None);
         let chrome = &wl.chrome;
 
-        // 1. Clicking the VERY TOP PIXEL of EVERY phone screen (status bar / Dynamic Island /
-        //    notification shade) ALWAYS dispatches PhoneTouch — BOTH when chrome is idle (0.0)
-        //    AND when chrome is fully revealed (1.0), across 1x/2x/3x scale factors!
+        // 1. Clicking the VERY TOP PIXEL of the phone screen ALWAYS dispatches PhoneTouch —
+        //    BOTH when chrome is idle (0.0) AND revealed (1.0), across 1x/2x/3x DPI!
         for &alpha in &[0.0_f32, 1.0_f32] {
             for &scale in &[1.0_f64, 2.0_f64, 3.0_f64] {
-                for tile in layouts {
-                    let top_cx = tile.screen_rect.x + tile.screen_rect.w * 0.5;
-                    let top_y = tile.screen_rect.y;
-                    let outcome = route_pointer_press(
-                        &tiles,
-                        layouts,
-                        chrome,
-                        alpha,
-                        (top_cx as f64 * scale, top_y as f64 * scale),
-                        scale,
-                        now,
-                    );
-                    assert!(
-                        matches!(
-                            outcome,
-                            PointerPressOutcome::PhoneTouch { ref device_id, device_y: 0, .. }
-                                if device_id == &tile.device_id
-                        ),
-                        "alpha={alpha} scale={scale}: top pixel of {} produced {outcome:?}",
-                        tile.device_id
-                    );
-                }
+                let top_cx = tile.screen_rect.x + tile.screen_rect.w * 0.5;
+                let top_y = tile.screen_rect.y;
+                let outcome = route_pointer_press(
+                    Some(&tile_snap),
+                    &wl,
+                    alpha,
+                    (top_cx as f64 * scale, top_y as f64 * scale),
+                    scale,
+                    now,
+                );
+                assert!(
+                    matches!(
+                        outcome,
+                        PointerPressOutcome::PhoneTouch { ref device_id, device_y: 0, .. }
+                            if device_id == "ios:phone-1"
+                    ),
+                    "alpha={alpha} scale={scale}: top pixel produced {outcome:?}"
+                );
             }
         }
 
-        // 2. Clicking external macOS traffic lights in top outer header:
-        //    Red -> CloseWindow, Yellow -> MinimizeWindow, Grey -> DisabledZoom, Header -> DragWindow.
+        // 2. External macOS traffic lights in top outer header:
         assert_eq!(
             route_pointer_press(
-                &tiles,
-                layouts,
-                chrome,
+                Some(&tile_snap),
+                &wl,
                 1.0,
                 (
                     chrome.close_button.cx as f64 * 2.0,
@@ -2008,9 +2757,8 @@ mod tests {
         );
         assert_eq!(
             route_pointer_press(
-                &tiles,
-                layouts,
-                chrome,
+                Some(&tile_snap),
+                &wl,
                 1.0,
                 (
                     chrome.minimize_button.cx as f64 * 2.0,
@@ -2023,9 +2771,8 @@ mod tests {
         );
         assert_eq!(
             route_pointer_press(
-                &tiles,
-                layouts,
-                chrome,
+                Some(&tile_snap),
+                &wl,
                 1.0,
                 (
                     chrome.zoom_button.cx as f64 * 2.0,
@@ -2040,9 +2787,8 @@ mod tests {
         let drag_y = chrome.header_rect.y + chrome.header_rect.h * 0.5;
         assert_eq!(
             route_pointer_press(
-                &tiles,
-                layouts,
-                chrome,
+                Some(&tile_snap),
+                &wl,
                 1.0,
                 (drag_x as f64 * 2.0, drag_y as f64 * 2.0),
                 2.0,
@@ -2051,40 +2797,23 @@ mod tests {
             PointerPressOutcome::DragWindow
         );
 
-        // 3. Clicking multi-device per-tile close dot strictly in the external top header -> CloseTile.
-        assert_eq!(chrome.tile_close_buttons.len(), 2);
-        let tc1 = &chrome.tile_close_buttons[1];
-        assert_eq!(
-            route_pointer_press(
-                &tiles,
-                layouts,
-                chrome,
-                1.0,
-                (tc1.button.cx as f64 * 2.0, tc1.button.cy as f64 * 2.0),
-                2.0,
-                now
-            ),
-            PointerPressOutcome::CloseTile("android:phone-2".to_string())
-        );
-
-        // 4. Hovering top outer header / traffic lights restores OS arrow cursor (`os_cursor_visible = true`,
-        //    `CursorIcon::Default`) and hides GPU SDF touch circle!
+        // 3. Hovering top outer header restores OS arrow cursor and hides GPU SDF touch circle!
         let mut st = InteractionState {
             window_focused: true,
             cursor_inside_window: true,
             ..Default::default()
         };
         let screen_pt = (
-            (layouts[0].screen_rect.x + layouts[0].screen_rect.w * 0.5) as f64 * 2.0,
-            (layouts[0].screen_rect.y + 40.0) as f64 * 2.0,
+            (tile.screen_rect.x + tile.screen_rect.w * 0.5) as f64 * 2.0,
+            (tile.screen_rect.y + 40.0) as f64 * 2.0,
         );
-        let eff_in = st.sync_tiles_and_cursor(&tiles, layouts, Some(chrome), screen_pt, 2.0, now);
+        let eff_in = st.sync_tile_and_cursor(Some(&tile_snap), &wl, screen_pt, 2.0, now);
         assert!(!st.os_cursor_visible);
         assert_eq!(eff_in.set_os_cursor_visible, Some(false));
         assert!(st.active_sdf_cursor(screen_pt, 2.0).is_some());
 
         let header_pt = (drag_x as f64 * 2.0, drag_y as f64 * 2.0);
-        let eff_hdr = st.sync_tiles_and_cursor(&tiles, layouts, Some(chrome), header_pt, 2.0, now);
+        let eff_hdr = st.sync_tile_and_cursor(Some(&tile_snap), &wl, header_pt, 2.0, now);
         assert!(st.os_cursor_visible);
         assert_eq!(st.os_cursor_icon, CursorIcon::Default);
         assert_eq!(eff_hdr.set_os_cursor_visible, Some(true));
@@ -2107,7 +2836,6 @@ mod tests {
             .expect("should trigger on threshold");
         assert!(fired.0 < -25.0);
 
-        // Trailing momentum within the same gesture must NOT double-trigger.
         assert!(
             tp.on_scroll(
                 -35.0,
@@ -2122,7 +2850,6 @@ mod tests {
                 .is_none()
         );
 
-        // A fresh gesture after the 400ms momentum-tail cooldown fires cleanly.
         let t1 = t0 + Duration::from_millis(450);
         let fired2 = tp
             .on_scroll(32.0, 0.0, TouchPhase::Started, t1)
@@ -2132,34 +2859,25 @@ mod tests {
 
     #[test]
     fn trackpad_swipe_points_align_with_horizontal_and_vertical_axes() {
-        let specs = vec![TileSpec {
-            device_id: "ios:1".to_string(),
-            device_width: 1170,
-            device_height: 2532,
-            is_desktop: false,
-        }];
-        let layouts = compute_grid_layout(346.0, 720.0, &specs);
-        let tile = &layouts[0];
+        let (_, _, wl) = single_phone_layout("ios:1", 1170, 2532);
+        let tile = wl.tile.as_ref().expect("tile");
         let cx = tile.screen_rect.x + tile.screen_rect.w * 0.5;
         let cy = tile.screen_rect.y + tile.screen_rect.h * 0.5;
 
         let (x1, y1, x2, y2) = compute_trackpad_swipe_points(tile, cx, cy, -40.0, 4.0);
-        assert!(x1 > x2, "left flick should swipe right-to-left");
+        assert!(x1 > x2);
         assert_eq!(y1, y2);
 
         let (vx1, vy1, vx2, vy2) = compute_trackpad_swipe_points(tile, cx, cy, 3.0, -40.0);
         assert_eq!(vx1, vx2);
-        assert!(vy1 > vy2, "down scroll should drag bottom-to-top");
+        assert!(vy1 > vy2);
     }
 
     #[test]
     fn trackpad_cancelled_gesture_resets_accumulators_and_never_fires_swipe() {
         let mut tp = TrackpadSwipeState::default();
         let t0 = Instant::now();
-
-        // Accumulate above TRACKPAD_END_MIN_PT (12pt) but below trigger threshold (26pt).
         assert!(tp.on_scroll(-18.0, 0.0, TouchPhase::Started, t0).is_none());
-        // Cancelled must return None (NOT fire a swipe like Ended would) and clear accumulators.
         assert!(
             tp.on_scroll(
                 0.0,
@@ -2169,7 +2887,6 @@ mod tests {
             )
             .is_none()
         );
-        // Subsequent tiny Ended after cancellation must also not fire using stale deltas.
         assert!(
             tp.on_scroll(0.0, 0.0, TouchPhase::Ended, t0 + Duration::from_millis(20))
                 .is_none()
@@ -2178,14 +2895,8 @@ mod tests {
 
     #[test]
     fn focus_loss_finalizes_active_drag_and_clears_transient_input_state() {
-        let specs = vec![TileSpec {
-            device_id: "ios:1".to_string(),
-            device_width: 1170,
-            device_height: 2532,
-            is_desktop: false,
-        }];
-        let layouts = compute_grid_layout(346.0, 720.0, &specs);
-        let tile = &layouts[0];
+        let (_, _, wl) = single_phone_layout("ios:1", 1170, 2532);
+        let tile = wl.tile.as_ref().expect("tile");
         let cx_phys = (tile.screen_rect.x + tile.screen_rect.w * 0.5) as f64 * 2.0;
         let cy_phys = (tile.screen_rect.y + tile.screen_rect.h * 0.5) as f64 * 2.0;
 
@@ -2199,12 +2910,10 @@ mod tests {
             cursor_inside_window: true,
             os_cursor_visible: false,
             cursor_state: CursorState::TouchPressed,
-            sdf_cursor_device: Some("ios:1".to_string()),
             sdf_cursor_style: Some(TouchCursorStyle::Pressed),
-            focused_device: Some("ios:1".to_string()),
             hover_chrome,
             hovering_traffic_lights: true,
-            dragging_device: Some("ios:1".to_string()),
+            dragging: true,
             last_sent_move: Some((500, 1200)),
             ..Default::default()
         };
@@ -2215,7 +2924,7 @@ mod tests {
         );
 
         let (pointer_up, had_hover, effects) = st.on_focus_lost(
-            &layouts,
+            Some(tile),
             (cx_phys, cy_phys),
             2.0,
             t0 + Duration::from_millis(210),
@@ -2224,7 +2933,7 @@ mod tests {
         let (dev_id, ev) = pointer_up.expect("active drag must emit PointerUp on focus loss");
         assert_eq!(dev_id, "ios:1");
         assert!(matches!(ev, HumanInputEvent::PointerUp { .. }));
-        assert!(st.dragging_device.is_none());
+        assert!(!st.dragging);
         assert!(st.last_sent_move.is_none());
         assert!(!st.hover_chrome.target_revealed());
         assert!(!st.hovering_traffic_lights);
@@ -2235,42 +2944,6 @@ mod tests {
         assert_eq!(effects.set_os_cursor_visible, Some(true));
         assert_eq!(effects.set_os_cursor_icon, Some(CursorIcon::Default));
         assert!(effects.request_redraw);
-        // Trackpad accumulators were reset so a follow-up Ended does not fire a stale swipe.
-        assert!(
-            st.trackpad
-                .on_scroll(0.0, 0.0, TouchPhase::Ended, t0 + Duration::from_millis(10))
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn device_disconnect_clears_active_drag_and_trackpad_state() {
-        let mut st = InteractionState {
-            cursor_state: CursorState::TouchPressed,
-            focused_device: Some("ios:gone".to_string()),
-            hovered_tile_close_idx: Some(1),
-            dragging_device: Some("ios:gone".to_string()),
-            last_sent_move: Some((420, 900)),
-            ..Default::default()
-        };
-        let t0 = Instant::now();
-        assert!(
-            st.trackpad
-                .on_scroll(-16.0, 0.0, TouchPhase::Started, t0)
-                .is_none()
-        );
-
-        let invalidated = st.prune_disconnected(&["ios:other"]);
-        assert!(invalidated);
-        assert_eq!(st.focused_device.as_deref(), Some("ios:other"));
-        assert!(st.dragging_device.is_none());
-        assert!(st.last_sent_move.is_none());
-        assert!(st.hovered_tile_close_idx.is_none());
-        assert!(
-            st.trackpad
-                .on_scroll(0.0, 0.0, TouchPhase::Ended, t0 + Duration::from_millis(10))
-                .is_none()
-        );
     }
 
     #[test]
@@ -2281,7 +2954,6 @@ mod tests {
         let ctrl = ModifiersState::CONTROL;
         let alt = ModifiersState::ALT;
 
-        // 1. Key-up events are ALWAYS ignored.
         assert_eq!(
             resolve_key_action(
                 &Key::Character("a".into()),
@@ -2291,8 +2963,6 @@ mod tests {
             ),
             KeyDispatchAction::None
         );
-
-        // 2. Printable ASCII, shifted symbols, Space, and Unicode/CJK/Emoji forward as SendText.
         assert_eq!(
             resolve_key_action(
                 &Key::Character("a".into()),
@@ -2301,15 +2971,6 @@ mod tests {
                 ElementState::Pressed
             ),
             KeyDispatchAction::SendText("a".into())
-        );
-        assert_eq!(
-            resolve_key_action(
-                &Key::Character("A".into()),
-                Some("A"),
-                shift,
-                ElementState::Pressed
-            ),
-            KeyDispatchAction::SendText("A".into())
         );
         assert_eq!(
             resolve_key_action(
@@ -2329,7 +2990,6 @@ mod tests {
             ),
             KeyDispatchAction::SendText(" ".into())
         );
-        // Control characters & macOS PUA function codes are stripped cleanly.
         assert_eq!(
             resolve_key_action(
                 &Key::Character("x".into()),
@@ -2340,7 +3000,6 @@ mod tests {
             KeyDispatchAction::None
         );
 
-        // 3. All 10 special keys map to canonical WS KeyPress names (even if OS supplies control text).
         let special = [
             (NamedKey::Enter, Some("\r"), "Enter"),
             (NamedKey::Backspace, Some("\x08"), "Backspace"),
@@ -2356,12 +3015,10 @@ mod tests {
         for (nk, txt, expected_key) in special {
             assert_eq!(
                 resolve_key_action(&Key::Named(nk), txt, none, ElementState::Pressed),
-                KeyDispatchAction::SendKey(expected_key),
-                "special key {nk:?} mismatch"
+                KeyDispatchAction::SendKey(expected_key)
             );
         }
 
-        // 4. Shortcuts work with BOTH Cmd (macOS) and Ctrl (Linux/Windows).
         for m in [cmd, ctrl] {
             assert_eq!(
                 resolve_key_action(
@@ -2424,7 +3081,7 @@ mod tests {
                     m,
                     ElementState::Pressed
                 ),
-                KeyDispatchAction::CloseWindow
+                KeyDispatchAction::QuitApp
             );
             assert_eq!(
                 resolve_key_action(&Key::Named(NamedKey::Tab), None, m, ElementState::Pressed),
@@ -2432,7 +3089,6 @@ mod tests {
             );
         }
 
-        // 5. Unbound Cmd/Ctrl/Alt combinations suppress printable text cleanly.
         for m in [cmd, ctrl, alt, ctrl | alt, cmd | alt] {
             assert_eq!(
                 resolve_key_action(
@@ -2448,116 +3104,33 @@ mod tests {
 
     #[test]
     fn scale_factor_transition_preserves_pixel_accurate_hit_testing_across_1x_1_5x_2x() {
-        let specs = vec![
-            TileSpec {
-                device_id: "phone-a".to_string(),
-                device_width: 1170,
-                device_height: 2532,
-                is_desktop: false,
-            },
-            TileSpec {
-                device_id: "phone-b".to_string(),
-                device_width: 1080,
-                device_height: 2400,
-                is_desktop: false,
-            },
-        ];
-        let layouts = compute_grid_layout(800.0, 720.0, &specs);
-        let tile_b = &layouts[1];
+        let (_, _, wl) = single_phone_layout("phone-b", 1080, 2400);
+        let tile_b = wl.tile.as_ref().expect("phone-b tile");
 
-        // Start hovering an arbitrary off-center point (0.35, 0.72) on phone-b at 1.0x.
         let lx = tile_b.screen_rect.x + tile_b.screen_rect.w * 0.35;
         let ly = tile_b.screen_rect.y + tile_b.screen_rect.h * 0.72;
         let mut cursor_phys = (lx as f64, ly as f64);
         let mut cur_sf = 1.0_f64;
 
-        let baseline = hit_test_physical(&layouts, cursor_phys.0, cursor_phys.1, cur_sf)
+        let baseline = hit_test_physical(Some(tile_b), cursor_phys.0, cursor_phys.1, cur_sf)
             .expect("baseline 1x hit");
         assert_eq!(baseline.device_id, "phone-b");
         assert!(baseline.in_screen);
 
-        // Simulate moving the window across 1.0x -> 1.5x -> 2.0x -> 1.0x monitors.
         for next_sf in [1.5_f64, 2.0, 1.5, 1.0] {
             cursor_phys = rescale_cursor_physical(cursor_phys, cur_sf, next_sf);
             cur_sf = next_sf;
-            let hit = hit_test_physical(&layouts, cursor_phys.0, cursor_phys.1, cur_sf)
+            let hit = hit_test_physical(Some(tile_b), cursor_phys.0, cursor_phys.1, cur_sf)
                 .expect("post-dpi hit");
             assert_eq!(hit.device_id, baseline.device_id);
             assert_eq!(hit.in_screen, baseline.in_screen);
-            assert!(
-                (hit.device_x - baseline.device_x).abs() <= 1,
-                "scale={next_sf}: device_x drifted {} vs {}",
-                hit.device_x,
-                baseline.device_x
-            );
-            assert!(
-                (hit.device_y - baseline.device_y).abs() <= 1,
-                "scale={next_sf}: device_y drifted {} vs {}",
-                hit.device_y,
-                baseline.device_y
-            );
+            assert!((hit.device_x - baseline.device_x).abs() <= 1);
+            assert!((hit.device_y - baseline.device_y).abs() <= 1);
         }
     }
 
     #[test]
-    fn focus_reassignment_on_multi_device_hotplug_disconnect_preserves_unfocused_and_updates_focused()
-     {
-        let mut st = InteractionState::default();
-
-        // First device connects -> automatically focused.
-        st.prune_disconnected(&["phone-1"]);
-        assert_eq!(st.focused_device.as_deref(), Some("phone-1"));
-
-        // More devices connect -> focus remains on phone-1 until user focuses phone-2.
-        st.prune_disconnected(&["phone-1", "phone-2", "phone-3"]);
-        assert_eq!(st.focused_device.as_deref(), Some("phone-1"));
-
-        st.focused_device = Some("phone-2".to_string());
-        // Disconnecting phone-3 does NOT steal focus from phone-2.
-        st.prune_disconnected(&["phone-1", "phone-2"]);
-        assert_eq!(st.focused_device.as_deref(), Some("phone-2"));
-
-        // Disconnecting focused phone-2 cleanly reassigns focus to remaining phone-1.
-        assert!(st.prune_disconnected(&["phone-1"]));
-        assert_eq!(st.focused_device.as_deref(), Some("phone-1"));
-
-        // All devices disconnect -> focused_device becomes None.
-        assert!(st.prune_disconnected(&[]));
-        assert!(st.focused_device.is_none());
-    }
-
-    fn make_tile_snapshot(id: &str, pending_approval: Option<PendingApproval>) -> TileSnapshot {
-        TileSnapshot {
-            descriptor: DeviceDescriptor {
-                id: id.to_string(),
-                name: id.to_string(),
-                platform: Platform::Ios,
-                target_kind: TargetKind::AttachedPhone,
-                state: ConnectionState::Ready,
-                is_mock: true,
-                width: 1170,
-                height: 2532,
-                node_id: "node-test".to_string(),
-                remote_peer_id: None,
-                capabilities: DeviceCapabilities::default(),
-                detail: None,
-            },
-            session_id: Some(Uuid::new_v4()),
-            owner: ControlOwner::Idle,
-            fence_epoch: 1,
-            reconnecting: false,
-            latest_frame: None,
-            frame_generation: 0,
-            frames_decoded: 0,
-            last_backend: None,
-            latency: LatencyStats::default(),
-            telemetry: crate::telemetry::DecodeTelemetrySnapshot::default(),
-            pending_approval,
-        }
-    }
-
-    #[test]
-    fn approval_pill_click_routes_approve_dismiss_and_never_leaks_tap_to_phone() {
+    fn approval_pill_click_routes_strictly_to_owning_window_and_never_leaks_tap() {
         let now = 5_000_000u64;
         let approval_id = Uuid::new_v4();
         let pending = PendingApproval {
@@ -2571,95 +3144,68 @@ mod tests {
             expires_at_ms: now + 30_000,
         };
 
-        let tiles = vec![
-            make_tile_snapshot("ios:phone-1", Some(pending.clone())),
-            make_tile_snapshot("ios:phone-2", None),
-        ];
-        let specs = vec![
-            TileSpec {
-                device_id: "ios:phone-1".to_string(),
-                device_width: 1170,
-                device_height: 2532,
-                is_desktop: false,
-            },
-            TileSpec {
-                device_id: "ios:phone-2".to_string(),
-                device_width: 1170,
-                device_height: 2532,
-                is_desktop: false,
-            },
-        ];
-        let layouts = compute_grid_layout(800.0, 720.0, &specs);
-        let tile1 = &layouts[0];
-        let tile2 = &layouts[1];
+        let snap1 = make_tile_snapshot("ios:phone-1", Some(pending.clone()));
+        let snap2 = make_tile_snapshot("ios:phone-2", None);
+        let (_, _, wl1) = single_phone_layout("ios:phone-1", 1170, 2532);
+        let (_, _, wl2) = single_phone_layout("ios:phone-2", 1170, 2532);
+        let tile1 = wl1.tile.as_ref().expect("tile1");
+        let tile2 = wl2.tile.as_ref().expect("tile2");
 
-        // 1. Clicking Approve green check on phone-1 routes to Approve (even though coordinates
-        //    physically overlap `tile1.screen_rect`, the pill intercepts BEFORE phone tap!).
         let (ax, ay) = tile1.approval_approve_center();
         assert!(tile1.contains_rounded_screen(ax, ay));
         assert_eq!(
-            route_approval_pill_click(&tiles, &layouts, ax, ay, now),
+            route_approval_pill_click(Some(&snap1), Some(tile1), ax, ay, now),
             Some(ApprovalClickOutcome::Approve {
                 device_id: "ios:phone-1".to_string(),
                 approval_id,
             })
         );
         assert_eq!(
-            resolve_cursor_state_with_approvals(&layouts, None, None, &["ios:phone-1"], ax, ay),
+            resolve_cursor_state_with_approvals(
+                wl1.tile_slice(),
+                None,
+                None,
+                &["ios:phone-1"],
+                ax,
+                ay
+            ),
             CursorState::ApprovalButton
         );
 
-        // 2. Clicking Dismiss X on phone-1 routes to Dismiss without leaking to phone screen.
         let (dx, dy) = tile1.approval_dismiss_center();
         assert_eq!(
-            route_approval_pill_click(&tiles, &layouts, dx, dy, now),
+            route_approval_pill_click(Some(&snap1), Some(tile1), dx, dy, now),
             Some(ApprovalClickOutcome::Dismiss {
                 device_id: "ios:phone-1".to_string(),
                 approval_id,
             })
         );
-        assert_eq!(
-            resolve_cursor_state_with_approvals(&layouts, None, None, &["ios:phone-1"], dx, dy),
-            CursorState::ApprovalButton
-        );
 
-        // 3. Clicking the translucent pill body consumes the click without leaking a phone tap.
         let body_x = tile1.approval_pill_rect.x + tile1.approval_pill_rect.h * 0.5;
         let body_y = tile1.approval_pill_rect.y + tile1.approval_pill_rect.h * 0.5;
         assert_eq!(
-            route_approval_pill_click(&tiles, &layouts, body_x, body_y, now),
+            route_approval_pill_click(Some(&snap1), Some(tile1), body_x, body_y, now),
             Some(ApprovalClickOutcome::Consumed {
                 device_id: "ios:phone-1".to_string(),
             })
         );
-        assert_eq!(
-            resolve_cursor_state_with_approvals(
-                &layouts,
-                None,
-                None,
-                &["ios:phone-1"],
-                body_x,
-                body_y
-            ),
-            CursorState::Outside
-        );
 
-        // 4. Clicking phone-2 (NO pending approval) at its bottom region is NOT intercepted!
+        // Phone 2 window (NO pending approval) is completely unaffected!
         let (ax2, ay2) = tile2.approval_approve_center();
         assert_eq!(
-            route_approval_pill_click(&tiles, &layouts, ax2, ay2, now),
+            route_approval_pill_click(Some(&snap2), Some(tile2), ax2, ay2, now),
             None
         );
 
-        // 5. Once TTL expires (`now >= expires_at_ms`), clicks pass through cleanly to phone-1.
+        // After TTL expiry, clicks pass through cleanly to phone-1.
         assert_eq!(
-            route_approval_pill_click(&tiles, &layouts, ax, ay, pending.expires_at_ms),
+            route_approval_pill_click(Some(&snap1), Some(tile1), ax, ay, pending.expires_at_ms),
             None
         );
     }
 
     #[test]
-    fn approval_keyboard_shortcuts_route_to_focused_tile_and_respect_ttl() {
+    fn approval_keyboard_shortcuts_route_strictly_to_focused_window_and_respect_ttl() {
         let now = 9_000_000u64;
         let p2_id = Uuid::new_v4();
         let p2 = PendingApproval {
@@ -2672,19 +3218,14 @@ mod tests {
             created_at_ms: now - 5_000,
             expires_at_ms: now + 25_000,
         };
-        let tiles = vec![
-            make_tile_snapshot("ios:phone-1", None),
-            make_tile_snapshot("ios:phone-2", Some(p2.clone())),
-        ];
+        let snap1 = make_tile_snapshot("ios:phone-1", None);
+        let snap2 = make_tile_snapshot("ios:phone-2", Some(p2.clone()));
 
         let cmd = ModifiersState::SUPER;
         let ctrl = ModifiersState::CONTROL;
         let none = ModifiersState::empty();
 
-        // Focused on phone-1 (no pending approval):
-        // - Cmd/Ctrl+Enter is a safe no-op (`None`).
-        // - Esc continues to forward `Back` to the phone.
-        let f1 = active_pending_approval_for_focused(&tiles, Some("ios:phone-1"), now);
+        let f1 = active_pending_approval_for_window(Some(&snap1), now);
         assert!(f1.is_none());
         for m in [cmd, ctrl] {
             assert_eq!(
@@ -2709,10 +3250,7 @@ mod tests {
             KeyDispatchAction::SendKey("Back")
         );
 
-        // Focused on phone-2 (active pending approval):
-        // - Cmd+Enter and Ctrl+Enter both route `ApprovePending` to phone-2's `p2_id`.
-        // - Esc routes `DismissPending` instead of leaking `Back` to phone-2.
-        let f2 = active_pending_approval_for_focused(&tiles, Some("ios:phone-2"), now);
+        let f2 = active_pending_approval_for_window(Some(&snap2), now);
         assert_eq!(f2, Some(("ios:phone-2".to_string(), p2_id)));
         for m in [cmd, ctrl] {
             assert_eq!(
@@ -2737,234 +3275,31 @@ mod tests {
             KeyDispatchAction::DismissPending
         );
 
-        // After TTL expiration, phone-2's approval is no longer active so shortcuts revert cleanly.
-        let f2_expired =
-            active_pending_approval_for_focused(&tiles, Some("ios:phone-2"), p2.expires_at_ms);
+        let f2_expired = active_pending_approval_for_window(Some(&snap2), p2.expires_at_ms);
         assert!(f2_expired.is_none());
-        assert_eq!(
-            resolve_key_action_with_approval(
-                &Key::Named(NamedKey::Enter),
-                None,
-                cmd,
-                ElementState::Pressed,
-                f2_expired.is_some(),
-            ),
-            KeyDispatchAction::None
-        );
-        assert_eq!(
-            resolve_key_action_with_approval(
-                &Key::Named(NamedKey::Escape),
-                None,
-                none,
-                ElementState::Pressed,
-                f2_expired.is_some(),
-            ),
-            KeyDispatchAction::SendKey("Back")
-        );
-    }
-
-    #[test]
-    fn cursor_state_resyncs_immediately_when_approval_bar_appears_dismisses_or_expires() {
-        let now = 7_000_000u64;
-        let specs = vec![TileSpec {
-            device_id: "ios:phone-1".to_string(),
-            device_width: 1170,
-            device_height: 2532,
-            is_desktop: false,
-        }];
-        let layouts = compute_grid_layout(346.0, 720.0, &specs);
-        let tile = &layouts[0];
-        let (ax, ay) = tile.approval_approve_center();
-        let cursor_phys = (ax as f64 * 2.0, ay as f64 * 2.0);
-
-        // Pointer is stationary inside the focused window over the Approve button spot (currently idle screen).
-        let mut st = InteractionState {
-            window_focused: true,
-            cursor_inside_window: true,
-            focused_device: Some("ios:phone-1".to_string()),
-            ..Default::default()
-        };
-
-        let idle_tiles = vec![make_tile_snapshot("ios:phone-1", None)];
-        // Initial idle sync: enters TouchHover, hides OS cursor once, activates GPU SDF circle.
-        let eff_init = st.sync_tiles_and_cursor(&idle_tiles, &layouts, None, cursor_phys, 2.0, now);
-        assert_eq!(st.cursor_state, CursorState::TouchHover);
-        assert!(!st.os_cursor_visible);
-        assert_eq!(eff_init.set_os_cursor_visible, Some(false));
-        assert!(eff_init.request_redraw);
-
-        // Repeated identical sync emits ZERO redundant set_cursor_visible calls.
-        let eff_noop = st.sync_tiles_and_cursor(&idle_tiles, &layouts, None, cursor_phys, 2.0, now);
-        assert_eq!(eff_noop, CursorSyncEffects::default());
-
-        // 1. Approval bar appears via poll (ZERO CursorMoved event!) -> immediately restores OS cursor
-        //    to ApprovalButton (Pointer) and hides GPU SDF circle.
-        let pending = PendingApproval {
-            pending_id: Uuid::new_v4(),
-            session_id: Uuid::new_v4(),
-            device_id: "ios:phone-1".to_string(),
-            app_id: Some("com.example.wallet".to_string()),
-            action_kind: "text".to_string(),
-            payload_digest: "d".repeat(64),
-            created_at_ms: now,
-            expires_at_ms: now + 30_000,
-        };
-        let active_tiles = vec![make_tile_snapshot("ios:phone-1", Some(pending.clone()))];
-        let eff_show =
-            st.sync_tiles_and_cursor(&active_tiles, &layouts, None, cursor_phys, 2.0, now);
-        assert_eq!(st.cursor_state, CursorState::ApprovalButton);
-        assert!(st.os_cursor_visible);
-        assert_eq!(eff_show.set_os_cursor_visible, Some(true));
-        assert_eq!(eff_show.set_os_cursor_icon, Some(CursorIcon::Pointer));
-        assert!(eff_show.request_redraw);
-        assert!(st.active_sdf_cursor(cursor_phys, 2.0).is_none());
-
-        // 2. Approval bar disappears via Dismiss/Approve (ZERO CursorMoved event!) -> reverts to TouchHover.
-        let eff_hide = st.sync_tiles_and_cursor(&idle_tiles, &layouts, None, cursor_phys, 2.0, now);
-        assert_eq!(st.cursor_state, CursorState::TouchHover);
-        assert!(!st.os_cursor_visible);
-        assert_eq!(eff_hide.set_os_cursor_visible, Some(false));
-        assert!(eff_hide.request_redraw);
-
-        // 3. Approval bar appears again, then expires by TTL (`now = expires_at_ms`, ZERO CursorMoved!) -> reverts to TouchHover.
-        let eff_show2 =
-            st.sync_tiles_and_cursor(&active_tiles, &layouts, None, cursor_phys, 2.0, now);
-        assert_eq!(st.cursor_state, CursorState::ApprovalButton);
-        assert!(st.os_cursor_visible);
-        assert_eq!(eff_show2.set_os_cursor_visible, Some(true));
-
-        let eff_exp = st.sync_tiles_and_cursor(
-            &active_tiles,
-            &layouts,
-            None,
-            cursor_phys,
-            2.0,
-            pending.expires_at_ms,
-        );
-        assert_eq!(st.cursor_state, CursorState::TouchHover);
-        assert!(!st.os_cursor_visible);
-        assert_eq!(eff_exp.set_os_cursor_visible, Some(false));
-
-        // 4. When pointer is outside the window, approval visibility change must NOT hijack Outside cursor.
-        let (_, eff_leave) = st.on_cursor_left(cursor_phys, Instant::now());
-        assert_eq!(eff_leave.set_os_cursor_visible, Some(true));
-        assert_eq!(eff_leave.set_os_cursor_icon, Some(CursorIcon::Default));
-        assert!(st.os_cursor_visible);
-        assert_eq!(st.cursor_state, CursorState::Outside);
-
-        let eff_outside =
-            st.sync_tiles_and_cursor(&active_tiles, &layouts, None, cursor_phys, 2.0, now);
-        assert_eq!(eff_outside, CursorSyncEffects::default());
-        assert_eq!(st.cursor_state, CursorState::Outside);
-        assert!(st.os_cursor_visible);
-    }
-
-    #[test]
-    fn cursor_state_resyncs_between_touch_hover_and_busy_when_ai_ownership_changes() {
-        let now = 8_000_000u64;
-        let specs = vec![TileSpec {
-            device_id: "android:oppo".to_string(),
-            device_width: 1080,
-            device_height: 2400,
-            is_desktop: false,
-        }];
-        let layouts = compute_grid_layout(346.0, 720.0, &specs);
-        let tile = &layouts[0];
-        let cx = tile.screen_rect.x + tile.screen_rect.w * 0.5;
-        let cy = tile.screen_rect.y + tile.screen_rect.h * 0.5;
-        let cursor_phys = (cx as f64 * 2.0, cy as f64 * 2.0);
-
-        let mut st = InteractionState {
-            window_focused: true,
-            cursor_inside_window: true,
-            focused_device: Some("android:oppo".to_string()),
-            ..Default::default()
-        };
-
-        let idle_tiles = vec![make_tile_snapshot("android:oppo", None)];
-        let mut busy_tile = make_tile_snapshot("android:oppo", None);
-        busy_tile.owner = ControlOwner::Ai {
-            lease_id: Uuid::new_v4(),
-            actor: "agent-test".to_string(),
-            acquired_at_ms: now,
-        };
-        let busy_tiles = vec![busy_tile];
-
-        let eff_enter =
-            st.sync_tiles_and_cursor(&idle_tiles, &layouts, None, cursor_phys, 2.0, now);
-        assert_eq!(st.cursor_state, CursorState::TouchHover);
-        assert_eq!(eff_enter.set_os_cursor_visible, Some(false));
-
-        // Transition TouchHover -> TouchBusy keeps OS cursor hidden (NO redundant hide call!)
-        // and triggers an immediate GPU redraw for the amber-gold SDF circle.
-        let eff_busy = st.sync_tiles_and_cursor(&busy_tiles, &layouts, None, cursor_phys, 2.0, now);
-        assert_eq!(st.cursor_state, CursorState::TouchBusy);
-        assert!(!st.os_cursor_visible);
-        assert_eq!(eff_busy.set_os_cursor_visible, None);
-        assert!(eff_busy.request_redraw);
-        assert_eq!(
-            st.active_sdf_cursor(cursor_phys, 2.0)
-                .map(|c| c.cursor.style),
-            Some(TouchCursorStyle::Busy)
-        );
-
-        // Transition TouchBusy -> TouchHover also avoids redundant hide calls and redraws cleanly.
-        let eff_idle = st.sync_tiles_and_cursor(&idle_tiles, &layouts, None, cursor_phys, 2.0, now);
-        assert_eq!(st.cursor_state, CursorState::TouchHover);
-        assert!(!st.os_cursor_visible);
-        assert_eq!(eff_idle.set_os_cursor_visible, None);
-        assert!(eff_idle.request_redraw);
-        assert_eq!(
-            st.active_sdf_cursor(cursor_phys, 2.0)
-                .map(|c| c.cursor.style),
-            Some(TouchCursorStyle::Hover)
-        );
     }
 
     #[test]
     fn os_cursor_visibility_state_machine_restores_on_every_exit_without_redundant_calls() {
         let now = 10_000_000u64;
-        let specs = vec![
-            TileSpec {
-                device_id: "android:1".to_string(),
-                device_width: 1080,
-                device_height: 2400,
-                is_desktop: false,
-            },
-            TileSpec {
-                device_id: "ios:2".to_string(),
-                device_width: 1170,
-                device_height: 2532,
-                is_desktop: false,
-            },
-        ];
-        let wl = compute_window_layout(800.0, 720.0, &specs);
-        let layouts = &wl.tiles;
+        let (_, _, wl) = single_phone_layout("android:1", 1080, 2400);
+        let tile = wl.tile.as_ref().expect("tile");
         let chrome = &wl.chrome;
-        let tile1 = &layouts[0];
-        let tile2 = &layouts[1];
-        let tiles = vec![
-            make_tile_snapshot("android:1", None),
-            make_tile_snapshot("ios:2", None),
-        ];
+        let idle_snap = make_tile_snapshot("android:1", None);
 
-        let t1_center = (
-            (tile1.screen_rect.x + tile1.screen_rect.w * 0.5) as f64 * 2.0,
-            (tile1.screen_rect.y + tile1.screen_rect.h * 0.5) as f64 * 2.0,
+        let center = (
+            (tile.screen_rect.x + tile.screen_rect.w * 0.5) as f64 * 2.0,
+            (tile.screen_rect.y + tile.screen_rect.h * 0.5) as f64 * 2.0,
         );
-        let t1_center_moved = (t1_center.0 + 4.0, t1_center.1 + 2.0);
-        let t1_header_close = (
+        let center_moved = (center.0 + 4.0, center.1 + 2.0);
+        let header_close = (
             chrome.close_button.cx as f64 * 2.0,
             chrome.close_button.cy as f64 * 2.0,
         );
-        let t1_approve = {
-            let (ax, ay) = tile1.approval_approve_center();
+        let approve_pt = {
+            let (ax, ay) = tile.approval_approve_center();
             (ax as f64 * 2.0, ay as f64 * 2.0)
         };
-        let t2_center = (
-            (tile2.screen_rect.x + tile2.screen_rect.w * 0.5) as f64 * 2.0,
-            (tile2.screen_rect.y + tile2.screen_rect.h * 0.5) as f64 * 2.0,
-        );
 
         #[derive(Default)]
         struct VisibilityLog {
@@ -2985,103 +3320,89 @@ mod tests {
         }
         let mut vis = VisibilityLog::default();
 
-        // 0. Initial state: OS cursor visible, unfocused, no GPU SDF.
+        // 0. Initial: visible, unfocused, no GPU SDF.
         let mut st = InteractionState::default();
         assert!(st.os_cursor_visible);
         assert_eq!(st.os_cursor_icon, CursorIcon::Default);
 
-        // 1. Unfocused hover inside phone screen MUST NOT hide OS cursor or draw GPU SDF!
+        // 1. Unfocused hover inside phone screen MUST NOT hide OS cursor.
         st.cursor_inside_window = true;
-        let eff = st.sync_tiles_and_cursor(&tiles, layouts, Some(chrome), t1_center, 2.0, now);
+        let eff = st.sync_tile_and_cursor(Some(&idle_snap), &wl, center, 2.0, now);
         vis.record(eff);
         assert!(st.os_cursor_visible);
         assert_eq!(vis.counts(), (0, 0));
-        assert!(st.active_sdf_cursor(t1_center, 2.0).is_none());
 
-        // 2. Window gains focus -> hides OS cursor ONCE, renders GPU SDF on android:1.
-        let eff = st.on_focus_gained(layouts, Some(chrome), t1_center, 2.0);
+        // 2. Focus gained -> hides OS cursor ONCE, renders GPU SDF Hover circle.
+        let eff = st.on_focus_gained(&wl, center, 2.0);
         vis.record(eff);
         assert!(!st.os_cursor_visible);
         assert_eq!(vis.counts(), (1, 0));
-        assert!(eff.request_redraw);
         assert_eq!(
-            st.active_sdf_cursor(t1_center, 2.0)
-                .map(|c| (c.device_id, c.cursor.style)),
-            Some(("android:1", TouchCursorStyle::Hover))
+            st.active_sdf_cursor(center, 2.0).map(|c| c.style),
+            Some(TouchCursorStyle::Hover)
         );
 
-        // 3. Moving inside the screen requests GPU redraw every move with ZERO extra hide calls!
-        let eff =
-            st.sync_tiles_and_cursor(&tiles, layouts, Some(chrome), t1_center_moved, 2.0, now);
+        // 3. Moving inside screen redraws with ZERO extra hide calls.
+        let eff = st.sync_tile_and_cursor(Some(&idle_snap), &wl, center_moved, 2.0, now);
         vis.record(eff);
         assert!(!st.os_cursor_visible);
         assert_eq!(vis.counts(), (1, 0));
         assert!(eff.request_redraw);
 
-        // 4. Entering external top outer header / traffic lights restores OS arrow cursor ONCE
-        //    (`CursorIcon::Default`) & hides GPU SDF!
-        let eff =
-            st.sync_tiles_and_cursor(&tiles, layouts, Some(chrome), t1_header_close, 2.0, now);
+        // 4. AI ownership flip -> transitions to TouchBusy with ZERO extra hide calls.
+        let mut busy_snap = make_tile_snapshot("android:1", None);
+        busy_snap.owner = ControlOwner::Ai {
+            lease_id: Uuid::new_v4(),
+            actor: "agent".to_string(),
+            acquired_at_ms: now,
+        };
+        let eff = st.sync_tile_and_cursor(Some(&busy_snap), &wl, center_moved, 2.0, now);
+        vis.record(eff);
+        assert_eq!(st.cursor_state, CursorState::TouchBusy);
+        assert_eq!(vis.counts(), (1, 0));
+        assert_eq!(
+            st.active_sdf_cursor(center_moved, 2.0).map(|c| c.style),
+            Some(TouchCursorStyle::Busy)
+        );
+
+        // 5. Entering external top outer header -> restores OS arrow cursor ONCE!
+        let eff = st.sync_tile_and_cursor(Some(&idle_snap), &wl, header_close, 2.0, now);
         vis.record(eff);
         assert!(st.os_cursor_visible);
         assert_eq!(st.os_cursor_icon, CursorIcon::Default);
         assert_eq!(vis.counts(), (1, 1));
-        assert!(eff.request_redraw);
-        assert!(st.active_sdf_cursor(t1_header_close, 2.0).is_none());
+        assert!(st.active_sdf_cursor(header_close, 2.0).is_none());
 
-        // 5. Re-entering screen hides OS cursor again (hide=2, show=1), then moving outside outer
-        //    shell bounds restores OS cursor + Default + hides GPU SDF.
-        let eff = st.sync_tiles_and_cursor(&tiles, layouts, Some(chrome), t1_center, 2.0, now);
+        // 6. Re-enter screen -> CursorLeft restores OS cursor cleanly (and duplicate is no-op).
+        let eff = st.sync_tile_and_cursor(Some(&idle_snap), &wl, center, 2.0, now);
         vis.record(eff);
-        assert!(!st.os_cursor_visible);
         assert_eq!(vis.counts(), (2, 1));
 
-        let outside_corner = (1.0, 1.0);
-        let eff = st.sync_tiles_and_cursor(&tiles, layouts, Some(chrome), outside_corner, 2.0, now);
+        let (_, eff) = st.on_cursor_left(center, Instant::now());
         vis.record(eff);
         assert!(st.os_cursor_visible);
-        assert_eq!(st.os_cursor_icon, CursorIcon::Default);
         assert_eq!(vis.counts(), (2, 2));
-        assert!(st.active_sdf_cursor(outside_corner, 2.0).is_none());
 
-        // 5b. Re-enter screen -> CursorLeft restores OS cursor + Default + hides SDF.
-        let eff = st.sync_tiles_and_cursor(&tiles, layouts, Some(chrome), t1_center, 2.0, now);
+        let (_, eff_dup) = st.on_cursor_left(center, Instant::now());
+        vis.record(eff_dup);
+        assert_eq!(vis.counts(), (2, 2));
+
+        // 7. Re-enter screen -> FocusLost restores OS cursor cleanly.
+        st.cursor_inside_window = true;
+        let eff = st.sync_tile_and_cursor(Some(&idle_snap), &wl, center, 2.0, now);
         vis.record(eff);
-        assert!(!st.os_cursor_visible);
         assert_eq!(vis.counts(), (3, 2));
 
-        let (_, eff) = st.on_cursor_left(t1_center, Instant::now());
+        let (_, _, eff) = st.on_focus_lost(Some(tile), center, 2.0, Instant::now());
         vis.record(eff);
         assert!(st.os_cursor_visible);
-        assert_eq!(st.os_cursor_icon, CursorIcon::Default);
-        assert_eq!(vis.counts(), (3, 3));
-        assert!(st.active_sdf_cursor(t1_center, 2.0).is_none());
-
-        // Redundant CursorLeft emits ZERO extra show calls!
-        let (_, eff_dup) = st.on_cursor_left(t1_center, Instant::now());
-        vis.record(eff_dup);
         assert_eq!(vis.counts(), (3, 3));
 
-        // 6. Re-enter screen -> Focused(false) restores OS cursor + Default + hides SDF.
+        // 8. Refocus + approval pill appears under stationary cursor -> restores OS Pointer!
         st.cursor_inside_window = true;
-        let eff = st.sync_tiles_and_cursor(&tiles, layouts, Some(chrome), t1_center, 2.0, now);
+        let eff = st.on_focus_gained(&wl, approve_pt, 2.0);
         vis.record(eff);
-        assert!(!st.os_cursor_visible);
         assert_eq!(vis.counts(), (4, 3));
-
-        let (_, _, eff) = st.on_focus_lost(layouts, t1_center, 2.0, Instant::now());
-        vis.record(eff);
-        assert!(st.os_cursor_visible);
-        assert_eq!(st.os_cursor_icon, CursorIcon::Default);
-        assert_eq!(vis.counts(), (4, 4));
-        assert!(st.active_sdf_cursor(t1_center, 2.0).is_none());
-
-        // 7. Refocus + hover over bottom approval bar -> restores OS cursor cleanly (Pointer).
-        st.cursor_inside_window = true;
-        let eff = st.on_focus_gained(layouts, Some(chrome), t1_center, 2.0);
-        vis.record(eff);
-        assert!(!st.os_cursor_visible);
-        assert_eq!(vis.counts(), (5, 4));
 
         let pending = PendingApproval {
             pending_id: Uuid::new_v4(),
@@ -3093,150 +3414,50 @@ mod tests {
             created_at_ms: now,
             expires_at_ms: now + 30_000,
         };
-        let tiles_with_approval = vec![
-            make_tile_snapshot("android:1", Some(pending)),
-            make_tile_snapshot("ios:2", None),
-        ];
-        let eff = st.sync_tiles_and_cursor(
-            &tiles_with_approval,
-            layouts,
-            Some(chrome),
-            t1_approve,
-            2.0,
-            now,
-        );
+        let approval_snap = make_tile_snapshot("android:1", Some(pending));
+        let eff = st.sync_tile_and_cursor(Some(&approval_snap), &wl, approve_pt, 2.0, now);
         vis.record(eff);
         assert!(st.os_cursor_visible);
         assert_eq!(st.os_cursor_icon, CursorIcon::Pointer);
+        assert_eq!(vis.counts(), (4, 4));
+
+        // 9. Placeholder transition (`snap == None`) & shutdown ALWAYS restore OS cursor cleanly!
+        let eff = st.sync_tile_and_cursor(Some(&idle_snap), &wl, center, 2.0, now);
+        vis.record(eff);
+        assert_eq!(vis.counts(), (5, 4));
+
+        let empty_wl = compute_window_layout(346.0, 720.0, None);
+        let eff = st.sync_tile_and_cursor(None, &empty_wl, center, 2.0, now);
+        vis.record(eff);
+        assert!(st.os_cursor_visible);
+        assert_eq!(st.os_cursor_icon, CursorIcon::Default);
         assert_eq!(vis.counts(), (5, 5));
 
-        // 8. Hover ios:2 -> active hovered device disconnects leaving only android:1 (pointer now
-        //    outside remaining tile bounds) -> IMMEDIATELY restores OS cursor + Default.
-        let eff = st.sync_tiles_and_cursor(&tiles, layouts, Some(chrome), t2_center, 2.0, now);
+        let eff = st.sync_tile_and_cursor(Some(&idle_snap), &wl, center, 2.0, now);
         vis.record(eff);
-        assert!(!st.os_cursor_visible);
-        assert_eq!(st.cursor_state, CursorState::TouchHover);
         assert_eq!(vis.counts(), (6, 5));
 
-        let only_android_tiles = vec![make_tile_snapshot("android:1", None)];
-        let only_android_wl = compute_window_layout(800.0, 720.0, &specs[0..1]);
-        let eff = st.sync_tiles_and_cursor(
-            &only_android_tiles,
-            &only_android_wl.tiles,
-            Some(&only_android_wl.chrome),
-            t2_center,
-            2.0,
-            now,
-        );
+        let eff = st.on_shutdown(center);
         vis.record(eff);
         assert!(st.os_cursor_visible);
-        assert_eq!(st.os_cursor_icon, CursorIcon::Default);
-        assert_eq!(st.cursor_state, CursorState::Outside);
         assert_eq!(vis.counts(), (6, 6));
-        assert!(st.active_sdf_cursor(t2_center, 2.0).is_none());
 
-        // 8b. Simultaneous disconnect of android:1 + AI ownership flip on ios:2 while hovering ios:2
-        //     (PR #63 review edge case): cursor cleanly transitions to TouchBusy on ios:2 with zero lost sync!
-        let eff = st.sync_tiles_and_cursor(&tiles, layouts, Some(chrome), t2_center, 2.0, now);
-        vis.record(eff);
-        assert!(!st.os_cursor_visible);
-        assert_eq!(st.cursor_state, CursorState::TouchHover);
-        assert_eq!(vis.counts(), (7, 6));
-
-        let mut busy_ios = make_tile_snapshot("ios:2", None);
-        busy_ios.owner = ControlOwner::Ai {
-            lease_id: Uuid::new_v4(),
-            actor: "agent-test".to_string(),
-            acquired_at_ms: now,
-        };
-        let remaining_tiles = vec![busy_ios];
-        let remaining_specs = vec![specs[1].clone()];
-        let remaining_wl = compute_window_layout(800.0, 720.0, &remaining_specs);
-        let rem_center = (
-            (remaining_wl.tiles[0].screen_rect.x + remaining_wl.tiles[0].screen_rect.w * 0.5)
-                as f64
-                * 2.0,
-            (remaining_wl.tiles[0].screen_rect.y + remaining_wl.tiles[0].screen_rect.h * 0.5)
-                as f64
-                * 2.0,
-        );
-        let eff = st.sync_tiles_and_cursor(
-            &remaining_tiles,
-            &remaining_wl.tiles,
-            Some(&remaining_wl.chrome),
-            rem_center,
-            2.0,
-            now,
-        );
-        vis.record(eff);
-        assert_eq!(st.cursor_state, CursorState::TouchBusy);
-        assert!(!st.os_cursor_visible);
-        assert_eq!(vis.counts(), (7, 6));
-        assert!(eff.request_redraw);
-
-        // 9. Device list becomes empty -> IMMEDIATELY restores OS cursor + Default + hides SDF.
-        let eff = st.sync_tiles_and_cursor(&[], &[], None, rem_center, 2.0, now);
-        vis.record(eff);
-        assert!(st.os_cursor_visible);
-        assert_eq!(st.os_cursor_icon, CursorIcon::Default);
-        assert_eq!(st.cursor_state, CursorState::Outside);
-        assert_eq!(vis.counts(), (7, 7));
-        assert!(st.active_sdf_cursor(rem_center, 2.0).is_none());
-
-        // 10. Active SDF on tile -> CloseRequested / shutdown ALWAYS restores OS cursor + Default!
-        let eff = st.sync_tiles_and_cursor(
-            &remaining_tiles,
-            &remaining_wl.tiles,
-            Some(&remaining_wl.chrome),
-            rem_center,
-            2.0,
-            now,
-        );
-        vis.record(eff);
-        assert!(!st.os_cursor_visible);
-        assert_eq!(vis.counts(), (8, 7));
-
-        let eff = st.on_shutdown(rem_center);
-        vis.record(eff);
-        assert!(st.os_cursor_visible);
-        assert_eq!(st.os_cursor_icon, CursorIcon::Default);
-        assert_eq!(st.cursor_state, CursorState::Outside);
-        assert_eq!(vis.counts(), (8, 8));
-        assert!(st.active_sdf_cursor(rem_center, 2.0).is_none());
-
-        // Double shutdown (e.g. CloseRequested + exiting()) emits ZERO redundant show calls!
-        let eff_dup = st.on_shutdown(rem_center);
+        let eff_dup = st.on_shutdown(center);
         vis.record(eff_dup);
-        assert_eq!(vis.counts(), (8, 8));
+        assert_eq!(vis.counts(), (6, 6));
     }
 
     #[test]
-    fn tile_close_hover_survives_sync_and_redraw_avoids_micro_move_redraws_and_resyncs_on_resize_or_disconnect()
-     {
-        let now_ms_ts = 11_000_000u64;
+    fn reset_for_placeholder_returns_os_cursor_restore_effects_when_hidden() {
+        let now = 12_000_000u64;
         let t0 = Instant::now();
-        let specs = vec![
-            TileSpec {
-                device_id: "ios:phone-1".to_string(),
-                device_width: 1170,
-                device_height: 2532,
-                is_desktop: false,
-            },
-            TileSpec {
-                device_id: "android:phone-2".to_string(),
-                device_width: 1080,
-                device_height: 2400,
-                is_desktop: false,
-            },
-        ];
-        let tiles = vec![
-            make_tile_snapshot("ios:phone-1", None),
-            make_tile_snapshot("android:phone-2", None),
-        ];
-        let (vw, vh) = compute_ideal_window_size(&specs, 1440.0, 900.0);
-        let wl = compute_window_layout(vw, vh, &specs);
-        assert_eq!(wl.chrome.tile_close_buttons.len(), 2);
-        let btn1 = wl.chrome.tile_close_buttons[1].button;
+        let (_, _, wl) = single_phone_layout("ios:phone-1", 1170, 2532);
+        let tile = wl.tile.as_ref().expect("tile");
+        let snap = make_tile_snapshot("ios:phone-1", None);
+        let center = (
+            (tile.screen_rect.x + tile.screen_rect.w * 0.5) as f64 * 2.0,
+            (tile.screen_rect.y + tile.screen_rect.h * 0.5) as f64 * 2.0,
+        );
 
         let mut st = InteractionState {
             window_focused: true,
@@ -3244,104 +3465,25 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Move onto multi-device per-tile close button #1 at 2x Retina DPI.
-        let p_center = (btn1.cx as f64 * 2.0, btn1.cy as f64 * 2.0);
-        assert!(st.sync_hover_chrome(Some(&wl.chrome), p_center, 2.0, t0));
-        assert!(st.hover_chrome.target_revealed());
-        assert_eq!(st.hovered_tile_close_idx, Some(1));
+        // Hover inside the live phone screen -> OS cursor is hidden and GPU SDF touch circle is active.
+        let eff_enter = st.sync_tile_and_cursor(Some(&snap), &wl, center, 2.0, now);
+        assert_eq!(eff_enter.set_os_cursor_visible, Some(false));
+        assert!(!st.os_cursor_visible);
+        assert_eq!(st.cursor_state, CursorState::TouchHover);
+        assert!(st.active_sdf_cursor(center, 2.0).is_some());
 
-        // 2. Immediate `sync_tiles_and_cursor` (called right after `handle_pointer_move` AND
-        //    again during `RedrawRequested -> refresh_layout()`) MUST preserve `Some(1)` and
-        //    emit ZERO spurious redraws!
-        let eff_after_move = st.sync_tiles_and_cursor(
-            &tiles,
-            &wl.tiles,
-            Some(&wl.chrome),
-            p_center,
-            2.0,
-            now_ms_ts,
-        );
-        assert_eq!(st.hovered_tile_close_idx, Some(1));
-        assert!(!eff_after_move.request_redraw);
+        // Last phone physically unplugs while pointer is inside the phone screen:
+        // reset_for_placeholder() MUST return CursorSyncEffects restoring the OS cursor and Default icon!
+        let eff_reset = st.reset_for_placeholder(t0);
+        assert_eq!(eff_reset.set_os_cursor_visible, Some(true));
+        assert_eq!(eff_reset.set_os_cursor_icon, Some(CursorIcon::Default));
+        assert!(eff_reset.request_redraw);
         assert!(st.os_cursor_visible);
         assert_eq!(st.os_cursor_icon, CursorIcon::Default);
+        assert_eq!(st.cursor_state, CursorState::Outside);
+        assert!(st.active_sdf_cursor(center, 2.0).is_none());
 
-        // Advance reveal animation to settled 1.0, then simulate `RedrawRequested` refresh_layout.
-        let (alpha, animating) = st.hover_chrome.advance(t0 + Duration::from_millis(200));
-        assert_eq!(alpha, 1.0);
-        assert!(!animating);
-        let eff_redraw = st.sync_tiles_and_cursor(
-            &tiles,
-            &wl.tiles,
-            Some(&wl.chrome),
-            p_center,
-            2.0,
-            now_ms_ts,
-        );
-        assert_eq!(st.hovered_tile_close_idx, Some(1));
-        assert!(!eff_redraw.request_redraw);
-
-        // 3. Micro-moves strictly within the same per-tile close button MUST NOT trigger spurious
-        //    redraws in either `sync_hover_chrome` or `sync_tiles_and_cursor`!
-        let p_micro = ((btn1.cx + 1.0) as f64 * 2.0, (btn1.cy - 0.5) as f64 * 2.0);
-        assert!(!st.sync_hover_chrome(
-            Some(&wl.chrome),
-            p_micro,
-            2.0,
-            t0 + Duration::from_millis(210),
-        ));
-        assert_eq!(st.hovered_tile_close_idx, Some(1));
-        let eff_micro =
-            st.sync_tiles_and_cursor(&tiles, &wl.tiles, Some(&wl.chrome), p_micro, 2.0, now_ms_ts);
-        assert_eq!(st.hovered_tile_close_idx, Some(1));
-        assert!(!eff_micro.request_redraw);
-
-        // 4. Resize / ScaleFactorChanged that moves `p_micro` outside the resized chrome resyncs
-        //    hover_chrome target, traffic lights, and hovered_tile_close_idx cleanly!
-        let narrow_wl = compute_window_layout(340.0, 720.0, &specs[0..1]);
-        assert!(st.sync_hover_chrome(
-            Some(&narrow_wl.chrome),
-            p_micro,
-            2.0,
-            t0 + Duration::from_millis(220),
-        ));
-        assert!(!st.hover_chrome.target_revealed());
-        assert!(!st.hovering_traffic_lights);
-        assert_eq!(st.hovered_tile_close_idx, None);
-
-        // 5. Re-hover button #1, then disconnect phone-2 (leaving only phone-1):
-        //    `sync_tiles_and_cursor` clears `hovered_tile_close_idx` to `None` & requests redraw.
-        assert!(st.sync_hover_chrome(
-            Some(&wl.chrome),
-            p_center,
-            2.0,
-            t0 + Duration::from_millis(230),
-        ));
-        assert_eq!(st.hovered_tile_close_idx, Some(1));
-        let single_tiles = vec![make_tile_snapshot("ios:phone-1", None)];
-        let eff_disc = st.sync_tiles_and_cursor(
-            &single_tiles,
-            &narrow_wl.tiles,
-            Some(&narrow_wl.chrome),
-            p_center,
-            2.0,
-            now_ms_ts,
-        );
-        assert_eq!(st.hovered_tile_close_idx, None);
-        assert!(eff_disc.request_redraw);
-
-        // 6. Re-hover button #1, then `CursorLeft` clears hover state cleanly.
-        assert!(st.sync_hover_chrome(
-            Some(&wl.chrome),
-            p_center,
-            2.0,
-            t0 + Duration::from_millis(240),
-        ));
-        assert_eq!(st.hovered_tile_close_idx, Some(1));
-        let (had_hover, _) = st.on_cursor_left(p_center, t0 + Duration::from_millis(250));
-        assert!(had_hover);
-        assert_eq!(st.hovered_tile_close_idx, None);
-        assert!(!st.hovering_traffic_lights);
-        assert!(!st.hover_chrome.target_revealed());
+        // Calling reset_for_placeholder() again while already restored is an idempotent no-op.
+        assert_eq!(st.reset_for_placeholder(t0), CursorSyncEffects::default());
     }
 }

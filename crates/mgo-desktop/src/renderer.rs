@@ -1,27 +1,36 @@
-//! Pure-Rust `wgpu` minimalist frameless transparent macOS iPhone Mirroring GPU renderer.
+//! Pure-Rust `wgpu` minimalist frameless transparent macOS iPhone Mirroring GPU renderer
+//! with a shared [`GpuContext`] and lightweight per-window [`SurfaceRenderer`] instances.
 //!
-//! Automatic GPU backend fallback (`Metal` -> `DX12` -> `Vulkan` -> `GL` -> software fallback).
-//! Renders authentic Apple macOS iPhone Mirroring visuals over a fully transparent
-//! `(0.0, 0.0, 0.0, 0.0)` surface:
-//! - Idle (`hover_chrome_alpha == 0.0`): 100% pure floating rounded dark titanium phone bezel(s)
-//!   with ZERO visible outer wrapper shell, ZERO top bar, ZERO traffic lights, and ZERO floating
-//!   in-screen pill. A microscopic invisible alpha floor (`0.004 ≈ 1/255`) is emitted ONLY inside
-//!   the top outer header trigger band so macOS WindowServer reliably delivers `CursorMoved` when
-//!   hovering above the phone, while left/right/bottom margins remain strictly `alpha = 0.0`.
-//! - Hover-revealed (`hover_chrome_alpha > 0.0`): smoothly composites a native-Retina analytical
-//!   WGSL SDF dark charcoal outer wrapper shell (`rgba(34, 34, 36, 0.94 * alpha)`), crisp `1.0pt`
-//!   outer hairline (`rgba(255, 255, 255, 0.14 * alpha)`), subtle `1.0pt` inner bezel hairline
-//!   (`rgba(255, 255, 255, 0.10 * alpha)`), and external macOS traffic lights (`#FF5F57` close,
-//!   `#FEBC2E` minimize, `#4A4A4D` disabled-zoom) with crisp SDF `"x"` / `"-"` hover glyphs
-//!   strictly inside the top 36pt outer header strip (NEVER overlapping any phone video pixel).
-//! - On-demand high-risk approval pending on a tile: renders a sleek translucent rounded-glass
-//!   bottom SDF vector pill with a crisp green check button (Approve) and subtle X button (Dismiss).
+//! Architecture:
+//! - [`GpuContext`] initializes `wgpu::Instance`, `Adapter`, `Device`, `Queue`, `ShaderModule`,
+//!   bind-group layouts, `Sampler`, fallback placeholder texture, and per-`TextureFormat`
+//!   `RenderPipeline` cache ONCE lazily when the first window opens.
+//! - Each independent floating phone window owns its OWN lightweight [`SurfaceRenderer`]
+//!   (`wgpu::Surface<'static>`, `SurfaceConfiguration`, 4 KB uniform ring buffer, and a single
+//!   RGBA video texture for that phone), so `1..=15` independent phone windows share ONE GPU
+//!   device with minimal VRAM and zero cross-window coupling.
+//! - Renders authentic Apple macOS iPhone Mirroring visuals over a fully transparent
+//!   `(0.0, 0.0, 0.0, 0.0)` surface:
+//!   - Idle (`hover_chrome_alpha == 0.0`): 100% pure floating rounded dark titanium phone bezel
+//!     with ZERO visible outer wrapper shell, ZERO top bar, ZERO traffic lights, and ZERO floating
+//!     in-screen pill. A microscopic invisible alpha floor (`0.004 ≈ 1/255`) is emitted ONLY inside
+//!     the top outer header trigger band so macOS WindowServer reliably delivers `CursorMoved` when
+//!     hovering above the phone, while left/right/bottom margins remain strictly `alpha = 0.0`.
+//!   - Hover-revealed (`hover_chrome_alpha > 0.0`): smoothly composites a native-Retina analytical
+//!     WGSL SDF dark charcoal outer wrapper shell (`rgba(34, 34, 36, 0.94 * alpha)`), crisp `1.0pt`
+//!     outer hairline (`rgba(255, 255, 255, 0.14 * alpha)`), subtle `1.0pt` inner bezel hairline
+//!     (`rgba(255, 255, 255, 0.10 * alpha)`), and external macOS traffic lights (`#FF5F57` close,
+//!     `#FEBC2E` minimize, `#4A4A4D` disabled-zoom) with crisp SDF `"x"` / `"-"` hover glyphs
+//!     strictly inside the top 36pt outer header strip (NEVER overlapping any phone video pixel).
+//!   - On-demand high-risk approval pending on THIS phone window: renders a sleek translucent
+//!     rounded-glass bottom SDF vector pill with a crisp green check button (Approve) and subtle X
+//!     button (Dismiss).
 
 use crate::client::{TileSnapshot, is_pending_approval_active};
 use crate::cursor::SdfTouchCursor;
 use crate::layout::{
     BEZEL_PAD, OUTER_HEADER_HEIGHT, OUTER_SHELL_MARGIN, OuterChromeLayout, Rect,
-    TRAFFIC_LIGHT_SPACING, TileCloseButton, TileLayout,
+    TRAFFIC_LIGHT_SPACING, TileLayout, WindowLayout,
 };
 use bytemuck::{Pod, Zeroable};
 use mgo_core::{ControlOwner, now_ms};
@@ -30,7 +39,9 @@ use std::sync::Arc;
 use tracing::info;
 use winit::window::Window;
 
-const MAX_QUADS: usize = 128;
+/// Each independent phone window draws at most ~6 quads (outer shell, bezel, screen, SDF cursor,
+/// optional approval pill, or placeholder dot). 16 slots (4 KB) provides generous headroom per window.
+const MAX_QUADS_PER_WINDOW: usize = 16;
 const UNIFORM_STRIDE: usize = 256;
 
 /// Microscopic invisible alpha floor (`~1/255`) emitted strictly inside the idle top outer header
@@ -43,7 +54,7 @@ struct QuadUniform {
     viewport: vec4<f32>,     // vw, vh, radius, border_width_or_scale
     fill_color: vec4<f32>,   // linear/srgb rgba
     border_color: vec4<f32>, // linear/srgb rgba (mode 4: amber alert; mode 5: cursor rim)
-    params: vec4<f32>,       // mode (0=bezel, 1=textured, 2=backdrop, 3=outer_shell, 4=approval_pill, 5=sdf_cursor, 6=tile_close), ...
+    params: vec4<f32>,       // mode (0=bezel, 1=textured, 2=backdrop, 3=outer_shell, 4=approval_pill, 5=sdf_cursor), ...
     extra: vec4<f32>,        // mode-specific parameters
 };
 
@@ -102,70 +113,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let half_size = size * 0.5;
     let pos = in.uv * size;
     let local = pos - half_size;
-
-    if (mode > 5.5) {
-        // Mode 6: Subtle analytical SDF per-tile close dot strictly inside the outer top header
-        // (multi-device single-row grid mode). Evaluated at native Retina physical DPI.
-        let chrome_a = clamp(u.params.z, 0.0, 1.0);
-        if (chrome_a <= 0.001) {
-            discard;
-        }
-        let sf = max(u.viewport.w, 1.0);
-        let px_aa = 0.5 / sf;
-        let btn_r = u.viewport.z;
-        let d_circle = length(local) - btn_r;
-        let cov = 1.0 - smoothstep(-px_aa, px_aa, d_circle);
-        if (cov <= 0.001) {
-            discard;
-        }
-
-        let is_srgb = u.params.y > 0.5;
-        let is_hovered = u.params.w > 0.5;
-        let idle_bg = select(
-            vec3<f32>(0.2902, 0.2902, 0.3059),
-            vec3<f32>(0.0685, 0.0685, 0.0762),
-            is_srgb
-        );
-        let hover_bg = select(
-            vec3<f32>(1.0, 0.3725, 0.3412),
-            vec3<f32>(1.0, 0.1144, 0.0953),
-            is_srgb
-        );
-        var rgb = select(idle_bg, hover_bg, is_hovered);
-
-        // Crisp subtle hairline border on circle
-        let ring = smoothstep(-0.6 - px_aa, -0.6 + px_aa, d_circle);
-        let hover_ring_col = select(
-            vec3<f32>(0.8784, 0.2667, 0.2431),
-            vec3<f32>(0.7454, 0.0578, 0.0482),
-            is_srgb
-        );
-        let ring_col = select(vec3<f32>(1.0, 1.0, 1.0), hover_ring_col, is_hovered);
-        rgb = mix(rgb, ring_col, ring * select(0.10, 0.45, is_hovered));
-
-        // Analytical SDF "x" glyph inside per-tile close dot
-        let arm = 2.55;
-        let stroke = 0.62;
-        let x_d = min(
-            sd_segment(local, vec2<f32>(-arm, -arm), vec2<f32>(arm, arm)),
-            sd_segment(local, vec2<f32>(arm, -arm), vec2<f32>(-arm, arm))
-        ) - stroke;
-        let x_cov = 1.0 - smoothstep(-px_aa, px_aa, x_d);
-        let glyph_idle = select(
-            vec3<f32>(0.76, 0.77, 0.80),
-            vec3<f32>(0.539, 0.556, 0.604),
-            is_srgb
-        );
-        let glyph_hover = select(
-            vec3<f32>(0.30, 0.0, 0.0),
-            vec3<f32>(0.074, 0.0, 0.0),
-            is_srgb
-        );
-        rgb = mix(rgb, select(glyph_idle, glyph_hover, is_hovered), x_cov * 0.85);
-
-        return vec4<f32>(rgb, cov * chrome_a);
-    }
-
     let radius = min(u.viewport.z, min(half_size.x, half_size.y));
     let dist = sd_rounded_box(local, half_size, radius);
 
@@ -465,24 +412,18 @@ struct QuadUniform {
     extra: [f32; 4],
 }
 
-/// Active GPU SDF touch-point cursor to composite over a specific phone tile's video viewport.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ActiveSdfCursor<'a> {
-    pub device_id: &'a str,
-    pub cursor: SdfTouchCursor,
-}
-
-/// Parameters controlling the external macOS iPhone Mirroring outer hover chrome shell rendering.
+/// Parameters controlling the external macOS iPhone Mirroring outer hover chrome shell rendering
+/// for ONE independent floating phone window.
 #[derive(Debug, Clone, Copy)]
 pub struct OuterChromeRenderState<'a> {
     pub layout: &'a OuterChromeLayout,
     pub alpha: f32,
     pub scale_factor: f32,
     pub hovering_traffic_lights: bool,
-    pub hovered_tile_close_idx: Option<usize>,
 }
 
 struct GpuTextureEntry {
+    device_id: String,
     width: u32,
     height: u32,
     generation: u64,
@@ -490,24 +431,27 @@ struct GpuTextureEntry {
     bind_group: wgpu::BindGroup,
 }
 
-pub struct GpuRenderer {
-    surface: wgpu::Surface<'static>,
+/// Shared GPU resources initialized ONCE lazily on first window creation and reused across all
+/// `1..=15` independent phone windows (`SurfaceRenderer` instances).
+pub struct GpuContext {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    config: wgpu::SurfaceConfiguration,
-    pipeline: wgpu::RenderPipeline,
-    uniform_buf: wgpu::Buffer,
-    uniform_bg: wgpu::BindGroup,
+    shader: wgpu::ShaderModule,
+    uniform_bgl: wgpu::BindGroupLayout,
     tex_bgl: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     sampler: wgpu::Sampler,
     dummy_tex_bg: wgpu::BindGroup,
-    tile_textures: HashMap<String, GpuTextureEntry>,
     adapter_name: String,
-    surface_is_srgb: bool,
 }
 
-impl GpuRenderer {
-    pub fn new(window: Arc<Window>) -> Result<Self, String> {
+impl GpuContext {
+    /// Lazily initializes the shared GPU device/queue/shader/sampler and builds the first
+    /// window's [`SurfaceRenderer`] in a single step.
+    pub fn new_for_window(window: Arc<Window>) -> Result<(Self, SurfaceRenderer), String> {
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
@@ -545,10 +489,10 @@ impl GpuRenderer {
 
         let info = adapter.get_info();
         let adapter_name = format!("{} ({:?})", info.name, info.backend);
-        info!(adapter = %adapter_name, "initialized wgpu adapter");
+        info!(adapter = %adapter_name, "initialized shared wgpu GpuContext");
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("mgo-desktop-device"),
+            label: Some("mgo-desktop-shared-device"),
             required_features: wgpu::Features::empty(),
             required_limits:
                 wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
@@ -556,35 +500,6 @@ impl GpuRenderer {
             trace: wgpu::Trace::Off,
         }))
         .map_err(|e| format!("request_device failed: {e}"))?;
-
-        let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| f.is_srgb())
-            .unwrap_or(caps.formats[0]);
-        let surface_is_srgb = format.is_srgb();
-        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
-            wgpu::PresentMode::Fifo
-        } else {
-            caps.present_modes[0]
-        };
-
-        let alpha_mode = select_transparent_alpha_mode(&caps.alpha_modes);
-        info!(?alpha_mode, available = ?caps.alpha_modes, "configured wgpu surface alpha mode");
-
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width,
-            height,
-            present_mode,
-            alpha_mode,
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
-        };
-        surface.configure(&device, &config);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mgo-quad-shader"),
@@ -635,52 +550,6 @@ impl GpuRenderer {
             push_constant_ranges: &[],
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mgo-quad-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-
-        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("quad-uniform-ring"),
-            size: (MAX_QUADS * UNIFORM_STRIDE) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("quad-uniform-bg"),
-            layout: &uniform_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &uniform_buf,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(std::mem::size_of::<QuadUniform>() as u64),
-                }),
-            }],
-        });
-
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("mgo-linear-sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -688,7 +557,7 @@ impl GpuRenderer {
             ..Default::default()
         });
 
-        // Subtle dark slate placeholder until first frame arrives (never harsh neon or blue-grey).
+        // Subtle dark slate placeholder until first video frame arrives.
         let (_dummy_tex, dummy_tex_bg) = create_rgba_texture(
             &device,
             &queue,
@@ -699,33 +568,174 @@ impl GpuRenderer {
             &[14, 15, 19, 255],
         );
 
-        Ok(Self {
-            surface,
+        let mut ctx = Self {
+            instance,
+            adapter,
             device,
             queue,
-            config,
-            pipeline,
-            uniform_buf,
-            uniform_bg,
+            shader,
+            uniform_bgl,
             tex_bgl,
+            pipeline_layout,
+            pipelines: HashMap::new(),
             sampler,
             dummy_tex_bg,
-            tile_textures: HashMap::new(),
             adapter_name,
+        };
+        let renderer = ctx.create_surface_renderer_from_surface(surface, width, height)?;
+        Ok((ctx, renderer))
+    }
+
+    /// Creates a lightweight per-window [`SurfaceRenderer`] sharing this [`GpuContext`]'s
+    /// `Device`, `Queue`, `Sampler`, shader, and format-keyed `RenderPipeline` cache.
+    pub fn create_surface_renderer(
+        &mut self,
+        window: Arc<Window>,
+    ) -> Result<SurfaceRenderer, String> {
+        let size = window.inner_size();
+        let width = size.width.max(1);
+        let height = size.height.max(1);
+        let surface = self
+            .instance
+            .create_surface(window)
+            .map_err(|e| format!("create_surface failed: {e}"))?;
+        self.create_surface_renderer_from_surface(surface, width, height)
+    }
+
+    fn create_surface_renderer_from_surface(
+        &mut self,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Result<SurfaceRenderer, String> {
+        let caps = surface.get_capabilities(&self.adapter);
+        if caps.formats.is_empty() || caps.present_modes.is_empty() {
+            return Err("surface reported empty capabilities on shared GPU adapter".to_string());
+        }
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.is_srgb())
+            .unwrap_or(caps.formats[0]);
+        let surface_is_srgb = format.is_srgb();
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
+            wgpu::PresentMode::Fifo
+        } else {
+            caps.present_modes[0]
+        };
+
+        let alpha_mode = select_transparent_alpha_mode(&caps.alpha_modes);
+        info!(
+            ?format,
+            ?alpha_mode,
+            available = ?caps.alpha_modes,
+            "configured per-window wgpu surface"
+        );
+
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: width.max(1),
+            height: height.max(1),
+            present_mode,
+            alpha_mode,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&self.device, &config);
+
+        self.ensure_pipeline_for_format(format);
+
+        let uniform_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("window-quad-uniform-ring"),
+            size: (MAX_QUADS_PER_WINDOW * UNIFORM_STRIDE) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let uniform_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("window-quad-uniform-bg"),
+            layout: &self.uniform_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uniform_buf,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(std::mem::size_of::<QuadUniform>() as u64),
+                }),
+            }],
+        });
+
+        Ok(SurfaceRenderer {
+            surface,
+            config,
+            uniform_buf,
+            uniform_bg,
+            video_texture: None,
             surface_is_srgb,
         })
+    }
+
+    fn ensure_pipeline_for_format(&mut self, format: wgpu::TextureFormat) {
+        self.pipelines.entry(format).or_insert_with(|| {
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("mgo-quad-pipeline"),
+                    layout: Some(&self.pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.shader,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.shader,
+                        entry_point: Some("fs_main"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview: None,
+                    cache: None,
+                })
+        });
     }
 
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
     }
+}
 
-    pub fn resize(&mut self, width: u32, height: u32) {
+/// Lightweight per-window GPU surface & video texture renderer backed by a shared [`GpuContext`].
+pub struct SurfaceRenderer {
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    uniform_buf: wgpu::Buffer,
+    uniform_bg: wgpu::BindGroup,
+    video_texture: Option<GpuTextureEntry>,
+    surface_is_srgb: bool,
+}
+
+impl SurfaceRenderer {
+    pub fn resize(&mut self, ctx: &GpuContext, width: u32, height: u32) {
         if width > 0 && height > 0 {
             self.config.width = width;
             self.config.height = height;
-            self.surface.configure(&self.device, &self.config);
+            self.surface.configure(&ctx.device, &self.config);
         }
+    }
+
+    /// Releases this window's per-device RGBA texture (e.g. when transitioning back to the
+    /// waiting placeholder after the last phone is physically unplugged).
+    pub fn clear_video_texture(&mut self) {
+        self.video_texture = None;
     }
 
     fn color(&self, r: u8, g: u8, b: u8, a: f32) -> [f32; 4] {
@@ -735,47 +745,49 @@ impl GpuRenderer {
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
+        ctx: &GpuContext,
         logical_w: f32,
         logical_h: f32,
-        tiles: &[TileSnapshot],
-        layouts: &[TileLayout],
-        focused_device: Option<&str>,
+        tile: Option<&TileSnapshot>,
+        layout: &WindowLayout,
         chrome: OuterChromeRenderState<'_>,
         daemon_connected: bool,
-        sdf_cursor: Option<ActiveSdfCursor<'_>>,
+        sdf_cursor: Option<SdfTouchCursor>,
     ) -> Result<(), wgpu::SurfaceError> {
-        // Upload any newly decoded video frames to per-device GPU textures.
-        for tile in tiles {
+        // Upload newly decoded frame for THIS window's single phone (or drop texture when placeholder).
+        if let Some(tile) = tile {
             if let Some(frame) = &tile.latest_frame {
-                let needs_recreate = match self.tile_textures.get(&tile.descriptor.id) {
-                    Some(e) => e.width != frame.width || e.height != frame.height,
+                let needs_recreate = match &self.video_texture {
+                    Some(e) => {
+                        e.device_id != tile.descriptor.id
+                            || e.width != frame.width
+                            || e.height != frame.height
+                    }
                     None => true,
                 };
                 if needs_recreate {
                     let (tex, bg) = create_rgba_texture(
-                        &self.device,
-                        &self.queue,
-                        &self.tex_bgl,
-                        &self.sampler,
+                        &ctx.device,
+                        &ctx.queue,
+                        &ctx.tex_bgl,
+                        &ctx.sampler,
                         frame.width.max(1),
                         frame.height.max(1),
                         &frame.rgba,
                     );
-                    self.tile_textures.insert(
-                        tile.descriptor.id.clone(),
-                        GpuTextureEntry {
-                            width: frame.width,
-                            height: frame.height,
-                            generation: tile.frame_generation,
-                            texture: tex,
-                            bind_group: bg,
-                        },
-                    );
-                } else if let Some(entry) = self.tile_textures.get_mut(&tile.descriptor.id)
+                    self.video_texture = Some(GpuTextureEntry {
+                        device_id: tile.descriptor.id.clone(),
+                        width: frame.width,
+                        height: frame.height,
+                        generation: tile.frame_generation,
+                        texture: tex,
+                        bind_group: bg,
+                    });
+                } else if let Some(entry) = self.video_texture.as_mut()
                     && entry.generation != tile.frame_generation
                 {
                     upload_rgba(
-                        &self.queue,
+                        &ctx.queue,
                         &entry.texture,
                         frame.width,
                         frame.height,
@@ -783,73 +795,47 @@ impl GpuRenderer {
                     );
                     entry.generation = tile.frame_generation;
                 }
+            } else if self
+                .video_texture
+                .as_ref()
+                .is_some_and(|e| e.device_id != tile.descriptor.id)
+            {
+                self.video_texture = None;
             }
+        } else {
+            self.video_texture = None;
         }
-
-        // Prune removed devices from GPU texture cache.
-        let active_ids: std::collections::HashSet<&str> =
-            tiles.iter().map(|t| t.descriptor.id.as_str()).collect();
-        self.tile_textures
-            .retain(|k, _| active_ids.contains(k.as_str()));
 
         enum TexKind {
             Dummy,
-            Tile(String),
+            Video,
         }
-        let mut draws: Vec<(QuadUniform, TexKind)> = Vec::with_capacity(tiles.len() * 5 + 6);
+        let mut draws: Vec<(QuadUniform, TexKind)> = Vec::with_capacity(8);
         let chrome_alpha = chrome.alpha.clamp(0.0, 1.0);
         let srgb_flag = if self.surface_is_srgb { 1.0 } else { 0.0 };
         let now = now_ms();
 
         // Surface clears to transparent (0, 0, 0, 0) — ZERO opaque rectangular backdrop!
-        // 0. Authentic macOS iPhone Mirroring outer hover shell + external traffic-light header.
-        //    When `chrome_alpha == 0.0`, Mode 3 discards left/right/bottom margins (strictly alpha=0)
-        //    and emits only the microscopic 0.004 (~1/255) macOS hit-target floor inside the top
-        //    header strip so hovering above the phone always delivers CursorMoved cleanly.
+        // 0. Authentic macOS iPhone Mirroring outer hover shell + external traffic-light header
+        //    strictly scoped to THIS floating phone window.
         if chrome.layout.shell_rect.w > 1.0 && chrome.layout.shell_rect.h > 1.0 {
             draws.push((
                 build_outer_chrome_uniform(logical_w, logical_h, chrome, self.surface_is_srgb),
                 TexKind::Dummy,
             ));
-
-            // Optional multi-device per-tile close dots strictly inside the external top header.
-            if chrome_alpha > 0.001 {
-                for (idx, tile_btn) in chrome.layout.tile_close_buttons.iter().enumerate() {
-                    let hovered = chrome.hovered_tile_close_idx == Some(idx);
-                    draws.push((
-                        build_tile_close_uniform(
-                            logical_w,
-                            logical_h,
-                            tile_btn,
-                            chrome.scale_factor,
-                            chrome_alpha,
-                            hovered,
-                            self.surface_is_srgb,
-                        ),
-                        TexKind::Dummy,
-                    ));
-                }
-            }
         }
 
-        // 1. Floating rounded dark metallic bezels + completely unobstructed live video displays.
-        //    ZERO floating in-screen top hover pill, close button, or drag handle!
-        for (tile, layout) in tiles.iter().zip(layouts.iter()) {
-            let is_focused = focused_device == Some(tile.descriptor.id.as_str());
-            let (rim, border_w) = resolve_bezel_rim_style(
-                &tile.owner,
-                tile.reconnecting,
-                is_focused,
-                tiles.len() > 1,
-                self.surface_is_srgb,
-            );
+        // 1. Single floating rounded dark metallic phone bezel + unobstructed live video display.
+        if let (Some(tile), Some(tile_layout)) = (tile, layout.tile.as_ref()) {
+            let (rim, border_w) =
+                resolve_bezel_rim_style(&tile.owner, tile.reconnecting, self.surface_is_srgb);
 
             // Outer metallic titanium bezel (#16171c) + subtle 1.0pt inner bezel hairline
             // rgba(255, 255, 255, 0.10 * chrome_alpha) around the phone screen when revealed.
             draws.push((
                 QuadUniform {
-                    rect: rect_arr(layout.bezel_rect),
-                    viewport: [logical_w, logical_h, layout.bezel_radius, border_w],
+                    rect: rect_arr(tile_layout.bezel_rect),
+                    viewport: [logical_w, logical_h, tile_layout.bezel_radius, border_w],
                     fill_color: self.color(22, 23, 28, 1.0),
                     border_color: rim,
                     params: [0.0, BEZEL_PAD, 1.0, chrome_alpha],
@@ -858,16 +844,16 @@ impl GpuRenderer {
                 TexKind::Dummy,
             ));
 
-            // Inner 100% unobstructed live video screen with concentric rounded corners
-            let screen_tex = if self.tile_textures.contains_key(&tile.descriptor.id) {
-                TexKind::Tile(tile.descriptor.id.clone())
+            // Inner 100% unobstructed live video screen with concentric rounded corners.
+            let screen_tex = if self.video_texture.is_some() {
+                TexKind::Video
             } else {
                 TexKind::Dummy
             };
             draws.push((
                 QuadUniform {
-                    rect: rect_arr(layout.screen_rect),
-                    viewport: [logical_w, logical_h, layout.screen_radius, 0.0],
+                    rect: rect_arr(tile_layout.screen_rect),
+                    viewport: [logical_w, logical_h, tile_layout.screen_radius, 0.0],
                     fill_color: [0.0, 0.0, 0.0, 1.0],
                     border_color: [0.0, 0.0, 0.0, 0.0],
                     params: [1.0, 0.0, 1.0, 0.0],
@@ -876,30 +862,33 @@ impl GpuRenderer {
                 screen_tex,
             ));
 
-            // Native Retina analytical SDF touch-point circle composited strictly inside this
-            // tile's rounded phone video viewport (ZERO draw call when cursor is in outer chrome).
-            if let Some(active) = sdf_cursor
-                && active.device_id == tile.descriptor.id
-            {
+            // Native Retina analytical SDF touch-point circle composited strictly inside THIS
+            // phone's rounded video viewport (ZERO draw call when cursor is outside/in chrome).
+            if let Some(cursor) = sdf_cursor {
                 draws.push((
                     build_sdf_cursor_uniform(
                         logical_w,
                         logical_h,
-                        layout,
-                        active.cursor,
+                        tile_layout,
+                        cursor,
                         self.surface_is_srgb,
                     ),
                     TexKind::Dummy,
                 ));
             }
 
-            // Sleek on-demand translucent rounded-glass bottom approval pill ONLY when this tile
+            // Sleek on-demand translucent rounded-glass bottom approval pill ONLY when THIS phone
             // has an active unexpired pending high-risk approval (ZERO chrome when None!).
             if should_render_approval_pill(tile, now) {
                 draws.push((
                     QuadUniform {
-                        rect: rect_arr(layout.approval_pill_rect),
-                        viewport: [logical_w, logical_h, layout.approval_pill_rect.h * 0.5, 1.0],
+                        rect: rect_arr(tile_layout.approval_pill_rect),
+                        viewport: [
+                            logical_w,
+                            logical_h,
+                            tile_layout.approval_pill_rect.h * 0.5,
+                            1.0,
+                        ],
                         fill_color: self.color(18, 20, 26, 0.90),
                         border_color: self.color(245, 158, 11, 1.0),
                         params: [4.0, srgb_flag, 1.0, 0.0],
@@ -908,11 +897,9 @@ impl GpuRenderer {
                     TexKind::Dummy,
                 ));
             }
-        }
-
-        // 2. Minimalist empty-state floating rounded phone silhouette positioned cleanly beneath
-        //    the external 36pt outer header gutter (transparent outside!).
-        if tiles.is_empty() {
+        } else {
+            // 2. Minimalist 0-device waiting placeholder floating rounded phone silhouette
+            //    positioned cleanly beneath the external 36pt outer header gutter.
             let header_h = OUTER_HEADER_HEIGHT.min((logical_h * 0.25).max(0.0));
             let bx = OUTER_SHELL_MARGIN;
             let by = header_h;
@@ -955,27 +942,32 @@ impl GpuRenderer {
             ));
         }
 
-        draws.truncate(MAX_QUADS);
+        draws.truncate(MAX_QUADS_PER_WINDOW);
         let mut staging = vec![0u8; draws.len() * UNIFORM_STRIDE];
         for (i, (u, _)) in draws.iter().enumerate() {
             let bytes = bytemuck::bytes_of(u);
             staging[i * UNIFORM_STRIDE..i * UNIFORM_STRIDE + bytes.len()].copy_from_slice(bytes);
         }
-        self.queue.write_buffer(&self.uniform_buf, 0, &staging);
+        ctx.queue.write_buffer(&self.uniform_buf, 0, &staging);
 
         let output = self.surface.get_current_texture()?;
         let view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self
+        let mut encoder = ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("mgo-frame-encoder"),
+                label: Some("mgo-window-frame-encoder"),
             });
+
+        let pipeline = ctx
+            .pipelines
+            .get(&self.config.format)
+            .expect("pipeline cached for configured surface format");
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("mgo-render-pass"),
+                label: Some("mgo-window-render-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
@@ -988,25 +980,25 @@ impl GpuRenderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(pipeline);
 
             for (i, (_, tex_kind)) in draws.iter().enumerate() {
                 let offset = (i * UNIFORM_STRIDE) as u32;
                 pass.set_bind_group(0, &self.uniform_bg, &[offset]);
                 let bg = match tex_kind {
-                    TexKind::Dummy => &self.dummy_tex_bg,
-                    TexKind::Tile(id) => self
-                        .tile_textures
-                        .get(id)
+                    TexKind::Dummy => &ctx.dummy_tex_bg,
+                    TexKind::Video => self
+                        .video_texture
+                        .as_ref()
                         .map(|e| &e.bind_group)
-                        .unwrap_or(&self.dummy_tex_bg),
+                        .unwrap_or(&ctx.dummy_tex_bg),
                 };
                 pass.set_bind_group(1, bg, &[]);
                 pass.draw(0..6, 0..1);
             }
         }
 
-        self.queue.submit(Some(encoder.finish()));
+        ctx.queue.submit(Some(encoder.finish()));
         output.present();
         Ok(())
     }
@@ -1020,16 +1012,13 @@ pub fn should_render_approval_pill(tile: &TileSnapshot, now: u64) -> bool {
         .is_some_and(|p| is_pending_approval_active(p, now))
 }
 
-/// Resolves the bezel rim RGBA color and logical stroke width for a phone tile.
+/// Resolves the bezel rim RGBA color and logical stroke width for an independent phone window.
 ///
-/// Single-device mode (`multi_device == false`) keeps an ultra-clean Apple iPhone Mirroring
-/// metallic hairline rim with zero extra focus chrome; multi-device mode (`multi_device == true`)
-/// renders a clean subtle accent border ONLY on the currently focused phone tile.
+/// Idle windows keep an ultra-clean Apple iPhone Mirroring dark metallic hairline rim with zero
+/// distracting chrome; active AI/Human/Reconnecting states tint the slim rim cleanly.
 pub fn resolve_bezel_rim_style(
     owner: &ControlOwner,
     reconnecting: bool,
-    focused: bool,
-    multi_device: bool,
     surface_is_srgb: bool,
 ) -> ([f32; 4], f32) {
     let color = |r: u8, g: u8, b: u8, a: f32| -> [f32; 4] {
@@ -1037,28 +1026,13 @@ pub fn resolve_bezel_rim_style(
     };
 
     if reconnecting {
-        let w = if focused && multi_device { 2.2 } else { 2.0 };
-        return (color(245, 158, 11, 0.88), w);
+        return (color(245, 158, 11, 0.88), 2.0);
     }
 
     match owner {
-        ControlOwner::Idle => {
-            if focused && multi_device {
-                // Clean subtle cool-sky focus accent border strictly in multi-device grid mode.
-                (color(96, 165, 250, 0.82), 1.9)
-            } else {
-                // Ultra-clean neutral dark titanium hairline bezel.
-                (color(68, 72, 82, 0.58), 1.2)
-            }
-        }
-        ControlOwner::Ai { .. } => {
-            let w = if focused && multi_device { 2.2 } else { 2.0 };
-            (color(56, 189, 248, 0.92), w)
-        }
-        ControlOwner::Human { .. } => {
-            let w = if focused && multi_device { 2.2 } else { 2.0 };
-            (color(16, 185, 129, 0.92), w)
-        }
+        ControlOwner::Idle => (color(68, 72, 82, 0.58), 1.2),
+        ControlOwner::Ai { .. } => (color(56, 189, 248, 0.92), 2.0),
+        ControlOwner::Human { .. } => (color(16, 185, 129, 0.92), 2.0),
     }
 }
 
@@ -1134,38 +1108,6 @@ fn build_outer_chrome_uniform(
             close_cy_local,
             TRAFFIC_LIGHT_SPACING,
         ],
-    }
-}
-
-fn build_tile_close_uniform(
-    logical_w: f32,
-    logical_h: f32,
-    tile_btn: &TileCloseButton,
-    scale_factor: f32,
-    chrome_alpha: f32,
-    hovered: bool,
-    surface_is_srgb: bool,
-) -> QuadUniform {
-    let b = tile_btn.button;
-    let pad = 1.5;
-    let srgb_flag = if surface_is_srgb { 1.0 } else { 0.0 };
-    QuadUniform {
-        rect: [
-            b.cx - b.radius - pad,
-            b.cy - b.radius - pad,
-            (b.radius + pad) * 2.0,
-            (b.radius + pad) * 2.0,
-        ],
-        viewport: [logical_w, logical_h, b.radius, scale_factor.max(1.0)],
-        fill_color: [0.0; 4],
-        border_color: [0.0; 4],
-        params: [
-            6.0,
-            srgb_flag,
-            chrome_alpha.clamp(0.0, 1.0),
-            if hovered { 1.0 } else { 0.0 },
-        ],
-        extra: [0.0; 4],
     }
 }
 
@@ -1286,14 +1228,14 @@ fn upload_rgba(queue: &wgpu::Queue, texture: &wgpu::Texture, width: u32, height:
 mod tests {
     use super::{
         OuterChromeRenderState, QUAD_WGSL, QuadUniform, UNIFORM_STRIDE, build_outer_chrome_uniform,
-        build_sdf_cursor_uniform, build_tile_close_uniform, resolve_bezel_rim_style,
-        select_transparent_alpha_mode, should_render_approval_pill,
+        build_sdf_cursor_uniform, resolve_bezel_rim_style, select_transparent_alpha_mode,
+        should_render_approval_pill,
     };
     use crate::client::TileSnapshot;
     use crate::cursor::{SdfTouchCursor, TouchCursorStyle};
     use crate::layout::{
-        OUTER_HEADER_HEIGHT, TRAFFIC_LIGHT_SPACING, TileSpec, compute_grid_layout,
-        compute_ideal_window_size, compute_window_layout,
+        OUTER_HEADER_HEIGHT, TRAFFIC_LIGHT_SPACING, TileSpec, compute_ideal_window_size,
+        compute_window_layout,
     };
     use mgo_core::{
         ConnectionState, ControlOwner, DeviceCapabilities, DeviceDescriptor, LatencyStats,
@@ -1334,10 +1276,8 @@ mod tests {
     #[test]
     fn approval_pill_renders_only_for_active_unexpired_pending_approval() {
         let now = 1_000_000u64;
-        // Idle state: ZERO extra chrome.
         assert!(!should_render_approval_pill(&sample_tile(None), now));
 
-        // Active pending approval: renders pill.
         let active = PendingApproval {
             pending_id: Uuid::new_v4(),
             session_id: Uuid::new_v4(),
@@ -1350,7 +1290,6 @@ mod tests {
         };
         assert!(should_render_approval_pill(&sample_tile(Some(active)), now));
 
-        // Expired pending approval: hidden immediately.
         let expired = PendingApproval {
             pending_id: Uuid::new_v4(),
             session_id: Uuid::new_v4(),
@@ -1391,19 +1330,33 @@ mod tests {
     }
 
     #[test]
-    fn focus_accent_border_renders_only_in_multi_device_mode() {
-        let single_focused = resolve_bezel_rim_style(&ControlOwner::Idle, false, true, false, true);
-        let single_unfocused =
-            resolve_bezel_rim_style(&ControlOwner::Idle, false, false, false, true);
-        assert_eq!(single_focused, single_unfocused);
-        assert_eq!(single_focused.1, 1.2);
-
-        let multi_focused = resolve_bezel_rim_style(&ControlOwner::Idle, false, true, true, true);
-        let multi_unfocused =
-            resolve_bezel_rim_style(&ControlOwner::Idle, false, false, true, true);
-        assert_ne!(multi_focused.0, multi_unfocused.0);
-        assert!(multi_focused.1 > multi_unfocused.1);
-        assert_eq!(multi_unfocused, single_unfocused);
+    fn bezel_rim_style_distinguishes_idle_ai_human_and_reconnecting() {
+        let idle = resolve_bezel_rim_style(&ControlOwner::Idle, false, true);
+        let ai = resolve_bezel_rim_style(
+            &ControlOwner::Ai {
+                lease_id: Uuid::new_v4(),
+                actor: "agent".to_string(),
+                acquired_at_ms: 1,
+            },
+            false,
+            true,
+        );
+        let human = resolve_bezel_rim_style(
+            &ControlOwner::Human {
+                reason: "tap".to_string(),
+                since_ms: 2,
+            },
+            false,
+            true,
+        );
+        let reconnecting = resolve_bezel_rim_style(&ControlOwner::Idle, true, true);
+        assert_eq!(idle.1, 1.2);
+        assert_eq!(ai.1, 2.0);
+        assert_eq!(human.1, 2.0);
+        assert_eq!(reconnecting.1, 2.0);
+        assert_ne!(idle.0, ai.0);
+        assert_ne!(ai.0, human.0);
+        assert_ne!(human.0, reconnecting.0);
     }
 
     #[test]
@@ -1445,29 +1398,20 @@ mod tests {
     }
 
     #[test]
-    fn outer_chrome_and_tile_close_uniforms_encode_authentic_palette_and_geometry() {
-        let specs = vec![
-            TileSpec {
-                device_id: "ios:1".to_string(),
-                device_width: 1170,
-                device_height: 2532,
-                is_desktop: false,
-            },
-            TileSpec {
-                device_id: "android:2".to_string(),
-                device_width: 1080,
-                device_height: 2400,
-                is_desktop: false,
-            },
-        ];
-        let (vw, vh) = compute_ideal_window_size(&specs, 1440.0, 900.0);
-        let wl = compute_window_layout(vw, vh, &specs);
+    fn outer_chrome_uniform_encodes_authentic_palette_and_geometry() {
+        let spec = TileSpec {
+            device_id: "ios:1".to_string(),
+            device_width: 1170,
+            device_height: 2532,
+            is_desktop: false,
+        };
+        let (vw, vh) = compute_ideal_window_size(Some(&spec), 1440.0, 900.0);
+        let wl = compute_window_layout(vw, vh, Some(&spec));
         let state = OuterChromeRenderState {
             layout: &wl.chrome,
             alpha: 0.75,
             scale_factor: 2.0,
             hovering_traffic_lights: true,
-            hovered_tile_close_idx: Some(1),
         };
         let u = build_outer_chrome_uniform(vw, vh, state, false);
         assert_eq!(u.params[0], 3.0);
@@ -1482,44 +1426,24 @@ mod tests {
         assert!((u.extra[0] - OUTER_HEADER_HEIGHT).abs() < 0.5);
         assert_eq!(u.extra[3], TRAFFIC_LIGHT_SPACING);
         assert_eq!(u.viewport[3], 2.0);
-
-        assert_eq!(wl.chrome.tile_close_buttons.len(), 2);
-        let u_close = build_tile_close_uniform(
-            vw,
-            vh,
-            &wl.chrome.tile_close_buttons[1],
-            2.0,
-            0.75,
-            true,
-            true,
-        );
-        assert_eq!(u_close.params, [6.0, 1.0, 0.75, 1.0]);
-        assert_eq!(u_close.viewport[3], 2.0);
     }
 
     #[test]
-    fn sdf_cursor_uniform_encodes_exact_physical_parameters_and_clips_to_tile_screen() {
-        let specs = vec![
-            TileSpec {
-                device_id: "ios:1".to_string(),
-                device_width: 1170,
-                device_height: 2532,
-                is_desktop: false,
-            },
-            TileSpec {
-                device_id: "android:2".to_string(),
-                device_width: 1080,
-                device_height: 2400,
-                is_desktop: false,
-            },
-        ];
-        let layouts = compute_grid_layout(720.0, 720.0, &specs);
-        let tile = &layouts[1];
+    fn sdf_cursor_uniform_encodes_exact_physical_parameters_and_clips_to_phone_screen() {
+        let spec = TileSpec {
+            device_id: "android:2".to_string(),
+            device_width: 1080,
+            device_height: 2400,
+            is_desktop: false,
+        };
+        let (vw, vh) = compute_ideal_window_size(Some(&spec), 1440.0, 900.0);
+        let wl = compute_window_layout(vw, vh, Some(&spec));
+        let tile = wl.tile.as_ref().expect("phone tile");
         let lx = tile.screen_rect.x + tile.screen_rect.w * 0.4;
         let ly = tile.screen_rect.y + tile.screen_rect.h * 0.6;
 
         let hover_2x = SdfTouchCursor::from_logical((lx, ly), 2.0, TouchCursorStyle::Hover);
-        let u_hover = build_sdf_cursor_uniform(720.0, 720.0, tile, hover_2x, true);
+        let u_hover = build_sdf_cursor_uniform(vw, vh, tile, hover_2x, true);
         assert_eq!(u_hover.params[0], 5.0);
         assert!((u_hover.params[1] - lx * 2.0).abs() < 1e-4);
         assert!((u_hover.params[2] - ly * 2.0).abs() < 1e-4);
@@ -1537,17 +1461,17 @@ mod tests {
                 tile.screen_rect.h
             ]
         );
-        assert_eq!(u_hover.viewport, [720.0, 720.0, tile.screen_radius, 2.0]);
+        assert_eq!(u_hover.viewport, [vw, vh, tile.screen_radius, 2.0]);
 
         let pressed_3x = SdfTouchCursor::from_logical((lx, ly), 3.0, TouchCursorStyle::Pressed);
-        let u_pressed = build_sdf_cursor_uniform(720.0, 720.0, tile, pressed_3x, true);
+        let u_pressed = build_sdf_cursor_uniform(vw, vh, tile, pressed_3x, true);
         assert!((u_pressed.params[3] - 24.0).abs() < 1e-5);
         assert!((u_pressed.extra[0] - 3.6).abs() < 1e-5);
         assert!((u_pressed.fill_color[3] - 0.38).abs() < 1e-6);
         assert!((u_pressed.border_color[3] - 0.95).abs() < 1e-6);
 
         let busy_2x = SdfTouchCursor::from_logical((lx, ly), 2.0, TouchCursorStyle::Busy);
-        let u_busy = build_sdf_cursor_uniform(720.0, 720.0, tile, busy_2x, false);
+        let u_busy = build_sdf_cursor_uniform(vw, vh, tile, busy_2x, false);
         assert!((u_busy.params[3] - 20.0).abs() < 1e-5);
         assert!((u_busy.border_color[0] - 1.0).abs() < 1e-5);
         assert!((u_busy.border_color[1] - 196.0 / 255.0).abs() < 1e-4);
