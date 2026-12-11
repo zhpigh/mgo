@@ -1,95 +1,117 @@
-//! Apple iPhone Mirroring / iPadOS-style hardware OS touch-point cursor synthesis & state machine.
+//! Native Retina analytical SDF touch-point cursor geometry & state machine.
 //!
-//! Uses `winit::window::CustomCursor::from_rgba` for 0ms hardware-composited OS cursor swaps
-//! (with automatic `CursorIcon::Crosshair` fallback if custom cursors are unsupported):
-//! - `Outside`        -> standard OS arrow (`CursorIcon::Default`)
-//! - `TopChromeHover` -> standard grab cursor (`CursorIcon::Grab`) on the draggable top bar / bezel
-//! - `TopPillButton`  -> pointer hand (`CursorIcon::Pointer`) on Close / Control / Home pill icons
-//! - `TouchHover`     -> compact ~20pt frosted translucent circular touch-point cursor with crisp rim
-//! - `TouchPressed`   -> gently contracted ~16pt tactile pressed finger-touch circle
-//! - `TouchBusy`      -> compact ~20pt soft amber/gold circular cursor when hovering an AI-controlled tile
+//! ## Why analytical GPU SDF instead of `winit` `CustomCursor::from_rgba`?
 //!
-//! ## Cross-OS `winit 0.30.13` CustomCursor coordinate-space semantics
+//! On macOS (`winit 0.30.13`, `platform_impl/macos/cursor.rs`), `CustomCursor::from_rgba` builds a
+//! 1x `NSBitmapImageRep` with `NSImage.size = (width, height)` in logical points. On 2x/3x Retina
+//! displays AppKit upscales that 1x bitmap onto 2x/3x physical pixels, introducing unmistakable
+//! blur and stair-step aliasing.
 //!
-//! Verified directly against `winit 0.30.13` platform backends:
-//! - **macOS** (`winit-0.30.13/src/platform_impl/macos/cursor.rs:31-61`):
-//!   `cursor_from_image` creates `NSImage::initWithSize(NSImage::alloc(), NSSize::new(width.into(), height.into()))`
-//!   and `NSPoint::new(cursor.hotspot_x as f64, cursor.hotspot_y as f64)`. AppKit interprets
-//!   `NSImage.size` and `NSCursor` hotSpot in **logical points** (1:1, NOT divided by `scale_factor`).
-//!   Multiplying bitmap dimensions by `scale_factor` (e.g. `2.0` on Retina) literally doubles the
-//!   rendered visual cursor diameter! Therefore macOS MUST rasterize at `1.0x` logical points.
-//! - **Windows** (`winit-0.30.13/src/platform_impl/windows/icon.rs:200-247`):
-//!   `WinCursor::new` passes `width`, `height`, `hotspot_x`, `hotspot_y` directly to
-//!   `CreateCompatibleBitmap` and `CreateIconIndirect` in **physical pixels**, so DPI-aware windows
-//!   MUST scale cursor pixels by `scale_factor` to maintain one consistent logical visual size.
-//! - **Linux X11** (`winit-0.30.13/src/platform_impl/linux/x11/util/cursor.rs:124-153`):
-//!   `CustomCursor::new` passes `width`, `height`, `xhot`, `yhot` directly to `XcursorImageCreate`
-//!   in **physical pixels**, so HiDPI scaling MUST multiply by `scale_factor`.
-//! - **Linux Wayland** (`winit-0.30.13/src/platform_impl/linux/wayland/window/state.rs:778-812`):
-//!   `apply_custom_cursor` explicitly converts `(cursor.w, cursor.h)` and `(hotspot_x, hotspot_y)`
-//!   via `PhysicalSize::to_logical(scale)` (`wp_viewport::set_destination`) or
-//!   `surface.set_buffer_scale(scale)`, so Wayland ALSO expects **physical pixels** scaled by `scale_factor`.
+//! Instead, when the window is focused and the pointer is inside an interactive phone video
+//! viewport (and not over the top hover pill or bottom approval bar), we hide the OS cursor via
+//! `Window::set_cursor_visible(false)` and render a mathematically exact analytical SDF touch
+//! circle directly in `renderer.rs` (`QUAD_WGSL` mode 5) at native physical framebuffer DPI
+//! (e.g. 40px physical diameter at 2x Retina / 60px at 3x Retina for a 20pt logical circle, with
+//! 1.0 physical-pixel `smoothstep` anti-aliasing -> zero blur, zero jagged edges).
+//!
+//! ## Verified `winit 0.30.13` `Window::set_cursor_visible` cross-OS semantics
+//!
+//! Verified directly against `winit-0.30.13` platform implementations:
+//! - **macOS** (`macos/window_delegate.rs:1138-1144`, `macos/view.rs:229-240, 870-878`):
+//!   `WinitView::set_cursor_visible` compares against `cursor_state.visible` (idempotent) and on
+//!   change calls `invalidateCursorRectsForView`, installing a view-scoped `invisible_cursor()` in
+//!   `resetCursorRects`. It NEVER uses global ref-counted `NSCursor.hide()`/`unhide()`.
+//! - **Windows** (`windows/window.rs:452-468`, `windows/window_state.rs:230-245, 536-541`,
+//!   `windows/util.rs:94-100`): updates `CursorFlags::HIDDEN` on the window thread via a channel
+//!   and guards Win32 `ShowCursor` behind a process-wide `AtomicBool` so hide counts never leak.
+//! - **Linux X11** (`linux/x11/window.rs:1574-1595`): guards with `cursor_visible: Mutex<bool>`
+//!   (early-returns on no-op) and swaps between blank `None` cursor and `selected_cursor`.
+//! - **Linux Wayland** (`linux/wayland/window/state.rs:964-979`): does NOT deduplicate repeated
+//!   calls internally; unconditionally issues `wl_pointer::set_cursor`.
+//!
+//! Because Wayland lacks internal deduplication and Windows dispatches across a thread channel,
+//! `app.rs` tracks `os_cursor_visible: bool` and ONLY invokes `window.set_cursor_visible(next)` on
+//! actual state transitions.
 
 use crate::layout::{ApprovalPillAction, PillAction, TileLayout};
-use winit::event_loop::ActiveEventLoop;
-use winit::window::{Cursor, CursorIcon, CustomCursor};
+use winit::window::CursorIcon;
 
-/// Canvas size in logical points for the synthesized touch-point OS cursors (1x base).
-///
-/// 24pt cleanly contains the 20pt outer-diameter hover/busy disc plus its subtle outer contrast
-/// halo with zero edge clipping, keeps exact centered hotspots `(w/2, h/2)`, and stays evenly
-/// divisible across 1x (24), 1.25x (30), 1.5x (36), 2x (48), and 3x (72) displays.
-pub const TOUCH_CURSOR_SIZE: u16 = 24;
-/// Center hotspot matching the circular touch point at 1x scale (`w/2, h/2`).
-pub const TOUCH_CURSOR_HOTSPOT: u16 = TOUCH_CURSOR_SIZE / 2;
-/// Target logical outer diameter (pt) for the idle/hover touch circle.
+/// Logical outer diameter (pt) for the idle/hover touch circle.
 pub const TOUCH_CURSOR_HOVER_DIAMETER_PT: f32 = 20.0;
-/// Target logical outer diameter (pt) for the active pressed/dragging touch circle.
+/// Logical outer diameter (pt) for the active pressed/dragging touch circle.
 pub const TOUCH_CURSOR_PRESSED_DIAMETER_PT: f32 = 16.0;
-/// Target logical outer diameter (pt) for the busy/AI-controlled touch circle.
+/// Logical outer diameter (pt) for the AI-controlled (busy) touch circle.
 pub const TOUCH_CURSOR_BUSY_DIAMETER_PT: f32 = 20.0;
 
-/// Coordinate space used by `winit::window::CustomCursor::from_rgba` on a given OS backend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CursorCoordinateSpace {
-    /// Width, height, and hotspot are interpreted as logical points (macOS AppKit `NSImage.size`).
-    LogicalPoints,
-    /// Width, height, and hotspot are interpreted as physical pixels (Windows Win32, Linux X11/Wayland).
-    PhysicalPixels,
-}
+/// Luminous rim stroke width (pt) for hover and AI-busy states.
+pub const TOUCH_CURSOR_HOVER_RIM_PT: f32 = 1.0;
+/// Luminous rim stroke width (pt) for the tactile pressed/dragging state.
+pub const TOUCH_CURSOR_PRESSED_RIM_PT: f32 = 1.2;
+/// Luminous rim stroke width (pt) for the AI-busy state.
+pub const TOUCH_CURSOR_BUSY_RIM_PT: f32 = 1.0;
 
-impl CursorCoordinateSpace {
-    /// Returns the `winit 0.30.13` cursor coordinate space for the current compilation target.
-    pub const fn current_platform() -> Self {
-        #[cfg(target_os = "macos")]
-        {
-            Self::LogicalPoints
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Self::PhysicalPixels
-        }
-    }
-}
+/// Soft dark outer drop-shadow feather width (pt) so the touch circle pops on white & dark screens.
+pub const TOUCH_CURSOR_SHADOW_FEATHER_PT: f32 = 2.5;
 
-/// Visual style of the synthesized circular touch-point cursor.
+/// Visual style of the GPU-rendered analytical SDF touch-point cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TouchCursorStyle {
-    /// Compact ~20pt frosted translucent circle when hovering an interactive phone screen.
+    /// 20.0pt outer diameter frosted white circle with crisp 1.0pt luminous rim & soft shadow.
     Hover,
-    /// Gently contracted ~16pt tactile circle while actively pressing or dragging.
+    /// 16.0pt outer diameter contracted tactile circle with firmer fill & bright 1.2pt rim.
     Pressed,
-    /// Compact ~20pt soft amber/gold circle when hovering an AI-controlled (busy) phone tile.
+    /// 20.0pt outer diameter warm amber-gold circle when hovering an AI-controlled tile.
     Busy,
 }
 
 impl TouchCursorStyle {
-    /// Returns the target outer disc diameter in logical points for this cursor style.
+    /// Target outer disc diameter in logical points.
     pub const fn logical_diameter_pt(self) -> f32 {
         match self {
             Self::Hover => TOUCH_CURSOR_HOVER_DIAMETER_PT,
             Self::Pressed => TOUCH_CURSOR_PRESSED_DIAMETER_PT,
             Self::Busy => TOUCH_CURSOR_BUSY_DIAMETER_PT,
+        }
+    }
+
+    /// Target outer disc radius in logical points (`logical_diameter_pt / 2`).
+    pub const fn logical_radius_pt(self) -> f32 {
+        self.logical_diameter_pt() * 0.5
+    }
+
+    /// Luminous inner/edge rim width in logical points.
+    pub const fn rim_width_pt(self) -> f32 {
+        match self {
+            Self::Hover => TOUCH_CURSOR_HOVER_RIM_PT,
+            Self::Pressed => TOUCH_CURSOR_PRESSED_RIM_PT,
+            Self::Busy => TOUCH_CURSOR_BUSY_RIM_PT,
+        }
+    }
+
+    /// Interior fill color in sRGB `(r, g, b)` + alpha.
+    pub const fn fill_srgb_rgba(self) -> ([u8; 3], f32) {
+        match self {
+            Self::Hover => ([255, 255, 255], 0.22),
+            Self::Pressed => ([255, 255, 255], 0.38),
+            Self::Busy => ([255, 196, 61], 0.20),
+        }
+    }
+
+    /// Luminous edge rim color in sRGB `(r, g, b)` + alpha.
+    pub const fn rim_srgb_rgba(self) -> ([u8; 3], f32) {
+        match self {
+            Self::Hover => ([255, 255, 255], 0.88),
+            Self::Pressed => ([255, 255, 255], 0.95),
+            Self::Busy => ([255, 196, 61], 0.92),
+        }
+    }
+
+    /// Maximum alpha of the soft dark outer contrast drop shadow.
+    pub const fn shadow_max_alpha(self) -> f32 {
+        match self {
+            Self::Hover => 0.24,
+            Self::Pressed => 0.26,
+            Self::Busy => 0.24,
         }
     }
 }
@@ -103,36 +125,71 @@ pub fn sanitize_scale_factor(scale_factor: f64) -> f64 {
     }
 }
 
-/// Computes the effective bitmap rasterization scale factor for `CustomCursor::from_rgba`.
-///
-/// - On [`CursorCoordinateSpace::LogicalPoints`] (macOS), always returns `1.0` so Retina 2x/3x
-///   displays never bloat the cursor's logical diameter.
-/// - On [`CursorCoordinateSpace::PhysicalPixels`] (Windows / Linux), returns the sanitized monitor
-///   `scale_factor` so 100%/150%/200%/300% DPI monitors render one identical logical diameter.
-pub fn effective_cursor_raster_scale(scale_factor: f64, space: CursorCoordinateSpace) -> f64 {
-    match space {
-        CursorCoordinateSpace::LogicalPoints => 1.0,
-        CursorCoordinateSpace::PhysicalPixels => sanitize_scale_factor(scale_factor),
+/// Physical-pixel geometry & visual style parameters for rendering the analytical SDF touch circle
+/// directly in `QUAD_WGSL` mode 5 at full native display resolution.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SdfTouchCursor {
+    pub style: TouchCursorStyle,
+    /// Exact center in physical framebuffer pixels matching WGSL `@builtin(position).xy`.
+    pub center_px: [f32; 2],
+    /// Outer disc radius in physical pixels (`logical_radius_pt * scale_factor`).
+    pub radius_px: f32,
+    /// Luminous rim width in physical pixels (`rim_width_pt * scale_factor`).
+    pub rim_width_px: f32,
+    /// Outer drop-shadow feather distance in physical pixels (`2.5pt * scale_factor`).
+    pub shadow_feather_px: f32,
+    /// Maximum alpha of the soft dark outer drop shadow.
+    pub shadow_max_alpha: f32,
+    /// Sanitized monitor scale factor.
+    pub scale_factor: f32,
+    /// Interior fill sRGB RGB + alpha.
+    pub fill_srgb: ([u8; 3], f32),
+    /// Luminous rim sRGB RGB + alpha.
+    pub rim_srgb: ([u8; 3], f32),
+}
+
+impl SdfTouchCursor {
+    /// Builds physical-pixel SDF parameters from raw physical pointer coordinates and monitor DPI.
+    pub fn from_physical(
+        center_phys: (f64, f64),
+        scale_factor: f64,
+        style: TouchCursorStyle,
+    ) -> Self {
+        let sf = sanitize_scale_factor(scale_factor) as f32;
+        Self {
+            style,
+            center_px: [center_phys.0 as f32, center_phys.1 as f32],
+            radius_px: style.logical_radius_pt() * sf,
+            rim_width_px: style.rim_width_pt() * sf,
+            shadow_feather_px: TOUCH_CURSOR_SHADOW_FEATHER_PT * sf,
+            shadow_max_alpha: style.shadow_max_alpha(),
+            scale_factor: sf,
+            fill_srgb: style.fill_srgb_rgba(),
+            rim_srgb: style.rim_srgb_rgba(),
+        }
+    }
+
+    /// Builds physical-pixel SDF parameters from logical point coordinates and monitor DPI.
+    pub fn from_logical(
+        center_logical: (f32, f32),
+        scale_factor: f64,
+        style: TouchCursorStyle,
+    ) -> Self {
+        let sf = sanitize_scale_factor(scale_factor);
+        Self::from_physical(
+            (center_logical.0 as f64 * sf, center_logical.1 as f64 * sf),
+            sf,
+            style,
+        )
+    }
+
+    /// Outer disc diameter in physical framebuffer pixels (`radius_px * 2.0`).
+    pub fn diameter_px(&self) -> f32 {
+        self.radius_px * 2.0
     }
 }
 
-/// Computes `(canvas_size, hotspot)` for `scale_factor` in an explicit [`CursorCoordinateSpace`].
-///
-/// The returned hotspot is always strictly centered at `(size / 2, size / 2)`.
-pub fn touch_cursor_metrics_for_space(
-    scale_factor: f64,
-    space: CursorCoordinateSpace,
-) -> (u16, u16) {
-    let eff = effective_cursor_raster_scale(scale_factor, space);
-    let size = ((TOUCH_CURSOR_SIZE as f64 * eff).round() as u16).clamp(16, 128);
-    (size, size / 2)
-}
-
-/// Computes the cursor canvas dimension & centered hotspot `(size, size / 2)` for the current platform.
-pub fn touch_cursor_pixel_metrics(scale_factor: f64) -> (u16, u16) {
-    touch_cursor_metrics_for_space(scale_factor, CursorCoordinateSpace::current_platform())
-}
-
+/// High-level pointer interaction state across the frameless mirror window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorState {
     Outside,
@@ -143,263 +200,54 @@ pub enum CursorState {
     TouchBusy,
 }
 
-/// Generated straight-alpha RGBA cursor image ready for `CustomCursor::from_rgba`.
-#[derive(Debug, Clone)]
-pub struct TouchCursorBitmap {
-    pub width: u16,
-    pub height: u16,
-    pub hotspot_x: u16,
-    pub hotspot_y: u16,
-    pub rgba: Vec<u8>,
-}
-
-/// Holds pre-built hardware OS custom cursors scaled accurately for the current OS & monitor DPI.
-pub struct MirrorCursors {
-    scale_factor: f64,
-    raster_scale: f64,
-    touch_hover: Option<CustomCursor>,
-    touch_pressed: Option<CustomCursor>,
-    touch_busy: Option<CustomCursor>,
-}
-
-impl MirrorCursors {
-    pub fn build(event_loop: &ActiveEventLoop) -> Self {
-        Self::build_for_scale(event_loop, 1.0)
-    }
-
-    pub fn build_for_scale(event_loop: &ActiveEventLoop, scale_factor: f64) -> Self {
-        let sf = sanitize_scale_factor(scale_factor);
-        let raster_scale =
-            effective_cursor_raster_scale(sf, CursorCoordinateSpace::current_platform());
-        let (touch_hover, touch_pressed, touch_busy) = Self::create_set(event_loop, sf);
-        Self {
-            scale_factor: sf,
-            raster_scale,
-            touch_hover,
-            touch_pressed,
-            touch_busy,
+impl CursorState {
+    /// Returns the GPU SDF touch circle style when the pointer is over an active phone screen.
+    pub const fn touch_style(self) -> Option<TouchCursorStyle> {
+        match self {
+            Self::TouchHover => Some(TouchCursorStyle::Hover),
+            Self::TouchPressed => Some(TouchCursorStyle::Pressed),
+            Self::TouchBusy => Some(TouchCursorStyle::Busy),
+            Self::Outside | Self::TopChromeHover | Self::TopPillButton => None,
         }
     }
 
-    fn create_custom(
-        event_loop: &ActiveEventLoop,
-        style: TouchCursorStyle,
-        scale_factor: f64,
-    ) -> Option<CustomCursor> {
-        let bmp = generate_touch_cursor_rgba_for_style(style, scale_factor);
-        CustomCursor::from_rgba(
-            bmp.rgba,
-            bmp.width,
-            bmp.height,
-            bmp.hotspot_x,
-            bmp.hotspot_y,
-        )
-        .ok()
-        .map(|src| event_loop.create_custom_cursor(src))
+    /// Returns `true` iff this state renders the analytical GPU SDF touch circle (hiding OS cursor).
+    pub const fn uses_gpu_sdf(self) -> bool {
+        self.touch_style().is_some()
     }
 
-    fn create_set(
-        event_loop: &ActiveEventLoop,
-        scale_factor: f64,
-    ) -> (
-        Option<CustomCursor>,
-        Option<CustomCursor>,
-        Option<CustomCursor>,
-    ) {
-        (
-            Self::create_custom(event_loop, TouchCursorStyle::Hover, scale_factor),
-            Self::create_custom(event_loop, TouchCursorStyle::Pressed, scale_factor),
-            Self::create_custom(event_loop, TouchCursorStyle::Busy, scale_factor),
-        )
-    }
-
-    pub fn scale_factor(&self) -> f64 {
-        self.scale_factor
-    }
-
-    pub fn raster_scale(&self) -> f64 {
-        self.raster_scale
-    }
-
-    /// Updates cursor state when the monitor scale factor changes (e.g. dragging between 1x and 2x monitors).
-    ///
-    /// On macOS (`LogicalPoints`), the effective raster scale stays pinned at `1.0`, so moving
-    /// between 1x and 2x displays never bloats, shrinks, or flickers the cursor (returns `false`).
-    /// On Windows & Linux (`PhysicalPixels`), regenerates the physical-pixel bitmaps whenever the
-    /// raster scale changes meaningfully and returns `true` so the caller re-applies the active cursor.
-    pub fn rebuild_for_scale(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        new_scale_factor: f64,
-    ) -> bool {
-        let sf = sanitize_scale_factor(new_scale_factor);
-        self.scale_factor = sf;
-        let next_raster =
-            effective_cursor_raster_scale(sf, CursorCoordinateSpace::current_platform());
-        if (next_raster - self.raster_scale).abs() <= 0.01 {
-            return false;
-        }
-        let (touch_hover, touch_pressed, touch_busy) = Self::create_set(event_loop, sf);
-        self.raster_scale = next_raster;
-        self.touch_hover = touch_hover;
-        self.touch_pressed = touch_pressed;
-        self.touch_busy = touch_busy;
-        true
-    }
-
-    pub fn cursor_for(&self, state: CursorState) -> Cursor {
-        match state {
-            CursorState::Outside => Cursor::Icon(CursorIcon::Default),
-            CursorState::TopChromeHover => Cursor::Icon(CursorIcon::Grab),
-            CursorState::TopPillButton => Cursor::Icon(CursorIcon::Pointer),
-            CursorState::TouchHover => self
-                .touch_hover
-                .clone()
-                .map(Cursor::Custom)
-                .unwrap_or(Cursor::Icon(CursorIcon::Crosshair)),
-            CursorState::TouchPressed => self
-                .touch_pressed
-                .clone()
-                .map(Cursor::Custom)
-                .unwrap_or(Cursor::Icon(CursorIcon::Crosshair)),
-            CursorState::TouchBusy => self
-                .touch_busy
-                .clone()
-                .map(Cursor::Custom)
-                .unwrap_or(Cursor::Icon(CursorIcon::Crosshair)),
-        }
-    }
-}
-
-/// Generates a 1x logical-point anti-aliased straight-alpha RGBA Apple iPhone Mirroring touch cursor.
-pub fn generate_touch_cursor_rgba(pressed: bool) -> TouchCursorBitmap {
-    let style = if pressed {
-        TouchCursorStyle::Pressed
-    } else {
-        TouchCursorStyle::Hover
-    };
-    generate_touch_cursor_bitmap(style, 1.0, CursorCoordinateSpace::LogicalPoints)
-}
-
-/// Generates a platform-appropriate anti-aliased straight-alpha RGBA touch cursor for `scale_factor`.
-pub fn generate_touch_cursor_rgba_for_scale(pressed: bool, scale_factor: f64) -> TouchCursorBitmap {
-    let style = if pressed {
-        TouchCursorStyle::Pressed
-    } else {
-        TouchCursorStyle::Hover
-    };
-    generate_touch_cursor_rgba_for_style(style, scale_factor)
-}
-
-/// Generates a platform-appropriate anti-aliased straight-alpha RGBA touch cursor for `style` and `scale_factor`.
-pub fn generate_touch_cursor_rgba_for_style(
-    style: TouchCursorStyle,
-    scale_factor: f64,
-) -> TouchCursorBitmap {
-    generate_touch_cursor_bitmap(
-        style,
-        scale_factor,
-        CursorCoordinateSpace::current_platform(),
-    )
-}
-
-/// Generates an anti-aliased straight-alpha RGBA circular touch-point cursor for an explicit
-/// [`TouchCursorStyle`], `scale_factor`, and [`CursorCoordinateSpace`].
-///
-/// Visual target across all OSes and displays:
-/// - `Hover`: ~20 logical pt outer diameter, soft frosted translucent fill + thin crisp white rim
-/// - `Pressed`: ~16 logical pt outer diameter (gentle tactile contraction) + brighter fill & rim
-/// - `Busy`: ~20 logical pt outer diameter (identical to `Hover`), soft amber/gold translucent tint
-/// - All styles include a faint dark outer contrast halo for legibility on pure white & pure black
-///   phone wallpapers, zero edge/corner clipping, and exact centered hotspot `(w/2, h/2)`.
-pub fn generate_touch_cursor_bitmap(
-    style: TouchCursorStyle,
-    scale_factor: f64,
-    space: CursorCoordinateSpace,
-) -> TouchCursorBitmap {
-    let (size_u16, hotspot) = touch_cursor_metrics_for_space(scale_factor, space);
-    let size = size_u16 as usize;
-    let scale = size as f32 / TOUCH_CURSOR_SIZE as f32;
-    let center = (size as f32 - 1.0) * 0.5;
-    let outer_r: f32 = (style.logical_diameter_pt() * 0.5) * scale;
-    let rim_w: f32 = match style {
-        TouchCursorStyle::Hover | TouchCursorStyle::Busy => 1.15,
-        TouchCursorStyle::Pressed => 1.25,
-    } * scale;
-    let halo_w: f32 = 1.2 * scale;
-
-    let (fill_r, fill_g, fill_b, fill_a, rim_r, rim_g, rim_b, rim_a, halo_a) = match style {
-        TouchCursorStyle::Hover => (
-            220.0_f32, 225.0_f32, 235.0_f32, 0.38_f32, 255.0_f32, 255.0_f32, 255.0_f32, 0.78_f32,
-            0.22_f32,
-        ),
-        TouchCursorStyle::Pressed => (
-            235.0_f32, 240.0_f32, 250.0_f32, 0.56_f32, 255.0_f32, 255.0_f32, 255.0_f32, 0.92_f32,
-            0.28_f32,
-        ),
-        TouchCursorStyle::Busy => (
-            251.0_f32, 191.0_f32, 36.0_f32, 0.38_f32, 254.0_f32, 240.0_f32, 199.0_f32, 0.84_f32,
-            0.24_f32,
-        ),
-    };
-
-    let mut rgba = vec![0u8; size * size * 4];
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let dist = (dx * dx + dy * dy).sqrt();
-
-            // 1. Subtle outer dark contrast halo (just outside outer_r, fits cleanly inside canvas)
-            let halo_cov = if dist > outer_r - 0.5 && dist < outer_r + halo_w {
-                let t = ((dist - (outer_r - 0.2)) / halo_w).clamp(0.0, 1.0);
-                (1.0 - t) * (1.0 - t) * halo_a
-            } else {
-                0.0
-            };
-
-            // 2. Main translucent frosted/tinted disc coverage
-            let disc_cov = 1.0 - smoothstep(outer_r - 0.65, outer_r + 0.65, dist);
-
-            // 3. Thin subtle crisp inner rim band along [outer_r - rim_w, outer_r]
-            let rim_in = smoothstep(outer_r - rim_w - 0.6, outer_r - rim_w + 0.35, dist);
-            let rim_out = 1.0 - smoothstep(outer_r - 0.55, outer_r + 0.55, dist);
-            let rim_cov = (rim_in * rim_out).clamp(0.0, 1.0);
-
-            // Composite in premultiplied space: dark halo -> translucent fill -> crisp rim
-            let mut pr = 0.0_f32;
-            let mut pg = 0.0_f32;
-            let mut pb = 0.0_f32;
-            let mut pa = halo_cov;
-
-            let fa = fill_a * disc_cov;
-            pr = fill_r * fa + pr * (1.0 - fa);
-            pg = fill_g * fa + pg * (1.0 - fa);
-            pb = fill_b * fa + pb * (1.0 - fa);
-            pa = fa + pa * (1.0 - fa);
-
-            let ra = rim_a * rim_cov;
-            pr = rim_r * ra + pr * (1.0 - ra);
-            pg = rim_g * ra + pg * (1.0 - ra);
-            pb = rim_b * ra + pb * (1.0 - ra);
-            pa = ra + pa * (1.0 - ra);
-
-            let idx = (y * size + x) * 4;
-            if pa > 0.002 {
-                rgba[idx] = (pr / pa).clamp(0.0, 255.0).round() as u8;
-                rgba[idx + 1] = (pg / pa).clamp(0.0, 255.0).round() as u8;
-                rgba[idx + 2] = (pb / pa).clamp(0.0, 255.0).round() as u8;
-                rgba[idx + 3] = (pa * 255.0).clamp(0.0, 255.0).round() as u8;
+    /// Returns the native OS cursor icon to apply whenever the OS cursor is visible.
+    pub const fn os_cursor_icon(self) -> CursorIcon {
+        match self {
+            Self::TopChromeHover => CursorIcon::Grab,
+            Self::TopPillButton => CursorIcon::Pointer,
+            Self::Outside | Self::TouchHover | Self::TouchPressed | Self::TouchBusy => {
+                CursorIcon::Default
             }
         }
     }
+}
 
-    TouchCursorBitmap {
-        width: size_u16,
-        height: size_u16,
-        hotspot_x: hotspot,
-        hotspot_y: hotspot,
-        rgba,
+/// Resolved cursor state together with the active tile ID whenever a GPU SDF touch cursor applies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCursorTarget {
+    pub state: CursorState,
+    pub touch_device_id: Option<String>,
+}
+
+impl ResolvedCursorTarget {
+    pub const fn os(state: CursorState) -> Self {
+        Self {
+            state,
+            touch_device_id: None,
+        }
+    }
+
+    pub fn touch(state: CursorState, device_id: String) -> Self {
+        Self {
+            state,
+            touch_device_id: Some(device_id),
+        }
     }
 }
 
@@ -456,23 +304,73 @@ pub fn resolve_cursor_state_with_context(
     lx: f32,
     ly: f32,
 ) -> CursorState {
-    if dragging_device.is_some() {
-        return CursorState::TouchPressed;
+    resolve_cursor_target_with_context(
+        layouts,
+        hovered_top_device,
+        dragging_device,
+        approval_device_ids,
+        busy_device_ids,
+        lx,
+        ly,
+    )
+    .state
+}
+
+/// Resolves both [`CursorState`] and the active tile `device_id` for GPU SDF touch-circle
+/// compositing.
+///
+/// Guarantees that a GPU SDF touch state (`TouchHover`, `TouchPressed`, `TouchBusy`) is returned
+/// **only** when `(lx, ly)` lies strictly inside an active tile's rounded video screen AND not
+/// over the top hover pill/band AND not over an active bottom approval pill. If a drag extends
+/// outside the active tile's rounded screen, falls back to a visible OS cursor so the pointer
+/// never disappears off-screen.
+pub fn resolve_cursor_target_with_context(
+    layouts: &[TileLayout],
+    hovered_top_device: Option<&str>,
+    dragging_device: Option<&str>,
+    approval_device_ids: &[&str],
+    busy_device_ids: &[&str],
+    lx: f32,
+    ly: f32,
+) -> ResolvedCursorTarget {
+    if let Some(drag_id) = dragging_device {
+        if let Some(tile) = layouts.iter().find(|l| l.device_id == drag_id) {
+            if approval_device_ids.contains(&tile.device_id.as_str())
+                && let Some(action) = tile.hit_test_approval_pill(lx, ly)
+            {
+                return ResolvedCursorTarget::os(match action {
+                    ApprovalPillAction::Approve | ApprovalPillAction::Dismiss => {
+                        CursorState::TopPillButton
+                    }
+                    ApprovalPillAction::ConsumeOnly => CursorState::Outside,
+                });
+            }
+            if tile.contains_rounded_screen(lx, ly) {
+                return ResolvedCursorTarget::touch(
+                    CursorState::TouchPressed,
+                    tile.device_id.clone(),
+                );
+            }
+            if tile.contains_rounded_bezel(lx, ly) {
+                return ResolvedCursorTarget::os(CursorState::TopChromeHover);
+            }
+        }
+        return ResolvedCursorTarget::os(CursorState::Outside);
     }
 
     if let Some(hov_id) = hovered_top_device
         && let Some(tile) = layouts.iter().find(|l| l.device_id == hov_id)
     {
         if let Some(action) = tile.hit_test_pill(lx, ly) {
-            return match action {
+            return ResolvedCursorTarget::os(match action {
                 PillAction::DragWindow => CursorState::TopChromeHover,
                 PillAction::Close | PillAction::ToggleControl | PillAction::Home => {
                     CursorState::TopPillButton
                 }
-            };
+            });
         }
         if tile.hover_zone.contains(lx, ly) && tile.contains_rounded_bezel(lx, ly) {
-            return CursorState::TopChromeHover;
+            return ResolvedCursorTarget::os(CursorState::TopChromeHover);
         }
     }
 
@@ -480,34 +378,30 @@ pub fn resolve_cursor_state_with_context(
         if approval_device_ids.contains(&tile.device_id.as_str())
             && let Some(action) = tile.hit_test_approval_pill(lx, ly)
         {
-            return match action {
+            return ResolvedCursorTarget::os(match action {
                 ApprovalPillAction::Approve | ApprovalPillAction::Dismiss => {
                     CursorState::TopPillButton
                 }
                 ApprovalPillAction::ConsumeOnly => CursorState::Outside,
-            };
+            });
         }
     }
 
     for tile in layouts {
         if tile.contains_rounded_screen(lx, ly) {
-            return if busy_device_ids.contains(&tile.device_id.as_str()) {
+            let state = if busy_device_ids.contains(&tile.device_id.as_str()) {
                 CursorState::TouchBusy
             } else {
                 CursorState::TouchHover
             };
+            return ResolvedCursorTarget::touch(state, tile.device_id.clone());
         }
         if tile.contains_rounded_bezel(lx, ly) {
-            return CursorState::TopChromeHover;
+            return ResolvedCursorTarget::os(CursorState::TopChromeHover);
         }
     }
 
-    CursorState::Outside
-}
-
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+    ResolvedCursorTarget::os(CursorState::Outside)
 }
 
 #[cfg(test)]
@@ -515,293 +409,80 @@ mod tests {
     use super::*;
     use crate::layout::{TileSpec, compute_grid_layout, compute_ideal_window_size};
 
-    fn pixel_at(bmp: &TouchCursorBitmap, x: usize, y: usize) -> [u8; 4] {
-        let i = (y * bmp.width as usize + x) * 4;
-        [
-            bmp.rgba[i],
-            bmp.rgba[i + 1],
-            bmp.rgba[i + 2],
-            bmp.rgba[i + 3],
-        ]
-    }
-
-    /// Measures the rendered horizontal and vertical visual disc diameter (in bitmap pixels)
-    /// across pixels with alpha >= 48 (excluding the faint outer contrast halo).
-    fn measured_disc_span_px(bmp: &TouchCursorBitmap) -> (usize, usize) {
-        let w = bmp.width as usize;
-        let h = bmp.height as usize;
-        let mut min_x = w;
-        let mut max_x = 0usize;
-        let mut min_y = h;
-        let mut max_y = 0usize;
-        for y in 0..h {
-            for x in 0..w {
-                if pixel_at(bmp, x, y)[3] >= 48 {
-                    min_x = min_x.min(x);
-                    max_x = max_x.max(x);
-                    min_y = min_y.min(y);
-                    max_y = max_y.max(y);
-                }
-            }
-        }
-        (
-            max_x.saturating_sub(min_x) + 1,
-            max_y.saturating_sub(min_y) + 1,
-        )
-    }
-
-    fn assert_clear_outer_perimeter(bmp: &TouchCursorBitmap, label: &str) {
-        let w = bmp.width as usize;
-        let h = bmp.height as usize;
-        for x in 0..w {
-            assert_eq!(
-                pixel_at(bmp, x, 0)[3],
-                0,
-                "{label}: top edge ({x},0) must be clear"
-            );
-            assert_eq!(
-                pixel_at(bmp, x, h - 1)[3],
-                0,
-                "{label}: bottom edge ({x},{}) must be clear",
-                h - 1
-            );
-        }
-        for y in 0..h {
-            assert_eq!(
-                pixel_at(bmp, 0, y)[3],
-                0,
-                "{label}: left edge (0,{y}) must be clear"
-            );
-            assert_eq!(
-                pixel_at(bmp, w - 1, y)[3],
-                0,
-                "{label}: right edge ({},{y}) must be clear",
-                w - 1
-            );
-        }
-    }
-
     #[test]
-    fn touch_cursor_rgba_has_translucent_center_crisp_rim_amber_busy_and_clear_edges() {
-        let hover = generate_touch_cursor_rgba(false);
-        let pressed = generate_touch_cursor_rgba(true);
-        let busy = generate_touch_cursor_bitmap(
-            TouchCursorStyle::Busy,
-            1.0,
-            CursorCoordinateSpace::LogicalPoints,
-        );
-
-        for (name, bmp) in [("hover", &hover), ("pressed", &pressed), ("busy", &busy)] {
-            assert_eq!(bmp.width, TOUCH_CURSOR_SIZE, "{name} width");
-            assert_eq!(bmp.height, TOUCH_CURSOR_SIZE, "{name} height");
-            assert_eq!(bmp.hotspot_x, TOUCH_CURSOR_HOTSPOT, "{name} hotspot_x");
-            assert_eq!(bmp.hotspot_y, TOUCH_CURSOR_HOTSPOT, "{name} hotspot_y");
-            assert_eq!(
-                bmp.rgba.len(),
-                (TOUCH_CURSOR_SIZE as usize).pow(2) * 4,
-                "{name} byte len"
-            );
-            assert_clear_outer_perimeter(bmp, name);
-            assert!(
-                CustomCursor::from_rgba(
-                    bmp.rgba.clone(),
-                    bmp.width,
-                    bmp.height,
-                    bmp.hotspot_x,
-                    bmp.hotspot_y
-                )
-                .is_ok(),
-                "{name} must validate with CustomCursor::from_rgba"
-            );
-        }
-
-        // Center pixel is softly translucent; pressed is denser; busy carries soft amber/gold tint.
-        let c = TOUCH_CURSOR_HOTSPOT as usize;
-        let hc = pixel_at(&hover, c, c);
-        let pc = pixel_at(&pressed, c, c);
-        let bc = pixel_at(&busy, c, c);
-        assert!(hc[3] >= 80 && hc[3] <= 120, "hover center alpha={}", hc[3]);
-        assert!(
-            pc[3] > hc[3],
-            "pressed alpha {} should exceed hover {}",
-            pc[3],
-            hc[3]
-        );
-        assert_eq!(bc[3], hc[3], "busy center alpha should match idle hover");
-        assert!(
-            bc[0] > bc[1] && bc[1] > bc[2] && bc[0] >= 230 && bc[2] <= 80,
-            "busy center must be soft amber/gold, got rgba={bc:?}"
-        );
-
-        // Hover and Busy share the exact same ~20pt outer diameter; Pressed contracts to ~16pt.
-        let (hw, hh) = measured_disc_span_px(&hover);
-        let (bw, bh) = measured_disc_span_px(&busy);
-        let (pw, ph) = measured_disc_span_px(&pressed);
-        assert_eq!((hw, hh), (20, 20), "hover disc diameter must be 20pt");
-        assert_eq!(
-            (bw, bh),
-            (hw, hh),
-            "busy disc diameter must exactly match hover (20pt)"
-        );
-        assert_eq!((pw, ph), (16, 16), "pressed disc diameter must be 16pt");
-    }
-
-    #[test]
-    fn current_platform_cursor_dimensions_and_hotspots_across_1x_2x_3x() {
+    fn sanitize_scale_factor_handles_invalid_and_extreme_values() {
         assert_eq!(sanitize_scale_factor(f64::NAN), 1.0);
+        assert_eq!(sanitize_scale_factor(f64::INFINITY), 1.0);
         assert_eq!(sanitize_scale_factor(0.0), 1.0);
         assert_eq!(sanitize_scale_factor(-2.0), 1.0);
+        assert_eq!(sanitize_scale_factor(0.25), 0.5);
+        assert_eq!(sanitize_scale_factor(1.0), 1.0);
         assert_eq!(sanitize_scale_factor(1.5), 1.5);
         assert_eq!(sanitize_scale_factor(2.0), 2.0);
         assert_eq!(sanitize_scale_factor(3.0), 3.0);
-
-        for sf in [1.0_f64, 2.0, 3.0] {
-            let (exp_sz, exp_hot) = if cfg!(target_os = "macos") {
-                // macOS winit interprets CustomCursor dimensions as logical points (1:1).
-                (TOUCH_CURSOR_SIZE, TOUCH_CURSOR_HOTSPOT)
-            } else {
-                // Windows & Linux winit interpret CustomCursor dimensions as physical pixels.
-                let sz = (TOUCH_CURSOR_SIZE as f64 * sf).round() as u16;
-                (sz, sz / 2)
-            };
-
-            assert_eq!(touch_cursor_pixel_metrics(sf), (exp_sz, exp_hot));
-
-            for style in [
-                TouchCursorStyle::Hover,
-                TouchCursorStyle::Pressed,
-                TouchCursorStyle::Busy,
-            ] {
-                let bmp = generate_touch_cursor_rgba_for_style(style, sf);
-                assert_eq!(bmp.width, exp_sz, "sf={sf} {style:?} width");
-                assert_eq!(bmp.height, exp_sz, "sf={sf} {style:?} height");
-                assert_eq!(bmp.hotspot_x, exp_hot, "sf={sf} {style:?} hotspot_x");
-                assert_eq!(bmp.hotspot_y, exp_hot, "sf={sf} {style:?} hotspot_y");
-                assert_eq!(bmp.hotspot_x, bmp.width / 2);
-                assert_eq!(bmp.hotspot_y, bmp.height / 2);
-                assert_clear_outer_perimeter(&bmp, &format!("current_platform sf={sf} {style:?}"));
-                assert!(
-                    CustomCursor::from_rgba(
-                        bmp.rgba,
-                        bmp.width,
-                        bmp.height,
-                        bmp.hotspot_x,
-                        bmp.hotspot_y
-                    )
-                    .is_ok()
-                );
-            }
-        }
+        assert_eq!(sanitize_scale_factor(8.0), 4.0);
     }
 
     #[test]
-    fn explicit_platform_spaces_prevent_macos_retina_bloat_and_scale_physical_dpi_uniformly() {
-        // 1. macOS (LogicalPoints): width/height/hotspot stay pinned at 24x24 / (12,12) at 1x/1.5x/2x/3x
-        //    so macOS Retina NEVER doubles the visual cursor to 40pt+!
-        for sf in [1.0_f64, 1.5, 2.0, 3.0] {
-            assert_eq!(
-                effective_cursor_raster_scale(sf, CursorCoordinateSpace::LogicalPoints),
-                1.0
-            );
-            assert_eq!(
-                touch_cursor_metrics_for_space(sf, CursorCoordinateSpace::LogicalPoints),
-                (24, 12)
-            );
-
-            let hover = generate_touch_cursor_bitmap(
-                TouchCursorStyle::Hover,
-                sf,
-                CursorCoordinateSpace::LogicalPoints,
-            );
-            let busy = generate_touch_cursor_bitmap(
-                TouchCursorStyle::Busy,
-                sf,
-                CursorCoordinateSpace::LogicalPoints,
-            );
-            let pressed = generate_touch_cursor_bitmap(
-                TouchCursorStyle::Pressed,
-                sf,
-                CursorCoordinateSpace::LogicalPoints,
-            );
-
-            // Visual diameter in logical points on macOS == measured bitmap span directly.
-            let (hw, hh) = measured_disc_span_px(&hover);
-            let (bw, bh) = measured_disc_span_px(&busy);
-            let (pw, ph) = measured_disc_span_px(&pressed);
-            assert_eq!((hw, hh), (20, 20), "macOS sf={sf}: hover must stay 20pt");
-            assert_eq!((bw, bh), (20, 20), "macOS sf={sf}: busy must stay 20pt");
-            assert_eq!((pw, ph), (16, 16), "macOS sf={sf}: pressed must stay 16pt");
-            assert!(
-                hover.width < 32 && hw < 24,
-                "macOS Retina sf={sf}: regression guard against giant 40pt+ cursor"
-            );
-        }
-
-        // 2. Windows / Linux (PhysicalPixels): bitmap scales cleanly to 24/36/48/72px so dividing
-        //    by monitor scale_factor always yields the exact same ~20pt (Hover/Busy) & ~16pt (Pressed).
-        let expected_phys = [
-            (1.0_f64, 24u16, 12u16),
-            (1.5, 36, 18),
-            (2.0, 48, 24),
-            (3.0, 72, 36),
+    fn sdf_cursor_logical_to_physical_math_is_exact_across_1x_1_5x_2x_3x() {
+        let logical_pos = (173.25_f32, 360.5_f32);
+        let cases = [
+            (1.0_f64, 10.0_f32, 8.0_f32, 1.0_f32, 1.2_f32, 2.5_f32),
+            (1.5_f64, 15.0_f32, 12.0_f32, 1.5_f32, 1.8_f32, 3.75_f32),
+            (2.0_f64, 20.0_f32, 16.0_f32, 2.0_f32, 2.4_f32, 5.0_f32),
+            (3.0_f64, 30.0_f32, 24.0_f32, 3.0_f32, 3.6_f32, 7.5_f32),
         ];
-        for (sf, exp_sz, exp_hot) in expected_phys {
-            assert_eq!(
-                effective_cursor_raster_scale(sf, CursorCoordinateSpace::PhysicalPixels),
-                sf
-            );
-            assert_eq!(
-                touch_cursor_metrics_for_space(sf, CursorCoordinateSpace::PhysicalPixels),
-                (exp_sz, exp_hot)
-            );
 
-            let hover = generate_touch_cursor_bitmap(
+        for (sf, exp_hover_r, exp_pressed_r, exp_hover_rim, exp_pressed_rim, exp_shadow) in cases {
+            let hover = SdfTouchCursor::from_logical(logical_pos, sf, TouchCursorStyle::Hover);
+            let pressed = SdfTouchCursor::from_logical(logical_pos, sf, TouchCursorStyle::Pressed);
+            let busy = SdfTouchCursor::from_logical(logical_pos, sf, TouchCursorStyle::Busy);
+
+            let exp_cx = (logical_pos.0 as f64 * sf) as f32;
+            let exp_cy = (logical_pos.1 as f64 * sf) as f32;
+
+            // Exact physical pixel center preserved identically across all styles
+            for (name, c) in [("hover", hover), ("pressed", pressed), ("busy", busy)] {
+                assert!(
+                    (c.center_px[0] - exp_cx).abs() < 1e-4
+                        && (c.center_px[1] - exp_cy).abs() < 1e-4,
+                    "sf={sf} {name}: center mismatch {:?} vs ({exp_cx}, {exp_cy})",
+                    c.center_px
+                );
+                assert!((c.scale_factor - sf as f32).abs() < 1e-6);
+                assert!((c.shadow_feather_px - exp_shadow).abs() < 1e-5);
+            }
+
+            // Hover & Busy: exact 20.0pt logical diameter -> 20/30/40/60px physical diameter
+            assert!((hover.radius_px - exp_hover_r).abs() < 1e-5);
+            assert!((hover.diameter_px() - exp_hover_r * 2.0).abs() < 1e-5);
+            assert!((hover.rim_width_px - exp_hover_rim).abs() < 1e-5);
+            assert_eq!(hover.fill_srgb, ([255, 255, 255], 0.22));
+            assert_eq!(hover.rim_srgb, ([255, 255, 255], 0.88));
+            assert!((hover.shadow_max_alpha - 0.24).abs() < 1e-6);
+
+            assert!((busy.radius_px - exp_hover_r).abs() < 1e-5);
+            assert!((busy.diameter_px() - exp_hover_r * 2.0).abs() < 1e-5);
+            assert!((busy.rim_width_px - exp_hover_rim).abs() < 1e-5);
+            assert_eq!(busy.fill_srgb, ([255, 196, 61], 0.20));
+            assert_eq!(busy.rim_srgb, ([255, 196, 61], 0.92));
+            assert!((busy.shadow_max_alpha - 0.24).abs() < 1e-6);
+
+            // Pressed: exact 16.0pt logical diameter -> 16/24/32/48px physical diameter
+            assert!((pressed.radius_px - exp_pressed_r).abs() < 1e-5);
+            assert!((pressed.diameter_px() - exp_pressed_r * 2.0).abs() < 1e-5);
+            assert!((pressed.rim_width_px - exp_pressed_rim).abs() < 1e-5);
+            assert_eq!(pressed.fill_srgb, ([255, 255, 255], 0.38));
+            assert_eq!(pressed.rim_srgb, ([255, 255, 255], 0.95));
+            assert!(pressed.radius_px < hover.radius_px);
+
+            // Direct physical construction produces identical coordinates
+            let direct = SdfTouchCursor::from_physical(
+                (exp_cx as f64, exp_cy as f64),
+                sf,
                 TouchCursorStyle::Hover,
-                sf,
-                CursorCoordinateSpace::PhysicalPixels,
             );
-            let busy = generate_touch_cursor_bitmap(
-                TouchCursorStyle::Busy,
-                sf,
-                CursorCoordinateSpace::PhysicalPixels,
-            );
-            let pressed = generate_touch_cursor_bitmap(
-                TouchCursorStyle::Pressed,
-                sf,
-                CursorCoordinateSpace::PhysicalPixels,
-            );
-
-            assert_eq!(hover.width, exp_sz);
-            assert_eq!(hover.hotspot_x, exp_hot);
-            assert_eq!(busy.width, exp_sz);
-            assert_eq!(pressed.width, exp_sz);
-            assert_clear_outer_perimeter(&hover, &format!("phys sf={sf} hover"));
-            assert_clear_outer_perimeter(&busy, &format!("phys sf={sf} busy"));
-            assert_clear_outer_perimeter(&pressed, &format!("phys sf={sf} pressed"));
-
-            let (hw, hh) = measured_disc_span_px(&hover);
-            let (bw, bh) = measured_disc_span_px(&busy);
-            let (pw, ph) = measured_disc_span_px(&pressed);
-            assert_eq!((bw, bh), (hw, hh), "phys sf={sf}: busy must match hover");
-            assert_eq!(hw, hh);
-            assert_eq!(pw, ph);
-
-            let hover_logical_pt = hw as f64 / sf;
-            let busy_logical_pt = bw as f64 / sf;
-            let pressed_logical_pt = pw as f64 / sf;
-            assert!(
-                (hover_logical_pt - 20.0).abs() <= 0.75,
-                "phys sf={sf}: hover logical diameter={hover_logical_pt:.2}pt"
-            );
-            assert!(
-                (busy_logical_pt - 20.0).abs() <= 0.75,
-                "phys sf={sf}: busy logical diameter={busy_logical_pt:.2}pt"
-            );
-            assert!(
-                (pressed_logical_pt - 16.0).abs() <= 0.75,
-                "phys sf={sf}: pressed logical diameter={pressed_logical_pt:.2}pt"
-            );
-            assert!(pressed_logical_pt < hover_logical_pt);
+            assert_eq!(direct, hover);
         }
     }
 
@@ -833,20 +514,25 @@ mod tests {
         let android_tile = &layouts[1];
         let harmony_tile = &layouts[2];
 
-        // 1. Transparent outer corner outside rounded bezel -> Outside
-        assert_eq!(
-            resolve_cursor_state(&layouts, None, None, 0.5, 0.5),
-            CursorState::Outside
-        );
+        // 1. Transparent outer corner outside rounded bezel -> Outside (OS Default visible)
+        let outside = resolve_cursor_target_with_context(&layouts, None, None, &[], &[], 0.5, 0.5);
+        assert_eq!(outside.state, CursorState::Outside);
+        assert!(outside.touch_device_id.is_none());
+        assert!(!outside.state.uses_gpu_sdf());
+        assert_eq!(outside.state.os_cursor_icon(), CursorIcon::Default);
 
-        // 2. Center of iOS, Android, and HarmonyOS tiles all unify to TouchHover when idle.
+        // 2. Center of iOS, Android, and HarmonyOS tiles all unify to TouchHover with tile ID.
         for tile in [ios_tile, android_tile, harmony_tile] {
             let cx = tile.screen_rect.x + tile.screen_rect.w * 0.5;
             let cy = tile.screen_rect.y + tile.screen_rect.h * 0.5;
+            let resolved =
+                resolve_cursor_target_with_context(&layouts, None, None, &[], &[], cx, cy);
+            assert_eq!(resolved.state, CursorState::TouchHover);
             assert_eq!(
-                resolve_cursor_state(&layouts, None, None, cx, cy),
-                CursorState::TouchHover
+                resolved.touch_device_id.as_deref(),
+                Some(tile.device_id.as_str())
             );
+            assert!(resolved.state.uses_gpu_sdf());
         }
 
         // 3. Hovering an AI-controlled (busy) Android tile -> TouchBusy; idle iOS tile stays TouchHover.
@@ -854,28 +540,50 @@ mod tests {
         let ay = android_tile.screen_rect.y + android_tile.screen_rect.h * 0.5;
         let ix = ios_tile.screen_rect.x + ios_tile.screen_rect.w * 0.5;
         let iy = ios_tile.screen_rect.y + ios_tile.screen_rect.h * 0.5;
-        assert_eq!(
-            resolve_cursor_state_with_context(&layouts, None, None, &[], &["android:test"], ax, ay),
-            CursorState::TouchBusy
+        let busy = resolve_cursor_target_with_context(
+            &layouts,
+            None,
+            None,
+            &[],
+            &["android:test"],
+            ax,
+            ay,
         );
+        assert_eq!(busy.state, CursorState::TouchBusy);
+        assert_eq!(busy.touch_device_id.as_deref(), Some("android:test"));
+
         assert_eq!(
             resolve_cursor_state_with_context(&layouts, None, None, &[], &["android:test"], ix, iy),
             CursorState::TouchHover
         );
 
-        // 4. Active pointer press/drag always transitions to TouchPressed (even when preempting Busy).
-        assert_eq!(
-            resolve_cursor_state_with_context(
-                &layouts,
-                None,
-                Some("android:test"),
-                &[],
-                &["android:test"],
-                ax,
-                ay
-            ),
-            CursorState::TouchPressed
+        // 4. Active pointer press/drag inside tile screen transitions to TouchPressed (even when preempting Busy).
+        let pressed = resolve_cursor_target_with_context(
+            &layouts,
+            None,
+            Some("android:test"),
+            &[],
+            &["android:test"],
+            ax,
+            ay,
         );
+        assert_eq!(pressed.state, CursorState::TouchPressed);
+        assert_eq!(pressed.touch_device_id.as_deref(), Some("android:test"));
+
+        // 4b. Dragging outside the active tile's rounded screen restores a visible OS cursor
+        //     instead of leaving the pointer invisible outside the clipped screen viewport.
+        let drag_off = resolve_cursor_target_with_context(
+            &layouts,
+            None,
+            Some("android:test"),
+            &[],
+            &[],
+            0.5,
+            0.5,
+        );
+        assert_eq!(drag_off.state, CursorState::Outside);
+        assert!(drag_off.touch_device_id.is_none());
+        assert!(!drag_off.state.uses_gpu_sdf());
 
         // 5. Hovering top 28pt chrome zone (pill close button vs pill drag handle)
         let close_x = ios_tile.pill_rect.x + ios_tile.pill_rect.h * 0.5;
@@ -883,6 +591,10 @@ mod tests {
         assert_eq!(
             resolve_cursor_state(&layouts, Some("ios:test"), None, close_x, pill_y),
             CursorState::TopPillButton
+        );
+        assert_eq!(
+            CursorState::TopPillButton.os_cursor_icon(),
+            CursorIcon::Pointer
         );
 
         let home_x = ios_tile.pill_rect.right() - ios_tile.pill_rect.h * 0.5;
@@ -895,6 +607,10 @@ mod tests {
         assert_eq!(
             resolve_cursor_state(&layouts, Some("ios:test"), None, handle_x, pill_y),
             CursorState::TopChromeHover
+        );
+        assert_eq!(
+            CursorState::TopChromeHover.os_cursor_icon(),
+            CursorIcon::Grab
         );
     }
 }
