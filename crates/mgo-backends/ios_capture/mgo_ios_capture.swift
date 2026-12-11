@@ -86,14 +86,14 @@ private func monotonicPtsMs() -> Int64 {
     Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
 }
 
-private func enableIosScreenCaptureDevices() {
+private func enableIosScreenCaptureDevices() -> OSStatus {
     var prop = CMIOObjectPropertyAddress(
         mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyAllowScreenCaptureDevices),
         mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
         mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
     )
     var allow: UInt32 = 1
-    _ = CMIOObjectSetPropertyData(
+    return CMIOObjectSetPropertyData(
         CMIOObjectID(kCMIOObjectSystemObject),
         &prop,
         0,
@@ -103,30 +103,107 @@ private func enableIosScreenCaptureDevices() {
     )
 }
 
-private func waitForDevice(udid: String, timeoutSec: Double) -> AVCaptureDevice? {
-    // Keep a DiscoverySession alive while polling so CoreMediaIO actively refreshes
-    // external USB iOS screen-capture devices after AllowScreenCaptureDevices=1.
+private func cameraAuthStatusLabel() -> String {
+    switch AVCaptureDevice.authorizationStatus(for: .video) {
+    case .authorized:
+        return "authorized"
+    case .denied:
+        return "denied"
+    case .restricted:
+        return "restricted"
+    case .notDetermined:
+        return "not_determined"
+    @unknown default:
+        return "unknown"
+    }
+}
+
+private func normalizeUdid(_ raw: String) -> String {
+    raw.lowercased().filter { $0 != "-" && !$0.isWhitespace }
+}
+
+private func isContinuityCamera(_ dev: AVCaptureDevice) -> Bool {
+    if #available(macOS 14.0, *) {
+        if dev.deviceType == .continuityCamera {
+            return true
+        }
+    }
+    let model = dev.modelID
+    return (model.hasPrefix("iPhone") || model.hasPrefix("iPad")) && !dev.hasMediaType(.muxed)
+}
+
+private func matchesIosScreenUdid(_ dev: AVCaptureDevice, targetUdid: String, targetNorm: String) -> Bool {
+    if isContinuityCamera(dev) {
+        return false
+    }
+    if dev.uniqueID.caseInsensitiveCompare(targetUdid) == .orderedSame {
+        return true
+    }
+    return !targetNorm.isEmpty && normalizeUdid(dev.uniqueID) == targetNorm
+}
+
+private func formatDiscoveryDiagnostics(
+    udid: String,
+    timeoutSec: Double,
+    cmioStatus: OSStatus,
+    devices: [AVCaptureDevice]
+) -> String {
+    let auth = cameraAuthStatusLabel()
+    let muxedCount = devices.filter { $0.hasMediaType(.muxed) }.count
+    let continuitySeen = devices.contains { isContinuityCamera($0) }
+    return String(
+        format: "mgo-ios-capture: iOS USB screen capture device not found for udid %@ after %.1fs (camera_auth=%@, cmio_allow=%d, external_devices=%d, muxed_devices=%d, continuity_camera_seen=%@; ensure iPhone is physically attached via USB, unlocked, and not exclusively held by iPhone Mirroring/QuickTime)",
+        udid,
+        timeoutSec,
+        auth,
+        Int(cmioStatus),
+        devices.count,
+        muxedCount,
+        continuitySeen ? "true" : "false"
+    )
+}
+
+private func waitForDevice(
+    udid: String,
+    timeoutSec: Double,
+    cmioStatus: OSStatus
+) -> (AVCaptureDevice?, String) {
+    // Keep a DiscoverySession alive while pumping CFRunLoop so CoreMediaIO delivers
+    // asynchronous USB iOS screen-capture device arrivals on macOS 15+.
     let discovery = AVCaptureDevice.DiscoverySession(
         deviceTypes: [.external],
         mediaType: nil,
         position: .unspecified
     )
+    let targetNorm = normalizeUdid(udid)
+    let findMatch: () -> AVCaptureDevice? = {
+        if let dev = AVCaptureDevice(uniqueID: udid),
+           matchesIosScreenUdid(dev, targetUdid: udid, targetNorm: targetNorm)
+        {
+            return dev
+        }
+        return discovery.devices.first(where: {
+            matchesIosScreenUdid($0, targetUdid: udid, targetNorm: targetNorm)
+        })
+    }
+
     let deadline = Date(timeIntervalSinceNow: timeoutSec)
     while Date() < deadline {
-        if let dev = AVCaptureDevice(uniqueID: udid) {
-            return dev
+        if let dev = findMatch() {
+            return (dev, "")
         }
-        if let dev = discovery.devices.first(where: {
-            $0.uniqueID.caseInsensitiveCompare(udid) == .orderedSame
-        }) {
-            return dev
-        }
-        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.08))
+        _ = CFRunLoopRunInMode(.defaultMode, 0.08, false)
     }
-    return AVCaptureDevice(uniqueID: udid)
-        ?? discovery.devices.first(where: {
-            $0.uniqueID.caseInsensitiveCompare(udid) == .orderedSame
-        })
+    if let dev = findMatch() {
+        return (dev, "")
+    }
+    let diag = formatDiscoveryDiagnostics(
+        udid: udid,
+        timeoutSec: timeoutSec,
+        cmioStatus: cmioStatus,
+        devices: discovery.devices
+    )
+    return (nil, diag)
 }
 
 private func encodePixelBufferToPng(_ pixelBuffer: CVPixelBuffer, ciContext: CIContext) -> Data? {
@@ -381,16 +458,45 @@ private final class CaptureRunner: NSObject, AVCaptureVideoDataOutputSampleBuffe
     private var pendingSnap = false
     private var pendingKeyframe = false
     private var finishedOnce = false
+    private var receivedAnyFrame = false
     private var keepaliveTimer: DispatchSourceTimer?
+    private var startupWatchdogTimer: DispatchSourceTimer?
 
-    init(oncePng: Bool, maxFps: Double) {
+    init(oncePng: Bool, maxFps: Double, startupTimeoutSec: Double) {
         self.oncePng = oncePng
         self.minIntervalSec = maxFps > 0 ? (1.0 / maxFps) : 0.0
         self.encoder = H264Encoder(targetFps: maxFps)
         super.init()
         if !oncePng {
             startStaticScreenKeepalive()
+            startFirstFrameWatchdog(timeoutSec: startupTimeoutSec)
         }
+    }
+
+    private func startFirstFrameWatchdog(timeoutSec: Double) {
+        guard timeoutSec > 0 else { return }
+        let timer = DispatchSource.makeTimerSource(queue: encodeQueue)
+        timer.schedule(deadline: .now() + timeoutSec)
+        timer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let gotFrame = self.receivedAnyFrame
+            self.stateLock.unlock()
+            if !gotFrame {
+                let auth = cameraAuthStatusLabel()
+                let running = shutdownQueue.sync { activeCaptureSession?.isRunning ?? false }
+                let msg = String(
+                    format: "mgo-ios-capture: no video frames received within %.1fs after session.startRunning() (is_running=%@, camera_auth=%@; iPhone screen may be locked/off or CoreMediaIO blocked by iPhone Mirroring/QuickTime)\n",
+                    timeoutSec,
+                    running ? "true" : "false",
+                    auth
+                )
+                fputs(msg, stderr)
+                cleanShutdown(code: 6)
+            }
+        }
+        timer.resume()
+        startupWatchdogTimer = timer
     }
 
     private func startStaticScreenKeepalive() {
@@ -509,6 +615,8 @@ private final class CaptureRunner: NSObject, AVCaptureVideoDataOutputSampleBuffe
 
         let now = CFAbsoluteTimeGetCurrent()
         stateLock.lock()
+        let firstFrame = !receivedAnyFrame
+        receivedAnyFrame = true
         latestPixelBuffer = pixelBuffer
         latestWidth = w
         latestHeight = h
@@ -525,6 +633,11 @@ private final class CaptureRunner: NSObject, AVCaptureVideoDataOutputSampleBuffe
             lastFrameTime = now
         }
         stateLock.unlock()
+
+        if firstFrame {
+            startupWatchdogTimer?.cancel()
+            startupWatchdogTimer = nil
+        }
 
         if shouldSnap {
             emitPng(pixelBuffer: pixelBuffer, width: w, height: h)
@@ -554,10 +667,12 @@ private let sigIntSource = DispatchSource.makeSignalSource(signal: SIGINT, queue
 sigIntSource.setEventHandler { cleanShutdown(code: 0) }
 sigIntSource.resume()
 
-// Parse CLI args: --udid <UDID> [--max-fps 60] [--once-png]
+// Parse CLI args: --udid <UDID> [--max-fps 60] [--once-png] [--device-timeout 4.5] [--startup-timeout 5.0]
 var udid: String? = nil
 var maxFps: Double = 60.0
 var oncePng = false
+var deviceTimeoutSec: Double? = nil
+var startupTimeoutSec: Double? = nil
 var args = Array(CommandLine.arguments.dropFirst())
 var i = 0
 while i < args.count {
@@ -566,6 +681,10 @@ while i < args.count {
         if i + 1 < args.count { udid = args[i + 1]; i += 2 } else { i += 1 }
     case "--max-fps":
         if i + 1 < args.count, let v = Double(args[i + 1]) { maxFps = max(1.0, min(60.0, v)); i += 2 } else { i += 1 }
+    case "--device-timeout":
+        if i + 1 < args.count, let v = Double(args[i + 1]) { deviceTimeoutSec = max(0.5, min(30.0, v)); i += 2 } else { i += 1 }
+    case "--startup-timeout":
+        if i + 1 < args.count, let v = Double(args[i + 1]) { startupTimeoutSec = max(1.0, min(30.0, v)); i += 2 } else { i += 1 }
     case "--once-png":
         oncePng = true; i += 1
     default:
@@ -574,13 +693,24 @@ while i < args.count {
 }
 
 guard let targetUdid = udid, !targetUdid.isEmpty else {
-    fputs("usage: mgo-ios-capture --udid <UDID> [--max-fps 60] [--once-png]\n", stderr)
+    fputs("usage: mgo-ios-capture --udid <UDID> [--max-fps 60] [--once-png] [--device-timeout 4.5] [--startup-timeout 5.0]\n", stderr)
     exit(2)
 }
 
-enableIosScreenCaptureDevices()
-guard let device = waitForDevice(udid: targetUdid, timeoutSec: oncePng ? 8.0 : 12.0) else {
-    fputs("mgo-ios-capture: iOS screen capture device not found for udid \(targetUdid)\n", stderr)
+let resolvedDeviceTimeout = deviceTimeoutSec ?? (oncePng ? 6.0 : 4.5)
+let resolvedStartupTimeout = startupTimeoutSec ?? (oncePng ? 8.0 : 5.0)
+
+let cmioStatus = enableIosScreenCaptureDevices()
+if cmioStatus != noErr {
+    fputs("mgo-ios-capture: CMIOObjectSetPropertyData(AllowScreenCaptureDevices=1) returned status \(cmioStatus)\n", stderr)
+}
+let (maybeDevice, discoveryDiag) = waitForDevice(
+    udid: targetUdid,
+    timeoutSec: resolvedDeviceTimeout,
+    cmioStatus: cmioStatus
+)
+guard let device = maybeDevice else {
+    fputs("\(discoveryDiag)\n", stderr)
     exit(3)
 }
 
@@ -599,7 +729,7 @@ do {
 
 let output = AVCaptureVideoDataOutput()
 output.alwaysDiscardsLateVideoFrames = true
-private let runner = CaptureRunner(oncePng: oncePng, maxFps: maxFps)
+private let runner = CaptureRunner(oncePng: oncePng, maxFps: maxFps, startupTimeoutSec: resolvedStartupTimeout)
 let captureQueue = DispatchQueue(label: "com.mgo.ioscapture.video")
 output.setSampleBufferDelegate(runner, queue: captureQueue)
 guard session.canAddOutput(output) else {
@@ -607,6 +737,24 @@ guard session.canAddOutput(output) else {
     exit(5)
 }
 session.addOutput(output)
+
+private let runtimeErrorObserver = NotificationCenter.default.addObserver(
+    forName: AVCaptureSession.runtimeErrorNotification,
+    object: session,
+    queue: nil
+) { note in
+    let desc = (note.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.localizedDescription ?? "unknown"
+    fputs("mgo-ios-capture: AVCaptureSession runtime error: \(desc)\n", stderr)
+    cleanShutdown(code: 7)
+}
+
+private let interruptedObserver = NotificationCenter.default.addObserver(
+    forName: AVCaptureSession.wasInterruptedNotification,
+    object: session,
+    queue: nil
+) { _ in
+    fputs("mgo-ios-capture: AVCaptureSession interrupted\n", stderr)
+}
 
 setActiveCaptureSession(session)
 
@@ -628,9 +776,13 @@ if !oncePng {
 }
 
 session.startRunning()
+if !session.isRunning {
+    fputs("mgo-ios-capture: AVCaptureSession failed to enter running state (camera_auth=\(cameraAuthStatusLabel()))\n", stderr)
+    cleanShutdown(code: 7)
+}
 if oncePng {
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: 8.0))
-    fputs("mgo-ios-capture: timeout waiting for first frame\n", stderr)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: resolvedStartupTimeout))
+    fputs("mgo-ios-capture: timeout waiting for first frame (once-png)\n", stderr)
     cleanShutdown(code: 6)
 } else {
     RunLoop.main.run()

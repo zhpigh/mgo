@@ -21,7 +21,9 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
+#[cfg(target_os = "macos")]
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 #[cfg(target_os = "macos")]
@@ -35,7 +37,7 @@ use tokio::sync::broadcast;
 use tokio::sync::{RwLock, watch};
 use tokio::time::{Duration, sleep, timeout};
 #[cfg(target_os = "macos")]
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// Maximum HTTP response size accepted from the iOS XCUITest runner (16 MiB).
 pub const MAX_RUNNER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -89,6 +91,17 @@ pub const DEFAULT_CAPTURE_MAX_RETRIES: u32 = 2;
 pub const DEFAULT_CAPTURE_INITIAL_BACKOFF: Duration = Duration::from_millis(350);
 /// Default maximum backoff cap for bounded `mgo-ios-capture` recovery.
 pub const DEFAULT_CAPTURE_MAX_BACKOFF: Duration = Duration::from_millis(1_500);
+/// Default periodic interval to retry CoreMediaIO USB capture while XCUITest runner PNG
+/// fallback is keeping the live iOS stream active.
+pub const DEFAULT_COREMEDIA_RECOVERY_INTERVAL: Duration = Duration::from_secs(10);
+/// Freshness window (ms) for considering the XCUITest runner `/screenshot` fallback active.
+pub const DEFAULT_RUNNER_FALLBACK_FRESH_MS: u64 = 5_000;
+/// Hard Rust-side first-frame timeout for `mgo-ios-capture` stdout (safety net above Swift's
+/// internal 4.5s device discovery + 5.0s first-frame watchdogs).
+pub const DEFAULT_CAPTURE_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum consecutive XCUITest runner `/screenshot` failures tolerated while CoreMediaIO is
+/// inactive before marking the stream dead for clean pruning and reconnection.
+pub const DEFAULT_RUNNER_MAX_CONSECUTIVE_FAILURES: u32 = 5;
 
 #[derive(Debug, Clone)]
 struct CachedHealthEntry {
@@ -281,6 +294,46 @@ pub enum CaptureRetryDecision {
     GiveUp(CaptureGiveUpReason),
 }
 
+/// Recovery action for the CoreMediaIO USB capture producer when accounting for an active
+/// XCUITest runner `/screenshot` PNG fallback producer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureStreamAction {
+    /// Transient CoreMediaIO exit while USB is connected; retry with bounded exponential backoff.
+    RetryFast { attempt: u32, backoff: Duration },
+    /// CoreMediaIO is unavailable or exhausted fast retries, but XCUITest runner PNG fallback is
+    /// actively streaming frames; keep the stream alive and periodically retry CoreMediaIO.
+    HoldForPeriodicRecovery { interval: Duration },
+    /// Neither CoreMediaIO nor runner fallback can deliver frames; stop capture cleanly.
+    GiveUp(CaptureGiveUpReason),
+}
+
+/// Returns `true` when the XCUITest runner `/screenshot` fallback produced a frame within
+/// `fresh_window_ms` of `now`.
+pub fn is_runner_fallback_fresh(last_runner_frame_ms: u64, now: u64, fresh_window_ms: u64) -> bool {
+    last_runner_frame_ms > 0 && now.saturating_sub(last_runner_frame_ms) < fresh_window_ms
+}
+
+/// Extracts the most actionable, redacted single-line diagnostic from captured `mgo-ios-capture`
+/// stderr output (preferring `mgo-ios-capture:` lines over noisy macOS AVFoundation deprecation
+/// banners).
+pub fn summarize_capture_stderr(lines: &[String]) -> Option<String> {
+    let chosen = lines
+        .iter()
+        .rev()
+        .find(|l| l.contains("mgo-ios-capture:"))
+        .or_else(|| lines.iter().rev().find(|l| !l.trim().is_empty()))?;
+    let trimmed = chosen.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    const MAX_LEN: usize = 512;
+    if trimmed.chars().count() <= MAX_LEN {
+        Some(trimmed.to_string())
+    } else {
+        Some(trimmed.chars().take(MAX_LEN).collect())
+    }
+}
+
 /// Deterministic bounded retry/backoff state tracker for `mgo-ios-capture` transient exits.
 #[derive(Debug, Clone)]
 pub struct CaptureRetryState {
@@ -331,6 +384,42 @@ impl CaptureRetryState {
         self.consecutive_failures = attempt;
         CaptureRetryDecision::RetryAfter { attempt, backoff }
     }
+
+    /// Evaluates CoreMediaIO recovery while preserving any active XCUITest runner PNG fallback:
+    /// - Shutdown always stops immediately.
+    /// - When runner fallback is delivering live frames, fast bounded retries run while USB is
+    ///   attached, then the producer transitions to periodic recovery (`HoldForPeriodicRecovery`)
+    ///   instead of killing the live stream.
+    /// - When runner fallback is inactive, behaves identically to `on_capture_exit`.
+    pub fn on_capture_exit_with_fallback(
+        &mut self,
+        still_alive: bool,
+        usb_connected: bool,
+        runner_fallback_active: bool,
+        periodic_recovery_interval: Duration,
+    ) -> CaptureStreamAction {
+        if !still_alive {
+            return CaptureStreamAction::GiveUp(CaptureGiveUpReason::ShutdownRequested);
+        }
+        if runner_fallback_active {
+            if usb_connected
+                && self.consecutive_failures < self.policy.max_consecutive_retries
+                && let CaptureRetryDecision::RetryAfter { attempt, backoff } =
+                    self.on_capture_exit(true, true)
+            {
+                return CaptureStreamAction::RetryFast { attempt, backoff };
+            }
+            return CaptureStreamAction::HoldForPeriodicRecovery {
+                interval: periodic_recovery_interval,
+            };
+        }
+        match self.on_capture_exit(still_alive, usb_connected) {
+            CaptureRetryDecision::RetryAfter { attempt, backoff } => {
+                CaptureStreamAction::RetryFast { attempt, backoff }
+            }
+            CaptureRetryDecision::GiveUp(reason) => CaptureStreamAction::GiveUp(reason),
+        }
+    }
 }
 
 /// Sleeps for `dur` unless `shutdown_rx` signals `true` or its sender is dropped (`Err(_)`).
@@ -358,15 +447,18 @@ pub fn mark_stream_dead(alive: &AtomicBool, shutdown_tx: &watch::Sender<bool>) {
 }
 
 #[cfg(target_os = "macos")]
-struct StreamDeathGuard {
+struct ProducerExitGuard {
+    active_producers: Arc<AtomicUsize>,
     alive: Arc<AtomicBool>,
     shutdown_tx: Arc<watch::Sender<bool>>,
 }
 
 #[cfg(target_os = "macos")]
-impl Drop for StreamDeathGuard {
+impl Drop for ProducerExitGuard {
     fn drop(&mut self) {
-        mark_stream_dead(&self.alive, &self.shutdown_tx);
+        if self.active_producers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            mark_stream_dead(&self.alive, &self.shutdown_tx);
+        }
     }
 }
 
@@ -945,23 +1037,37 @@ fn extract_plist_key_integer(xml: &str, key: &str) -> Option<i64> {
         .ok()
 }
 
-/// Builds an honest `DeviceDescriptor` for a physical iOS device based on verified live readiness:
-/// - `video_ready == true`: CoreMediaIO USB video stream + screenshot observation are active.
-/// - `runner == Some(health)` with `health.ok`: XCUITest device-level control is connected.
-/// - Otherwise control capabilities remain `false` (fail-closed).
-pub fn build_ios_device_descriptor(
+/// Returns `true` if `udid` (case-insensitive, hyphen-tolerant) is present in the set of
+/// normalized USB serial numbers returned by `usbmuxd` (`ConnectionType == "USB"`).
+pub fn resolve_usbmux_usb_attachment(udid: &str, usb_udids: &HashSet<String>) -> bool {
+    usb_udids.contains(&normalize_udid(udid))
+}
+
+/// Builds an honest `DeviceDescriptor` for a physical iOS device with explicit USB transport
+/// verification (via `usbmuxd`) and optional XCUITest runner PNG fallback capability:
+/// - `usb_attached && has_capture_toolchain`: CoreMediaIO USB live video is ready.
+/// - `runner == Some(health)` with `health.ok`: XCUITest device-level control is connected (and
+///   on hosts with `can_runner_stream_fallback`, live PNG stream fallback is available even if
+///   CoreMediaIO USB video is unavailable).
+/// - If a device is only paired over Wi-Fi/CoreDevice (`!usb_attached`) with no runner connected,
+///   it fails closed as `ConnectionState::Unavailable` with `video_stream: false`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_ios_device_descriptor_with_transport(
     udid: &str,
     name: &str,
     node_id: &str,
     available: bool,
-    video_ready: bool,
+    usb_attached: bool,
+    has_capture_toolchain: bool,
+    can_runner_stream_fallback: bool,
     runner: Option<&RunnerHealth>,
 ) -> DeviceDescriptor {
     let control_ready = available && runner.is_some_and(|r| r.ok);
-    let live_video = available && video_ready;
+    let live_usb_video = available && usb_attached && has_capture_toolchain;
+    let runner_stream_video = control_ready && can_runner_stream_fallback;
     let state = if !available {
         ConnectionState::Offline
-    } else if live_video || control_ready {
+    } else if live_usb_video || control_ready {
         ConnectionState::Ready
     } else {
         ConnectionState::Unavailable
@@ -974,18 +1080,26 @@ pub fn build_ios_device_descriptor(
 
     let detail = if !available {
         "discovered via xcdevice (offline)".to_string()
-    } else if live_video && control_ready {
+    } else if live_usb_video && control_ready {
         let pts = runner
             .and_then(|r| r.screen_points.as_ref())
             .map(|p| format!("{}x{}pt", p.width, p.height))
             .unwrap_or_else(|| "unknown-pt".to_string());
         let scale = runner.and_then(|r| r.scale).unwrap_or(1.0);
         format!("USB CoreMediaIO live video + Apple XCUITest runner connected ({pts} @{scale:.0}x)")
-    } else if live_video {
+    } else if live_usb_video {
         "USB CoreMediaIO live video ready; Apple XCUITest control runner not connected (control fails closed)".to_string()
+    } else if control_ready && can_runner_stream_fallback {
+        if usb_attached {
+            "Apple XCUITest control runner connected (live PNG stream fallback active; USB CoreMediaIO helper unavailable)".to_string()
+        } else {
+            "Apple XCUITest control runner connected (live PNG stream fallback active; iPhone not attached via USB usbmuxd)".to_string()
+        }
     } else if control_ready {
         "Apple XCUITest control runner connected; USB CoreMediaIO video helper unavailable"
             .to_string()
+    } else if !usb_attached {
+        "iPhone paired over Wi-Fi/CoreDevice only (not attached via USB usbmuxd); connect USB cable for CoreMediaIO live video or start XCUITest runner (fail-closed)".to_string()
     } else {
         "discovered via xcdevice (read-only); CoreMediaIO video & XCUITest runner unavailable (fail-closed)".to_string()
     };
@@ -1002,8 +1116,8 @@ pub fn build_ios_device_descriptor(
         node_id: node_id.to_string(),
         remote_peer_id: None,
         capabilities: DeviceCapabilities {
-            video_stream: live_video,
-            screenshot_rgba: live_video || control_ready,
+            video_stream: live_usb_video || runner_stream_video,
+            screenshot_rgba: live_usb_video || control_ready,
             ui_tree: control_ready,
             touch: control_ready,
             pointer: control_ready,
@@ -1015,6 +1129,30 @@ pub fn build_ios_device_descriptor(
         },
         detail: Some(detail),
     }
+}
+
+/// Builds an honest `DeviceDescriptor` for a physical iOS device based on verified live readiness:
+/// - `video_ready == true`: CoreMediaIO USB video stream + screenshot observation are active.
+/// - `runner == Some(health)` with `health.ok`: XCUITest device-level control is connected.
+/// - Otherwise control capabilities remain `false` (fail-closed).
+pub fn build_ios_device_descriptor(
+    udid: &str,
+    name: &str,
+    node_id: &str,
+    available: bool,
+    video_ready: bool,
+    runner: Option<&RunnerHealth>,
+) -> DeviceDescriptor {
+    build_ios_device_descriptor_with_transport(
+        udid,
+        name,
+        node_id,
+        available,
+        video_ready,
+        video_ready,
+        false,
+        runner,
+    )
 }
 
 /// Extracts `(width, height)` from a PNG IHDR chunk without full pixel decompression.
@@ -1700,12 +1838,12 @@ impl IosBackend {
     }
 
     #[cfg(target_os = "macos")]
-    async fn is_usb_device_connected(udid: &str) -> bool {
+    async fn list_usbmux_usb_udids() -> HashSet<String> {
         let check_timeout = Duration::from_millis(500);
         let Ok(Ok(mut list_sock)) =
             timeout(check_timeout, UnixStream::connect(USBMUXD_SOCKET_PATH)).await
         else {
-            return false;
+            return HashSet::new();
         };
         let Ok(list_xml) = usbmux_rpc_with_timeout(
             &mut list_sock,
@@ -1715,9 +1853,51 @@ impl IosBackend {
         )
         .await
         else {
-            return false;
+            return HashSet::new();
         };
-        parse_usbmux_device_id(&list_xml, udid).is_some()
+        parse_usbmux_usb_devices(&list_xml)
+            .into_iter()
+            .map(|d| normalize_udid(&d.serial_number))
+            .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn is_usb_device_connected(udid: &str) -> bool {
+        let usb_udids = Self::list_usbmux_usb_udids().await;
+        resolve_usbmux_usb_attachment(udid, &usb_udids)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn spawn_capture_stderr_drain(
+        stderr: tokio::process::ChildStderr,
+        udid: String,
+        last_diag: Arc<Mutex<Option<String>>>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr).lines();
+            let mut captured: Vec<String> = Vec::new();
+            let mut total_bytes: usize = 0;
+            const MAX_LINES: usize = 32;
+            const MAX_BYTES: usize = 4096;
+            while let Ok(Some(line)) = reader.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.contains("mgo-ios-capture:") {
+                    warn!(udid = %udid, diag = %trimmed, "mgo-ios-capture stderr");
+                } else {
+                    debug!(udid = %udid, stderr = %trimmed, "mgo-ios-capture stderr");
+                }
+                if captured.len() < MAX_LINES && total_bytes < MAX_BYTES {
+                    total_bytes = total_bytes.saturating_add(trimmed.len());
+                    captured.push(trimmed.to_string());
+                }
+                if let Some(summary) = summarize_capture_stderr(&captured) {
+                    *last_diag.lock().await = Some(summary);
+                }
+            }
+        })
     }
 
     #[cfg(target_os = "macos")]
@@ -2048,10 +2228,13 @@ impl ControlBackend for IosBackend {
     async fn discover(&self) -> Vec<DeviceDescriptor> {
         #[cfg(target_os = "macos")]
         {
-            let Ok(out) = Command::new("xcrun")
-                .args(["xcdevice", "list", "--timeout", "1"])
-                .output()
-                .await
+            let Ok(Ok(out)) = timeout(
+                Duration::from_secs(4),
+                Command::new("xcrun")
+                    .args(["xcdevice", "list", "--timeout", "1"])
+                    .output(),
+            )
+            .await
             else {
                 return Vec::new();
             };
@@ -2088,40 +2271,60 @@ impl ControlBackend for IosBackend {
                 starts.retain(|k, _| present_udids.contains(k.as_str()));
             }
 
+            // Query `/var/run/usbmuxd` once per discovery cycle for actual USB-attached UDIDs.
+            // Xcode's `xcdevice list` can report `"interface": "usb", "available": true` even for
+            // paired Wi-Fi (`localNetwork`) CoreDevice iPhones that are NOT physically attached
+            // over USB; macOS CoreMediaIO screen capture requires real USB attachment.
+            let usb_udids = Self::list_usbmux_usb_udids().await;
+            let has_runner_override = Self::runner_url_override().is_some();
+
             // Probe all attached iPhones concurrently so a stalled iPhone #2 NEVER delays
             // discovery of iPhones #1, #3, #4, #5.
-            let futures = physical.into_iter().map(|e| async move {
-                let avail = e.available.unwrap_or(false);
-                let is_usb = e
-                    .interface
-                    .as_deref()
-                    .map(|i| i.eq_ignore_ascii_case("usb"))
-                    .unwrap_or(true);
-                let name = e.name.unwrap_or_else(|| e.identifier.clone());
-                let runner_health = if avail {
-                    self.probe_runner_health(&e.identifier, Duration::from_millis(500))
-                        .await
-                } else {
-                    self.runner_pool.invalidate_device(&e.identifier);
-                    self.clear_pointer_start(&e.identifier);
-                    None
-                };
-                let mut desc = build_ios_device_descriptor(
-                    &e.identifier,
-                    &name,
-                    &self.node_id,
-                    avail,
-                    has_capture && is_usb,
-                    runner_health.as_ref(),
-                );
-                if desc.width == 0
-                    && let Some(st) = get_live_stream_or_prune(&self.streams, &e.identifier).await
-                {
-                    let (w, h) = st.dimensions();
-                    desc.width = w;
-                    desc.height = h;
+            let futures = physical.into_iter().map(|e| {
+                let usb_udids_ref = &usb_udids;
+                async move {
+                    let avail = e.available.unwrap_or(false);
+                    let usb_attached = resolve_usbmux_usb_attachment(&e.identifier, usb_udids_ref);
+                    if avail
+                        && !usb_attached
+                        && e.interface
+                            .as_deref()
+                            .is_some_and(|i| i.eq_ignore_ascii_case("usb"))
+                    {
+                        debug!(
+                            udid = %e.identifier,
+                            "xcdevice reported interface=usb but usbmuxd has no USB attachment (Wi-Fi/CoreDevice paired only); failing closed for CoreMediaIO USB video"
+                        );
+                    }
+                    let name = e.name.unwrap_or_else(|| e.identifier.clone());
+                    let runner_health = if avail && (usb_attached || has_runner_override) {
+                        self.probe_runner_health(&e.identifier, Duration::from_millis(500))
+                            .await
+                    } else {
+                        self.runner_pool.invalidate_device(&e.identifier);
+                        self.clear_pointer_start(&e.identifier);
+                        None
+                    };
+                    let mut desc = build_ios_device_descriptor_with_transport(
+                        &e.identifier,
+                        &name,
+                        &self.node_id,
+                        avail,
+                        usb_attached,
+                        has_capture,
+                        true,
+                        runner_health.as_ref(),
+                    );
+                    if desc.width == 0
+                        && let Some(st) =
+                            get_live_stream_or_prune(&self.streams, &e.identifier).await
+                    {
+                        let (w, h) = st.dimensions();
+                        desc.width = w;
+                        desc.height = h;
+                    }
+                    desc
                 }
-                desc
             });
             join_all(futures).await
         }
@@ -2210,6 +2413,11 @@ impl ControlBackend for IosBackend {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let shutdown_tx = Arc::new(shutdown_tx);
             let last_h264_ms = Arc::new(AtomicU64::new(0));
+            let last_runner_frame_ms = Arc::new(AtomicU64::new(0));
+            let coremedia_fallback_mode = Arc::new(AtomicBool::new(capture_bin.is_none()));
+            let last_capture_diag: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let active_producers =
+                Arc::new(AtomicUsize::new(if capture_bin.is_some() { 2 } else { 1 }));
             let seq_counter = Arc::new(AtomicU32::new(0));
             let latency = Arc::new(Mutex::new(LatencyTracker::new(64)));
             let stdin_slot: Arc<Mutex<Option<ChildStdin>>> = Arc::new(Mutex::new(None));
@@ -2217,11 +2425,10 @@ impl ControlBackend for IosBackend {
 
             let mut tasks = Vec::new();
 
-            // Task 1: Hardware-encoded CoreMediaIO USB H.264 stream (60fps) with bounded
-            // auto-recovery (up to 2 retries with short bounded backoff when the device is
-            // still attached over USB) on transient CoreMediaIO USB re-enumeration exits/EOFs.
-            // Exiting Task 1 for any reason marks the stream dead via `StreamDeathGuard` so
-            // Task 2 exits promptly and `get_live_stream_or_prune` prunes the dead slot.
+            // Task 1: Hardware-encoded CoreMediaIO USB H.264 stream (60fps) with piped stderr
+            // diagnostics, first-frame watchdog, bounded fast retry on transient USB glitches,
+            // and automatic handover + periodic recovery when XCUITest runner `/screenshot`
+            // fallback is actively delivering live frames.
             if let Some(bin) = capture_bin {
                 let tx_c = tx.clone();
                 let dims_tx_c = dims_tx.clone();
@@ -2231,6 +2438,10 @@ impl ControlBackend for IosBackend {
                 let shutdown_tx_c = Arc::clone(&shutdown_tx);
                 let mut shutdown_rx_c = shutdown_rx.clone();
                 let last_h264_c = Arc::clone(&last_h264_ms);
+                let last_runner_c = Arc::clone(&last_runner_frame_ms);
+                let fallback_mode_c = Arc::clone(&coremedia_fallback_mode);
+                let diag_c = Arc::clone(&last_capture_diag);
+                let active_producers_c = Arc::clone(&active_producers);
                 let seq_c = Arc::clone(&seq_counter);
                 let lat_c = Arc::clone(&latency);
                 let stdin_c = Arc::clone(&stdin_slot);
@@ -2240,22 +2451,101 @@ impl ControlBackend for IosBackend {
                 let udid_c = udid.clone();
 
                 tasks.push(tokio::spawn(async move {
-                    let _death_guard = StreamDeathGuard {
+                    let _producer_guard = ProducerExitGuard {
+                        active_producers: active_producers_c,
                         alive: Arc::clone(&alive_c),
                         shutdown_tx: Arc::clone(&shutdown_tx_c),
                     };
                     let mut retry_state = CaptureRetryState::new(CaptureRetryPolicy::default());
                     while alive_c.load(Ordering::Acquire) && !*shutdown_rx_c.borrow() {
+                        // Fast pre-flight: macOS CoreMediaIO screen capture requires USB attachment.
+                        if !Self::is_usb_device_connected(&udid_c).await {
+                            let msg = format!(
+                                "iOS device {udid_c} is not attached via USB usbmuxd (paired over Wi-Fi/CoreDevice only; CoreMediaIO live mirror requires a physical USB cable)"
+                            );
+                            *diag_c.lock().await = Some(msg.clone());
+                            // Give Task 2 a brief window to deliver a runner frame if MGO_IOS_RUNNER_URL is set.
+                            if Self::runner_url_override().is_some()
+                                && last_runner_c.load(Ordering::Acquire) == 0
+                                && sleep_or_shutdown(
+                                    Duration::from_millis(500),
+                                    &mut shutdown_rx_c,
+                                )
+                                .await
+                            {
+                                break;
+                            }
+                            let still_alive =
+                                alive_c.load(Ordering::Acquire) && !*shutdown_rx_c.borrow();
+                            let runner_active = is_runner_fallback_fresh(
+                                last_runner_c.load(Ordering::Acquire),
+                                now_ms(),
+                                DEFAULT_RUNNER_FALLBACK_FRESH_MS,
+                            );
+                            match retry_state.on_capture_exit_with_fallback(
+                                still_alive,
+                                false,
+                                runner_active,
+                                DEFAULT_COREMEDIA_RECOVERY_INTERVAL,
+                            ) {
+                                CaptureStreamAction::HoldForPeriodicRecovery { interval } => {
+                                    fallback_mode_c.store(true, Ordering::Release);
+                                    warn!(
+                                        udid = %udid_c,
+                                        interval_s = interval.as_secs(),
+                                        diag = %msg,
+                                        "CoreMediaIO USB unavailable; keeping XCUITest runner PNG fallback active and retrying periodically"
+                                    );
+                                    if sleep_or_shutdown(interval, &mut shutdown_rx_c).await {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                CaptureStreamAction::RetryFast { backoff, .. } => {
+                                    if sleep_or_shutdown(backoff, &mut shutdown_rx_c).await {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                CaptureStreamAction::GiveUp(reason) => {
+                                    fallback_mode_c.store(true, Ordering::Release);
+                                    if reason == CaptureGiveUpReason::DeviceDisconnectedFromUsb
+                                        && Self::runner_url_override().is_none()
+                                    {
+                                        pool_c.invalidate_device(&udid_c);
+                                    }
+                                    warn!(
+                                        udid = %udid_c,
+                                        ?reason,
+                                        diag = %msg,
+                                        "mgo-ios-capture stopped (no USB attachment and no active runner fallback)"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+
                         let spawned = Command::new(&bin)
-                            .args(["--udid", &udid_c, "--max-fps", "60"])
+                            .args([
+                                "--udid",
+                                &udid_c,
+                                "--max-fps",
+                                "60",
+                                "--device-timeout",
+                                "4.5",
+                                "--startup-timeout",
+                                "5.0",
+                            ])
                             .stdin(Stdio::piped())
                             .stdout(Stdio::piped())
-                            .stderr(Stdio::null())
+                            .stderr(Stdio::piped())
                             .kill_on_drop(true)
                             .spawn();
                         let mut child = match spawned {
                             Ok(c) => c,
                             Err(err) => {
+                                *diag_c.lock().await =
+                                    Some(format!("failed to spawn mgo-ios-capture: {err}"));
                                 let still_alive =
                                     alive_c.load(Ordering::Acquire) && !*shutdown_rx_c.borrow();
                                 let usb_ok = if still_alive {
@@ -2263,9 +2553,19 @@ impl ControlBackend for IosBackend {
                                 } else {
                                     false
                                 };
-                                match retry_state.on_capture_exit(still_alive, usb_ok) {
-                                    CaptureRetryDecision::RetryAfter { attempt, backoff } => {
-                                        debug!(
+                                let runner_active = is_runner_fallback_fresh(
+                                    last_runner_c.load(Ordering::Acquire),
+                                    now_ms(),
+                                    DEFAULT_RUNNER_FALLBACK_FRESH_MS,
+                                );
+                                match retry_state.on_capture_exit_with_fallback(
+                                    still_alive,
+                                    usb_ok,
+                                    runner_active,
+                                    DEFAULT_COREMEDIA_RECOVERY_INTERVAL,
+                                ) {
+                                    CaptureStreamAction::RetryFast { attempt, backoff } => {
+                                        warn!(
                                             udid = %udid_c,
                                             error = %err,
                                             attempt,
@@ -2277,11 +2577,27 @@ impl ControlBackend for IosBackend {
                                         }
                                         continue;
                                     }
-                                    CaptureRetryDecision::GiveUp(reason) => {
-                                        if reason == CaptureGiveUpReason::DeviceDisconnectedFromUsb {
+                                    CaptureStreamAction::HoldForPeriodicRecovery { interval } => {
+                                        fallback_mode_c.store(true, Ordering::Release);
+                                        warn!(
+                                            udid = %udid_c,
+                                            error = %err,
+                                            interval_s = interval.as_secs(),
+                                            "mgo-ios-capture spawn failed; keeping runner PNG fallback active and retrying periodically"
+                                        );
+                                        if sleep_or_shutdown(interval, &mut shutdown_rx_c).await {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    CaptureStreamAction::GiveUp(reason) => {
+                                        fallback_mode_c.store(true, Ordering::Release);
+                                        if reason == CaptureGiveUpReason::DeviceDisconnectedFromUsb
+                                            && Self::runner_url_override().is_none()
+                                        {
                                             pool_c.invalidate_device(&udid_c);
                                         }
-                                        debug!(
+                                        warn!(
                                             udid = %udid_c,
                                             error = %err,
                                             ?reason,
@@ -2303,13 +2619,42 @@ impl ControlBackend for IosBackend {
                             let _ = timeout(Duration::from_millis(200), child.wait()).await;
                             break;
                         };
+                        let stderr_task = child.stderr.take().map(|c_stderr| {
+                            Self::spawn_capture_stderr_drain(
+                                c_stderr,
+                                udid_c.clone(),
+                                Arc::clone(&diag_c),
+                            )
+                        });
 
                         *stdin_c.lock().await = Some(c_stdin);
                         *child_c.lock().await = Some(child);
 
                         let mut hdr_buf = [0u8; 21];
+                        let mut got_first_frame_from_child = false;
                         while alive_c.load(Ordering::Acquire) && !*shutdown_rx_c.borrow() {
-                            if c_stdout.read_exact(&mut hdr_buf).await.is_err() {
+                            let read_res = if !got_first_frame_from_child {
+                                match timeout(
+                                    DEFAULT_CAPTURE_FIRST_FRAME_TIMEOUT,
+                                    c_stdout.read_exact(&mut hdr_buf),
+                                )
+                                .await
+                                {
+                                    Ok(r) => r,
+                                    Err(_) => {
+                                        let msg = format!(
+                                            "mgo-ios-capture produced 0 frames within {}s (CoreMediaIO silent, locked, or blocked)",
+                                            DEFAULT_CAPTURE_FIRST_FRAME_TIMEOUT.as_secs()
+                                        );
+                                        warn!(udid = %udid_c, diag = %msg, "CoreMediaIO startup watchdog triggered");
+                                        *diag_c.lock().await = Some(msg);
+                                        break;
+                                    }
+                                }
+                            } else {
+                                c_stdout.read_exact(&mut hdr_buf).await
+                            };
+                            if read_res.is_err() {
                                 debug!(udid = %udid_c, "mgo-ios-capture stdout closed");
                                 break;
                             }
@@ -2341,6 +2686,17 @@ impl ControlBackend for IosBackend {
                                     if is_config {
                                         *cfg_c.write().await = Some(pkt.clone());
                                     } else {
+                                        if !got_first_frame_from_child {
+                                            got_first_frame_from_child = true;
+                                            if fallback_mode_c.swap(false, Ordering::AcqRel) {
+                                                info!(
+                                                    udid = %udid_c,
+                                                    width = hdr.width,
+                                                    height = hdr.height,
+                                                    "CoreMediaIO USB H.264 recovered; upgrading stream from runner PNG fallback"
+                                                );
+                                            }
+                                        }
                                         retry_state.record_live_frame();
                                         last_h264_c.store(now_ms(), Ordering::Release);
                                         let delta = now_ms().saturating_sub(hdr.timestamp_ms);
@@ -2368,13 +2724,16 @@ impl ControlBackend for IosBackend {
                             }
                         }
 
-                        // Cleanly release and reap child handles before evaluating bounded retry.
+                        // Cleanly release and reap child handles before evaluating recovery/fallback.
                         *stdin_c.lock().await = None;
                         if let Some(mut c) = child_c.lock().await.take()
                             && timeout(Duration::from_millis(500), c.wait()).await.is_err()
                         {
                             let _ = c.kill().await;
                             let _ = timeout(Duration::from_millis(200), c.wait()).await;
+                        }
+                        if let Some(st) = stderr_task {
+                            let _ = timeout(Duration::from_millis(150), st).await;
                         }
 
                         let still_alive =
@@ -2384,39 +2743,73 @@ impl ControlBackend for IosBackend {
                         } else {
                             false
                         };
-                        match retry_state.on_capture_exit(still_alive, usb_ok) {
-                            CaptureRetryDecision::RetryAfter { attempt, backoff } => {
-                                debug!(
+                        let runner_active = is_runner_fallback_fresh(
+                            last_runner_c.load(Ordering::Acquire),
+                            now_ms(),
+                            DEFAULT_RUNNER_FALLBACK_FRESH_MS,
+                        );
+                        let latest_diag = diag_c.lock().await.clone().unwrap_or_default();
+                        match retry_state.on_capture_exit_with_fallback(
+                            still_alive,
+                            usb_ok,
+                            runner_active,
+                            DEFAULT_COREMEDIA_RECOVERY_INTERVAL,
+                        ) {
+                            CaptureStreamAction::RetryFast { attempt, backoff } => {
+                                warn!(
                                     udid = %udid_c,
                                     attempt,
                                     backoff_ms = backoff.as_millis() as u64,
+                                    diag = %latest_diag,
                                     "mgo-ios-capture transient exit/EOF with USB connected; retrying"
                                 );
                                 if sleep_or_shutdown(backoff, &mut shutdown_rx_c).await {
                                     break;
                                 }
                             }
-                            CaptureRetryDecision::GiveUp(reason) => {
-                                if reason == CaptureGiveUpReason::DeviceDisconnectedFromUsb {
+                            CaptureStreamAction::HoldForPeriodicRecovery { interval } => {
+                                fallback_mode_c.store(true, Ordering::Release);
+                                warn!(
+                                    udid = %udid_c,
+                                    interval_s = interval.as_secs(),
+                                    diag = %latest_diag,
+                                    "CoreMediaIO capture unavailable; keeping live XCUITest runner PNG fallback active and retrying periodically"
+                                );
+                                if sleep_or_shutdown(interval, &mut shutdown_rx_c).await {
+                                    break;
+                                }
+                            }
+                            CaptureStreamAction::GiveUp(reason) => {
+                                fallback_mode_c.store(true, Ordering::Release);
+                                if reason == CaptureGiveUpReason::DeviceDisconnectedFromUsb
+                                    && Self::runner_url_override().is_none()
+                                {
                                     pool_c.invalidate_device(&udid_c);
                                 }
-                                debug!(
+                                warn!(
                                     udid = %udid_c,
                                     ?reason,
+                                    diag = %latest_diag,
                                     "mgo-ios-capture recovery stopped"
                                 );
+                                // If runner fallback has never delivered a live frame, mark dead
+                                // immediately so startup / reconnect never hangs waiting on Task 2.
+                                if !runner_active && last_runner_c.load(Ordering::Acquire) == 0 {
+                                    mark_stream_dead(&alive_c, &shutdown_tx_c);
+                                }
                                 break;
                             }
                         }
                     }
-                    // Generation-checked removal ensures ONLY this dead stream slot is pruned
-                    // and never touches a newer reconnected stream or any sibling UDID.
-                    let _ = remove_stream_if_matching_id(&streams_c, &udid_c, stream_id).await;
+                    // Generation-checked removal only when the stream is actually dead.
+                    if !alive_c.load(Ordering::Acquire) || *shutdown_rx_c.borrow() {
+                        let _ = remove_stream_if_matching_id(&streams_c, &udid_c, stream_id).await;
+                    }
                 }));
             }
 
             // Task 2: Instant XCUITest runner PNG warm-up (~250ms first frame) and automatic
-            // graceful fallback whenever CoreMediaIO H.264 is warming up or temporarily stalled.
+            // graceful fallback whenever CoreMediaIO H.264 is warming up, unavailable, or blocked.
             {
                 let http_c = self.http_client.clone();
                 let pool_c = self.runner_pool.clone();
@@ -2424,17 +2817,29 @@ impl ControlBackend for IosBackend {
                 let dims_tx_c = dims_tx.clone();
                 let kf_c = Arc::clone(&cached_keyframe);
                 let alive_c = Arc::clone(&alive);
+                let shutdown_tx_c = Arc::clone(&shutdown_tx);
                 let mut shutdown_rx_c = shutdown_rx.clone();
                 let last_h264_c = Arc::clone(&last_h264_ms);
+                let last_runner_c = Arc::clone(&last_runner_frame_ms);
+                let fallback_mode_c = Arc::clone(&coremedia_fallback_mode);
+                let active_producers_c = Arc::clone(&active_producers);
+                let streams_c = Arc::clone(&self.streams);
                 let seq_c = Arc::clone(&seq_counter);
                 let lat_c = Arc::clone(&latency);
                 let udid_c = udid.clone();
 
                 tasks.push(tokio::spawn(async move {
+                    let _producer_guard = ProducerExitGuard {
+                        active_producers: active_producers_c,
+                        alive: Arc::clone(&alive_c),
+                        shutdown_tx: Arc::clone(&shutdown_tx_c),
+                    };
+                    let mut consecutive_runner_failures: u32 = 0;
                     while alive_c.load(Ordering::Acquire) && !*shutdown_rx_c.borrow() {
                         let last_h264 = last_h264_c.load(Ordering::Acquire);
                         if last_h264 > 0 && now_ms().saturating_sub(last_h264) < 2_500 {
                             // Live 60fps CoreMediaIO H.264 is healthy; stay idle with zero overhead.
+                            consecutive_runner_failures = 0;
                             if sleep_or_shutdown(Duration::from_millis(400), &mut shutdown_rx_c)
                                 .await
                             {
@@ -2451,16 +2856,19 @@ impl ControlBackend for IosBackend {
                         .await
                         {
                             Ok((w, h, png, elapsed_ms)) => {
+                                consecutive_runner_failures = 0;
                                 // Skip broadcasting PNG if H.264 came online while /screenshot was in flight.
                                 let recent_h264 = last_h264_c.load(Ordering::Acquire);
                                 if recent_h264 > 0 && now_ms().saturating_sub(recent_h264) < 2_500 {
                                     continue;
                                 }
+                                let frame_ts = now_ms();
+                                last_runner_c.store(frame_ts, Ordering::Release);
                                 lat_c.lock().await.record(elapsed_ms);
                                 let seq = seq_c.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
                                 let pkt = FramePacket {
                                     seq,
-                                    timestamp_ms: now_ms(),
+                                    timestamp_ms: frame_ts,
                                     codec: VideoCodecKind::Png,
                                     is_config: false,
                                     is_keyframe: true,
@@ -2477,7 +2885,23 @@ impl ControlBackend for IosBackend {
                                     break;
                                 }
                             }
-                            Err(_) => {
+                            Err(err) => {
+                                consecutive_runner_failures =
+                                    consecutive_runner_failures.saturating_add(1);
+                                if fallback_mode_c.load(Ordering::Acquire)
+                                    && (last_runner_c.load(Ordering::Acquire) == 0
+                                        || consecutive_runner_failures
+                                            >= DEFAULT_RUNNER_MAX_CONSECUTIVE_FAILURES)
+                                {
+                                    warn!(
+                                        udid = %udid_c,
+                                        failures = consecutive_runner_failures,
+                                        error = %err,
+                                        "iOS XCUITest runner PNG fallback unavailable while CoreMediaIO inactive; stopping stream"
+                                    );
+                                    mark_stream_dead(&alive_c, &shutdown_tx_c);
+                                    break;
+                                }
                                 if sleep_or_shutdown(Duration::from_millis(600), &mut shutdown_rx_c)
                                     .await
                                 {
@@ -2485,6 +2909,9 @@ impl ControlBackend for IosBackend {
                                 }
                             }
                         }
+                    }
+                    if !alive_c.load(Ordering::Acquire) || *shutdown_rx_c.borrow() {
+                        let _ = remove_stream_if_matching_id(&streams_c, &udid_c, stream_id).await;
                     }
                 }));
             }
@@ -2541,9 +2968,17 @@ impl ControlBackend for IosBackend {
 
             if !got_first || w == 0 || h == 0 || !state.is_alive() {
                 state.shutdown().await;
-                return Err(BackendError::Unavailable(format!(
-                    "timed out waiting for live iOS video frame from {device_id}"
-                )));
+                let diag = last_capture_diag.lock().await.clone();
+                let err_msg = match diag {
+                    Some(reason) => {
+                        format!("live iOS video stream unavailable for {device_id}: {reason}")
+                    }
+                    None => format!(
+                        "timed out waiting for live iOS video frame from {device_id} (CoreMediaIO USB capture produced 0 frames and XCUITest runner /screenshot unavailable)"
+                    ),
+                };
+                warn!(device_id = %device_id, error = %err_msg, "iOS start_stream failed");
+                return Err(BackendError::Unavailable(err_msg));
             }
 
             self.streams.write().await.insert(udid, state);
@@ -4517,5 +4952,214 @@ mod tests {
         for p in phones {
             p.server_task.abort();
         }
+    }
+
+    #[test]
+    fn wifi_only_ios_device_without_usbmux_attachment_fails_closed_instead_of_advertising_ready() {
+        let usb_udids: HashSet<String> = ["00008101000d0d9622b9003a".to_string()]
+            .into_iter()
+            .collect();
+        assert!(resolve_usbmux_usb_attachment(
+            "00008101-000D0D9622B9003A",
+            &usb_udids
+        ));
+        assert!(!resolve_usbmux_usb_attachment(
+            "00008101-OTHER-WIFI-ONLY",
+            &usb_udids
+        ));
+
+        // Wi-Fi/CoreDevice paired iPhone (not in usbmuxd USB list, no runner) MUST fail closed
+        // as Unavailable with video_stream=false so mgo-desktop never opens a black mirror window.
+        let wifi_only = build_ios_device_descriptor_with_transport(
+            "00008101-WIFI-ONLY",
+            "Wi-Fi iPhone",
+            "node-mac",
+            true,
+            false,
+            true,
+            true,
+            None,
+        );
+        assert_eq!(wifi_only.state, ConnectionState::Unavailable);
+        assert!(!wifi_only.capabilities.video_stream);
+        assert!(!wifi_only.capabilities.screenshot_rgba);
+        assert!(!wifi_only.capabilities.touch);
+        let detail = wifi_only.detail.as_deref().unwrap_or("");
+        assert!(
+            detail.contains("Wi-Fi/CoreDevice") && detail.contains("USB usbmuxd"),
+            "unexpected detail: {detail}"
+        );
+
+        // When XCUITest runner IS reachable on a host supporting PNG fallback, device is Ready
+        // with live PNG fallback video_stream=true even if USB CoreMediaIO is unavailable.
+        let health = RunnerHealth {
+            ok: true,
+            runner: Some("mgo-ios-xcuitest".into()),
+            screen_points: Some(RunnerDimensions {
+                width: 390,
+                height: 844,
+            }),
+            screen_pixels: Some(RunnerDimensions {
+                width: 1170,
+                height: 2532,
+            }),
+            scale: Some(3.0),
+        };
+        let runner_fallback = build_ios_device_descriptor_with_transport(
+            "00008101-WIFI-ONLY",
+            "Wi-Fi iPhone",
+            "node-mac",
+            true,
+            false,
+            true,
+            true,
+            Some(&health),
+        );
+        assert_eq!(runner_fallback.state, ConnectionState::Ready);
+        assert!(runner_fallback.capabilities.video_stream);
+        assert!(runner_fallback.capabilities.screenshot_rgba);
+        assert!(runner_fallback.capabilities.touch);
+        assert_eq!(runner_fallback.width, 1170);
+        assert_eq!(runner_fallback.height, 2532);
+        assert!(
+            runner_fallback
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("live PNG stream fallback active")
+        );
+
+        // When physically attached over USB + capture toolchain present -> Ready with USB CoreMediaIO.
+        let usb_attached = build_ios_device_descriptor_with_transport(
+            "00008101-000D0D9622B9003A",
+            "USB iPhone",
+            "node-mac",
+            true,
+            true,
+            true,
+            true,
+            None,
+        );
+        assert_eq!(usb_attached.state, ConnectionState::Ready);
+        assert!(usb_attached.capabilities.video_stream);
+        assert!(!usb_attached.capabilities.touch);
+    }
+
+    #[test]
+    fn capture_fallback_policy_holds_periodic_recovery_when_runner_active_and_gives_up_when_inactive()
+     {
+        let policy = CaptureRetryPolicy {
+            max_consecutive_retries: 2,
+            initial_backoff: Duration::from_millis(300),
+            max_backoff: Duration::from_millis(1_000),
+        };
+        let recovery_interval = Duration::from_secs(10);
+        let mut state = CaptureRetryState::new(policy);
+
+        // Runner fallback active + USB connected: 2 fast retries, then HoldForPeriodicRecovery
+        // (NEVER killing the active runner PNG fallback stream!).
+        assert_eq!(
+            state.on_capture_exit_with_fallback(true, true, true, recovery_interval),
+            CaptureStreamAction::RetryFast {
+                attempt: 1,
+                backoff: Duration::from_millis(300),
+            }
+        );
+        assert_eq!(
+            state.on_capture_exit_with_fallback(true, true, true, recovery_interval),
+            CaptureStreamAction::RetryFast {
+                attempt: 2,
+                backoff: Duration::from_millis(600),
+            }
+        );
+        assert_eq!(
+            state.on_capture_exit_with_fallback(true, true, true, recovery_interval),
+            CaptureStreamAction::HoldForPeriodicRecovery {
+                interval: recovery_interval,
+            }
+        );
+
+        // CoreMediaIO recovers and delivers a live H.264 frame -> retry budget resets.
+        state.record_live_frame();
+        assert_eq!(state.consecutive_failures(), 0);
+
+        // Runner fallback active + USB disconnected -> hold for periodic USB/CoreMediaIO recovery.
+        assert_eq!(
+            state.on_capture_exit_with_fallback(true, false, true, recovery_interval),
+            CaptureStreamAction::HoldForPeriodicRecovery {
+                interval: recovery_interval,
+            }
+        );
+
+        // Runner fallback inactive + USB disconnected -> immediate GiveUp(DeviceDisconnectedFromUsb).
+        assert_eq!(
+            state.on_capture_exit_with_fallback(true, false, false, recovery_interval),
+            CaptureStreamAction::GiveUp(CaptureGiveUpReason::DeviceDisconnectedFromUsb)
+        );
+
+        // Shutdown ALWAYS gives up immediately even when runner fallback is active.
+        assert_eq!(
+            state.on_capture_exit_with_fallback(false, true, true, recovery_interval),
+            CaptureStreamAction::GiveUp(CaptureGiveUpReason::ShutdownRequested)
+        );
+    }
+
+    #[test]
+    fn runner_fallback_freshness_and_stderr_diagnostic_summarizer_are_deterministic() {
+        assert!(!is_runner_fallback_fresh(0, 10_000, 5_000));
+        assert!(is_runner_fallback_fresh(6_000, 10_000, 5_000));
+        assert!(!is_runner_fallback_fresh(5_000, 10_000, 5_000));
+        assert!(!is_runner_fallback_fresh(1_000, 10_000, 5_000));
+
+        assert_eq!(summarize_capture_stderr(&[]), None);
+        let lines = vec![
+            "2026-12-11 WARNING: AVCaptureDeviceTypeExternal is deprecated for Continuity Cameras."
+                .to_string(),
+            "mgo-ios-capture: iOS USB screen capture device not found for udid TEST (camera_auth=authorized, muxed_devices=0, continuity_camera_seen=true)"
+                .to_string(),
+            "some trailing unrelated line".to_string(),
+        ];
+        let summary = summarize_capture_stderr(&lines).expect("expected summary");
+        assert!(
+            summary.starts_with("mgo-ios-capture: iOS USB screen capture device not found"),
+            "expected mgo-ios-capture line to be prioritized, got: {summary}"
+        );
+
+        let long_line = vec![format!("mgo-ios-capture: {}", "x".repeat(700))];
+        let truncated = summarize_capture_stderr(&long_line).expect("expected truncated");
+        assert_eq!(truncated.chars().count(), 512);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn producer_exit_guard_keeps_stream_alive_while_fallback_producer_runs() {
+        let alive = Arc::new(AtomicBool::new(true));
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let shutdown_tx = Arc::new(shutdown_tx);
+        let active_producers = Arc::new(AtomicUsize::new(2));
+
+        let g1 = ProducerExitGuard {
+            active_producers: Arc::clone(&active_producers),
+            alive: Arc::clone(&alive),
+            shutdown_tx: Arc::clone(&shutdown_tx),
+        };
+        let g2 = ProducerExitGuard {
+            active_producers: Arc::clone(&active_producers),
+            alive: Arc::clone(&alive),
+            shutdown_tx: Arc::clone(&shutdown_tx),
+        };
+
+        // Producer 1 (CoreMediaIO) exits while Producer 2 (runner PNG fallback) is still running ->
+        // stream MUST stay alive and shutdown_tx MUST stay false.
+        drop(g1);
+        assert!(alive.load(Ordering::Acquire));
+        assert!(!*shutdown_rx.borrow());
+        assert_eq!(active_producers.load(Ordering::Acquire), 1);
+
+        // Once Producer 2 also exits, stream is marked dead and shutdown_tx fires immediately.
+        drop(g2);
+        assert!(!alive.load(Ordering::Acquire));
+        assert!(*shutdown_rx.borrow_and_update());
+        assert_eq!(active_producers.load(Ordering::Acquire), 0);
     }
 }
