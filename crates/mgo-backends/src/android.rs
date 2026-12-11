@@ -45,6 +45,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 const MAX_GOP_PACKETS: usize = 120;
+const MAX_INITIAL_PACKET_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PORT_ALLOC_ATTEMPTS: usize = 64;
 const MAX_FORWARD_BIND_RETRIES: usize = 3;
 const SCRCPY_VIDEO_SOCKET_TIMEOUT_MS: u64 = 15_000;
@@ -442,6 +443,39 @@ impl ScidPortReservation {
 impl Drop for ScidPortReservation {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// RAII guard that removes `adb -s <serial> forward tcp:<local_port>` on drop if
+/// `ensure_stream` fails or is cancelled mid-startup before ownership transfers to
+/// [`ScrcpyStreamState`].
+struct ForwardGuard {
+    adb: Arc<dyn AdbRunner>,
+    serial: String,
+    local_port: u16,
+    armed: bool,
+}
+
+impl ForwardGuard {
+    fn new(adb: Arc<dyn AdbRunner>, serial: String, local_port: u16) -> Self {
+        Self {
+            adb,
+            serial,
+            local_port,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ForwardGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.adb.remove_forward_sync(&self.serial, self.local_port);
+        }
     }
 }
 
@@ -949,7 +983,8 @@ impl AndroidBackend {
 
     async fn ensure_stream(&self, device_id: &str) -> Result<Arc<ScrcpyStreamState>, BackendError> {
         let serial = Self::parse_serial(device_id).to_string();
-        if let Some(existing) = self.streams.read().await.get(&serial).cloned()
+        let existing_fast = { self.streams.read().await.get(&serial).cloned() };
+        if let Some(existing) = existing_fast
             && !existing.reader_task.is_finished()
         {
             return Ok(existing);
@@ -959,11 +994,13 @@ impl AndroidBackend {
         // 10+ distinct Android serials 100% parallel.
         let serial_lock = self.serial_lock(&serial).await;
         let _serial_guard = serial_lock.lock().await;
-        if let Some(existing) = self.streams.read().await.get(&serial).cloned() {
+        let existing = { self.streams.read().await.get(&serial).cloned() };
+        if let Some(existing) = existing {
             if !existing.reader_task.is_finished() {
                 return Ok(existing);
             }
-            if let Some(stale) = self.streams.write().await.remove(&serial) {
+            let stale = { self.streams.write().await.remove(&serial) };
+            if let Some(stale) = stale {
                 stale.shutdown().await;
             }
         }
@@ -1016,6 +1053,7 @@ impl AndroidBackend {
         })?;
         let scid = allocation.scid;
         let local_port = allocation.local_port;
+        let mut fwd_guard = ForwardGuard::new(Arc::clone(&self.adb), serial.clone(), local_port);
 
         let server_args = build_scrcpy_server_args(scid, 0, 30);
         let mut child = match self
@@ -1025,6 +1063,7 @@ impl AndroidBackend {
         {
             Ok(c) => c,
             Err(err) => {
+                fwd_guard.disarm();
                 self.remove_forward(&serial, local_port).await;
                 return Err(err);
             }
@@ -1066,6 +1105,7 @@ impl AndroidBackend {
             Some(s) => s,
             None => {
                 child.kill().await;
+                fwd_guard.disarm();
                 self.remove_forward(&serial, local_port).await;
                 return Err(BackendError::Unavailable(format!(
                     "timed out waiting for scrcpy-server video socket after {}ms",
@@ -1086,11 +1126,13 @@ impl AndroidBackend {
             }
             Ok(Err(e)) => {
                 child.kill().await;
+                fwd_guard.disarm();
                 self.remove_forward(&serial, local_port).await;
                 return Err(BackendError::Unavailable(e.to_string()));
             }
             Err(_) => {
                 child.kill().await;
+                fwd_guard.disarm();
                 self.remove_forward(&serial, local_port).await;
                 return Err(BackendError::Unavailable(
                     "control socket connect timeout".into(),
@@ -1098,18 +1140,56 @@ impl AndroidBackend {
             }
         };
 
-        // Read 64B device meta + 4B video codec id
+        // Read 64B device meta + 4B video codec id + initial SessionMeta/SPS-PPS/IDR under a
+        // single bounded handshake deadline and strict packet payload size cap.
+        let init_deadline = Instant::now() + Duration::from_secs(3);
+
         let mut dev_meta = [0u8; DEVICE_NAME_FIELD_LENGTH];
-        if let Err(e) = video_stream.read_exact(&mut dev_meta).await {
-            child.kill().await;
-            self.remove_forward(&serial, local_port).await;
-            return Err(BackendError::Unavailable(e.to_string()));
+        match timeout(
+            init_deadline.saturating_duration_since(Instant::now()),
+            video_stream.read_exact(&mut dev_meta),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                child.kill().await;
+                fwd_guard.disarm();
+                self.remove_forward(&serial, local_port).await;
+                return Err(BackendError::Unavailable(e.to_string()));
+            }
+            Err(_) => {
+                child.kill().await;
+                fwd_guard.disarm();
+                self.remove_forward(&serial, local_port).await;
+                return Err(BackendError::Unavailable(
+                    "timed out reading scrcpy device metadata".into(),
+                ));
+            }
         }
+
         let mut codec_buf = [0u8; 4];
-        if let Err(e) = video_stream.read_exact(&mut codec_buf).await {
-            child.kill().await;
-            self.remove_forward(&serial, local_port).await;
-            return Err(BackendError::Unavailable(e.to_string()));
+        match timeout(
+            init_deadline.saturating_duration_since(Instant::now()),
+            video_stream.read_exact(&mut codec_buf),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                child.kill().await;
+                fwd_guard.disarm();
+                self.remove_forward(&serial, local_port).await;
+                return Err(BackendError::Unavailable(e.to_string()));
+            }
+            Err(_) => {
+                child.kill().await;
+                fwd_guard.disarm();
+                self.remove_forward(&serial, local_port).await;
+                return Err(BackendError::Unavailable(
+                    "timed out reading scrcpy video codec header".into(),
+                ));
+            }
         }
 
         // Synchronously read initial SessionMeta + Config (SPS/PPS) + first IDR keyframe
@@ -1121,7 +1201,6 @@ impl AndroidBackend {
         let mut init_cfg: Option<FramePacket> = None;
         let mut init_gop: Vec<FramePacket> = Vec::new();
         let mut init_seq = 0u32;
-        let init_deadline = Instant::now() + Duration::from_secs(3);
 
         for _ in 0..6 {
             if init_cfg.is_some() && !init_gop.is_empty() {
@@ -1151,11 +1230,41 @@ impl AndroidBackend {
                     payload_size,
                     ..
                 } => {
-                    let mut payload = vec![0u8; payload_size as usize];
-                    if let Err(e) = video_stream.read_exact(&mut payload).await {
+                    let size = payload_size as usize;
+                    if size > MAX_INITIAL_PACKET_BYTES {
                         child.kill().await;
+                        fwd_guard.disarm();
                         self.remove_forward(&serial, local_port).await;
-                        return Err(BackendError::Unavailable(e.to_string()));
+                        return Err(BackendError::Unavailable(format!(
+                            "scrcpy initial packet payload_size {payload_size} exceeds maximum {MAX_INITIAL_PACKET_BYTES} bytes"
+                        )));
+                    }
+                    let payload_rem = init_deadline.saturating_duration_since(Instant::now());
+                    if payload_rem.is_zero() {
+                        child.kill().await;
+                        fwd_guard.disarm();
+                        self.remove_forward(&serial, local_port).await;
+                        return Err(BackendError::Unavailable(
+                            "timed out reading scrcpy initial packet payload".into(),
+                        ));
+                    }
+                    let mut payload = vec![0u8; size];
+                    match timeout(payload_rem, video_stream.read_exact(&mut payload)).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            child.kill().await;
+                            fwd_guard.disarm();
+                            self.remove_forward(&serial, local_port).await;
+                            return Err(BackendError::Unavailable(e.to_string()));
+                        }
+                        Err(_) => {
+                            child.kill().await;
+                            fwd_guard.disarm();
+                            self.remove_forward(&serial, local_port).await;
+                            return Err(BackendError::Unavailable(
+                                "timed out reading scrcpy initial packet payload".into(),
+                            ));
+                        }
                     }
                     init_seq = init_seq.wrapping_add(1);
                     let pkt = FramePacket {
@@ -1229,8 +1338,17 @@ impl AndroidBackend {
                         payload_size,
                         ..
                     } => {
+                        let size = payload_size as usize;
+                        if size > MAX_INITIAL_PACKET_BYTES {
+                            warn!(
+                                payload_size = payload_size,
+                                max = MAX_INITIAL_PACKET_BYTES,
+                                "scrcpy video packet exceeds maximum allowed size; closing reader"
+                            );
+                            break;
+                        }
                         let t0 = now_ms();
-                        let mut payload = vec![0u8; payload_size as usize];
+                        let mut payload = vec![0u8; size];
                         if video_stream.read_exact(&mut payload).await.is_err() {
                             break;
                         }
@@ -1314,6 +1432,7 @@ impl AndroidBackend {
             }
         });
 
+        fwd_guard.disarm();
         let state = Arc::new(ScrcpyStreamState {
             serial: serial.clone(),
             adb: Arc::clone(&self.adb),
@@ -1456,7 +1575,8 @@ impl AndroidBackend {
         let serial = Self::parse_serial(device_id);
         self.check_device_ready(serial).await?;
 
-        if let Some(stream) = self.streams.read().await.get(serial).cloned()
+        let stream_opt = { self.streams.read().await.get(serial).cloned() };
+        if let Some(stream) = stream_opt
             && !stream.reader_task.is_finished()
         {
             if let Some(min_ts) = min_timestamp_ms {
@@ -1466,13 +1586,15 @@ impl AndroidBackend {
                 let mut rx = stream.tx.subscribe();
                 let deadline = Instant::now() + Duration::from_millis(SCRCPY_FRESH_FRAME_WAIT_MS);
                 loop {
-                    let latest_ts = stream
-                        .gop_frames
-                        .read()
-                        .await
-                        .last()
-                        .map(|p| p.timestamp_ms)
-                        .unwrap_or(0);
+                    let latest_ts = {
+                        stream
+                            .gop_frames
+                            .read()
+                            .await
+                            .last()
+                            .map(|p| p.timestamp_ms)
+                            .unwrap_or(0)
+                    };
                     if latest_ts >= target_ts {
                         break;
                     }
@@ -1490,9 +1612,11 @@ impl AndroidBackend {
                     }
                 }
             } else {
-                let is_stale = stream.gop_frames.read().await.last().is_none_or(|p| {
-                    now_ms().saturating_sub(p.timestamp_ms) > SCRCPY_BEFORE_MAX_AGE_MS
-                });
+                let is_stale = {
+                    stream.gop_frames.read().await.last().is_none_or(|p| {
+                        now_ms().saturating_sub(p.timestamp_ms) > SCRCPY_BEFORE_MAX_AGE_MS
+                    })
+                };
                 if is_stale {
                     let mut rx = stream.tx.subscribe();
                     let deadline = Instant::now() + Duration::from_millis(750);
@@ -1510,8 +1634,9 @@ impl AndroidBackend {
                 }
             }
 
-            if let Some(cfg) = stream.cached_config.read().await.clone() {
-                let gop = stream.gop_frames.read().await.clone();
+            let config_copy = { stream.cached_config.read().await.clone() };
+            if let Some(cfg) = config_copy {
+                let gop = { stream.gop_frames.read().await.clone() };
                 if let Some(last_pkt) = gop.last() {
                     let is_fresh_enough =
                         min_timestamp_ms.is_none_or(|min_ts| last_pkt.timestamp_ms >= min_ts);
@@ -1616,7 +1741,8 @@ impl ControlBackend for AndroidBackend {
         let serial = Self::parse_serial(device_id);
         let serial_lock = self.serial_lock(serial).await;
         let _guard = serial_lock.lock().await;
-        if let Some(stream) = self.streams.write().await.remove(serial) {
+        let stream = { self.streams.write().await.remove(serial) };
+        if let Some(stream) = stream {
             stream.shutdown().await;
         }
         Ok(())
@@ -1981,6 +2107,12 @@ mod tests {
         }
     }
 
+    impl Drop for MockScrcpyProcess {
+        fn drop(&mut self) {
+            self.try_kill_sync();
+        }
+    }
+
     #[derive(Clone, Debug)]
     struct ForwardRecord {
         serial: String,
@@ -2001,8 +2133,10 @@ mod tests {
     struct MockAdbRunner {
         serials: Vec<String>,
         accept_delay: Duration,
+        oversized_initial_payload_size: Option<u32>,
         forwards: Mutex<Vec<ForwardRecord>>,
         removals: Mutex<Vec<Vec<String>>>,
+        sync_removals: std::sync::Mutex<Vec<(String, u16)>>,
         shell_commands: Mutex<Vec<Vec<String>>>,
         listeners: Mutex<HashMap<(String, u16), tokio::net::TcpListener>>,
         spawns: Mutex<HashMap<String, SpawnRecord>>,
@@ -2013,8 +2147,10 @@ mod tests {
             Self {
                 serials,
                 accept_delay: Duration::ZERO,
+                oversized_initial_payload_size: None,
                 forwards: Mutex::new(Vec::new()),
                 removals: Mutex::new(Vec::new()),
+                sync_removals: std::sync::Mutex::new(Vec::new()),
                 shell_commands: Mutex::new(Vec::new()),
                 listeners: Mutex::new(HashMap::new()),
                 spawns: Mutex::new(HashMap::new()),
@@ -2023,6 +2159,11 @@ mod tests {
 
         fn with_accept_delay(mut self, accept_delay: Duration) -> Self {
             self.accept_delay = accept_delay;
+            self
+        }
+
+        fn with_oversized_initial_payload_size(mut self, size: u32) -> Self {
+            self.oversized_initial_payload_size = Some(size);
             self
         }
     }
@@ -2185,6 +2326,7 @@ mod tests {
             let ctrl_counter = Arc::clone(&control_bytes_received);
             let ctrl_frames = Arc::clone(&control_frames);
             let accept_delay = self.accept_delay;
+            let oversized_payload = self.oversized_initial_payload_size;
             tokio::spawn(async move {
                 use crate::android_protocol::{
                     PACKET_FLAG_CONFIG, PACKET_FLAG_KEY_FRAME, VIDEO_CODEC_ID_H264,
@@ -2238,6 +2380,16 @@ mod tests {
                     .await
                     .is_err()
                 {
+                    return;
+                }
+                if let Some(bad_size) = oversized_payload {
+                    // Emit only the 12-byte FrameMeta header advertising an oversized payload
+                    // (zero body bytes written) so ensure_stream MUST reject before allocation.
+                    let mut hdr = [0u8; 12];
+                    hdr[0..8].copy_from_slice(&PACKET_FLAG_CONFIG.to_be_bytes());
+                    hdr[8..12].copy_from_slice(&bad_size.to_be_bytes());
+                    let _ = video.write_all(&hdr).await;
+                    let _ = shutdown_rx.changed().await;
                     return;
                 }
                 let cfg_payload = format!("CFG:{serial_owned}:{scid:08x}");
@@ -2383,7 +2535,11 @@ mod tests {
             }))
         }
 
-        fn remove_forward_sync(&self, _serial: &str, _local_port: u16) {}
+        fn remove_forward_sync(&self, serial: &str, local_port: u16) {
+            if let Ok(mut guard) = self.sync_removals.lock() {
+                guard.push((serial.to_string(), local_port));
+            }
+        }
     }
 
     /// Deterministic 10-concurrent-Android harness (pure Rust, zero physical devices, Ubuntu/macOS/Windows):
@@ -3339,6 +3495,163 @@ mod tests {
                 .killed
                 .load(Ordering::SeqCst),
             "timed-out scrcpy child must be killed"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dead_stream_recovery_removes_and_restarts_without_deadlock() {
+        let serial = "ANDROID-DEAD-RECOV-01".to_string();
+        let dev_id = format!("android:{serial}");
+        let runner = Arc::new(MockAdbRunner::new(vec![serial.clone()]));
+        let backend = Arc::new(AndroidBackend::with_adb_runner(
+            "node-dead-recov",
+            Arc::clone(&runner) as Arc<dyn AdbRunner>,
+            Some(PathBuf::from("/fake/scrcpy-server")),
+        ));
+
+        // 1. Start initial live stream and capture its allocation + child record
+        let first = backend
+            .start_stream(&dev_id)
+            .await
+            .expect("first start_stream ok");
+        assert!(first.initial_config.is_some());
+        let first_alloc = backend.active_stream_allocations().await[&serial];
+        let first_killed = Arc::clone(&runner.spawns.lock().await[&serial].killed);
+
+        // 2. Simulate an abrupt video reader exit so the cached stream is dead
+        let cached = { backend.streams.read().await.get(&serial).cloned().unwrap() };
+        cached.reader_task.abort();
+        for _ in 0..50 {
+            if cached.reader_task.is_finished() {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            cached.reader_task.is_finished(),
+            "reader_task must be finished before recovery"
+        );
+        drop(cached);
+
+        // 3. Re-calling start_stream MUST prune & shut down the dead stream without deadlocking
+        //    and establish a fresh live stream with a new allocation.
+        let recovered = timeout(Duration::from_secs(3), backend.start_stream(&dev_id))
+            .await
+            .expect("dead-stream recovery must not deadlock")
+            .expect("recovered start_stream ok");
+        assert!(recovered.initial_config.is_some());
+        assert!(recovered.initial_keyframe.is_some());
+        assert!(
+            first_killed.load(Ordering::SeqCst),
+            "stale stream child must be killed during recovery"
+        );
+        assert_eq!(
+            runner.removals.lock().await.len(),
+            1,
+            "stale stream adb forward must be removed during recovery"
+        );
+        let second_alloc = backend.active_stream_allocations().await[&serial];
+        assert_ne!(
+            first_alloc, second_alloc,
+            "recovered stream must receive a fresh (scid, local_port) allocation"
+        );
+        assert_eq!(backend.allocator.active_counts(), (1, 1));
+
+        backend.stop_stream(&dev_id).await.unwrap();
+        assert_eq!(backend.allocator.active_counts(), (0, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oversized_initial_packet_payload_rejected_fail_closed_before_allocation() {
+        let serial = "ANDROID-OVERSIZE-01".to_string();
+        let dev_id = format!("android:{serial}");
+        // Advertise 4 GiB-1 (`u32::MAX`) in the 12B FrameMeta header; if ensure_stream tried to
+        // allocate before validating `MAX_INITIAL_PACKET_BYTES`, this test would OOM or stall.
+        let runner = Arc::new(
+            MockAdbRunner::new(vec![serial.clone()]).with_oversized_initial_payload_size(u32::MAX),
+        );
+        let backend = AndroidBackend::with_adb_runner(
+            "node-oversize",
+            Arc::clone(&runner) as Arc<dyn AdbRunner>,
+            Some(PathBuf::from("/fake/scrcpy-server")),
+        );
+
+        let err = timeout(Duration::from_secs(3), backend.start_stream(&dev_id))
+            .await
+            .expect("oversized payload rejection must return promptly")
+            .err()
+            .expect("oversized initial payload must fail closed");
+        assert!(
+            matches!(&err, BackendError::Unavailable(m) if m.contains("exceeds maximum")),
+            "expected max-size rejection error, got {err:?}"
+        );
+        assert_eq!(backend.allocator.active_counts(), (0, 0));
+        assert_eq!(runner.removals.lock().await.len(), 1);
+        assert!(
+            runner.spawns.lock().await[&serial]
+                .killed
+                .load(Ordering::SeqCst),
+            "child must be killed when initial packet exceeds max size"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_startup_removes_adb_forward_via_raii_guard() {
+        let serial = "ANDROID-CANCEL-FWD-01".to_string();
+        let dev_id = format!("android:{serial}");
+        let runner = Arc::new(
+            MockAdbRunner::new(vec![serial.clone()]).with_accept_delay(Duration::from_secs(5)),
+        );
+        let backend = Arc::new(
+            AndroidBackend::with_adb_runner(
+                "node-cancel-fwd",
+                Arc::clone(&runner) as Arc<dyn AdbRunner>,
+                Some(PathBuf::from("/fake/scrcpy-server")),
+            )
+            .with_startup_timeout(Duration::from_secs(10)),
+        );
+
+        let b = Arc::clone(&backend);
+        let id = dev_id.clone();
+        let task = tokio::spawn(async move { b.start_stream(&id).await });
+
+        // Wait until adb forward + spawn_scrcpy_server have succeeded and task is polling socket
+        for _ in 0..50 {
+            if !runner.forwards.lock().await.is_empty()
+                && runner.spawns.lock().await.contains_key(&serial)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        let fwd = runner
+            .forwards
+            .lock()
+            .await
+            .first()
+            .cloned()
+            .expect("forward created");
+
+        // Cancel mid-startup
+        task.abort();
+        let _ = task.await;
+
+        assert_eq!(
+            backend.allocator.active_counts(),
+            (0, 0),
+            "cancelled startup must release SCID/port reservation"
+        );
+        let sync_removals = runner.sync_removals.lock().unwrap().clone();
+        assert_eq!(
+            sync_removals,
+            vec![(serial.clone(), fwd.local_port)],
+            "ForwardGuard Drop must call remove_forward_sync on mid-startup cancellation"
+        );
+        assert!(
+            runner.spawns.lock().await[&serial]
+                .killed
+                .load(Ordering::SeqCst),
+            "cancelled startup must kill scrcpy child on drop"
         );
     }
 }
