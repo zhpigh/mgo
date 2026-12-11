@@ -2110,8 +2110,17 @@ async fn handle_mirror_socket(
     let _stream_guard = ActiveStreamGuard {
         counter: Arc::clone(&st.active_mirror_streams),
     };
-    let Ok(stream) = st.backend.start_stream(&view.device_id).await else {
-        return;
+    let stream = match st.backend.start_stream(&view.device_id).await {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!(
+                device_id = %view.device_id,
+                session_id = %view.session_id,
+                error = %err,
+                "mirror WebSocket failed to start backend video stream"
+            );
+            return;
+        }
     };
     if *shutdown_rx.borrow() {
         let _ = st.backend.stop_stream(&view.device_id).await;

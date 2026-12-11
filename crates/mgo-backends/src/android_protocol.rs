@@ -108,6 +108,8 @@ pub fn build_scrcpy_server_args(scid: u32, max_size: u32, max_fps: u32) -> Vec<S
         "video_codec=h264".to_string(),
         format!("max_size={max_size}"),
         format!("max_fps={max_fps}"),
+        "video_codec_options=i-frame-interval:int=2,repeat-previous-frame-after:long=500000"
+            .to_string(),
         "send_device_meta=true".to_string(),
         "send_stream_meta=true".to_string(),
         "send_frame_meta=true".to_string(),
@@ -515,5 +517,19 @@ R5CW10ABCD             unauthorized usb:1-1 transport_id:2
         assert_eq!(nodes[0].text, "Submit");
         assert_eq!(nodes[0].bounds, [10, 20, 110, 80]);
         assert!(nodes[0].clickable);
+    }
+
+    #[test]
+    fn builds_scrcpy_501_server_args_with_keyframe_and_repeat_options() {
+        let args = build_scrcpy_server_args(0x1234_abcd, 0, 30);
+        assert!(args.iter().any(|a| a == "5.0.1"));
+        assert!(args.iter().any(|a| a == "scid=1234abcd"));
+        assert!(args.iter().any(|a| a == "max_size=0"));
+        assert!(args.iter().any(|a| a == "max_fps=30"));
+        assert!(
+            args.iter().any(|a| {
+                a == "video_codec_options=i-frame-interval:int=2,repeat-previous-frame-after:long=500000"
+            })
+        );
     }
 }

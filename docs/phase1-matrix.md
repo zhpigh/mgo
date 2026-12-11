@@ -4,7 +4,7 @@ All 4 directions (A/B/C/D) and all **7 operating systems** — **4 Desktop OSes*
 
 > **Truthful Verification Summary:**
 > - **Code & CI Status: `56/56` code-implemented & deterministically/CI-verified** across 3-OS GitHub Actions (`ubuntu-latest` + `Xvfb`, `windows-latest`, `macos-latest`), loopback AEAD peer mesh E2E, HarmonyOS `hdc`+`uitest` (with `const.product.devicetype` Mobile vs `2in1`/Desktop form-factor detection), Direction C mobile-self bridges, and mock/smoke suites (with explicit fail-closed boundaries where OS sandboxes disallow hostless/self control).
-> - **Real Hardware Verified: `3/56` real-device verified (P0: `1/4`, Local: `2/7`, Cross-Device: `1/49`)** — **A1** (`macOS → macOS`), **B2** (`macOS → iOS`, iPhone 12 Pro), and **C2** (`iOS → iOS`, iPhone 12 Pro on-device `libmgo_mobile_ffi.a` + localhost XCUITest loopback) have recorded physical hardware evidence; all other **53/56** rows remain `awaiting_hardware` (including **D13** `iOS → macOS`, where physical iPhone 12 Pro ↔ Mac pairing/AEAD/preemption/revocation passed but scratch-window click/text receipts await an unlocked Mac console — see [evidence/d2-iphone-to-mac-2026-12-11.md](../evidence/d2-iphone-to-mac-2026-12-11.md) and [hardware-verification-runbook.md](./hardware-verification-runbook.md)). **No row below may be marked `verified` in `Real Hardware Verified` without recorded named-device physical hardware evidence.**
+> - **Real Hardware Verified: `4/56` real-device verified (P0: `2/4`, Local: `2/7`, Cross-Device: `2/49`)** — **A1** (`macOS → macOS`), **B1** (`macOS → Android`, OPPO `PDYM20` Android 12), **B2** (`macOS → iOS`, iPhone 12 Pro), and **C2** (`iOS → iOS`, iPhone 12 Pro on-device `libmgo_mobile_ffi.a` + localhost XCUITest loopback) have recorded physical hardware evidence; all other **52/56** rows remain `awaiting_hardware` (including **D13** `iOS → macOS`, where physical iPhone 12 Pro ↔ Mac pairing/AEAD/preemption/revocation passed but scratch-window click/text receipts await an unlocked Mac console — see [evidence/d2-iphone-to-mac-2026-12-11.md](../evidence/d2-iphone-to-mac-2026-12-11.md) and [hardware-verification-runbook.md](./hardware-verification-runbook.md)). **No row below may be marked `verified` in `Real Hardware Verified` without recorded named-device physical hardware evidence.**
 
 ## Direction Summary
 
@@ -29,7 +29,7 @@ All 4 directions (A/B/C/D) and all **7 operating systems** — **4 Desktop OSes*
 
 | # | Link ID | Direction | Controller → Target | Priority | Transport / Backend | Code & CI Status | Real Hardware Verified |
 |---|---|---|---|---|---|---|---|
-| 8 | B1 | B (Desktop → Mobile) | macOS → Android | **P0** | `AndroidBackend` (Apache-2.0 `scrcpy-server 5.0.1` + `adb`) | code+CI verified (`macos-latest`) | awaiting_hardware |
+| 8 | B1 | B (Desktop → Mobile) | macOS → Android | **P0** | `AndroidBackend` (Apache-2.0 `scrcpy-server 5.0.1` + `adb`) | code+CI verified (`macos-latest`) | verified ([evidence/b1-mac-android-2026-12-11.md](../evidence/b1-mac-android-2026-12-11.md)) |
 | 9 | B2 | B (Desktop → Mobile) | macOS → iOS | **P0** | `IosBackend` (CoreMediaIO + VideoToolbox H.264 USB mirror + MIT Apple XCUITest runner over `/var/run/usbmuxd`) | code+CI verified (`macos-latest`) | verified ([evidence/b2-mac-iphone-2026-12-10.md](../evidence/b2-mac-iphone-2026-12-10.md)) |
 | 10 | B3 | B (Desktop → Mobile) | macOS → HarmonyOS Mobile | P1 | `HarmonyOsBackend` (full `hdc` + `uitest` live capture, UI tree & injection-safe control; `const.product.devicetype=phone` → `harmony_os`) | code+CI verified (`macos-latest`) | awaiting_hardware |
 | 11 | B4 | B (Desktop → Mobile) | Windows → Android | **P0** | `AndroidBackend` (Apache-2.0 `scrcpy-server 5.0.1` + Windows `adb.exe` / `%LOCALAPPDATA%\Android\Sdk`) | code+CI verified (`windows-latest`) | awaiting_hardware |
@@ -85,5 +85,5 @@ All 4 directions (A/B/C/D) and all **7 operating systems** — **4 Desktop OSes*
 - **Code & CI Status**: `56/56` code-implemented & deterministically/CI-verified across 3-OS CI (including explicit fail-closed boundaries for iOS self-control `C2`, non-macOS→iOS `B8`/`B11`, and remote iOS targets `D20`/`D23`/`D26`)
 - **Real Hardware Verified**:
   - Local links: `2/7` hardware-verified (`A1`, `C2` verified; `A2`/`A3`/`A4`/`C1`/`C3` `awaiting_hardware`)
-  - Cross-device links: `1/49` hardware-verified (P0 `B1`/`B2`/`B4`/`B5`: `1/4` — `B2` verified; `D13` partial hardware evidence recorded awaiting unlocked Mac console; `B1`/`B4`/`B5` and all other 45 cross-device links `awaiting_hardware`)
-  - **Grand total: `3/56` real-hardware verified (`53/56` `awaiting_hardware`)**
+  - Cross-device links: `2/49` hardware-verified (P0 `B1`/`B2`/`B4`/`B5`: `2/4` — `B1`, `B2` verified; `D13` partial hardware evidence recorded awaiting unlocked Mac console; `B4`/`B5` and all other 44 cross-device links `awaiting_hardware`)
+  - **Grand total: `4/56` real-hardware verified (`52/56` `awaiting_hardware`)**
