@@ -29,10 +29,15 @@ private let stdoutLock = NSLock()
 private let stdoutHandle = FileHandle.standardOutput
 private let shutdownQueue = DispatchQueue(label: "com.mgo.ioscapture.shutdown", qos: .userInitiated)
 private var activeCaptureSession: AVCaptureSession?
+private var activeAudioPreviewOutput: AVCaptureAudioPreviewOutput?
 
-private func setActiveCaptureSession(_ session: AVCaptureSession) {
+private func setActiveCaptureSession(
+    _ session: AVCaptureSession,
+    audioPreview: AVCaptureAudioPreviewOutput? = nil
+) {
     shutdownQueue.sync {
         activeCaptureSession = session
+        activeAudioPreviewOutput = audioPreview
     }
 }
 
@@ -41,9 +46,18 @@ private func cleanShutdown(code: Int32 = 0) -> Never {
     // so the first caller completes `session.stopRunning()` before invoking `exit(code)`, and
     // any concurrent caller waits on `shutdownQueue` rather than exiting mid-teardown.
     shutdownQueue.sync {
-        if let sess = activeCaptureSession, sess.isRunning {
-            sess.stopRunning()
+        if let audio = activeAudioPreviewOutput {
+            audio.volume = 0.0
         }
+        if let sess = activeCaptureSession {
+            if sess.isRunning {
+                sess.stopRunning()
+            }
+            if let audio = activeAudioPreviewOutput, sess.outputs.contains(audio) {
+                sess.removeOutput(audio)
+            }
+        }
+        activeAudioPreviewOutput = nil
         exit(code)
     }
 }
@@ -667,10 +681,19 @@ private let sigIntSource = DispatchSource.makeSignalSource(signal: SIGINT, queue
 sigIntSource.setEventHandler { cleanShutdown(code: 0) }
 sigIntSource.resume()
 
-// Parse CLI args: --udid <UDID> [--max-fps 60] [--once-png] [--device-timeout 4.5] [--startup-timeout 5.0]
+private func isAudioDisabledByEnv() -> Bool {
+    guard let raw = ProcessInfo.processInfo.environment["MGO_IOS_AUDIO"] else {
+        return false
+    }
+    let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return normalized == "0" || normalized == "false" || normalized == "no" || normalized == "off"
+}
+
+// Parse CLI args: --udid <UDID> [--max-fps 60] [--once-png] [--no-audio] [--device-timeout 4.5] [--startup-timeout 5.0]
 var udid: String? = nil
 var maxFps: Double = 60.0
 var oncePng = false
+var noAudio = false
 var deviceTimeoutSec: Double? = nil
 var startupTimeoutSec: Double? = nil
 var args = Array(CommandLine.arguments.dropFirst())
@@ -687,13 +710,15 @@ while i < args.count {
         if i + 1 < args.count, let v = Double(args[i + 1]) { startupTimeoutSec = max(1.0, min(30.0, v)); i += 2 } else { i += 1 }
     case "--once-png":
         oncePng = true; i += 1
+    case "--no-audio":
+        noAudio = true; i += 1
     default:
         i += 1
     }
 }
 
 guard let targetUdid = udid, !targetUdid.isEmpty else {
-    fputs("usage: mgo-ios-capture --udid <UDID> [--max-fps 60] [--once-png] [--device-timeout 4.5] [--startup-timeout 5.0]\n", stderr)
+    fputs("usage: mgo-ios-capture --udid <UDID> [--max-fps 60] [--once-png] [--no-audio] [--device-timeout 4.5] [--startup-timeout 5.0]\n", stderr)
     exit(2)
 }
 
@@ -738,6 +763,23 @@ guard session.canAddOutput(output) else {
 }
 session.addOutput(output)
 
+// Forward iPhone USB muxed CoreMediaIO audio to Mac default speakers during live streaming
+// so iOS "系统捕捉" audio routing is audible instead of silently dropped.
+// Always disabled for `--once-png` snapshots, `--no-audio`, or `MGO_IOS_AUDIO=0|false`.
+private var audioPreviewOutput: AVCaptureAudioPreviewOutput? = nil
+let enableAudioPassthrough = !oncePng && !noAudio && !isAudioDisabledByEnv()
+if enableAudioPassthrough {
+    let audioPreview = AVCaptureAudioPreviewOutput()
+    audioPreview.outputDeviceUniqueID = nil
+    audioPreview.volume = 1.0
+    if session.canAddOutput(audioPreview) {
+        session.addOutput(audioPreview)
+        audioPreviewOutput = audioPreview
+    } else {
+        fputs("mgo-ios-capture: warning: AVCaptureAudioPreviewOutput unavailable; continuing video-only\n", stderr)
+    }
+}
+
 private let runtimeErrorObserver = NotificationCenter.default.addObserver(
     forName: AVCaptureSession.runtimeErrorNotification,
     object: session,
@@ -756,7 +798,7 @@ private let interruptedObserver = NotificationCenter.default.addObserver(
     fputs("mgo-ios-capture: AVCaptureSession interrupted\n", stderr)
 }
 
-setActiveCaptureSession(session)
+setActiveCaptureSession(session, audioPreview: audioPreviewOutput)
 
 if !oncePng {
     DispatchQueue.global(qos: .utility).async {
