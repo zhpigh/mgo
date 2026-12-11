@@ -44,9 +44,14 @@ use tokio::time::{Duration, Instant, sleep, timeout};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-const MAX_GOP_PACKETS: usize = 60;
+const MAX_GOP_PACKETS: usize = 120;
 const MAX_PORT_ALLOC_ATTEMPTS: usize = 64;
 const MAX_FORWARD_BIND_RETRIES: usize = 3;
+const SCRCPY_VIDEO_SOCKET_TIMEOUT_MS: u64 = 15_000;
+const SCRCPY_VIDEO_POLL_INTERVAL_MS: u64 = 100;
+const SCRCPY_POST_ACTION_SETTLE_MS: u64 = 400;
+const SCRCPY_FRESH_FRAME_WAIT_MS: u64 = 1_500;
+const SCRCPY_BEFORE_MAX_AGE_MS: u64 = 1_500;
 const CONTROL_WRITE_TIMEOUT_MS: u64 = 2_500;
 const CLIPBOARD_ACK_TIMEOUT_MS: u64 = 500;
 
@@ -764,6 +769,7 @@ pub struct AndroidBackend {
     adb: Arc<dyn AdbRunner>,
     scrcpy_jar: Option<PathBuf>,
     ffmpeg_bin: Option<PathBuf>,
+    startup_timeout: Duration,
     allocator: Arc<ScidPortAllocator>,
     streams: RwLock<HashMap<String, Arc<ScrcpyStreamState>>>,
     serial_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -778,6 +784,7 @@ impl AndroidBackend {
             }),
             scrcpy_jar: discover_scrcpy_server_jar(),
             ffmpeg_bin: discover_ffmpeg_binary(),
+            startup_timeout: Duration::from_millis(SCRCPY_VIDEO_SOCKET_TIMEOUT_MS),
             allocator: Arc::new(ScidPortAllocator::new()),
             streams: RwLock::new(HashMap::new()),
             serial_locks: Mutex::new(HashMap::new()),
@@ -795,10 +802,17 @@ impl AndroidBackend {
             adb,
             scrcpy_jar,
             ffmpeg_bin: None,
+            startup_timeout: Duration::from_millis(SCRCPY_VIDEO_SOCKET_TIMEOUT_MS),
             allocator: Arc::new(ScidPortAllocator::new()),
             streams: RwLock::new(HashMap::new()),
             serial_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    #[cfg(test)]
+    fn with_startup_timeout(mut self, startup_timeout: Duration) -> Self {
+        self.startup_timeout = startup_timeout;
+        self
     }
 
     /// Returns active `(scid, local_port)` allocations keyed by Android serial.
@@ -935,7 +949,9 @@ impl AndroidBackend {
 
     async fn ensure_stream(&self, device_id: &str) -> Result<Arc<ScrcpyStreamState>, BackendError> {
         let serial = Self::parse_serial(device_id).to_string();
-        if let Some(existing) = self.streams.read().await.get(&serial).cloned() {
+        if let Some(existing) = self.streams.read().await.get(&serial).cloned()
+            && !existing.reader_task.is_finished()
+        {
             return Ok(existing);
         }
 
@@ -944,7 +960,12 @@ impl AndroidBackend {
         let serial_lock = self.serial_lock(&serial).await;
         let _serial_guard = serial_lock.lock().await;
         if let Some(existing) = self.streams.read().await.get(&serial).cloned() {
-            return Ok(existing);
+            if !existing.reader_task.is_finished() {
+                return Ok(existing);
+            }
+            if let Some(stale) = self.streams.write().await.remove(&serial) {
+                stale.shutdown().await;
+            }
         }
 
         self.check_device_ready(&serial).await?;
@@ -996,7 +1017,7 @@ impl AndroidBackend {
         let scid = allocation.scid;
         let local_port = allocation.local_port;
 
-        let server_args = build_scrcpy_server_args(scid, 1280, 30);
+        let server_args = build_scrcpy_server_args(scid, 0, 30);
         let mut child = match self
             .adb
             .spawn_scrcpy_server(&serial, scid, local_port, &server_args)
@@ -1010,32 +1031,46 @@ impl AndroidBackend {
         };
 
         let mut video_stream = None;
-        for _ in 0..40 {
+        let connect_deadline = Instant::now() + self.startup_timeout;
+        while Instant::now() < connect_deadline {
+            let remaining = connect_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
             if let Ok(Ok(mut s)) = timeout(
-                Duration::from_millis(200),
+                remaining.min(Duration::from_millis(250)),
                 TcpStream::connect(("127.0.0.1", local_port)),
             )
             .await
             {
+                let read_rem = connect_deadline.saturating_duration_since(Instant::now());
                 let mut dummy = [0u8; 1];
-                if timeout(Duration::from_millis(250), s.read_exact(&mut dummy))
-                    .await
-                    .is_ok_and(|r| r.is_ok())
+                if timeout(
+                    read_rem.min(Duration::from_millis(300)),
+                    s.read_exact(&mut dummy),
+                )
+                .await
+                .is_ok_and(|r| r.is_ok())
                 {
                     video_stream = Some(s);
                     break;
                 }
             }
-            sleep(Duration::from_millis(75)).await;
+            let sleep_rem = connect_deadline.saturating_duration_since(Instant::now());
+            if sleep_rem.is_zero() {
+                break;
+            }
+            sleep(sleep_rem.min(Duration::from_millis(SCRCPY_VIDEO_POLL_INTERVAL_MS))).await;
         }
         let mut video_stream = match video_stream {
             Some(s) => s,
             None => {
                 child.kill().await;
                 self.remove_forward(&serial, local_port).await;
-                return Err(BackendError::Unavailable(
-                    "timed out waiting for scrcpy-server video socket".into(),
-                ));
+                return Err(BackendError::Unavailable(format!(
+                    "timed out waiting for scrcpy-server video socket after {}ms",
+                    self.startup_timeout.as_millis()
+                )));
             }
         };
 
@@ -1077,17 +1112,31 @@ impl AndroidBackend {
             return Err(BackendError::Unavailable(e.to_string()));
         }
 
-        // Synchronously read initial SessionMeta + Config (SPS/PPS) before returning StreamHandle
-        // so `width`/`height` match `scrcpy-server 5.0.1`'s `videoSize` and `initial_config` is ready on cold start!
+        // Synchronously read initial SessionMeta + Config (SPS/PPS) + first IDR keyframe
+        // before returning StreamHandle so `width`/`height` match `scrcpy-server 5.0.1`'s
+        // `videoSize` and both `initial_config` and `initial_keyframe` are ready immediately
+        // for cold-start and late-joining mirror clients (even on a static screen).
         let mut init_w = 1080u32;
         let mut init_h = 2400u32;
         let mut init_cfg: Option<FramePacket> = None;
         let mut init_gop: Vec<FramePacket> = Vec::new();
         let mut init_seq = 0u32;
+        let init_deadline = Instant::now() + Duration::from_secs(3);
 
-        for _ in 0..3 {
+        for _ in 0..6 {
+            if init_cfg.is_some() && !init_gop.is_empty() {
+                break;
+            }
+            let remaining = init_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
             let mut hdr = [0u8; 12];
-            let read_res = timeout(Duration::from_secs(2), video_stream.read_exact(&mut hdr)).await;
+            let read_res = timeout(
+                remaining.min(Duration::from_secs(2)),
+                video_stream.read_exact(&mut hdr),
+            )
+            .await;
             let Ok(Ok(_)) = read_res else {
                 break;
             };
@@ -1121,13 +1170,11 @@ impl AndroidBackend {
                     };
                     if is_config {
                         init_cfg = Some(pkt);
-                        break;
                     } else {
                         if is_keyframe {
                             init_gop.clear();
                         }
                         init_gop.push(pkt);
-                        break;
                     }
                 }
             }
@@ -1296,6 +1343,10 @@ impl AndroidBackend {
 
     /// Decodes the full retained GOP (`SPS/PPS + keyframe + deltas`) and extracts the LAST
     /// decoded RGBA frame, preserving the genuine `captured_at_ms` of the last packet.
+    ///
+    /// Concurrently streams `annex_b` into `ffmpeg` stdin while draining raw RGBA frames from
+    /// stdout into a bounded single-frame buffer, preventing Unix pipe deadlocks when the GOP
+    /// exceeds the OS pipe buffer (~64 KiB) and bounding peak memory to `2 * frame_bytes`.
     async fn decode_gop_latest_rgba(
         &self,
         annex_b: &[u8],
@@ -1306,7 +1357,7 @@ impl AndroidBackend {
         let frame_bytes = (width as usize)
             .checked_mul(height as usize)?
             .checked_mul(4)?;
-        if frame_bytes == 0 {
+        if frame_bytes == 0 || annex_b.is_empty() {
             return None;
         }
         let mut child = Command::new(self.ffmpeg_bin.as_ref()?)
@@ -1327,25 +1378,58 @@ impl AndroidBackend {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .ok()?;
-        if let Some(mut stdin) = child.stdin.take() {
+
+        let mut stdin = child.stdin.take()?;
+        let mut stdout = child.stdout.take()?;
+
+        let write_fut = async {
             let _ = stdin.write_all(annex_b).await;
             let _ = stdin.shutdown().await;
-        }
-        let out = timeout(Duration::from_secs(3), child.wait_with_output())
-            .await
-            .ok()?
-            .ok()?;
-        if !out.status.success() || out.stdout.len() < frame_bytes {
-            return None;
-        }
-        let start = out.stdout.len() - frame_bytes;
+            drop(stdin);
+        };
+
+        let read_fut = async {
+            let mut latest: Option<Vec<u8>> = None;
+            let mut cur = vec![0u8; frame_bytes];
+            loop {
+                let mut filled = 0usize;
+                while filled < frame_bytes {
+                    match stdout.read(&mut cur[filled..]).await {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(_) => return None,
+                    }
+                }
+                if filled == frame_bytes {
+                    let prev = latest.get_or_insert_with(|| vec![0u8; frame_bytes]);
+                    std::mem::swap(prev, &mut cur);
+                } else {
+                    break;
+                }
+            }
+            latest
+        };
+
+        let decoded = timeout(Duration::from_secs(4), async {
+            let (_, last_frame) = tokio::join!(write_fut, read_fut);
+            let status = child.wait().await.ok()?;
+            if !status.success() {
+                return None;
+            }
+            last_frame
+        })
+        .await
+        .ok()
+        .flatten()?;
+
         Some(RgbaFrame {
             width,
             height,
             captured_at_ms,
-            rgba: out.stdout[start..].to_vec(),
+            rgba: decoded,
         })
     }
 
@@ -1373,30 +1457,83 @@ impl AndroidBackend {
         self.check_device_ready(serial).await?;
 
         if let Some(stream) = self.streams.read().await.get(serial).cloned()
-            && let Some(cfg) = stream.cached_config.read().await.clone()
+            && !stream.reader_task.is_finished()
         {
-            let gop = stream.gop_frames.read().await.clone();
-            if let Some(last_pkt) = gop.last() {
-                let is_fresh_enough =
-                    min_timestamp_ms.is_none_or(|min_ts| last_pkt.timestamp_ms >= min_ts);
-                if is_fresh_enough {
-                    let total_len: usize =
-                        cfg.payload.len() + gop.iter().map(|p| p.payload.len()).sum::<usize>();
-                    let mut annex_b = Vec::with_capacity(total_len);
-                    annex_b.extend_from_slice(&cfg.payload);
-                    for p in &gop {
-                        annex_b.extend_from_slice(&p.payload);
-                    }
-                    if let Some(frame) = self
-                        .decode_gop_latest_rgba(
-                            &annex_b,
-                            last_pkt.width,
-                            last_pkt.height,
-                            last_pkt.timestamp_ms,
-                        )
+            if let Some(min_ts) = min_timestamp_ms {
+                let target_ts = now_ms()
+                    .max(min_ts)
+                    .saturating_add(SCRCPY_POST_ACTION_SETTLE_MS);
+                let mut rx = stream.tx.subscribe();
+                let deadline = Instant::now() + Duration::from_millis(SCRCPY_FRESH_FRAME_WAIT_MS);
+                loop {
+                    let latest_ts = stream
+                        .gop_frames
+                        .read()
                         .await
-                    {
-                        return Ok(frame);
+                        .last()
+                        .map(|p| p.timestamp_ms)
+                        .unwrap_or(0);
+                    if latest_ts >= target_ts {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match timeout(remaining, rx.recv()).await {
+                        Ok(Ok(pkt)) if !pkt.is_config && pkt.timestamp_ms >= target_ts => {
+                            break;
+                        }
+                        Ok(Ok(_))
+                        | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                        _ => break,
+                    }
+                }
+            } else {
+                let is_stale = stream.gop_frames.read().await.last().is_none_or(|p| {
+                    now_ms().saturating_sub(p.timestamp_ms) > SCRCPY_BEFORE_MAX_AGE_MS
+                });
+                if is_stale {
+                    let mut rx = stream.tx.subscribe();
+                    let deadline = Instant::now() + Duration::from_millis(750);
+                    while Instant::now() < deadline {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        match timeout(remaining, rx.recv()).await {
+                            Ok(Ok(pkt)) if !pkt.is_config => break,
+                            Ok(Ok(_))
+                            | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                                continue;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+
+            if let Some(cfg) = stream.cached_config.read().await.clone() {
+                let gop = stream.gop_frames.read().await.clone();
+                if let Some(last_pkt) = gop.last() {
+                    let is_fresh_enough =
+                        min_timestamp_ms.is_none_or(|min_ts| last_pkt.timestamp_ms >= min_ts);
+                    if is_fresh_enough {
+                        let total_len: usize =
+                            cfg.payload.len() + gop.iter().map(|p| p.payload.len()).sum::<usize>();
+                        let mut annex_b = Vec::with_capacity(total_len);
+                        annex_b.extend_from_slice(&cfg.payload);
+                        for p in &gop {
+                            annex_b.extend_from_slice(&p.payload);
+                        }
+                        if let Some(frame) = self
+                            .decode_gop_latest_rgba(
+                                &annex_b,
+                                last_pkt.width,
+                                last_pkt.height,
+                                last_pkt.timestamp_ms,
+                            )
+                            .await
+                        {
+                            return Ok(frame);
+                        }
                     }
                 }
             }
@@ -1463,13 +1600,15 @@ impl ControlBackend for AndroidBackend {
 
     async fn start_stream(&self, device_id: &str) -> Result<StreamHandle, BackendError> {
         let stream = self.ensure_stream(device_id).await?;
+        let initial_config = stream.cached_config.read().await.clone();
+        let initial_keyframe = stream.gop_frames.read().await.first().cloned();
         Ok(StreamHandle {
             rx: stream.tx.subscribe(),
             width: *stream.width.read().await,
             height: *stream.height.read().await,
             codec: VideoCodecKind::H264,
-            initial_config: stream.cached_config.read().await.clone(),
-            initial_keyframe: None,
+            initial_config,
+            initial_keyframe,
         })
     }
 
@@ -1861,6 +2000,7 @@ mod tests {
 
     struct MockAdbRunner {
         serials: Vec<String>,
+        accept_delay: Duration,
         forwards: Mutex<Vec<ForwardRecord>>,
         removals: Mutex<Vec<Vec<String>>>,
         shell_commands: Mutex<Vec<Vec<String>>>,
@@ -1872,12 +2012,18 @@ mod tests {
         fn new(serials: Vec<String>) -> Self {
             Self {
                 serials,
+                accept_delay: Duration::ZERO,
                 forwards: Mutex::new(Vec::new()),
                 removals: Mutex::new(Vec::new()),
                 shell_commands: Mutex::new(Vec::new()),
                 listeners: Mutex::new(HashMap::new()),
                 spawns: Mutex::new(HashMap::new()),
             }
+        }
+
+        fn with_accept_delay(mut self, accept_delay: Duration) -> Self {
+            self.accept_delay = accept_delay;
+            self
         }
     }
 
@@ -2038,10 +2184,30 @@ mod tests {
             let serial_owned = serial.to_string();
             let ctrl_counter = Arc::clone(&control_bytes_received);
             let ctrl_frames = Arc::clone(&control_frames);
+            let accept_delay = self.accept_delay;
             tokio::spawn(async move {
                 use crate::android_protocol::{
                     PACKET_FLAG_CONFIG, PACKET_FLAG_KEY_FRAME, VIDEO_CODEC_ID_H264,
                 };
+
+                if !accept_delay.is_zero() {
+                    let ready_at = Instant::now() + accept_delay;
+                    while Instant::now() < ready_at {
+                        let rem = ready_at.saturating_duration_since(Instant::now());
+                        tokio::select! {
+                            res = shutdown_rx.changed() => {
+                                if res.is_err() || *shutdown_rx.borrow() {
+                                    return;
+                                }
+                            }
+                            accepted = listener.accept() => {
+                                // Simulate adb forward closing early before scrcpy-server binds
+                                drop(accepted);
+                            }
+                            _ = sleep(rem) => break,
+                        }
+                    }
+                }
 
                 let Ok((mut video, _)) = listener.accept().await else {
                     return;
@@ -3079,5 +3245,100 @@ mod tests {
         assert_eq!(seen_payloads.len(), count);
 
         backend.stop_stream(&dev_id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_stream_delivers_initial_config_and_keyframe_to_cold_and_late_subscribers() {
+        let serial = "ANDROID-INIT-KF-01".to_string();
+        let dev_id = format!("android:{serial}");
+        let runner = Arc::new(MockAdbRunner::new(vec![serial.clone()]));
+        let backend = Arc::new(AndroidBackend::with_adb_runner(
+            "node-init-kf",
+            Arc::clone(&runner) as Arc<dyn AdbRunner>,
+            Some(PathBuf::from("/fake/scrcpy-server")),
+        ));
+
+        let cold = backend
+            .start_stream(&dev_id)
+            .await
+            .expect("cold start_stream ok");
+        let cfg = cold
+            .initial_config
+            .as_ref()
+            .expect("cold initial_config present");
+        let kf = cold
+            .initial_keyframe
+            .as_ref()
+            .expect("cold initial_keyframe present");
+        assert!(cfg.is_config);
+        assert!(kf.is_keyframe && !kf.is_config);
+        assert!(String::from_utf8_lossy(&kf.payload).starts_with(&format!("KF:{serial}:")));
+
+        // Late-joining mirror subscriber (e.g. mgo-desktop joining a static screen)
+        // must also receive both initial_config and initial_keyframe immediately.
+        let late = backend
+            .start_stream(&dev_id)
+            .await
+            .expect("late start_stream ok");
+        assert!(late.initial_config.is_some());
+        let late_kf = late
+            .initial_keyframe
+            .as_ref()
+            .expect("late initial_keyframe present");
+        assert!(late_kf.is_keyframe && !late_kf.is_config);
+
+        backend.stop_stream(&dev_id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_scrcpy_startup_respects_startup_timeout_and_cleans_up_on_timeout() {
+        let serial = "ANDROID-SLOW-ART-01".to_string();
+        let dev_id = format!("android:{serial}");
+
+        // 1. Succeeds when delayed scrcpy-server binds within startup_timeout
+        let ok_runner = Arc::new(
+            MockAdbRunner::new(vec![serial.clone()]).with_accept_delay(Duration::from_millis(250)),
+        );
+        let ok_backend = AndroidBackend::with_adb_runner(
+            "node-slow-ok",
+            Arc::clone(&ok_runner) as Arc<dyn AdbRunner>,
+            Some(PathBuf::from("/fake/scrcpy-server")),
+        )
+        .with_startup_timeout(Duration::from_millis(2_000));
+        let handle = ok_backend
+            .start_stream(&dev_id)
+            .await
+            .expect("delayed scrcpy-server within startup_timeout must succeed");
+        assert!(handle.initial_config.is_some());
+        assert!(handle.initial_keyframe.is_some());
+        ok_backend.stop_stream(&dev_id).await.unwrap();
+
+        // 2. Fails closed and cleans up child + adb forward when exceeding startup_timeout
+        let timeout_runner = Arc::new(
+            MockAdbRunner::new(vec![serial.clone()]).with_accept_delay(Duration::from_secs(2)),
+        );
+        let timeout_backend = AndroidBackend::with_adb_runner(
+            "node-slow-timeout",
+            Arc::clone(&timeout_runner) as Arc<dyn AdbRunner>,
+            Some(PathBuf::from("/fake/scrcpy-server")),
+        )
+        .with_startup_timeout(Duration::from_millis(180));
+        let err = timeout_backend
+            .start_stream(&dev_id)
+            .await
+            .err()
+            .expect("startup exceeding timeout must fail closed");
+        assert!(
+            matches!(&err, BackendError::Unavailable(m) if m.contains("timed out waiting for scrcpy-server")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(timeout_backend.allocator.active_counts(), (0, 0));
+        assert_eq!(timeout_runner.removals.lock().await.len(), 1);
+        assert!(
+            timeout_runner.spawns.lock().await[&serial]
+                .killed
+                .load(Ordering::SeqCst),
+            "timed-out scrcpy child must be killed"
+        );
     }
 }
