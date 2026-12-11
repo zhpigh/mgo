@@ -1345,8 +1345,11 @@ mod tests {
                     if n == 0 {
                         return;
                     }
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let first = req.lines().next().unwrap_or("");
+                    let first = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
                     if first.starts_with("GET /ws/") {
                         // Stall WS handshake intentionally to verify `cancel_rx` interrupts it immediately.
                         sleep(Duration::from_secs(10)).await;
@@ -1876,5 +1879,305 @@ mod tests {
         store.user_dismissed_devices.remove("phone-a");
         assert!(!store.is_user_dismissed("phone-a"));
         assert_eq!(store.snapshots().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn ws_idle_state_update_wakes_ui_without_new_video_frames() {
+        use mgo_daemon::{AppState, DaemonConfig, start_daemon_with_state};
+        use std::net::SocketAddr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cfg = DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            mock: true,
+            mock_devices: 1,
+            node_id: Some("node-desktop-idle-wake".into()),
+            node_name: "desktop-idle-wake".into(),
+            audit_path: None,
+            ..Default::default()
+        };
+        let state = AppState::from_config(&cfg).with_ws_human_idle_release_ms(120);
+        let daemon = start_daemon_with_state(cfg, state)
+            .await
+            .expect("start mock daemon");
+
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake_cb_counter = Arc::clone(&wake_count);
+        let client = DaemonClientHandle::spawn(
+            &tokio::runtime::Handle::current(),
+            daemon.base_url(),
+            Duration::from_millis(50),
+            Arc::new(move || {
+                wake_cb_counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        // Wait until mirror WS is connected and accepting input.
+        let mut connected = false;
+        for _ in 0..80 {
+            if client.send_input(
+                "mock-android-01",
+                HumanInputEvent::PointerDown { x: 40, y: 80 },
+            ) {
+                connected = true;
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        assert!(connected, "client should connect mirror WS");
+        let _ = client.send_input(
+            "mock-android-01",
+            HumanInputEvent::PointerUp { x: 40, y: 80 },
+        );
+
+        // Confirm Human owner reflected in TileStore.
+        let mut saw_human = false;
+        for _ in 0..80 {
+            if client.snapshots().iter().any(|s| {
+                s.descriptor.id == "mock-android-01"
+                    && matches!(s.owner, ControlOwner::Human { .. })
+            }) {
+                saw_human = true;
+                break;
+            }
+            sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            saw_human,
+            "TileStore must transition to Human after WS input"
+        );
+
+        // Record wake count, then wait for idle auto-release -> TileStore MUST revert to Idle
+        // and invoke the wake callback so the winit EventLoop redraws the hairline immediately!
+        let wakes_before_idle = wake_count.load(Ordering::SeqCst);
+        let mut reverted_idle = false;
+        for _ in 0..120 {
+            if client
+                .snapshots()
+                .iter()
+                .any(|s| s.descriptor.id == "mock-android-01" && s.owner == ControlOwner::Idle)
+            {
+                reverted_idle = true;
+                break;
+            }
+            sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            reverted_idle,
+            "TileStore must automatically revert from Human back to Idle after idle timeout"
+        );
+        assert!(
+            wake_count.load(Ordering::SeqCst) > wakes_before_idle,
+            "receiving Idle state over WS must invoke wake() so static windows redraw immediately"
+        );
+
+        let _ = client.shutdown_async().await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ws_idle_state_wakes_ui_with_zero_video_frames() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Synthetic static-screen server: sends ZERO video frames over WS, only `init` ->
+        // `state` (Human) -> `state` (Idle) upon receiving `pointer_up`, proving `client.rs`
+        // wakes the winit EventLoop immediately even when the phone screen is completely static.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sid = Uuid::new_v4();
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.peek(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let first = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    if first.starts_with("GET /ws/") {
+                        let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                            return;
+                        };
+                        let (mut ws_tx, mut ws_rx) = ws.split();
+                        let init = serde_json::json!({
+                            "type": "init",
+                            "session_id": sid,
+                            "device_id": "mock-static-01",
+                            "codec": "png",
+                            "width": 360,
+                            "height": 640,
+                            "is_mock": true,
+                            "owner": { "kind": "idle" },
+                            "fence_epoch": 1
+                        });
+                        if ws_tx
+                            .send(WsMsg::Text(init.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        while let Some(Ok(WsMsg::Text(txt))) = ws_rx.next().await {
+                            if txt.contains("pointer_down") {
+                                let human = serde_json::json!({
+                                    "type": "state",
+                                    "owner": { "kind": "human", "since_ms": 1, "reason": "ws_human_input" },
+                                    "fence_epoch": 2,
+                                    "is_mock": true
+                                });
+                                let _ = ws_tx.send(WsMsg::Text(human.to_string().into())).await;
+                            } else if txt.contains("pointer_up") {
+                                sleep(Duration::from_millis(60)).await;
+                                let idle = serde_json::json!({
+                                    "type": "state",
+                                    "owner": { "kind": "idle" },
+                                    "fence_epoch": 3,
+                                    "is_mock": true
+                                });
+                                let _ = ws_tx.send(WsMsg::Text(idle.to_string().into())).await;
+                            }
+                        }
+                        return;
+                    }
+
+                    let _ = stream.read(&mut buf).await;
+                    let (status, body) = if first.starts_with("GET /api/v2/devices") {
+                        let resp = serde_json::json!({
+                            "node": {
+                                "node_id": "node-static",
+                                "node_name": "static",
+                                "platform": "macos",
+                                "version": "2.0.0",
+                                "is_mock": true
+                            },
+                            "devices": [{
+                                "id": "mock-static-01",
+                                "name": "Static Phone",
+                                "platform": "android",
+                                "target_kind": "attached_phone",
+                                "state": "ready",
+                                "is_mock": true,
+                                "width": 360,
+                                "height": 640,
+                                "node_id": "node-static",
+                                "capabilities": {
+                                    "video_stream": true,
+                                    "screenshot_rgba": true,
+                                    "ui_tree": true,
+                                    "touch": true,
+                                    "pointer": false,
+                                    "keyboard": true,
+                                    "text_input": true,
+                                    "launch_app": true,
+                                    "clipboard_readback": false,
+                                    "human_preemption": true
+                                }
+                            }]
+                        });
+                        ("200 OK", serde_json::to_string(&resp).unwrap())
+                    } else if first.starts_with("POST /api/v2/sessions") {
+                        let view = SessionView {
+                            session_id: sid,
+                            device_id: "mock-static-01".to_string(),
+                            is_mock: true,
+                            owner: ControlOwner::Idle,
+                            fence_epoch: 1,
+                            created_at_ms: 1,
+                            last_activity_ms: 1,
+                        };
+                        ("201 Created", serde_json::to_string(&view).unwrap())
+                    } else if first.starts_with("GET /api/v2/approvals/pending") {
+                        ("200 OK", "[]".to_string())
+                    } else if first.starts_with("DELETE /api/v2/sessions/") {
+                        ("200 OK", "{}".to_string())
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+                    let raw = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                });
+            }
+        });
+
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake_cb = Arc::clone(&wake_count);
+        let client = DaemonClientHandle::spawn(
+            &tokio::runtime::Handle::current(),
+            format!("http://{addr}"),
+            Duration::from_millis(50),
+            Arc::new(move || {
+                wake_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        let mut connected = false;
+        for _ in 0..80 {
+            if client.send_input(
+                "mock-static-01",
+                HumanInputEvent::PointerDown { x: 10, y: 20 },
+            ) {
+                connected = true;
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(connected);
+
+        let mut saw_human = false;
+        for _ in 0..80 {
+            if client.snapshots().iter().any(|s| {
+                s.descriptor.id == "mock-static-01" && matches!(s.owner, ControlOwner::Human { .. })
+            }) {
+                saw_human = true;
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(saw_human);
+
+        let wakes_at_human = wake_count.load(Ordering::SeqCst);
+        assert!(client.send_input(
+            "mock-static-01",
+            HumanInputEvent::PointerUp { x: 10, y: 20 },
+        ));
+
+        let mut reverted_idle = false;
+        for _ in 0..80 {
+            if client
+                .snapshots()
+                .iter()
+                .any(|s| s.descriptor.id == "mock-static-01" && s.owner == ControlOwner::Idle)
+            {
+                reverted_idle = true;
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(reverted_idle, "static screen tile must revert to Idle");
+        let snap = client
+            .snapshots()
+            .into_iter()
+            .find(|s| s.descriptor.id == "mock-static-01")
+            .unwrap();
+        assert_eq!(
+            snap.frames_decoded, 0,
+            "must have received zero video frames"
+        );
+        assert_eq!(snap.fence_epoch, 3);
+        assert!(
+            wake_count.load(Ordering::SeqCst) > wakes_at_human,
+            "Idle WS state MUST trigger wake() even with zero video frames"
+        );
+
+        let _ = client.shutdown_async().await;
+        server.abort();
     }
 }

@@ -34,7 +34,7 @@ pub use peer::{
     PeerRecord, PeerRegistry, PeerTrustState, derive_x25519_shared_key, generate_x25519_keypair,
     open_peer_envelope, random_bytes_32, seal_peer_envelope, sign_peer_request,
 };
-pub use session::{ControlOwner, SessionError, SessionManager, SessionView};
+pub use session::{ControlOwner, SessionError, SessionManager, SessionView, WS_HUMAN_INPUT_REASON};
 pub use verifier::{
     EffectVerifyConfig, decode_png_to_rgba, encode_rgba_to_png, verify_frame_effect,
 };
