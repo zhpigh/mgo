@@ -63,7 +63,9 @@ final class MgoRunnerServerTests: XCTestCase {
     private var usedGenericFallbackMetrics: Bool = false
     private var cachedDeviceOrientation: UIDeviceOrientation = .portrait
     private var orientationObserver: NSObjectProtocol?
+    private let issueLock = NSLock()
     private var servingRequests: Bool = false
+    private var inFlightRequest: Bool = false
     private var lastRequestIssue: String? = nil
 
     private static let maxHeaderBytes = 16 * 1024
@@ -78,12 +80,17 @@ final class MgoRunnerServerTests: XCTestCase {
 
     override func record(_ issue: XCTIssue) {
         let desc = issue.compactDescription
-        if servingRequests {
+        issueLock.lock()
+        let isServing = servingRequests
+        if isServing && inFlightRequest {
             if let existing = lastRequestIssue {
                 lastRequestIssue = "\(existing); \(desc)"
             } else {
                 lastRequestIssue = desc
             }
+        }
+        issueLock.unlock()
+        if isServing {
             NSLog("MGO_IOS_RUNNER_XCTISSUE: %@", desc)
             return
         }
@@ -171,13 +178,21 @@ final class MgoRunnerServerTests: XCTestCase {
         nwListener.start(queue: netQueue)
 
         // Pump main RunLoop so main-thread XCTest API calls execute promptly without blocking.
+        issueLock.lock()
         servingRequests = true
+        inFlightRequest = false
+        lastRequestIssue = nil
+        issueLock.unlock()
         while keepRunning {
             autoreleasepool {
                 RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
             }
         }
+        issueLock.lock()
         servingRequests = false
+        inFlightRequest = false
+        lastRequestIssue = nil
+        issueLock.unlock()
         if let obs = self.orientationObserver {
             NotificationCenter.default.removeObserver(obs)
             self.orientationObserver = nil
@@ -763,7 +778,7 @@ final class MgoRunnerServerTests: XCTestCase {
         typealias InitTouchFn = @convention(c) (Unmanaged<AnyObject>, Selector, CGPoint, Double) -> Unmanaged<AnyObject>?
         typealias MoveFn = @convention(c) (AnyObject, Selector, CGPoint, Double) -> Void
         typealias LiftFn = @convention(c) (AnyObject, Selector, Double) -> Void
-        typealias CompletionBlock = @convention(block) (UInt, Unmanaged<AnyObject>?) -> Void
+        typealias CompletionBlock = @convention(block) (Bool, Unmanaged<AnyObject>?) -> Void
         typealias ExecFn = @convention(c) (AnyObject, Selector, AnyObject, CompletionBlock) -> Unmanaged<AnyObject>?
 
         guard
@@ -819,12 +834,17 @@ final class MgoRunnerServerTests: XCTestCase {
         addPath(recordObj, addPathSel, pathObj)
 
         let sema = DispatchSemaphore(value: 0)
-        let block: CompletionBlock = { _, _ in
+        var synthOk = false
+        let block: CompletionBlock = { succeeded, errObj in
+            synthOk = succeeded && (errObj == nil)
+            if !synthOk {
+                NSLog("MGO_IOS_RUNNER_SYNTH_FAILED name=%@ succeeded=%d has_err=%d", name, succeeded ? 1 : 0, errObj != nil ? 1 : 0)
+            }
             sema.signal()
         }
         _ = execEvent(synthObj, execSel, recordObj, block)
         let waitSec = max(1.5, totalEventSec + 1.5)
-        return sema.wait(timeout: .now() + waitSec) == .success
+        return sema.wait(timeout: .now() + waitSec) == .success && synthOk
     }
 
     /// Dispatches a prepared `XCPointerEventPath` through `XCUIDevice.shared.eventSynthesizer`
@@ -864,7 +884,7 @@ final class MgoRunnerServerTests: XCTestCase {
         typealias AllocFn = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>
         typealias InitRecordFn = @convention(c) (Unmanaged<AnyObject>, Selector, NSString, Int) -> Unmanaged<AnyObject>?
         typealias AddPathFn = @convention(c) (AnyObject, Selector, AnyObject) -> Void
-        typealias CompletionBlock = @convention(block) (UInt, Unmanaged<AnyObject>?) -> Void
+        typealias CompletionBlock = @convention(block) (Bool, Unmanaged<AnyObject>?) -> Void
         typealias ExecFn = @convention(c) (AnyObject, Selector, AnyObject, CompletionBlock) -> Unmanaged<AnyObject>?
 
         let allocRecord = unsafeBitCast(method_getImplementation(recordAllocMethod), to: AllocFn.self)
@@ -879,11 +899,16 @@ final class MgoRunnerServerTests: XCTestCase {
         addPath(recordObj, addPathSel, pathObj)
 
         let sema = DispatchSemaphore(value: 0)
-        let block: CompletionBlock = { _, _ in
+        var synthOk = false
+        let block: CompletionBlock = { succeeded, errObj in
+            synthOk = succeeded && (errObj == nil)
+            if !synthOk {
+                NSLog("MGO_IOS_RUNNER_SYNTH_FAILED name=%@ succeeded=%d has_err=%d", name, succeeded ? 1 : 0, errObj != nil ? 1 : 0)
+            }
             sema.signal()
         }
         _ = execEvent(synthObj, execSel, recordObj, block)
-        return sema.wait(timeout: .now() + waitSec) == .success
+        return sema.wait(timeout: .now() + waitSec) == .success && synthOk
     }
 
     /// App-agnostic zero-AX text injection via `XCPointerEventPath.initForTextInput` +
@@ -1131,7 +1156,10 @@ final class MgoRunnerServerTests: XCTestCase {
     }
 
     private func recordedFailureResponse(action: String) -> (String, String, Data)? {
-        guard let detail = lastRequestIssue, !detail.isEmpty else {
+        issueLock.lock()
+        let detail = lastRequestIssue
+        issueLock.unlock()
+        guard let detail = detail, !detail.isEmpty else {
             return nil
         }
         return jsonResponse(
@@ -1213,7 +1241,16 @@ final class MgoRunnerServerTests: XCTestCase {
     }
 
     private func executeOnMain(method: String, path: String, body: Data) -> (String, String, Data) {
+        issueLock.lock()
+        inFlightRequest = true
         lastRequestIssue = nil
+        issueLock.unlock()
+        defer {
+            issueLock.lock()
+            inFlightRequest = false
+            lastRequestIssue = nil
+            issueLock.unlock()
+        }
         switch (method, path) {
         case ("GET", "/health"):
             let m = healthScreenMetrics()
