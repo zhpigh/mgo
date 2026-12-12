@@ -409,18 +409,23 @@ pub fn validate_harmony_key(key: &str) -> Result<String, BackendError> {
         "home" | "keycode_home" => Some("Home"),
         "back" | "keycode_back" => Some("Back"),
         "power" | "keycode_power" => Some("Power"),
-        "enter" | "return" => Some("2054"),
-        "tab" => Some("2049"),
-        "space" => Some("2050"),
-        "backspace" | "del" | "delete" => Some("2055"),
-        "escape" | "esc" => Some("2070"),
-        "volumeup" | "volume_up" => Some("16"),
-        "volumedown" | "volume_down" => Some("17"),
-        "mute" | "volume_mute" => Some("22"),
-        "up" | "arrowup" | "dpad_up" => Some("2012"),
-        "down" | "arrowdown" | "dpad_down" => Some("2013"),
-        "left" | "arrowleft" | "dpad_left" => Some("2014"),
-        "right" | "arrowright" | "dpad_right" => Some("2015"),
+        "enter" | "return" | "keycode_enter" => Some("2054"),
+        "tab" | "keycode_tab" => Some("2049"),
+        "space" | "keycode_space" => Some("2050"),
+        "backspace" | "del" | "keycode_del" => Some("2055"),
+        "delete" | "forward_del" | "forwarddelete" | "forward_delete" | "keycode_forward_del" => {
+            Some("2071")
+        }
+        "escape" | "esc" | "keycode_escape" => Some("2070"),
+        "volumeup" | "volume_up" | "vol_up" => Some("16"),
+        "volumedown" | "volume_down" | "vol_down" => Some("17"),
+        "mute" | "volume_mute" | "volumemute" => Some("22"),
+        "up" | "arrowup" | "arrow_up" | "dpad_up" | "keycode_dpad_up" => Some("2012"),
+        "down" | "arrowdown" | "arrow_down" | "dpad_down" | "keycode_dpad_down" => Some("2013"),
+        "left" | "arrowleft" | "arrow_left" | "dpad_left" | "keycode_dpad_left" => Some("2014"),
+        "right" | "arrowright" | "arrow_right" | "dpad_right" | "keycode_dpad_right" => {
+            Some("2015")
+        }
         "menu" | "recent" | "recents" | "recentapps" | "recent_apps" | "app_switch"
         | "appswitch" | "app_switcher" | "appswitcher" | "overview" | "multitask"
         | "keycode_app_switch" => Some("2078"),
@@ -449,6 +454,76 @@ pub fn validate_harmony_key(key: &str) -> Result<String, BackendError> {
     Err(BackendError::InvalidInput(format!(
         "HarmonyOS key is not in the strict keyEvent allowlist: {key:?}"
     )))
+}
+
+/// Strictly validates and builds shell-safe remote arguments for HarmonyOS key, editing shortcut,
+/// and screen-wake commands (`uitest uiInput keyEvent ...` or `power-shell wakeup`), rejecting
+/// arbitrary tokens and shell metacharacters.
+pub fn build_harmony_key_args(key: &str) -> Result<Vec<String>, BackendError> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return Err(BackendError::InvalidInput(format!(
+            "invalid HarmonyOS key length: {key:?}"
+        )));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(BackendError::InvalidInput(format!(
+            "HarmonyOS key contains forbidden characters: {key:?}"
+        )));
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "wake" | "wakeup" | "wake_up" | "keycode_wakeup" => {
+            Ok(vec!["power-shell".into(), "wakeup".into()])
+        }
+        // OpenHarmony `uitest uiInput keyEvent <mod> <key>` combo keys (KEYCODE_CTRL_LEFT = 2072)
+        "select_all" | "selectall" | "ctrl_a" | "cmd_a" => Ok(vec![
+            "uitest".into(),
+            "uiInput".into(),
+            "keyEvent".into(),
+            "2072".into(),
+            "2017".into(),
+        ]),
+        "copy" | "ctrl_c" | "cmd_c" => Ok(vec![
+            "uitest".into(),
+            "uiInput".into(),
+            "keyEvent".into(),
+            "2072".into(),
+            "2019".into(),
+        ]),
+        "paste" | "ctrl_v" | "cmd_v" => Ok(vec![
+            "uitest".into(),
+            "uiInput".into(),
+            "keyEvent".into(),
+            "2072".into(),
+            "2038".into(),
+        ]),
+        "cut" | "ctrl_x" | "cmd_x" => Ok(vec![
+            "uitest".into(),
+            "uiInput".into(),
+            "keyEvent".into(),
+            "2072".into(),
+            "2040".into(),
+        ]),
+        "undo" | "ctrl_z" | "cmd_z" => Ok(vec![
+            "uitest".into(),
+            "uiInput".into(),
+            "keyEvent".into(),
+            "2072".into(),
+            "2042".into(),
+        ]),
+        _ => {
+            let safe_key = validate_harmony_key(trimmed)?;
+            Ok(vec![
+                "uitest".into(),
+                "uiInput".into(),
+                "keyEvent".into(),
+                safe_key,
+            ])
+        }
+    }
 }
 
 /// POSIX single-quotes `text` for safe transport over `hdc shell ...`, rejecting NUL,
@@ -549,15 +624,7 @@ pub fn build_harmony_action_args(action: &Action) -> Result<Vec<String>, Backend
             "keyEvent".into(),
             "Back".into(),
         ]),
-        Action::Key { key } => {
-            let safe_key = validate_harmony_key(key)?;
-            Ok(vec![
-                "uitest".into(),
-                "uiInput".into(),
-                "keyEvent".into(),
-                safe_key,
-            ])
-        }
+        Action::Key { key } => build_harmony_key_args(key),
         Action::Text { text } => {
             if text.is_empty() {
                 return Err(BackendError::InvalidInput(
@@ -1281,6 +1348,33 @@ impl HarmonyOsBackend {
         }
         Ok(out)
     }
+
+    async fn run_harmony_key_command(
+        &self,
+        target: &str,
+        args: &[String],
+        op_label: &str,
+    ) -> Result<std::process::Output, BackendError> {
+        match self.run_shell_args(target, args, op_label).await {
+            Ok(out) => Ok(out),
+            Err(err) if args.len() == 2 && args[0] == "power-shell" && args[1] == "wakeup" => {
+                debug!(
+                    target = %target,
+                    error = %err,
+                    "HarmonyOS power-shell wakeup unavailable; falling back to uitest uiInput keyEvent Power"
+                );
+                let fallback = vec![
+                    "uitest".into(),
+                    "uiInput".into(),
+                    "keyEvent".into(),
+                    "Power".into(),
+                ];
+                self.run_shell_args(target, &fallback, "uitest power wake fallback")
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
 }
 
 #[async_trait]
@@ -1770,19 +1864,29 @@ impl ControlBackend for HarmonyOsBackend {
                 Ok(())
             }
             HumanInputEvent::KeyPress { key } => {
-                let safe_key = validate_harmony_key(key)?;
-                self.check_target_ready(target).await?;
-                let args = vec![
-                    "uitest".into(),
-                    "uiInput".into(),
-                    "keyEvent".into(),
-                    safe_key,
-                ];
-                self.run_shell_args(target, &args, "uitest human keyEvent")
+                let args = build_harmony_key_args(key)?;
+                if self.get_live_stream_or_prune(target).await.is_none() {
+                    self.check_target_ready(target).await?;
+                }
+                self.run_harmony_key_command(target, &args, "uitest human keyEvent")
                     .await?;
                 Ok(())
             }
         }
+    }
+
+    async fn inject_human_text(&self, device_id: &str, text: &str) -> Result<(), BackendError> {
+        let _ = self.hdc()?;
+        let target = Self::parse_and_validate_target(device_id)?;
+        let args = build_harmony_action_args(&Action::Text {
+            text: text.to_string(),
+        })?;
+        if self.get_live_stream_or_prune(target).await.is_none() {
+            self.check_target_ready(target).await?;
+        }
+        self.run_shell_args(target, &args, "uitest human inputText")
+            .await?;
+        Ok(())
     }
 
     async fn execute_action(
@@ -1802,9 +1906,13 @@ impl ControlBackend for HarmonyOsBackend {
             ));
         }
 
-        let out = self
-            .run_shell_args(target, &args, action.kind_name())
-            .await?;
+        let out = if matches!(action, Action::Key { .. }) {
+            self.run_harmony_key_command(target, &args, action.kind_name())
+                .await?
+        } else {
+            self.run_shell_args(target, &args, action.kind_name())
+                .await?
+        };
         if matches!(action, Action::LaunchApp { .. }) {
             let stdout_lower = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
             let stderr_lower = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
@@ -3062,5 +3170,108 @@ exit 1
             parse_harmony_display_corner_radii_px("DisplayManagerService: no corner metadata"),
             [0.0, 0.0, 0.0, 0.0]
         );
+    }
+
+    #[test]
+    fn harmony_editing_clipboard_wake_and_unicode_text_parity_with_zero_shell_injection() {
+        // Editing & navigation keys
+        assert_eq!(
+            build_harmony_key_args("Enter").unwrap(),
+            vec!["uitest", "uiInput", "keyEvent", "2054"]
+        );
+        assert_eq!(
+            build_harmony_key_args("Return").unwrap(),
+            vec!["uitest", "uiInput", "keyEvent", "2054"]
+        );
+        assert_eq!(
+            build_harmony_key_args("Backspace").unwrap(),
+            vec!["uitest", "uiInput", "keyEvent", "2055"]
+        );
+        assert_eq!(
+            build_harmony_key_args("Delete").unwrap(),
+            vec!["uitest", "uiInput", "keyEvent", "2071"]
+        );
+        assert_eq!(
+            build_harmony_key_args("ForwardDelete").unwrap(),
+            vec!["uitest", "uiInput", "keyEvent", "2071"]
+        );
+        assert_eq!(
+            build_harmony_key_args("Tab").unwrap(),
+            vec!["uitest", "uiInput", "keyEvent", "2049"]
+        );
+        assert_eq!(
+            build_harmony_key_args("Escape").unwrap(),
+            vec!["uitest", "uiInput", "keyEvent", "2070"]
+        );
+        assert_eq!(
+            build_harmony_key_args("ArrowUp").unwrap(),
+            vec!["uitest", "uiInput", "keyEvent", "2012"]
+        );
+        assert_eq!(
+            build_harmony_key_args("ArrowDown").unwrap(),
+            vec!["uitest", "uiInput", "keyEvent", "2013"]
+        );
+        assert_eq!(
+            build_harmony_key_args("ArrowLeft").unwrap(),
+            vec!["uitest", "uiInput", "keyEvent", "2014"]
+        );
+        assert_eq!(
+            build_harmony_key_args("ArrowRight").unwrap(),
+            vec!["uitest", "uiInput", "keyEvent", "2015"]
+        );
+
+        // Editing shortcuts (Ctrl+A/C/V/X/Z via OpenHarmony keyEvent combo)
+        assert_eq!(
+            build_harmony_key_args("SelectAll").unwrap(),
+            vec!["uitest", "uiInput", "keyEvent", "2072", "2017"]
+        );
+        assert_eq!(
+            build_harmony_key_args("Copy").unwrap(),
+            vec!["uitest", "uiInput", "keyEvent", "2072", "2019"]
+        );
+        assert_eq!(
+            build_harmony_key_args("Paste").unwrap(),
+            vec!["uitest", "uiInput", "keyEvent", "2072", "2038"]
+        );
+        assert_eq!(
+            build_harmony_key_args("Cut").unwrap(),
+            vec!["uitest", "uiInput", "keyEvent", "2072", "2040"]
+        );
+        assert_eq!(
+            build_harmony_key_args("Undo").unwrap(),
+            vec!["uitest", "uiInput", "keyEvent", "2072", "2042"]
+        );
+
+        // Screen wake
+        for wake_alias in ["Wake", "WakeUp", "wake_up", "KEYCODE_WAKEUP"] {
+            assert_eq!(
+                build_harmony_key_args(wake_alias).unwrap(),
+                vec!["power-shell", "wakeup"]
+            );
+        }
+
+        // Chinese / Unicode & digits text safely POSIX single-quoted
+        assert_eq!(
+            build_harmony_action_args(&Action::Text {
+                text: "你好世界 123456".into()
+            })
+            .unwrap(),
+            vec![
+                "uitest",
+                "uiInput",
+                "inputText",
+                "0",
+                "0",
+                "'你好世界 123456'"
+            ]
+        );
+
+        // Shell injection blocked in key args
+        for bad in ["Wake; id", "Copy|whoami", "$(reboot)", "SelectAll`id`"] {
+            assert!(
+                build_harmony_key_args(bad).is_err(),
+                "expected shell injection rejection for {bad:?}"
+            );
+        }
     }
 }

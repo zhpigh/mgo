@@ -92,10 +92,61 @@ pub const AKEY_EVENT_ACTION_DOWN: u8 = 0;
 pub const AKEY_EVENT_ACTION_UP: u8 = 1;
 pub const POINTER_ID_GENERIC_FINGER: i64 = -2;
 
-// Android KeyEvent power/wake keycodes
+// Android KeyEvent metastate flags (`android.view.KeyEvent.META_*`)
+pub const AMETA_NONE: u32 = 0;
+pub const AMETA_CTRL_ON: u32 = 0x0000_1000;
+pub const AMETA_CTRL_LEFT_ON: u32 = 0x0000_2000;
+pub const AMETA_CTRL_LEFT_MASK: u32 = AMETA_CTRL_ON | AMETA_CTRL_LEFT_ON;
+
+// Android KeyEvent navigation, editing, shortcut, power/wake, and clipboard keycodes
+pub const ANDROID_KEYCODE_HOME: u32 = 3;
+pub const ANDROID_KEYCODE_BACK: u32 = 4;
+pub const ANDROID_KEYCODE_DPAD_UP: u32 = 19;
+pub const ANDROID_KEYCODE_DPAD_DOWN: u32 = 20;
+pub const ANDROID_KEYCODE_DPAD_LEFT: u32 = 21;
+pub const ANDROID_KEYCODE_DPAD_RIGHT: u32 = 22;
 pub const ANDROID_KEYCODE_POWER: u32 = 26;
+pub const ANDROID_KEYCODE_A: u32 = 29;
+pub const ANDROID_KEYCODE_C: u32 = 31;
+pub const ANDROID_KEYCODE_V: u32 = 50;
+pub const ANDROID_KEYCODE_X: u32 = 52;
+pub const ANDROID_KEYCODE_Z: u32 = 54;
+pub const ANDROID_KEYCODE_TAB: u32 = 61;
+pub const ANDROID_KEYCODE_SPACE: u32 = 62;
+pub const ANDROID_KEYCODE_ENTER: u32 = 66;
+pub const ANDROID_KEYCODE_DEL: u32 = 67;
+pub const ANDROID_KEYCODE_ESCAPE: u32 = 111;
+pub const ANDROID_KEYCODE_FORWARD_DEL: u32 = 112;
+pub const ANDROID_KEYCODE_CTRL_LEFT: u32 = 113;
+pub const ANDROID_KEYCODE_APP_SWITCH: u32 = 187;
 pub const ANDROID_KEYCODE_SLEEP: u32 = 223;
 pub const ANDROID_KEYCODE_WAKEUP: u32 = 224;
+pub const ANDROID_KEYCODE_CUT: u32 = 277;
+pub const ANDROID_KEYCODE_COPY: u32 = 278;
+pub const ANDROID_KEYCODE_PASTE: u32 = 279;
+
+/// Android `KeyEvent` keycode + `metastate` bitmask pair for scrcpy `TYPE_INJECT_KEYCODE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AndroidKeyCombo {
+    pub keycode: u32,
+    pub metastate: u32,
+}
+
+impl AndroidKeyCombo {
+    pub const fn plain(keycode: u32) -> Self {
+        Self {
+            keycode,
+            metastate: AMETA_NONE,
+        }
+    }
+
+    pub const fn with_ctrl(keycode: u32) -> Self {
+        Self {
+            keycode,
+            metastate: AMETA_CTRL_LEFT_MASK,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VideoHeaderPacket {
@@ -466,13 +517,25 @@ pub fn encode_set_display_power(on: bool) -> [u8; 2] {
     [CTRL_TYPE_SET_DISPLAY_POWER, u8::from(on)]
 }
 
+/// Builds the `(ACTION_DOWN, ACTION_UP)` scrcpy `TYPE_INJECT_KEYCODE` frame pair with explicit
+/// Android `metastate` (e.g. `AMETA_NONE` or `AMETA_CTRL_LEFT_MASK = 0x3000`).
+pub fn encode_keycode_pair_with_meta(keycode: u32, metastate: u32) -> ([u8; 14], [u8; 14]) {
+    (
+        encode_inject_keycode(AKEY_EVENT_ACTION_DOWN, keycode, 0, metastate),
+        encode_inject_keycode(AKEY_EVENT_ACTION_UP, keycode, 0, metastate),
+    )
+}
+
+/// Builds the `(ACTION_DOWN, ACTION_UP)` scrcpy `TYPE_INJECT_KEYCODE` frame pair for
+/// `Ctrl+<key>` shortcuts (`META_CTRL_ON | META_CTRL_LEFT_ON = 0x3000`).
+pub fn encode_ctrl_keycode_pair(keycode: u32) -> ([u8; 14], [u8; 14]) {
+    encode_keycode_pair_with_meta(keycode, AMETA_CTRL_LEFT_MASK)
+}
+
 /// Builds the `(ACTION_DOWN, ACTION_UP)` scrcpy `TYPE_INJECT_KEYCODE` frame pair for
 /// idempotent Android wake (`KEYCODE_WAKEUP = 224`).
 pub fn encode_wakeup_keycode_pair() -> ([u8; 14], [u8; 14]) {
-    (
-        encode_inject_keycode(AKEY_EVENT_ACTION_DOWN, ANDROID_KEYCODE_WAKEUP, 0, 0),
-        encode_inject_keycode(AKEY_EVENT_ACTION_UP, ANDROID_KEYCODE_WAKEUP, 0, 0),
-    )
+    encode_keycode_pair_with_meta(ANDROID_KEYCODE_WAKEUP, AMETA_NONE)
 }
 
 /// Encodes `TYPE_START_APP` (`1 + 1 + utf8.len()` bytes) per scrcpy 5.0.1.
@@ -495,37 +558,80 @@ pub fn map_key_to_android_keycode(key: &str) -> u32 {
     let normalized = key.trim().to_ascii_lowercase();
     let k = normalized.strip_prefix("keycode_").unwrap_or(&normalized);
     match k {
-        "home" => 3,
-        "back" | "escape" | "esc" => 4,
-        "up" | "arrowup" | "arrow_up" | "dpad_up" => 19,
-        "down" | "arrowdown" | "arrow_down" | "dpad_down" => 20,
-        "left" | "arrowleft" | "arrow_left" | "dpad_left" => 21,
-        "right" | "arrowright" | "arrow_right" | "dpad_right" => 22,
+        "home" => ANDROID_KEYCODE_HOME,
+        "back" => ANDROID_KEYCODE_BACK,
+        "up" | "arrowup" | "arrow_up" | "dpad_up" => ANDROID_KEYCODE_DPAD_UP,
+        "down" | "arrowdown" | "arrow_down" | "dpad_down" => ANDROID_KEYCODE_DPAD_DOWN,
+        "left" | "arrowleft" | "arrow_left" | "dpad_left" => ANDROID_KEYCODE_DPAD_LEFT,
+        "right" | "arrowright" | "arrow_right" | "dpad_right" => ANDROID_KEYCODE_DPAD_RIGHT,
         "center" | "dpad_center" => 23,
         "volumeup" | "volume_up" | "vol_up" => 24,
         "volumedown" | "volume_down" | "vol_down" => 25,
         "power" => ANDROID_KEYCODE_POWER,
-        "tab" => 61,
-        "space" => 62,
-        "enter" | "return" => 66,
-        "backspace" | "del" => 67,
+        "tab" => ANDROID_KEYCODE_TAB,
+        "space" => ANDROID_KEYCODE_SPACE,
+        "enter" | "return" => ANDROID_KEYCODE_ENTER,
+        "backspace" | "del" => ANDROID_KEYCODE_DEL,
         "menu" => 82,
         "search" => 84,
         "pageup" | "page_up" => 92,
         "pagedown" | "page_down" => 93,
-        "delete" | "forward_del" | "forwarddelete" | "forward_delete" => 112,
+        "escape" | "esc" => ANDROID_KEYCODE_ESCAPE,
+        "delete" | "forward_del" | "forwarddelete" | "forward_delete" => {
+            ANDROID_KEYCODE_FORWARD_DEL
+        }
         "move_home" => 122,
         "end" | "move_end" => 123,
         "mute" | "volume_mute" | "volumemute" => 164,
         "recent" | "recents" | "recentapps" | "recent_apps" | "app_switch" | "appswitch"
-        | "app_switcher" | "appswitcher" | "overview" | "multitask" => 187,
+        | "app_switcher" | "appswitcher" | "overview" | "multitask" => ANDROID_KEYCODE_APP_SWITCH,
         "sleep" => ANDROID_KEYCODE_SLEEP,
         "wake" | "wakeup" | "wake_up" => ANDROID_KEYCODE_WAKEUP,
+        "cut" => ANDROID_KEYCODE_CUT,
+        "copy" => ANDROID_KEYCODE_COPY,
+        "paste" => ANDROID_KEYCODE_PASTE,
         other => other
             .parse::<u32>()
             .ok()
             .filter(|&c| c > 0 && c <= i32::MAX as u32)
             .unwrap_or(0),
+    }
+}
+
+/// Maps a logical key or editing shortcut name to an [`AndroidKeyCombo`] (`keycode` + `metastate`).
+///
+/// Editing shortcuts (`select_all`, `copy`, `paste`, `cut`, `undo`, `ctrl_*`/`cmd_*`) map to
+/// `Ctrl+A/C/V/X/Z` (`META_CTRL_ON | META_CTRL_LEFT_ON = 0x3000`) which work universally across
+/// Android `EditText`, WebViews, and WeChat `MMEditText`. Explicit `KEYCODE_COPY`/`KEYCODE_PASTE`/
+/// `KEYCODE_CUT` tokens preserve their raw keycodes (`278`/`279`/`277`) with `AMETA_NONE`.
+pub fn map_key_to_android_key_combo(key: &str) -> Option<AndroidKeyCombo> {
+    let normalized = key.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "keycode_cut" => return Some(AndroidKeyCombo::plain(ANDROID_KEYCODE_CUT)),
+        "keycode_copy" => return Some(AndroidKeyCombo::plain(ANDROID_KEYCODE_COPY)),
+        "keycode_paste" => return Some(AndroidKeyCombo::plain(ANDROID_KEYCODE_PASTE)),
+        "select_all" | "selectall" | "ctrl_a" | "cmd_a" => {
+            return Some(AndroidKeyCombo::with_ctrl(ANDROID_KEYCODE_A));
+        }
+        "copy" | "ctrl_c" | "cmd_c" => {
+            return Some(AndroidKeyCombo::with_ctrl(ANDROID_KEYCODE_C));
+        }
+        "paste" | "ctrl_v" | "cmd_v" => {
+            return Some(AndroidKeyCombo::with_ctrl(ANDROID_KEYCODE_V));
+        }
+        "cut" | "ctrl_x" | "cmd_x" => {
+            return Some(AndroidKeyCombo::with_ctrl(ANDROID_KEYCODE_X));
+        }
+        "undo" | "ctrl_z" | "cmd_z" => {
+            return Some(AndroidKeyCombo::with_ctrl(ANDROID_KEYCODE_Z));
+        }
+        _ => {}
+    }
+    let code = map_key_to_android_keycode(&normalized);
+    if code == 0 {
+        None
+    } else {
+        Some(AndroidKeyCombo::plain(code))
     }
 }
 
@@ -1044,5 +1150,93 @@ Display Power: com.android.server.power.PowerManagerService$1@32c9687
             ),
             None
         );
+    }
+
+    #[test]
+    fn encodes_ctrl_shortcut_metastate_editing_keycodes_and_paste_false_clipboard() {
+        assert_eq!(AMETA_CTRL_LEFT_MASK, 0x3000);
+
+        for (name, expected_code) in [
+            ("SelectAll", ANDROID_KEYCODE_A),
+            ("select_all", ANDROID_KEYCODE_A),
+            ("ctrl_a", ANDROID_KEYCODE_A),
+            ("cmd_a", ANDROID_KEYCODE_A),
+            ("Copy", ANDROID_KEYCODE_C),
+            ("ctrl_c", ANDROID_KEYCODE_C),
+            ("Paste", ANDROID_KEYCODE_V),
+            ("ctrl_v", ANDROID_KEYCODE_V),
+            ("Cut", ANDROID_KEYCODE_X),
+            ("ctrl_x", ANDROID_KEYCODE_X),
+            ("Undo", ANDROID_KEYCODE_Z),
+            ("ctrl_z", ANDROID_KEYCODE_Z),
+        ] {
+            let combo = map_key_to_android_key_combo(name).expect("ctrl shortcut combo");
+            assert_eq!(
+                combo,
+                AndroidKeyCombo {
+                    keycode: expected_code,
+                    metastate: 0x3000,
+                },
+                "shortcut {name} must map to Ctrl+{expected_code} with metastate 0x3000"
+            );
+            let (down, up) = encode_ctrl_keycode_pair(expected_code);
+            assert_eq!(down[0], CTRL_TYPE_INJECT_KEYCODE);
+            assert_eq!(down[1], AKEY_EVENT_ACTION_DOWN);
+            assert_eq!(
+                u32::from_be_bytes(down[2..6].try_into().unwrap()),
+                expected_code
+            );
+            assert_eq!(u32::from_be_bytes(down[6..10].try_into().unwrap()), 0);
+            assert_eq!(u32::from_be_bytes(down[10..14].try_into().unwrap()), 0x3000);
+            assert_eq!(up[0], CTRL_TYPE_INJECT_KEYCODE);
+            assert_eq!(up[1], AKEY_EVENT_ACTION_UP);
+            assert_eq!(
+                u32::from_be_bytes(up[2..6].try_into().unwrap()),
+                expected_code
+            );
+            assert_eq!(u32::from_be_bytes(up[10..14].try_into().unwrap()), 0x3000);
+        }
+
+        // Raw editing, navigation, and clipboard keycodes (metastate = 0)
+        for (name, expected_code) in [
+            ("KEYCODE_PASTE", 279),
+            ("KEYCODE_COPY", 278),
+            ("KEYCODE_CUT", 277),
+            ("Backspace", 67),
+            ("Del", 67),
+            ("Delete", 112),
+            ("ForwardDelete", 112),
+            ("Enter", 66),
+            ("Return", 66),
+            ("Tab", 61),
+            ("Escape", 111),
+            ("Esc", 111),
+            ("Up", 19),
+            ("Down", 20),
+            ("Left", 21),
+            ("Right", 22),
+            ("Back", 4),
+        ] {
+            let combo = map_key_to_android_key_combo(name).expect("plain key combo");
+            assert_eq!(
+                combo,
+                AndroidKeyCombo::plain(expected_code),
+                "key {name} must map to plain keycode {expected_code}"
+            );
+        }
+
+        // SET_CLIPBOARD(seq=42, paste=false, "你好世界") wire framing
+        let clip_no_paste = encode_set_clipboard(42, false, "你好世界");
+        assert_eq!(clip_no_paste[0], CTRL_TYPE_SET_CLIPBOARD);
+        assert_eq!(
+            u64::from_be_bytes(clip_no_paste[1..9].try_into().unwrap()),
+            42
+        );
+        assert_eq!(clip_no_paste[9], 0, "paste flag must be 0 when paste=false");
+        assert_eq!(
+            u32::from_be_bytes(clip_no_paste[10..14].try_into().unwrap()),
+            "你好世界".len() as u32
+        );
+        assert_eq!(&clip_no_paste[14..], "你好世界".as_bytes());
     }
 }

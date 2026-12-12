@@ -1433,11 +1433,7 @@ async fn human_input(
             } else {
                 "human_text"
             };
-            if let Err(e) = st
-                .backend
-                .execute_action(&v.device_id, &Action::Text { text }, false)
-                .await
-            {
+            if let Err(e) = st.backend.inject_human_text(&v.device_id, &text).await {
                 let code = e.error_code();
                 st.audit_simple(
                     Some(v.session_id),
@@ -2808,11 +2804,7 @@ fn spawn_ws_input_worker(
                     is_mock,
                     audit_event,
                 } => {
-                    let res = st
-                        .backend
-                        .execute_action(&device_id, &Action::Text { text }, false)
-                        .await
-                        .map(|_| ());
+                    let res = st.backend.inject_human_text(&device_id, &text).await;
                     (audit_event, fence_epoch, is_mock, res)
                 }
             };
@@ -2995,35 +2987,68 @@ async fn handle_mirror_socket(
                                 }
                             }
                             HumanInputWire::Text(HumanTextWire::Text { text }) => {
-                                if validate_human_text(&text).is_ok()
-                                    && let Ok((updated, was_ai)) =
-                                        reader_st.sessions.human_input_preempt(
-                                            reader_session_id,
-                                            WS_HUMAN_INPUT_REASON,
-                                        )
-                                {
-                                    let ev = if was_ai {
-                                        "ws_human_preempt_text"
-                                    } else {
-                                        "ws_human_text"
-                                    };
-                                    let task = WsInputTask::Text {
-                                        text,
-                                        fence_epoch: updated.fence_epoch,
-                                        is_mock: updated.is_mock,
-                                        audit_event: ev,
-                                    };
-                                    if input_tx.send(task).await.is_err() {
-                                        break;
+                                match validate_human_text(&text) {
+                                    Ok(()) => {
+                                        if let Ok((updated, was_ai)) =
+                                            reader_st.sessions.human_input_preempt(
+                                                reader_session_id,
+                                                WS_HUMAN_INPUT_REASON,
+                                            )
+                                        {
+                                            let ev = if was_ai {
+                                                "ws_human_preempt_text"
+                                            } else {
+                                                "ws_human_text"
+                                            };
+                                            let task = WsInputTask::Text {
+                                                text,
+                                                fence_epoch: updated.fence_epoch,
+                                                is_mock: updated.is_mock,
+                                                audit_event: ev,
+                                            };
+                                            if input_tx.send(task).await.is_err() {
+                                                break;
+                                            }
+                                            reader_pointer_down = false;
+                                            reader_st
+                                                .notify_device_state_changed(&reader_device_id);
+                                            let _ = reader_ev_tx.send(
+                                                WsWriterEvent::HumanInputAccepted {
+                                                    owner: updated.owner,
+                                                    fence_epoch: updated.fence_epoch,
+                                                    is_mock: updated.is_mock,
+                                                    pointer_down: false,
+                                                },
+                                            );
+                                        }
                                     }
-                                    reader_pointer_down = false;
-                                    reader_st.notify_device_state_changed(&reader_device_id);
-                                    let _ = reader_ev_tx.send(WsWriterEvent::HumanInputAccepted {
-                                        owner: updated.owner,
-                                        fence_epoch: updated.fence_epoch,
-                                        is_mock: updated.is_mock,
-                                        pointer_down: false,
-                                    });
+                                    Err((code, msg)) => {
+                                        let code_str = error_code_str(code);
+                                        let (fence_epoch, is_mock) = reader_st
+                                            .sessions
+                                            .get_session(reader_session_id)
+                                            .map(|s| (s.fence_epoch, s.is_mock))
+                                            .unwrap_or((view.fence_epoch, view.is_mock));
+                                        reader_st.audit_simple(
+                                            Some(reader_session_id),
+                                            &reader_device_id,
+                                            "human",
+                                            "ws_human_text",
+                                            fence_epoch,
+                                            format!("failed:{code_str}"),
+                                            is_mock,
+                                        );
+                                        let hint = remediation_hint_for_error(code, &msg)
+                                            .unwrap_or_default();
+                                        let payload = serde_json::json!({
+                                            "type": "input_error",
+                                            "code": code_str,
+                                            "message": msg,
+                                            "hint": hint,
+                                        });
+                                        let _ = reader_ev_tx
+                                            .send(WsWriterEvent::InputError(payload.to_string()));
+                                    }
                                 }
                             }
                         }
@@ -4479,5 +4504,412 @@ mod tests {
 
         let _ = ws.close(None).await;
         fifo_daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ws_human_text_validation_unknown_outcome_and_fast_path_emit_input_error_and_audit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TextInspectBackend {
+            device: DeviceDescriptor,
+            tx: broadcast::Sender<mgo_core::FramePacket>,
+            fast_text_calls: Arc<AtomicUsize>,
+            execute_action_calls: Arc<AtomicUsize>,
+            fail_mode: Arc<std::sync::Mutex<&'static str>>,
+        }
+
+        impl ControlBackend for TextInspectBackend {
+            fn name(&self) -> &'static str {
+                "text_inspect_mock"
+            }
+            fn is_mock(&self) -> bool {
+                true
+            }
+            fn discover<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Vec<DeviceDescriptor>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let dev = self.device.clone();
+                Box::pin(async move { vec![dev] })
+            }
+            fn start_stream<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _device_id: &'life1 str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<mgo_core::StreamHandle, BackendError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                let rx = self.tx.subscribe();
+                let (w, h) = (self.device.width, self.device.height);
+                Box::pin(async move {
+                    Ok(mgo_core::StreamHandle {
+                        rx,
+                        width: w,
+                        height: h,
+                        codec: mgo_core::VideoCodecKind::Png,
+                        initial_config: None,
+                        initial_keyframe: None,
+                    })
+                })
+            }
+            fn stop_stream<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _device_id: &'life1 str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<(), BackendError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { Ok(()) })
+            }
+            fn latest_rgba<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _device_id: &'life1 str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<mgo_core::RgbaFrame, BackendError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    Ok(mgo_core::RgbaFrame {
+                        width: 4,
+                        height: 4,
+                        captured_at_ms: now_ms(),
+                        rgba: vec![0u8; 4 * 4 * 4],
+                    })
+                })
+            }
+            fn ui_tree<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _device_id: &'life1 str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<Vec<mgo_core::UiNode>, BackendError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { Ok(Vec::new()) })
+            }
+            fn inject_human_input<'life0, 'life1, 'life2, 'async_trait>(
+                &'life0 self,
+                _device_id: &'life1 str,
+                _event: &'life2 HumanInputEvent,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<(), BackendError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { Ok(()) })
+            }
+            fn inject_human_text<'life0, 'life1, 'life2, 'async_trait>(
+                &'life0 self,
+                _device_id: &'life1 str,
+                _text: &'life2 str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<(), BackendError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.fast_text_calls.fetch_add(1, Ordering::SeqCst);
+                let mode = *self.fail_mode.lock().unwrap();
+                Box::pin(async move {
+                    match mode {
+                        "ok" => Ok(()),
+                        "unknown" => Err(BackendError::Unavailable(
+                            "text injection outcome unknown: clipboard paste ack timed out".into(),
+                        )),
+                        _ => Err(BackendError::Unavailable(
+                            "XCUITest focus failure (HTTP 422)".into(),
+                        )),
+                    }
+                })
+            }
+            fn execute_action<'life0, 'life1, 'life2, 'async_trait>(
+                &'life0 self,
+                _device_id: &'life1 str,
+                _action: &'life2 Action,
+                simulate_unknown: bool,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<mgo_core::ActionExecResult, BackendError>,
+                        > + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.execute_action_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if simulate_unknown {
+                        Ok(mgo_core::ActionExecResult::unknown(
+                            "clipboard paste ack timed out",
+                        ))
+                    } else {
+                        Ok(mgo_core::ActionExecResult::ok("ok"))
+                    }
+                })
+            }
+            fn latency_stats<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _device_id: &'life1 str,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = mgo_core::LatencyStats> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { mgo_core::LatencyStats::default() })
+            }
+        }
+
+        let (frame_tx, _) = broadcast::channel::<mgo_core::FramePacket>(8);
+        let fast_calls = Arc::new(AtomicUsize::new(0));
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let fail_mode = Arc::new(std::sync::Mutex::new("ok"));
+        let device = DeviceDescriptor {
+            id: "android:text-test-1".into(),
+            name: "Text Test Phone".into(),
+            platform: Platform::Android,
+            target_kind: TargetKind::AttachedPhone,
+            state: ConnectionState::Ready,
+            is_mock: true,
+            width: 1080,
+            height: 2400,
+            node_id: "node-text".into(),
+            remote_peer_id: None,
+            capabilities: mgo_core::DeviceCapabilities {
+                video_stream: true,
+                screenshot_rgba: true,
+                touch: true,
+                keyboard: true,
+                text_input: true,
+                human_preemption: true,
+                ..mgo_core::DeviceCapabilities::default()
+            },
+            detail: None,
+            display_corner_radii_px: None,
+        };
+        let backend = Arc::new(CompositeBackend::new(vec![Arc::new(TextInspectBackend {
+            device,
+            tx: frame_tx,
+            fast_text_calls: Arc::clone(&fast_calls),
+            execute_action_calls: Arc::clone(&exec_calls),
+            fail_mode: Arc::clone(&fail_mode),
+        })]));
+        let cfg = DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            mock: true,
+            node_id: Some("node-text".into()),
+            node_name: "text-test".into(),
+            audit_path: None,
+            ..Default::default()
+        };
+        let mut state = AppState::from_config(&cfg);
+        state.backend = backend;
+        let daemon = start_daemon_with_state(cfg, state)
+            .await
+            .expect("start text daemon");
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = daemon.base_url();
+        let sess: SessionView = client
+            .post(format!("{base}/api/v2/sessions"))
+            .json(&serde_json::json!({ "device_id": "android:text-test-1" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let ws_url = format!(
+            "ws://{}/ws/v2/sessions/{}/mirror",
+            daemon.addr, sess.session_id
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("connect WS");
+        let _ = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap();
+
+        // 1. Invalid text (empty) over WS MUST emit `input_error` (`INVALID_INPUT`) + audit,
+        //    never silently dropped!
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({ "type": "text", "text": "" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut got_invalid = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) =
+                tokio::time::timeout(Duration::from_millis(200), ws.next()).await
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt)
+                && v.get("type").and_then(|t| t.as_str()) == Some("input_error")
+            {
+                got_invalid = Some(v);
+                break;
+            }
+        }
+        let invalid_err = got_invalid.expect("empty WS text must emit input_error");
+        assert_eq!(invalid_err["code"], "INVALID_INPUT");
+
+        // 2. Valid WS text routes through fast `inject_human_text` (ZERO `execute_action` calls!)
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({ "type": "text", "text": "你好" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let wait_ok = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_ok && fast_calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(fast_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Unknown outcome / backend failure on WS text MUST emit `input_error` (`DEVICE_UNAVAILABLE`)
+        //    instead of being swallowed by `.map(|_| ())`!
+        *fail_mode.lock().unwrap() = "unknown";
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({ "type": "text", "text": "你好超时" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let mut got_unknown = None;
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline2 {
+            if let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) =
+                tokio::time::timeout(Duration::from_millis(200), ws.next()).await
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt)
+                && v.get("type").and_then(|t| t.as_str()) == Some("input_error")
+            {
+                got_unknown = Some(v);
+                break;
+            }
+        }
+        let unknown_err = got_unknown.expect("unknown outcome on WS text must emit input_error");
+        assert_eq!(unknown_err["code"], "DEVICE_UNAVAILABLE");
+        assert!(
+            unknown_err["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("clipboard paste ack timed out")
+        );
+
+        // 4. REST human text also routes through `inject_human_text` and fails closed on unknown
+        let rest_resp = client
+            .post(format!(
+                "{base}/api/v2/sessions/{}/human/input",
+                sess.session_id
+            ))
+            .json(&serde_json::json!({ "type": "text", "text": "rest超时" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rest_resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+        // Audit trail records `failed:INVALID_INPUT` and `failed:DEVICE_UNAVAILABLE`
+        let audit_json: serde_json::Value = client
+            .get(format!("{base}/api/v2/audit"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let entries = audit_json["entries"].as_array().unwrap();
+        assert!(
+            entries.iter().any(|e| {
+                e["event_type"] == "ws_human_text" && e["outcome_summary"] == "failed:INVALID_INPUT"
+            }),
+            "expected failed:INVALID_INPUT audit entry, got {entries:?}"
+        );
+        assert!(
+            entries.iter().any(|e| {
+                e["event_type"] == "ws_human_text" && e["outcome_summary"] == "injected"
+            }),
+            "expected injected ws_human_text audit entry, got {entries:?}"
+        );
+        assert!(
+            entries.iter().any(|e| {
+                e["event_type"] == "ws_human_text"
+                    && e["outcome_summary"] == "failed:DEVICE_UNAVAILABLE"
+            }),
+            "expected failed:DEVICE_UNAVAILABLE ws_human_text audit entry, got {entries:?}"
+        );
+        assert!(
+            entries.iter().any(|e| {
+                e["event_type"] == "human_text"
+                    && e["outcome_summary"] == "failed:DEVICE_UNAVAILABLE"
+            }),
+            "expected failed:DEVICE_UNAVAILABLE rest human_text audit entry, got {entries:?}"
+        );
+
+        let _ = ws.close(None).await;
+        daemon.shutdown().await;
     }
 }
