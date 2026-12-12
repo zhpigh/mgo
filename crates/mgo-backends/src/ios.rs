@@ -2961,20 +2961,6 @@ impl ControlBackend for IosBackend {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 starts.retain(|k, _| present_udids.contains(k.as_str()));
             }
-            {
-                let mut codes = self
-                    .model_codes
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                codes.retain(|k, _| present_udids.contains(k.as_str()));
-                for e in &physical {
-                    if let Some(code) = e.model_code.as_deref()
-                        && !code.trim().is_empty()
-                    {
-                        codes.insert(e.identifier.clone(), code.trim().to_string());
-                    }
-                }
-            }
             // Probe all attached iPhones concurrently so one stalled device never delays others.
             let futures = devices.into_iter().map(|dev| async move {
                 let runner_health = self
