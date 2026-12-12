@@ -27,7 +27,7 @@ use crate::client::{
     DEFAULT_APPROVAL_POLL_INTERVAL, DaemonClientHandle, TileSnapshot, is_input_error_active,
     is_pending_approval_active,
 };
-use crate::clipboard::read_host_clipboard_text_async;
+use crate::clipboard::{ClipboardReadError, read_host_clipboard_text_result_async};
 use crate::cursor::{
     CursorState, ResolvedCursorTarget, SdfTouchCursor, TouchCursorStyle,
     resolve_cursor_target_with_context, sanitize_scale_factor,
@@ -50,12 +50,12 @@ use tokio::time::Duration;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::event::{
     ElementState, Ime, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::monitor::MonitorHandle;
 #[cfg(target_os = "macos")]
 use winit::platform::macos::WindowAttributesExtMacOS;
@@ -320,9 +320,94 @@ pub enum KeyDispatchAction {
     SendText(String),
 }
 
-/// Translates a `winit` keyboard event into a deterministic [`KeyDispatchAction`].
-pub fn resolve_key_action(
+/// Logical width/height (pt) of the synthetic IME caret anchor box passed to
+/// `winit::window::Window::set_ime_cursor_area`.
+const IME_CURSOR_AREA_SIZE_PT: f32 = 24.0;
+
+/// Computes the logical `(x, y, w, h)` IME cursor area inside a mirror window so the OS
+/// Chinese/Japanese/Korean candidate bar anchors near the user's last clicked phone screen point
+/// (or lower-center of `screen_rect` before the first click) instead of pinning to `(0, 0)`.
+pub fn compute_ime_cursor_area(
+    layout: &WindowLayout,
+    last_click_logical: Option<(f32, f32)>,
+) -> (f64, f64, f64, f64) {
+    let screen = layout
+        .tile
+        .as_ref()
+        .map(|t| t.screen_rect)
+        .unwrap_or(layout.chrome.bezel_rect);
+    let box_w = IME_CURSOR_AREA_SIZE_PT.min(screen.w.max(1.0));
+    let box_h = IME_CURSOR_AREA_SIZE_PT.min(screen.h.max(1.0));
+    let (anchor_x, anchor_y) = match last_click_logical {
+        Some((cx, cy)) if screen.contains(cx, cy) => (cx, cy),
+        _ => (screen.x + screen.w * 0.5, screen.y + screen.h * 0.80),
+    };
+    let max_x = (screen.x + screen.w - box_w).max(screen.x);
+    let max_y = (screen.y + screen.h - box_h).max(screen.y);
+    let x = (anchor_x - box_w * 0.5).clamp(screen.x, max_x);
+    let y = (anchor_y - box_h * 0.5).clamp(screen.y, max_y);
+    (x as f64, y as f64, box_w as f64, box_h as f64)
+}
+
+fn resolve_shortcut_physical_code(code: KeyCode) -> KeyDispatchAction {
+    match code {
+        KeyCode::KeyW => KeyDispatchAction::CloseWindow,
+        KeyCode::KeyQ => KeyDispatchAction::QuitApp,
+        KeyCode::KeyV => KeyDispatchAction::PasteClipboard,
+        KeyCode::KeyA => KeyDispatchAction::SendKey("SelectAll"),
+        KeyCode::KeyC => KeyDispatchAction::SendKey("Copy"),
+        KeyCode::KeyX => KeyDispatchAction::SendKey("Cut"),
+        KeyCode::KeyZ => KeyDispatchAction::SendKey("Undo"),
+        KeyCode::KeyH => KeyDispatchAction::SendKey("Home"),
+        KeyCode::KeyT => KeyDispatchAction::Takeover,
+        KeyCode::KeyR => KeyDispatchAction::Release,
+        KeyCode::Enter | KeyCode::NumpadEnter => KeyDispatchAction::ApprovePending,
+        KeyCode::Tab => KeyDispatchAction::CycleFocus,
+        _ => KeyDispatchAction::None,
+    }
+}
+
+fn resolve_unmodified_physical_fallback(code: KeyCode, shift_held: bool) -> KeyDispatchAction {
+    match code {
+        KeyCode::Enter | KeyCode::NumpadEnter => KeyDispatchAction::SendKey("Enter"),
+        KeyCode::Backspace => KeyDispatchAction::SendKey("Backspace"),
+        KeyCode::Escape => KeyDispatchAction::SendKey("Back"),
+        KeyCode::Tab => KeyDispatchAction::SendKey("Tab"),
+        KeyCode::ArrowUp => KeyDispatchAction::SendKey("ArrowUp"),
+        KeyCode::ArrowDown => KeyDispatchAction::SendKey("ArrowDown"),
+        KeyCode::ArrowLeft => KeyDispatchAction::SendKey("ArrowLeft"),
+        KeyCode::ArrowRight => KeyDispatchAction::SendKey("ArrowRight"),
+        KeyCode::Delete => KeyDispatchAction::SendKey("Delete"),
+        KeyCode::Home => KeyDispatchAction::SendKey("Home"),
+        KeyCode::Numpad0 => KeyDispatchAction::SendText("0".into()),
+        KeyCode::Numpad1 => KeyDispatchAction::SendText("1".into()),
+        KeyCode::Numpad2 => KeyDispatchAction::SendText("2".into()),
+        KeyCode::Numpad3 => KeyDispatchAction::SendText("3".into()),
+        KeyCode::Numpad4 => KeyDispatchAction::SendText("4".into()),
+        KeyCode::Numpad5 => KeyDispatchAction::SendText("5".into()),
+        KeyCode::Numpad6 => KeyDispatchAction::SendText("6".into()),
+        KeyCode::Numpad7 => KeyDispatchAction::SendText("7".into()),
+        KeyCode::Numpad8 => KeyDispatchAction::SendText("8".into()),
+        KeyCode::Numpad9 => KeyDispatchAction::SendText("9".into()),
+        KeyCode::Digit0 if !shift_held => KeyDispatchAction::SendText("0".into()),
+        KeyCode::Digit1 if !shift_held => KeyDispatchAction::SendText("1".into()),
+        KeyCode::Digit2 if !shift_held => KeyDispatchAction::SendText("2".into()),
+        KeyCode::Digit3 if !shift_held => KeyDispatchAction::SendText("3".into()),
+        KeyCode::Digit4 if !shift_held => KeyDispatchAction::SendText("4".into()),
+        KeyCode::Digit5 if !shift_held => KeyDispatchAction::SendText("5".into()),
+        KeyCode::Digit6 if !shift_held => KeyDispatchAction::SendText("6".into()),
+        KeyCode::Digit7 if !shift_held => KeyDispatchAction::SendText("7".into()),
+        KeyCode::Digit8 if !shift_held => KeyDispatchAction::SendText("8".into()),
+        KeyCode::Digit9 if !shift_held => KeyDispatchAction::SendText("9".into()),
+        _ => KeyDispatchAction::None,
+    }
+}
+
+/// Translates a `winit` keyboard event (including optional physical keycode fallback for non-Latin
+/// / Chinese IME layouts and numpad keys) into a deterministic [`KeyDispatchAction`].
+pub fn resolve_key_action_with_physical(
     logical_key: &Key,
+    physical_key: Option<PhysicalKey>,
     text: Option<&str>,
     mods: ModifiersState,
     state: ElementState,
@@ -331,49 +416,78 @@ pub fn resolve_key_action(
         return KeyDispatchAction::None;
     }
 
-    let shortcut_mod = (mods.super_key() || mods.control_key()) && !mods.alt_key();
-    let any_shortcut_mod = mods.super_key() || mods.control_key() || mods.alt_key();
+    let has_cmd_or_ctrl = mods.super_key() || mods.control_key();
+    let shortcut_mod = has_cmd_or_ctrl && !mods.alt_key();
 
     if shortcut_mod {
-        match logical_key {
+        let logical_action = match logical_key {
             Key::Character(ch) => match ch.to_ascii_lowercase().as_str() {
-                "w" => return KeyDispatchAction::CloseWindow,
-                "q" => return KeyDispatchAction::QuitApp,
-                "v" => return KeyDispatchAction::PasteClipboard,
-                "h" => return KeyDispatchAction::SendKey("Home"),
-                "t" => return KeyDispatchAction::Takeover,
-                "r" => return KeyDispatchAction::Release,
-                _ => return KeyDispatchAction::None,
+                "w" => KeyDispatchAction::CloseWindow,
+                "q" => KeyDispatchAction::QuitApp,
+                "v" => KeyDispatchAction::PasteClipboard,
+                "a" => KeyDispatchAction::SendKey("SelectAll"),
+                "c" => KeyDispatchAction::SendKey("Copy"),
+                "x" => KeyDispatchAction::SendKey("Cut"),
+                "z" => KeyDispatchAction::SendKey("Undo"),
+                "h" => KeyDispatchAction::SendKey("Home"),
+                "t" => KeyDispatchAction::Takeover,
+                "r" => KeyDispatchAction::Release,
+                _ => KeyDispatchAction::None,
             },
-            Key::Named(NamedKey::Enter) => return KeyDispatchAction::ApprovePending,
-            Key::Named(NamedKey::Tab) => return KeyDispatchAction::CycleFocus,
-            _ => return KeyDispatchAction::None,
+            Key::Named(NamedKey::Enter) => KeyDispatchAction::ApprovePending,
+            Key::Named(NamedKey::Tab) => KeyDispatchAction::CycleFocus,
+            _ => KeyDispatchAction::None,
+        };
+        if logical_action != KeyDispatchAction::None {
+            return logical_action;
         }
-    }
 
-    if any_shortcut_mod {
+        // Physical-key fallback for non-Latin / Chinese IME layouts (or control-code logical keys)
+        // without overriding distinct Latin ASCII characters on alternative Latin layouts.
+        let is_ascii_graphic_char = matches!(
+            logical_key,
+            Key::Character(ch) if !ch.is_empty() && ch.chars().all(|c| c.is_ascii_graphic())
+        );
+        if !is_ascii_graphic_char && let Some(PhysicalKey::Code(code)) = physical_key {
+            return resolve_shortcut_physical_code(code);
+        }
         return KeyDispatchAction::None;
     }
 
-    match logical_key {
-        Key::Named(NamedKey::Enter) => return KeyDispatchAction::SendKey("Enter"),
-        Key::Named(NamedKey::Backspace) => return KeyDispatchAction::SendKey("Backspace"),
-        Key::Named(NamedKey::Escape) => return KeyDispatchAction::SendKey("Back"),
-        Key::Named(NamedKey::Tab) => return KeyDispatchAction::SendKey("Tab"),
-        Key::Named(NamedKey::ArrowUp) => return KeyDispatchAction::SendKey("ArrowUp"),
-        Key::Named(NamedKey::ArrowDown) => return KeyDispatchAction::SendKey("ArrowDown"),
-        Key::Named(NamedKey::ArrowLeft) => return KeyDispatchAction::SendKey("ArrowLeft"),
-        Key::Named(NamedKey::ArrowRight) => return KeyDispatchAction::SendKey("ArrowRight"),
-        Key::Named(NamedKey::Delete) => return KeyDispatchAction::SendKey("Delete"),
-        Key::Named(NamedKey::Home) => return KeyDispatchAction::SendKey("Home"),
-        _ => {}
+    if has_cmd_or_ctrl {
+        return KeyDispatchAction::None;
     }
 
+    if !mods.alt_key() {
+        match logical_key {
+            Key::Named(NamedKey::Enter) => return KeyDispatchAction::SendKey("Enter"),
+            Key::Named(NamedKey::Backspace) => return KeyDispatchAction::SendKey("Backspace"),
+            Key::Named(NamedKey::Escape) => return KeyDispatchAction::SendKey("Back"),
+            Key::Named(NamedKey::Tab) => return KeyDispatchAction::SendKey("Tab"),
+            Key::Named(NamedKey::ArrowUp) => return KeyDispatchAction::SendKey("ArrowUp"),
+            Key::Named(NamedKey::ArrowDown) => return KeyDispatchAction::SendKey("ArrowDown"),
+            Key::Named(NamedKey::ArrowLeft) => return KeyDispatchAction::SendKey("ArrowLeft"),
+            Key::Named(NamedKey::ArrowRight) => return KeyDispatchAction::SendKey("ArrowRight"),
+            Key::Named(NamedKey::Delete) => return KeyDispatchAction::SendKey("Delete"),
+            Key::Named(NamedKey::Home) => return KeyDispatchAction::SendKey("Home"),
+            _ => {}
+        }
+        if matches!(physical_key, Some(PhysicalKey::Code(KeyCode::NumpadEnter))) {
+            return KeyDispatchAction::SendKey("Enter");
+        }
+    }
+
+    // Printable characters (ASCII, digits, direct full-width CJK punctuation, and Option/Alt
+    // composed characters when neither Cmd nor Ctrl is held).
     let raw_text: Option<&str> = match text {
         Some(t) => Some(t),
-        None => match logical_key {
+        None if !mods.alt_key() => match logical_key {
             Key::Named(NamedKey::Space) => Some(" "),
             Key::Character(s) => Some(s.as_str()),
+            _ => None,
+        },
+        None => match logical_key {
+            Key::Character(s) if !s.is_ascii() => Some(s.as_str()),
             _ => None,
         },
     };
@@ -388,7 +502,54 @@ pub fn resolve_key_action(
         }
     }
 
+    if !mods.alt_key()
+        && matches!(logical_key, Key::Unidentified(_))
+        && text.is_none()
+        && let Some(PhysicalKey::Code(code)) = physical_key
+    {
+        return resolve_unmodified_physical_fallback(code, mods.shift_key());
+    }
+
     KeyDispatchAction::None
+}
+
+/// Translates a `winit` keyboard event into a deterministic [`KeyDispatchAction`].
+pub fn resolve_key_action(
+    logical_key: &Key,
+    text: Option<&str>,
+    mods: ModifiersState,
+    state: ElementState,
+) -> KeyDispatchAction {
+    resolve_key_action_with_physical(logical_key, None, text, mods, state)
+}
+
+/// Context-aware key resolver accounting for physical keycode fallback AND whether THIS focused
+/// phone window currently has an active pending high-risk approval:
+/// - `Cmd/Ctrl+Enter` resolves to `ApprovePending` ONLY when an approval is pending (otherwise `None`).
+/// - Unmodified `Esc` resolves to `DismissPending` when an approval is pending (otherwise `SendKey("Back")`).
+pub fn resolve_key_action_with_physical_and_approval(
+    logical_key: &Key,
+    physical_key: Option<PhysicalKey>,
+    text: Option<&str>,
+    mods: ModifiersState,
+    state: ElementState,
+    has_pending_approval: bool,
+) -> KeyDispatchAction {
+    if state == ElementState::Pressed
+        && has_pending_approval
+        && !mods.super_key()
+        && !mods.control_key()
+        && !mods.alt_key()
+        && (matches!(logical_key, Key::Named(NamedKey::Escape))
+            || matches!(physical_key, Some(PhysicalKey::Code(KeyCode::Escape))))
+    {
+        return KeyDispatchAction::DismissPending;
+    }
+    let action = resolve_key_action_with_physical(logical_key, physical_key, text, mods, state);
+    if matches!(action, KeyDispatchAction::ApprovePending) && !has_pending_approval {
+        return KeyDispatchAction::None;
+    }
+    action
 }
 
 /// Context-aware key resolver accounting for whether THIS focused phone window currently has an
@@ -402,20 +563,14 @@ pub fn resolve_key_action_with_approval(
     state: ElementState,
     has_pending_approval: bool,
 ) -> KeyDispatchAction {
-    if state == ElementState::Pressed
-        && has_pending_approval
-        && !mods.super_key()
-        && !mods.control_key()
-        && !mods.alt_key()
-        && matches!(logical_key, Key::Named(NamedKey::Escape))
-    {
-        return KeyDispatchAction::DismissPending;
-    }
-    let action = resolve_key_action(logical_key, text, mods, state);
-    if matches!(action, KeyDispatchAction::ApprovePending) && !has_pending_approval {
-        return KeyDispatchAction::None;
-    }
-    action
+    resolve_key_action_with_physical_and_approval(
+        logical_key,
+        None,
+        text,
+        mods,
+        state,
+        has_pending_approval,
+    )
 }
 
 /// Outcome of hit-testing a click against THIS phone window's active bottom approval pill.
@@ -2078,6 +2233,84 @@ pub fn sanitize_ime_commit_text(raw: &str) -> Option<String> {
     if clean.is_empty() { None } else { Some(clean) }
 }
 
+/// Dispatches UTF-8 text to `device_id` over the mirror WebSocket, surfacing a local
+/// `STREAM_DISCONNECTED` error notice (and waking the UI) instead of dropping silently on failure.
+pub fn dispatch_text_or_record_error(
+    client: &DaemonClientHandle,
+    device_id: &str,
+    text: String,
+    error_message: &str,
+) -> bool {
+    if client.send_text(device_id, text) {
+        true
+    } else {
+        warn!(
+            device = %device_id,
+            "text input could not be sent: mirror WebSocket not connected"
+        );
+        client.record_local_input_error(device_id, "STREAM_DISCONNECTED", error_message, None);
+        false
+    }
+}
+
+/// Dispatches a named key press to `device_id` over the mirror WebSocket, surfacing a local
+/// `STREAM_DISCONNECTED` error notice (and waking the UI) instead of dropping silently on failure.
+pub fn dispatch_key_or_record_error(
+    client: &DaemonClientHandle,
+    device_id: &str,
+    key: &str,
+) -> bool {
+    if client.send_input(
+        device_id,
+        HumanInputEvent::KeyPress {
+            key: key.to_string(),
+        },
+    ) {
+        true
+    } else {
+        warn!(
+            device = %device_id,
+            key,
+            "key press could not be sent: mirror WebSocket not connected"
+        );
+        client.record_local_input_error(
+            device_id,
+            "STREAM_DISCONNECTED",
+            "Device mirror stream is not ready for key input",
+            None,
+        );
+        false
+    }
+}
+
+/// Handles a host clipboard read result for `Cmd/Ctrl + V`, forwarding text over the mirror
+/// WebSocket or surfacing a concise local toast error when the clipboard is empty/unreadable or
+/// the device stream is disconnected.
+pub fn dispatch_clipboard_paste_result(
+    client: &DaemonClientHandle,
+    device_id: &str,
+    clipboard_result: Result<String, ClipboardReadError>,
+) -> bool {
+    match clipboard_result {
+        Ok(text) => dispatch_text_or_record_error(
+            client,
+            device_id,
+            text,
+            "Device mirror stream is not ready for paste",
+        ),
+        Err(err) => {
+            let (code, message) = err.toast_notice();
+            warn!(
+                device = %device_id,
+                code,
+                "clipboard paste aborted: host clipboard did not yield text"
+            );
+            client.record_local_input_error(device_id, code, message, None);
+            false
+        }
+    }
+}
+
 pub fn run_native_window(rt: tokio::runtime::Handle, cfg: DesktopAppConfig) -> Result<(), String> {
     let event_loop = EventLoop::<UserWakeEvent>::with_user_event()
         .build()
@@ -2192,6 +2425,8 @@ struct PhoneWindow {
     optimistically_cleared_approval: Option<Uuid>,
     /// Active `(received_at_ms, expires_at_ms)` window for smooth toast fade-in / fade-out.
     active_input_error_window: Option<(u64, u64)>,
+    /// Last clicked logical `(x, y)` inside `screen_rect` for anchoring the OS IME candidate bar.
+    last_ime_click_logical: Option<(f32, f32)>,
     needs_redraw: bool,
     redraw_in_flight: bool,
 }
@@ -2277,6 +2512,12 @@ impl PhoneWindow {
         }
     }
 
+    fn update_ime_cursor_area(&self) {
+        let (x, y, w, h) = compute_ime_cursor_area(&self.layout, self.last_ime_click_logical);
+        self.window
+            .set_ime_cursor_area(LogicalPosition::new(x, y), LogicalSize::new(w, h));
+    }
+
     fn resize_to_ideal(&mut self, gpu: &GpuContext, spec: Option<&TileSpec>) {
         let (mon_w, mon_h) = self.monitor_logical_size();
         let (ideal_w, ideal_h) = compute_ideal_window_size(spec, mon_w, mon_h);
@@ -2293,6 +2534,7 @@ impl PhoneWindow {
         let _ = self.input.on_geometry_changed();
         self.last_logical_rect.w = ideal_w;
         self.last_logical_rect.h = ideal_h;
+        self.update_ime_cursor_area();
         self.needs_redraw = true;
     }
 
@@ -2507,9 +2749,11 @@ impl MirrorApp {
             last_rendered_sig: None,
             optimistically_cleared_approval: None,
             active_input_error_window: None,
+            last_ime_click_logical: None,
             needs_redraw: true,
             redraw_in_flight: false,
         };
+        phone_window.update_ime_cursor_area();
         self.windows.insert(wid, phone_window);
         self.window_order.push(wid);
         info!(
@@ -2570,6 +2814,7 @@ impl MirrorApp {
                 pw.last_device_dims = Some((spec.device_width, spec.device_height));
                 pw.optimistically_cleared_approval = None;
                 pw.active_input_error_window = None;
+                pw.last_ime_click_logical = None;
                 pw.resize_to_ideal(gpu, Some(&spec));
                 pw.last_rendered_sig = None;
                 pw.needs_redraw = true;
@@ -2601,6 +2846,7 @@ impl MirrorApp {
             pw.last_device_dims = None;
             pw.optimistically_cleared_approval = None;
             pw.active_input_error_window = None;
+            pw.last_ime_click_logical = None;
             let effects = pw.input.reset_for_placeholder(Instant::now());
             pw.window.set_window_level(WindowLevel::Normal);
             pw.apply_cursor_effects(effects);
@@ -2865,6 +3111,8 @@ impl MirrorApp {
                         device_x,
                         device_y,
                     } => {
+                        pw.last_ime_click_logical = Some((lx, ly));
+                        pw.update_ime_cursor_area();
                         pw.input.begin_drag(device_x, device_y, now_inst);
                         let effects = pw.input.sync_tile_and_cursor(
                             tile_snap,
@@ -2994,8 +3242,28 @@ impl MirrorApp {
             pw.input
                 .on_wheel_scroll(tile, lx, ly, delta, sf, phase, is_macos_momentum, now_inst)
         };
+        let mut reported_disconnect = false;
         for (device_id, ev) in events {
-            let _ = self.client.send_input(&device_id, ev);
+            let is_down = matches!(ev, HumanInputEvent::PointerDown { .. });
+            if !self.client.send_input(&device_id, ev) && is_down && !reported_disconnect {
+                reported_disconnect = true;
+                warn!(
+                    device = %device_id,
+                    "scroll pointer_down could not be sent: mirror WebSocket not connected"
+                );
+                self.client.record_local_input_error(
+                    &device_id,
+                    "STREAM_DISCONNECTED",
+                    "Device mirror stream is not ready for touch input",
+                    None,
+                );
+                if let Some(pw) = self.windows.get_mut(&window_id) {
+                    let now = now_ms();
+                    pw.active_input_error_window =
+                        Some((now, now.saturating_add(crate::client::INPUT_ERROR_TTL_MS)));
+                    pw.needs_redraw = true;
+                }
+            }
         }
     }
 
@@ -3004,7 +3272,9 @@ impl MirrorApp {
             return;
         };
         match ime {
-            Ime::Enabled => {}
+            Ime::Enabled => {
+                pw.update_ime_cursor_area();
+            }
             Ime::Preedit(text, _) => {
                 pw.input.ime_composing = !text.is_empty();
             }
@@ -3012,8 +3282,17 @@ impl MirrorApp {
                 pw.input.ime_composing = false;
                 if let Some(device_id) = pw.device_id.as_deref()
                     && let Some(clean) = sanitize_ime_commit_text(&text)
+                    && !dispatch_text_or_record_error(
+                        &self.client,
+                        device_id,
+                        clean,
+                        "Device mirror stream is not ready for text input",
+                    )
                 {
-                    let _ = self.client.send_text(device_id, clean);
+                    let now = now_ms();
+                    pw.active_input_error_window =
+                        Some((now, now.saturating_add(crate::client::INPUT_ERROR_TTL_MS)));
+                    pw.needs_redraw = true;
                 }
             }
             Ime::Disabled => {
@@ -3049,8 +3328,9 @@ impl MirrorApp {
             return;
         }
 
-        let action = resolve_key_action_with_approval(
+        let action = resolve_key_action_with_physical_and_approval(
             &event.logical_key,
+            Some(event.physical_key),
             event.text.as_deref(),
             mods,
             event.state,
@@ -3134,25 +3414,34 @@ impl MirrorApp {
                 if let Some(target) = target_device {
                     let client = self.client.clone();
                     self.rt.spawn(async move {
-                        if let Some(text) = read_host_clipboard_text_async().await {
-                            let _ = client.send_text(&target, text);
-                        }
+                        let result = read_host_clipboard_text_result_async().await;
+                        let _ = dispatch_clipboard_paste_result(&client, &target, result);
                     });
                 }
             }
             KeyDispatchAction::SendKey(key) => {
-                if let Some(target) = target_device {
-                    let _ = self.client.send_input(
-                        &target,
-                        HumanInputEvent::KeyPress {
-                            key: key.to_string(),
-                        },
-                    );
+                if let Some(target) = target_device
+                    && !dispatch_key_or_record_error(&self.client, &target, key)
+                    && let Some(pw) = self.windows.get_mut(&window_id)
+                {
+                    pw.active_input_error_window =
+                        Some((now, now.saturating_add(crate::client::INPUT_ERROR_TTL_MS)));
+                    pw.needs_redraw = true;
                 }
             }
             KeyDispatchAction::SendText(text) => {
-                if let Some(target) = target_device {
-                    let _ = self.client.send_text(&target, text);
+                if let Some(target) = target_device
+                    && !dispatch_text_or_record_error(
+                        &self.client,
+                        &target,
+                        text,
+                        "Device mirror stream is not ready for text input",
+                    )
+                    && let Some(pw) = self.windows.get_mut(&window_id)
+                {
+                    pw.active_input_error_window =
+                        Some((now, now.saturating_add(crate::client::INPUT_ERROR_TTL_MS)));
+                    pw.needs_redraw = true;
                 }
             }
         }
@@ -3337,6 +3626,7 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                         pw.layout = compute_window_layout(vw, vh, spec.as_ref());
                         pw.last_logical_rect.w = vw;
                         pw.last_logical_rect.h = vh;
+                        pw.update_ime_cursor_area();
                         if pw.input.cursor_inside_window {
                             let _ = pw.input.sync_hover_chrome(
                                 &pw.layout.chrome,
@@ -3389,6 +3679,7 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
 
                     let (vw, vh, sf) = pw.logical_viewport();
                     pw.layout = compute_window_layout(vw, vh, spec.as_ref());
+                    pw.update_ime_cursor_area();
                     if pw.input.cursor_inside_window {
                         let _ = pw.input.sync_hover_chrome(
                             &pw.layout.chrome,
@@ -3412,6 +3703,7 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
             }
             WindowEvent::Focused(true) => {
                 if let Some(pw) = self.windows.get_mut(&window_id) {
+                    pw.update_ime_cursor_area();
                     let (_, _, sf) = pw.logical_viewport();
                     let effects = pw.input.on_focus_gained(&pw.layout, pw.cursor_phys, sf);
                     pw.apply_cursor_effects(effects);
@@ -3579,12 +3871,16 @@ mod tests {
         MultiWindowCoordinator, NAV_BUTTON_PRESS_FLASH_MS, POINTER_MOVE_COALESCE_INTERVAL,
         PointerPressOutcome, SCROLL_IDLE_SAFETY_TIMEOUT, WHEEL_DEBOUNCE_DURATION,
         WHEEL_NOTCH_SCREEN_FRACTION, WHEEL_SETTLE_PAUSE, active_pending_approval_for_window,
-        compute_scroll_origin, ease_in_out_cubic, ease_out_cubic, rescale_cursor_physical,
-        resolve_key_action, resolve_key_action_with_approval, resolve_window_title,
+        compute_ime_cursor_area, compute_scroll_origin, dispatch_clipboard_paste_result,
+        dispatch_key_or_record_error, dispatch_text_or_record_error, ease_in_out_cubic,
+        ease_out_cubic, rescale_cursor_physical, resolve_key_action,
+        resolve_key_action_with_approval, resolve_key_action_with_physical,
+        resolve_key_action_with_physical_and_approval, resolve_window_title,
         route_approval_pill_click, route_pointer_press, sanitize_ime_commit_text,
         should_skip_redraw, trackpad_delta_to_device, wheel_line_delta_to_device,
     };
-    use crate::client::TileSnapshot;
+    use crate::client::{DaemonClientHandle, TileSnapshot, WsClientMessage};
+    use crate::clipboard::ClipboardReadError;
     use crate::cursor::{CursorState, TouchCursorStyle, resolve_cursor_state_with_approvals};
     use crate::layout::{
         TileSpec, TopNavButton, compute_ideal_window_size, compute_window_layout, hit_test_physical,
@@ -3593,6 +3889,8 @@ mod tests {
         ConnectionState, ControlOwner, DeviceCapabilities, DeviceDescriptor, HumanInputEvent,
         LatencyStats, PendingApproval, Platform, TargetKind,
     };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
     use uuid::Uuid;
     use winit::dpi::PhysicalPosition;
@@ -4591,12 +4889,61 @@ mod tests {
                 KeyDispatchAction::QuitApp
             );
             assert_eq!(
+                resolve_key_action(
+                    &Key::Character("a".into()),
+                    Some("a"),
+                    m,
+                    ElementState::Pressed
+                ),
+                KeyDispatchAction::SendKey("SelectAll")
+            );
+            assert_eq!(
+                resolve_key_action(
+                    &Key::Character("c".into()),
+                    Some("c"),
+                    m,
+                    ElementState::Pressed
+                ),
+                KeyDispatchAction::SendKey("Copy")
+            );
+            assert_eq!(
+                resolve_key_action(
+                    &Key::Character("x".into()),
+                    Some("x"),
+                    m,
+                    ElementState::Pressed
+                ),
+                KeyDispatchAction::SendKey("Cut")
+            );
+            assert_eq!(
+                resolve_key_action(
+                    &Key::Character("z".into()),
+                    Some("z"),
+                    m,
+                    ElementState::Pressed
+                ),
+                KeyDispatchAction::SendKey("Undo")
+            );
+            assert_eq!(
                 resolve_key_action(&Key::Named(NamedKey::Tab), None, m, ElementState::Pressed),
                 KeyDispatchAction::CycleFocus
             );
         }
 
-        for m in [cmd, ctrl, alt, ctrl | alt, cmd | alt] {
+        // Unmapped Cmd/Ctrl/Cmd+Alt/Ctrl+Alt combinations remain suppressed.
+        for m in [cmd, ctrl, ctrl | alt, cmd | alt] {
+            assert_eq!(
+                resolve_key_action(
+                    &Key::Character("k".into()),
+                    Some("k"),
+                    m,
+                    ElementState::Pressed
+                ),
+                KeyDispatchAction::None
+            );
+        }
+        // Cmd+Alt+A / Ctrl+Alt+A and bare Linux-style Alt+a without composed text are suppressed.
+        for m in [ctrl | alt, cmd | alt] {
             assert_eq!(
                 resolve_key_action(
                     &Key::Character("a".into()),
@@ -4607,6 +4954,15 @@ mod tests {
                 KeyDispatchAction::None
             );
         }
+        assert_eq!(
+            resolve_key_action(
+                &Key::Character("a".into()),
+                None,
+                alt,
+                ElementState::Pressed
+            ),
+            KeyDispatchAction::None
+        );
     }
 
     #[test]
@@ -5761,5 +6117,524 @@ mod tests {
             vec!["ios:00008101-000D0D9622B9003A".to_string()]
         );
         assert_eq!(coord.windows.len(), 2);
+    }
+
+    #[test]
+    fn physical_key_shortcuts_work_under_latin_chinese_ime_and_non_latin_layouts() {
+        use winit::keyboard::{KeyCode, NativeKey, PhysicalKey};
+
+        let cmd = ModifiersState::SUPER;
+        let ctrl = ModifiersState::CONTROL;
+        let cases = [
+            (
+                KeyCode::KeyA,
+                "a",
+                "ф",
+                "\x01",
+                KeyDispatchAction::SendKey("SelectAll"),
+            ),
+            (
+                KeyCode::KeyC,
+                "c",
+                "с",
+                "\x03",
+                KeyDispatchAction::SendKey("Copy"),
+            ),
+            (
+                KeyCode::KeyV,
+                "v",
+                "м",
+                "\x16",
+                KeyDispatchAction::PasteClipboard,
+            ),
+            (
+                KeyCode::KeyX,
+                "x",
+                "ч",
+                "\x18",
+                KeyDispatchAction::SendKey("Cut"),
+            ),
+            (
+                KeyCode::KeyZ,
+                "z",
+                "я",
+                "\x1a",
+                KeyDispatchAction::SendKey("Undo"),
+            ),
+        ];
+
+        for mods in [cmd, ctrl] {
+            for (code, latin, non_latin, ctrl_char, expected) in &cases {
+                let phys = Some(PhysicalKey::Code(*code));
+                // 1. Standard Latin logical key
+                assert_eq!(
+                    resolve_key_action_with_physical(
+                        &Key::Character((*latin).into()),
+                        phys,
+                        Some(latin),
+                        mods,
+                        ElementState::Pressed,
+                    ),
+                    *expected,
+                    "Latin shortcut failed for {code:?}"
+                );
+                // 2. Non-Latin / Cyrillic / Zhuyin logical key falls back to physical keycode
+                assert_eq!(
+                    resolve_key_action_with_physical(
+                        &Key::Character((*non_latin).into()),
+                        phys,
+                        Some(non_latin),
+                        mods,
+                        ElementState::Pressed,
+                    ),
+                    *expected,
+                    "Non-Latin physical fallback failed for {code:?}"
+                );
+                // 3. Chinese IME full-width logical key falls back to physical keycode
+                assert_eq!(
+                    resolve_key_action_with_physical(
+                        &Key::Character("，".into()),
+                        phys,
+                        Some("，"),
+                        mods,
+                        ElementState::Pressed,
+                    ),
+                    *expected,
+                    "Chinese IME physical fallback failed for {code:?}"
+                );
+                // 4. Control-character logical key (e.g. Ctrl+C -> \x03) falls back to physical keycode
+                assert_eq!(
+                    resolve_key_action_with_physical(
+                        &Key::Character((*ctrl_char).into()),
+                        phys,
+                        Some(ctrl_char),
+                        mods,
+                        ElementState::Pressed,
+                    ),
+                    *expected,
+                    "Control-char physical fallback failed for {code:?}"
+                );
+                // 5. Unidentified logical key falls back to physical keycode
+                assert_eq!(
+                    resolve_key_action_with_physical(
+                        &Key::Unidentified(NativeKey::Unidentified),
+                        phys,
+                        None,
+                        mods,
+                        ElementState::Pressed,
+                    ),
+                    *expected,
+                    "Unidentified logical key physical fallback failed for {code:?}"
+                );
+            }
+
+            // Distinct unmapped Latin letter on alternative Latin layouts (e.g. Dvorak physical
+            // KeyV -> logical 'k') must NOT misfire PasteClipboard.
+            assert_eq!(
+                resolve_key_action_with_physical(
+                    &Key::Character("k".into()),
+                    Some(PhysicalKey::Code(KeyCode::KeyV)),
+                    Some("k"),
+                    mods,
+                    ElementState::Pressed,
+                ),
+                KeyDispatchAction::None
+            );
+
+            // Cmd/Ctrl + NumpadEnter approves pending approval and is ignored when none pending.
+            assert_eq!(
+                resolve_key_action_with_physical_and_approval(
+                    &Key::Unidentified(NativeKey::Unidentified),
+                    Some(PhysicalKey::Code(KeyCode::NumpadEnter)),
+                    None,
+                    mods,
+                    ElementState::Pressed,
+                    true,
+                ),
+                KeyDispatchAction::ApprovePending
+            );
+            assert_eq!(
+                resolve_key_action_with_physical_and_approval(
+                    &Key::Unidentified(NativeKey::Unidentified),
+                    Some(PhysicalKey::Code(KeyCode::NumpadEnter)),
+                    None,
+                    mods,
+                    ElementState::Pressed,
+                    false,
+                ),
+                KeyDispatchAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn digits_numpad_special_keys_option_composed_cjk_punctuation_and_ime_commit_dispatch_cleanly()
+    {
+        use winit::keyboard::{KeyCode, NativeKey, PhysicalKey};
+
+        let none = ModifiersState::empty();
+        let shift = ModifiersState::SHIFT;
+        let alt = ModifiersState::ALT;
+        let cmd = ModifiersState::SUPER;
+        let ctrl = ModifiersState::CONTROL;
+
+        // 1. All top-row digits 0-9 + numpad digits Numpad0..Numpad9
+        let top_digits = [
+            (KeyCode::Digit0, "0"),
+            (KeyCode::Digit1, "1"),
+            (KeyCode::Digit2, "2"),
+            (KeyCode::Digit3, "3"),
+            (KeyCode::Digit4, "4"),
+            (KeyCode::Digit5, "5"),
+            (KeyCode::Digit6, "6"),
+            (KeyCode::Digit7, "7"),
+            (KeyCode::Digit8, "8"),
+            (KeyCode::Digit9, "9"),
+        ];
+        let numpad_digits = [
+            (KeyCode::Numpad0, "0"),
+            (KeyCode::Numpad1, "1"),
+            (KeyCode::Numpad2, "2"),
+            (KeyCode::Numpad3, "3"),
+            (KeyCode::Numpad4, "4"),
+            (KeyCode::Numpad5, "5"),
+            (KeyCode::Numpad6, "6"),
+            (KeyCode::Numpad7, "7"),
+            (KeyCode::Numpad8, "8"),
+            (KeyCode::Numpad9, "9"),
+        ];
+        for (code, digit) in top_digits.into_iter().chain(numpad_digits) {
+            assert_eq!(
+                resolve_key_action_with_physical(
+                    &Key::Character(digit.into()),
+                    Some(PhysicalKey::Code(code)),
+                    Some(digit),
+                    none,
+                    ElementState::Pressed,
+                ),
+                KeyDispatchAction::SendText(digit.to_string())
+            );
+            // Physical fallback when logical key is unidentified and text is None
+            assert_eq!(
+                resolve_key_action_with_physical(
+                    &Key::Unidentified(NativeKey::Unidentified),
+                    Some(PhysicalKey::Code(code)),
+                    None,
+                    none,
+                    ElementState::Pressed,
+                ),
+                KeyDispatchAction::SendText(digit.to_string())
+            );
+        }
+
+        // 2. Special editing / navigation keys + NumpadEnter
+        let special = [
+            (
+                Key::Named(NamedKey::Backspace),
+                KeyCode::Backspace,
+                Some("\x08"),
+                "Backspace",
+            ),
+            (
+                Key::Named(NamedKey::Delete),
+                KeyCode::Delete,
+                Some("\x7f"),
+                "Delete",
+            ),
+            (
+                Key::Named(NamedKey::Enter),
+                KeyCode::Enter,
+                Some("\r"),
+                "Enter",
+            ),
+            (
+                Key::Named(NamedKey::Enter),
+                KeyCode::NumpadEnter,
+                Some("\r"),
+                "Enter",
+            ),
+            (Key::Named(NamedKey::Tab), KeyCode::Tab, Some("\t"), "Tab"),
+            (
+                Key::Named(NamedKey::Escape),
+                KeyCode::Escape,
+                Some("\x1b"),
+                "Back",
+            ),
+            (
+                Key::Named(NamedKey::ArrowUp),
+                KeyCode::ArrowUp,
+                None,
+                "ArrowUp",
+            ),
+            (
+                Key::Named(NamedKey::ArrowDown),
+                KeyCode::ArrowDown,
+                None,
+                "ArrowDown",
+            ),
+            (
+                Key::Named(NamedKey::ArrowLeft),
+                KeyCode::ArrowLeft,
+                None,
+                "ArrowLeft",
+            ),
+            (
+                Key::Named(NamedKey::ArrowRight),
+                KeyCode::ArrowRight,
+                None,
+                "ArrowRight",
+            ),
+        ];
+        for (logical, code, text, expected_key) in special {
+            assert_eq!(
+                resolve_key_action_with_physical(
+                    &logical,
+                    Some(PhysicalKey::Code(code)),
+                    text,
+                    none,
+                    ElementState::Pressed,
+                ),
+                KeyDispatchAction::SendKey(expected_key)
+            );
+        }
+        // NumpadEnter with unidentified logical key still maps to Enter
+        assert_eq!(
+            resolve_key_action_with_physical(
+                &Key::Unidentified(NativeKey::Unidentified),
+                Some(PhysicalKey::Code(KeyCode::NumpadEnter)),
+                Some("\r"),
+                none,
+                ElementState::Pressed,
+            ),
+            KeyDispatchAction::SendKey("Enter")
+        );
+
+        // 3. Option/Alt-composed printable characters allowed when !super && !ctrl
+        for (ch, mods) in [("#", alt), ("å", alt), ("™", alt), ("€", alt | shift)] {
+            assert_eq!(
+                resolve_key_action_with_physical(
+                    &Key::Character(ch.into()),
+                    None,
+                    Some(ch),
+                    mods,
+                    ElementState::Pressed,
+                ),
+                KeyDispatchAction::SendText(ch.to_string())
+            );
+        }
+        // Alt + non-ASCII composed character without `text` still works; Cmd/Ctrl+Alt stays blocked
+        assert_eq!(
+            resolve_key_action_with_physical(
+                &Key::Character("é".into()),
+                None,
+                None,
+                alt,
+                ElementState::Pressed,
+            ),
+            KeyDispatchAction::SendText("é".to_string())
+        );
+        assert_eq!(
+            resolve_key_action_with_physical(
+                &Key::Character("é".into()),
+                None,
+                Some("é"),
+                cmd | alt,
+                ElementState::Pressed,
+            ),
+            KeyDispatchAction::None
+        );
+        assert_eq!(
+            resolve_key_action_with_physical(
+                &Key::Character("é".into()),
+                None,
+                Some("é"),
+                ctrl | alt,
+                ElementState::Pressed,
+            ),
+            KeyDispatchAction::None
+        );
+        // Alt+Tab must NOT forward Tab to phone
+        assert_eq!(
+            resolve_key_action_with_physical(
+                &Key::Named(NamedKey::Tab),
+                Some(PhysicalKey::Code(KeyCode::Tab)),
+                None,
+                alt,
+                ElementState::Pressed,
+            ),
+            KeyDispatchAction::None
+        );
+
+        // 4. Direct macOS Chinese full-width punctuation (`hasMarkedText == false` -> KeyboardInput)
+        for punct in ["，", "。", "！", "？", "：", "；", "（", "）"] {
+            assert_eq!(
+                resolve_key_action_with_physical(
+                    &Key::Character(punct.into()),
+                    Some(PhysicalKey::Code(KeyCode::Comma)),
+                    Some(punct),
+                    none,
+                    ElementState::Pressed,
+                ),
+                KeyDispatchAction::SendText(punct.to_string())
+            );
+        }
+
+        // 5. `Ime::Commit("你好微信")` sanitizes cleanly and dispatches exact WsClientMessage::Text
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let client = DaemonClientHandle::new_for_test(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let dev_id = "ios:iphone-ime";
+        {
+            let mut store = client.store.lock().unwrap();
+            store.insert_test_tile(make_tile_snapshot(dev_id, None).descriptor, Some(tx));
+        }
+
+        let committed = sanitize_ime_commit_text("你好微信").expect("valid CJK commit");
+        assert!(dispatch_text_or_record_error(
+            &client,
+            dev_id,
+            committed,
+            "Device mirror stream is not ready for text input",
+        ));
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(WsClientMessage::Text {
+                text: "你好微信".to_string()
+            })
+        );
+        assert!(dispatch_key_or_record_error(&client, dev_id, "SelectAll"));
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(WsClientMessage::KeyPress {
+                key: "SelectAll".to_string()
+            })
+        );
+        assert!(
+            client
+                .snapshot_for(dev_id, mgo_core::now_ms())
+                .unwrap()
+                .last_input_error
+                .is_none(),
+            "successful text/key dispatch must not record an error"
+        );
+    }
+
+    #[test]
+    fn send_text_key_and_clipboard_failures_surface_local_input_error_and_wake_ui() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let client = DaemonClientHandle::new_for_test(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // Disconnected device (`input_tx: None`)
+        let dev_id = "android:disconnected-1";
+        {
+            let mut store = client.store.lock().unwrap();
+            store.insert_test_tile(make_tile_snapshot(dev_id, None).descriptor, None);
+        }
+
+        // 1. `send_text` failure surfaces `STREAM_DISCONNECTED` + wakes UI (never silent drop!)
+        assert!(!dispatch_text_or_record_error(
+            &client,
+            dev_id,
+            "你好微信".to_string(),
+            "Device mirror stream is not ready for text input",
+        ));
+        let err = client
+            .snapshot_for(dev_id, mgo_core::now_ms())
+            .unwrap()
+            .last_input_error
+            .expect("send_text failure must record local input error");
+        assert_eq!(err.code, "STREAM_DISCONNECTED");
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        // 2. `send_input` key press failure surfaces `STREAM_DISCONNECTED` + wakes UI
+        assert!(!dispatch_key_or_record_error(&client, dev_id, "Copy"));
+        let err = client
+            .snapshot_for(dev_id, mgo_core::now_ms())
+            .unwrap()
+            .last_input_error
+            .expect("key press failure must record local input error");
+        assert_eq!(err.code, "STREAM_DISCONNECTED");
+        assert!(err.message.contains("key input"));
+        assert!(wakes.load(Ordering::SeqCst) >= 2);
+
+        // 3. Clipboard paste errors surface distinct concise local error notices
+        for (clip_err, expected_code) in [
+            (ClipboardReadError::EmptyOrNonText, "CLIPBOARD_EMPTY"),
+            (ClipboardReadError::Timeout, "CLIPBOARD_TIMEOUT"),
+            (ClipboardReadError::Unavailable, "CLIPBOARD_UNAVAILABLE"),
+        ] {
+            let before = wakes.load(Ordering::SeqCst);
+            assert!(!dispatch_clipboard_paste_result(
+                &client,
+                dev_id,
+                Err(clip_err)
+            ));
+            let err = client
+                .snapshot_for(dev_id, mgo_core::now_ms())
+                .unwrap()
+                .last_input_error
+                .expect("clipboard failure must record local input error");
+            assert_eq!(err.code, expected_code);
+            assert!(!err.message.is_empty());
+            assert!(
+                wakes.load(Ordering::SeqCst) > before,
+                "async clipboard error {expected_code} must wake the UI event loop"
+            );
+        }
+
+        // 4. Valid clipboard text on disconnected stream surfaces `STREAM_DISCONNECTED`
+        let before = wakes.load(Ordering::SeqCst);
+        assert!(!dispatch_clipboard_paste_result(
+            &client,
+            dev_id,
+            Ok("paste payload".to_string()),
+        ));
+        let err = client
+            .snapshot_for(dev_id, mgo_core::now_ms())
+            .unwrap()
+            .last_input_error
+            .expect("disconnected paste must record STREAM_DISCONNECTED");
+        assert_eq!(err.code, "STREAM_DISCONNECTED");
+        assert!(wakes.load(Ordering::SeqCst) > before);
+    }
+
+    #[test]
+    fn ime_cursor_area_anchors_to_lower_center_and_updates_to_last_clicked_screen_point() {
+        let (_, _, wl) = single_phone_layout("ios:ime-anchor", 1170, 2532);
+        let tile = wl.tile.as_ref().expect("phone tile");
+        let r = tile.screen_rect;
+
+        // 1. Default (spawn/resize before first click): lower-center of screen_rect, never (0, 0).
+        let (x0, y0, w0, h0) = compute_ime_cursor_area(&wl, None);
+        assert!(x0 > r.x as f64 && x0 + w0 <= (r.x + r.w) as f64 + 0.01);
+        assert!(y0 > (r.y + r.h * 0.65) as f64 && y0 + h0 <= (r.y + r.h) as f64 + 0.01);
+        assert!(w0 > 0.0 && h0 > 0.0);
+
+        // 2. User clicks inside chat input box near bottom of phone screen: anchor tracks click!
+        let click_x = r.x + r.w * 0.30;
+        let click_y = r.y + r.h * 0.88;
+        let (x1, y1, w1, h1) = compute_ime_cursor_area(&wl, Some((click_x, click_y)));
+        assert!(((x1 + w1 * 0.5) - click_x as f64).abs() <= 1.0);
+        assert!(((y1 + h1 * 0.5) - click_y as f64).abs() <= 1.0);
+
+        // 3. Click near top-left corner of screen_rect clamps cleanly inside screen_rect.
+        let (x2, y2, w2, h2) = compute_ime_cursor_area(&wl, Some((r.x + 1.0, r.y + 1.0)));
+        assert!((x2 - r.x as f64).abs() <= 0.01);
+        assert!((y2 - r.y as f64).abs() <= 0.01);
+        assert!(x2 + w2 <= (r.x + r.w) as f64 + 0.01);
+        assert!(y2 + h2 <= (r.y + r.h) as f64 + 0.01);
+
+        // 4. Stale click outside screen_rect falls back safely to lower-center.
+        let (x3, y3, w3, h3) = compute_ime_cursor_area(&wl, Some((0.0, 0.0)));
+        assert!((x3 - x0).abs() <= 0.01);
+        assert!((y3 - y0).abs() <= 0.01);
+        assert!((w3 - w0).abs() <= 0.01);
+        assert!((h3 - h0).abs() <= 0.01);
     }
 }

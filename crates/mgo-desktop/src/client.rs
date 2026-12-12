@@ -282,6 +282,18 @@ impl TileStore {
     pub fn all_session_ids(&self) -> Vec<Uuid> {
         self.tiles.values().filter_map(|t| t.session_id).collect()
     }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_tile(
+        &mut self,
+        descriptor: DeviceDescriptor,
+        input_tx: Option<mpsc::UnboundedSender<WsClientMessage>>,
+    ) {
+        let id = descriptor.id.clone();
+        let mut entry = TileEntry::new(descriptor);
+        entry.input_tx = input_tx;
+        self.tiles.insert(id, entry);
+    }
 }
 
 enum ClientCommand {
@@ -315,6 +327,7 @@ pub struct DaemonClientHandle {
     pub base_url: String,
     pub store: Arc<Mutex<TileStore>>,
     cmd_tx: mpsc::UnboundedSender<ClientCommand>,
+    wake: WakeCallback,
 }
 
 pub fn should_mirror_device(dev: &DeviceDescriptor, include_local_desktop: bool) -> bool {
@@ -396,13 +409,25 @@ impl DaemonClientHandle {
             approval_poll_interval,
             include_local_desktop,
             verbose_telemetry,
-            wake,
+            Arc::clone(&wake),
         ));
 
         Self {
             base_url,
             store,
             cmd_tx,
+            wake,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(wake: WakeCallback) -> Self {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        Self {
+            base_url: "http://127.0.0.1:0".to_string(),
+            store: Arc::new(Mutex::new(TileStore::default())),
+            cmd_tx,
+            wake,
         }
     }
 
@@ -433,8 +458,9 @@ impl DaemonClientHandle {
             .prune_expired_input_errors(now)
     }
 
-    /// Records a local transient input-delivery error (e.g. click attempted while stream WS is
-    /// still reconnecting) so the user receives immediate visual feedback.
+    /// Records a local transient input-delivery error (e.g. click/key/paste attempted while stream
+    /// WS is still reconnecting, or empty/unavailable host clipboard) and immediately wakes the UI
+    /// event loop so the user receives crisp visual toast feedback.
     pub fn record_local_input_error(
         &self,
         device_id: &str,
@@ -450,11 +476,14 @@ impl DaemonClientHandle {
             received_at_ms: now,
             expires_at_ms: now.saturating_add(INPUT_ERROR_TTL_MS),
         };
-        let _ = self
+        let changed = self
             .store
             .lock()
             .expect("tile store lock")
             .set_input_error(device_id, Some(notice));
+        if changed {
+            (self.wake)();
+        }
     }
 
     pub fn daemon_connected(&self) -> bool {
