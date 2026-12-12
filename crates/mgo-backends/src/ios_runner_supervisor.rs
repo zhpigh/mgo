@@ -62,7 +62,7 @@ pub const IOS_RUNNER_SCHEME: &str = "MgoRunnerUITests";
 pub const IOS_RUNNER_ONLY_TESTING: &str =
     "MgoRunnerUITests/MgoRunnerServerTests/testRunMgoControlServer";
 /// Fingerprint file stored inside the DerivedData cache dir to detect `ios-runner/` source updates.
-pub const SOURCE_FINGERPRINT_FILE: &str = ".mgo-runner-source.sha256";
+pub const SOURCE_FINGERPRINT_FILE: &str = ".mgo-runner-source.hash";
 
 /// Default maximum consecutive transient launch failures before long cooldown (prevents spin loops).
 pub const DEFAULT_SUPERVISOR_MAX_FAST_ATTEMPTS: u32 = 4;
@@ -269,22 +269,98 @@ pub fn find_ios_runner_project() -> Option<PathBuf> {
     )
 }
 
-/// Computes a deterministic SHA-256 fingerprint over the key `ios-runner` source files so
-/// edits to `MgoRunnerServer.swift` or `project.pbxproj` automatically trigger a one-time rebuild.
+const MAX_RUNNER_SOURCE_HASH_DEPTH: usize = 16;
+
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn is_regular_non_symlink_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+fn collect_source_files_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > MAX_RUNNER_SOURCE_HASH_DEPTH || !is_regular_non_symlink_dir(dir) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name.starts_with('.')
+        {
+            continue;
+        }
+        if ft.is_dir() {
+            collect_source_files_recursive(&path, depth + 1, out);
+        } else if ft.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+/// Computes a deterministic SHA-256 content hash over all `ios-runner/` source files
+/// (`project.yml`, `project.pbxproj`, `MgoHostApp/**`, `MgoRunnerUITests/**`) so any edit to
+/// `MgoRunnerServer.swift`, `MgoHostApp/Info.plist`, `project.yml`, or `project.pbxproj`
+/// automatically invalidates the cached `.xctestrun` and triggers a clean rebuild.
+///
+/// Strictly skips all symlinks and caps directory traversal depth (`MAX_RUNNER_SOURCE_HASH_DEPTH`)
+/// to prevent symlink escape outside `ios-runner/` or symlink-cycle stack overflows.
 pub fn compute_ios_runner_source_fingerprint(project_path: &Path) -> Option<String> {
     let runner_dir = project_path.parent()?;
-    let files = [
-        runner_dir
-            .join("MgoRunnerUITests")
-            .join("MgoRunnerServer.swift"),
-        runner_dir.join("MgoHostApp").join("MgoHostApp.swift"),
-        project_path.join("project.pbxproj"),
-    ];
+    let mut files: Vec<PathBuf> = Vec::new();
+
+    let project_yml = runner_dir.join("project.yml");
+    if is_regular_non_symlink_file(&project_yml) {
+        files.push(project_yml);
+    }
+    if is_regular_non_symlink_dir(project_path) {
+        let pbxproj = project_path.join("project.pbxproj");
+        if is_regular_non_symlink_file(&pbxproj) {
+            files.push(pbxproj);
+        }
+    }
+    collect_source_files_recursive(&runner_dir.join("MgoHostApp"), 0, &mut files);
+    collect_source_files_recursive(&runner_dir.join("MgoRunnerUITests"), 0, &mut files);
+
+    if files.is_empty() {
+        return None;
+    }
+
+    let mut normalized: Vec<(String, PathBuf)> = files
+        .into_iter()
+        .map(|p| {
+            let rel = p.strip_prefix(runner_dir).unwrap_or(&p);
+            let rel_key = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            (rel_key, p)
+        })
+        .collect();
+    normalized.sort_by(|a, b| a.0.cmp(&b.0));
+    normalized.dedup_by(|a, b| a.0 == b.0);
+
     let mut combined = Vec::new();
-    for file in &files {
+    for (rel_key, file) in &normalized {
         let bytes = std::fs::read(file).ok()?;
-        combined.extend_from_slice(file.file_name()?.to_string_lossy().as_bytes());
-        combined.push(b':');
+        combined.extend_from_slice(rel_key.as_bytes());
+        combined.push(0);
+        combined.extend_from_slice(bytes.len().to_string().as_bytes());
+        combined.push(0);
         combined.extend_from_slice(&bytes);
         combined.push(b'\n');
     }
@@ -293,18 +369,21 @@ pub fn compute_ios_runner_source_fingerprint(project_path: &Path) -> Option<Stri
 
 /// Checks whether a cached `.xctestrun` is still fresh with respect to `project_path` sources.
 ///
-/// If `project_path` is absent (e.g. standalone app bundle) or no fingerprint file was written
-/// (e.g. user manually prebuilt the cache), treats the existing `.xctestrun` as valid and usable.
+/// - When `project_path` is `None` (standalone packaged binary with no `ios-runner/` source dir),
+///   returns `true` so any prebuilt cached `.xctestrun` is reused.
+/// - When `project_path` is present and readable, ONLY returns `true` if `.mgo-runner-source.hash`
+///   exists inside `cache_dir` and matches the current source hash; missing or mismatched stamps
+///   invalidate the cache so `xcodebuild build-for-testing` refreshes the bundle automatically.
 pub fn is_cached_xctestrun_fresh(cache_dir: &Path, project_path: Option<&Path>) -> bool {
     let Some(project) = project_path else {
         return true;
     };
-    let fp_path = cache_dir.join(SOURCE_FINGERPRINT_FILE);
-    let Ok(stored) = std::fs::read_to_string(&fp_path) else {
-        return true;
-    };
     let Some(current) = compute_ios_runner_source_fingerprint(project) else {
         return true;
+    };
+    let fp_path = cache_dir.join(SOURCE_FINGERPRINT_FILE);
+    let Ok(stored) = std::fs::read_to_string(&fp_path) else {
+        return false;
     };
     stored.trim() == current
 }
@@ -1853,6 +1932,128 @@ mod tests {
         let dev = products.join("MgoRunnerUITests_iphoneos26.2-arm64.xctestrun");
         std::fs::write(&dev, b"dev").unwrap();
         assert_eq!(find_cached_xctestrun(&tmp), Some(dev));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn xctestrun_cache_invalidates_on_source_or_plist_changes_and_reuses_when_unchanged() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mgo-source-hash-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let runner_dir = tmp.join("ios-runner");
+        let project_path = runner_dir.join("MgoIosRunner.xcodeproj");
+        let host_dir = runner_dir.join("MgoHostApp");
+        let tests_dir = runner_dir.join("MgoRunnerUITests");
+        let cache_dir = tmp.join("cache-dd");
+        std::fs::create_dir_all(&project_path).unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+        std::fs::create_dir_all(&tests_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        std::fs::write(runner_dir.join("project.yml"), b"name: MgoIosRunner\n").unwrap();
+        std::fs::write(project_path.join("project.pbxproj"), b"// pbx").unwrap();
+        std::fs::write(host_dir.join("MgoHostApp.swift"), b"import UIKit\n").unwrap();
+        std::fs::write(
+            host_dir.join("Info.plist"),
+            b"<plist><dict><key>CFBundleVersion</key><string>1</string></dict></plist>",
+        )
+        .unwrap();
+        std::fs::write(tests_dir.join("MgoRunnerServer.swift"), b"// v1\n").unwrap();
+
+        // 1. Standalone binary (no ios-runner sources on disk) still reuses cached .xctestrun.
+        assert!(is_cached_xctestrun_fresh(&cache_dir, None));
+
+        // 2. When sources exist on disk, missing stamp file MUST invalidate stale cache!
+        assert!(!is_cached_xctestrun_fresh(&cache_dir, Some(&project_path)));
+
+        // 3. Writing the matching hash stamp marks the cache fresh & reusable.
+        let hash_v1 = compute_ios_runner_source_fingerprint(&project_path).expect("hash v1");
+        std::fs::write(cache_dir.join(SOURCE_FINGERPRINT_FILE), &hash_v1).unwrap();
+        assert!(is_cached_xctestrun_fresh(&cache_dir, Some(&project_path)));
+
+        // 4. Editing MgoHostApp/Info.plist (e.g. adding UILaunchScreen) invalidates the cache.
+        std::fs::write(
+            host_dir.join("Info.plist"),
+            b"<plist><dict><key>UILaunchScreen</key><dict/></dict></plist>",
+        )
+        .unwrap();
+        let hash_v2 = compute_ios_runner_source_fingerprint(&project_path).expect("hash v2");
+        assert_ne!(hash_v1, hash_v2);
+        assert!(!is_cached_xctestrun_fresh(&cache_dir, Some(&project_path)));
+
+        // Updating the stamp restores freshness; editing MgoRunnerServer.swift invalidates again.
+        std::fs::write(cache_dir.join(SOURCE_FINGERPRINT_FILE), &hash_v2).unwrap();
+        assert!(is_cached_xctestrun_fresh(&cache_dir, Some(&project_path)));
+
+        std::fs::write(tests_dir.join("MgoRunnerServer.swift"), b"// v2\n").unwrap();
+        assert!(!is_cached_xctestrun_fresh(&cache_dir, Some(&project_path)));
+
+        // Editing project.yml also invalidates after updating stamp.
+        let hash_v3 = compute_ios_runner_source_fingerprint(&project_path).expect("hash v3");
+        std::fs::write(cache_dir.join(SOURCE_FINGERPRINT_FILE), &hash_v3).unwrap();
+        assert!(is_cached_xctestrun_fresh(&cache_dir, Some(&project_path)));
+        std::fs::write(
+            runner_dir.join("project.yml"),
+            b"name: MgoIosRunner\n# changed\n",
+        )
+        .unwrap();
+        assert!(!is_cached_xctestrun_fresh(&cache_dir, Some(&project_path)));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn xctestrun_source_hash_skips_symlinks_and_caps_recursion_depth() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mgo-source-hash-symlink-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let runner_dir = tmp.join("ios-runner");
+        let project_path = runner_dir.join("MgoIosRunner.xcodeproj");
+        let host_dir = runner_dir.join("MgoHostApp");
+        let tests_dir = runner_dir.join("MgoRunnerUITests");
+        let outside_file = tmp.join("outside-secret.txt");
+        std::fs::create_dir_all(&project_path).unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+        std::fs::create_dir_all(&tests_dir).unwrap();
+        std::fs::write(&outside_file, b"must-never-be-hashed").unwrap();
+        std::fs::write(runner_dir.join("project.yml"), b"name: MgoIosRunner\n").unwrap();
+        std::fs::write(project_path.join("project.pbxproj"), b"// pbx").unwrap();
+        std::fs::write(host_dir.join("MgoHostApp.swift"), b"import UIKit\n").unwrap();
+        std::fs::write(tests_dir.join("MgoRunnerServer.swift"), b"// server\n").unwrap();
+
+        let baseline = compute_ios_runner_source_fingerprint(&project_path).expect("baseline hash");
+
+        // Symlinks to outside files and cyclic directory symlinks MUST be skipped cleanly without
+        // traversing outside `runner_dir` or overflowing the stack.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_file, host_dir.join("escape.swift")).unwrap();
+            std::os::unix::fs::symlink(&host_dir, host_dir.join("loop")).unwrap();
+            std::os::unix::fs::symlink(&runner_dir, tests_dir.join("parent_loop")).unwrap();
+            let after_symlinks =
+                compute_ios_runner_source_fingerprint(&project_path).expect("hash with symlinks");
+            assert_eq!(
+                baseline, after_symlinks,
+                "symlinks (including cycles and external targets) must not affect source hash"
+            );
+        }
+
+        // Files nested deeper than `MAX_RUNNER_SOURCE_HASH_DEPTH` are ignored safely.
+        let mut deep_dir = tests_dir.clone();
+        for i in 0..=(MAX_RUNNER_SOURCE_HASH_DEPTH + 2) {
+            deep_dir = deep_dir.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep_dir).unwrap();
+        std::fs::write(deep_dir.join("too_deep.swift"), b"// beyond cap").unwrap();
+        let after_deep =
+            compute_ios_runner_source_fingerprint(&project_path).expect("hash with deep dir");
+        assert_eq!(
+            baseline, after_deep,
+            "files beyond MAX_RUNNER_SOURCE_HASH_DEPTH must be skipped safely"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

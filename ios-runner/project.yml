@@ -21,6 +21,8 @@ targets:
           - Info.plist
     info:
       path: MgoHostApp/Info.plist
+      properties:
+        UILaunchScreen: {}
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(MGO_HOST_BUNDLE_ID)

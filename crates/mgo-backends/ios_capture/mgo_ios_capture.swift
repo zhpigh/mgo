@@ -63,22 +63,22 @@ private func cleanShutdown(code: Int32 = 0) -> Never {
 }
 
 private func writeFrame(kind: UInt8, width: UInt32, height: UInt32, timestampMs: UInt64, payload: Data) {
-    var header = Data(capacity: 21)
-    header.append(kind)
+    var packet = Data(capacity: 21 + payload.count)
+    packet.append(kind)
     var wBE = width.bigEndian
     var hBE = height.bigEndian
     var tsBE = timestampMs.bigEndian
     var lenBE = UInt32(payload.count).bigEndian
-    withUnsafeBytes(of: &wBE) { header.append(contentsOf: $0) }
-    withUnsafeBytes(of: &hBE) { header.append(contentsOf: $0) }
-    withUnsafeBytes(of: &tsBE) { header.append(contentsOf: $0) }
-    withUnsafeBytes(of: &lenBE) { header.append(contentsOf: $0) }
+    withUnsafeBytes(of: &wBE) { packet.append(contentsOf: $0) }
+    withUnsafeBytes(of: &hBE) { packet.append(contentsOf: $0) }
+    withUnsafeBytes(of: &tsBE) { packet.append(contentsOf: $0) }
+    withUnsafeBytes(of: &lenBE) { packet.append(contentsOf: $0) }
+    packet.append(payload)
 
     stdoutLock.lock()
     var writeFailed = false
     do {
-        try stdoutHandle.write(contentsOf: header)
-        try stdoutHandle.write(contentsOf: payload)
+        try stdoutHandle.write(contentsOf: packet)
     } catch {
         writeFailed = true
     }
@@ -812,13 +812,61 @@ do {
 let output = AVCaptureVideoDataOutput()
 output.alwaysDiscardsLateVideoFrames = true
 private let runner = CaptureRunner(oncePng: oncePng, maxFps: maxFps, startupTimeoutSec: resolvedStartupTimeout)
-let captureQueue = DispatchQueue(label: "com.mgo.ioscapture.video")
+let captureQueue = DispatchQueue(label: "com.mgo.ioscapture.video", qos: .userInteractive)
 output.setSampleBufferDelegate(runner, queue: captureQueue)
 guard session.canAddOutput(output) else {
     fputs("mgo-ios-capture: cannot add AVCaptureVideoDataOutput\n", stderr)
     exit(5)
 }
 session.addOutput(output)
+
+// Prefer highest native capture frame rate up to `maxFps` (typically 60fps) when CoreMediaIO
+// exposes configurable frame rate ranges, so iPhone screen capture never caps at 15-30fps.
+if !oncePng {
+    let ranges = device.activeFormat.videoSupportedFrameRateRanges
+    if let bestRange = ranges.max(by: { $0.maxFrameRate < $1.maxFrameRate }),
+       bestRange.maxFrameRate >= 30.0
+    {
+        let minDur = bestRange.minFrameDuration
+        let maxDur = bestRange.maxFrameDuration
+        let desiredFps = min(maxFps, bestRange.maxFrameRate)
+        if desiredFps >= bestRange.minFrameRate,
+           desiredFps > 0,
+           minDur.isValid && minDur.isNumeric,
+           maxDur.isValid && maxDur.isNumeric,
+           CMTimeCompare(minDur, maxDur) <= 0
+        {
+            // Use `bestRange.minFrameDuration` directly when targeting max frame rate so
+            // fractional hardware rates like 59.94fps (`1001/60000`) never round below
+            // `minFrameDuration` and trigger an uncaught Obj-C `NSInvalidArgumentException`.
+            let targetDuration: CMTime
+            if desiredFps + 0.001 >= bestRange.maxFrameRate {
+                targetDuration = minDur
+            } else {
+                let computed = CMTimeMakeWithSeconds(1.0 / desiredFps, preferredTimescale: 60000)
+                if computed.isValid && computed.isNumeric {
+                    targetDuration = CMTimeMinimum(CMTimeMaximum(computed, minDur), maxDur)
+                } else {
+                    targetDuration = minDur
+                }
+            }
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                let currentMax = device.activeVideoMaxFrameDuration
+                if currentMax.isValid && currentMax.isNumeric && CMTimeCompare(targetDuration, currentMax) > 0 {
+                    device.activeVideoMaxFrameDuration = targetDuration
+                    device.activeVideoMinFrameDuration = targetDuration
+                } else {
+                    device.activeVideoMinFrameDuration = targetDuration
+                    device.activeVideoMaxFrameDuration = targetDuration
+                }
+            } catch {
+                // Muxed CoreMediaIO iOS screen devices may manage cadence automatically; continue cleanly.
+            }
+        }
+    }
+}
 
 // Forward iPhone USB muxed CoreMediaIO audio to Mac default speakers during live streaming
 // so iOS "系统捕捉" audio routing is audible instead of silently dropped.
