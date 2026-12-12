@@ -1228,10 +1228,13 @@ pub fn build_local_readiness_report(
                 has_scrcpy_server: android.scrcpy_server_path.is_some(),
                 inject_events_denied: detail_denied
                     || probe.as_ref().is_some_and(|p| p.inject_events_denied),
-                awake: probe.as_ref().and_then(|p| p.awake),
-                control_verified: probe
-                    .as_ref()
-                    .is_some_and(|p| p.stream_active && !p.inject_events_denied),
+                awake: (dev.state == ConnectionState::Ready)
+                    .then(|| probe.as_ref().and_then(|p| p.awake))
+                    .flatten(),
+                control_verified: dev.state == ConnectionState::Ready
+                    && probe
+                        .as_ref()
+                        .is_some_and(|p| p.stream_active && !p.inject_events_denied),
                 is_mock: dev.is_mock,
             },
             None,
@@ -1242,10 +1245,16 @@ pub fn build_local_readiness_report(
     for dev in ios_devs {
         let udid = dev.id.strip_prefix("ios:").unwrap_or(&dev.id);
         let probe = mgo_backends::ios::cached_ios_probe(udid);
-        let runner_connected = probe
-            .as_ref()
-            .map(|p| p.runner_connected)
-            .unwrap_or(dev.state == ConnectionState::Ready && dev.capabilities.touch);
+        let is_offline = dev.state == ConnectionState::Offline;
+        let is_unauth = dev.state == ConnectionState::Unauthorized;
+        let runner_connected = if is_offline || is_unauth || !dev.capabilities.touch {
+            false
+        } else {
+            probe
+                .as_ref()
+                .map(|p| p.runner_connected)
+                .unwrap_or(dev.state == ConnectionState::Ready)
+        };
         devices.push(evaluate_ios_dynamic_readiness(
             &IosHostProbeInput {
                 device_id: dev.id.clone(),
@@ -1253,23 +1262,29 @@ pub fn build_local_readiness_report(
                 udid: udid.to_string(),
                 model_code: probe.as_ref().and_then(|p| p.model_code.clone()),
                 os_version: probe.as_ref().and_then(|p| p.os_version.clone()),
-                usb_attached: probe
-                    .as_ref()
-                    .map(|p| p.usb_attached)
-                    .unwrap_or(dev.state != ConnectionState::Offline),
-                available: probe
-                    .as_ref()
-                    .map(|p| p.available)
-                    .unwrap_or(dev.state != ConnectionState::Offline),
+                usb_attached: if is_offline {
+                    false
+                } else {
+                    probe.as_ref().map(|p| p.usb_attached).unwrap_or(true)
+                },
+                available: if is_offline {
+                    false
+                } else {
+                    probe.as_ref().map(|p| p.available).unwrap_or(true)
+                },
                 has_capture_toolchain: probe
                     .as_ref()
                     .map(|p| p.has_capture_toolchain)
                     .unwrap_or(dev.capabilities.video_stream),
                 runner_connected,
-                supervisor_diagnostic: probe
-                    .as_ref()
-                    .and_then(|p| p.supervisor_diagnostic.clone())
-                    .or_else(|| (!runner_connected).then(|| dev.detail.clone()).flatten()),
+                supervisor_diagnostic: if is_offline {
+                    dev.detail.clone()
+                } else {
+                    probe
+                        .as_ref()
+                        .and_then(|p| p.supervisor_diagnostic.clone())
+                        .or_else(|| (!runner_connected).then(|| dev.detail.clone()).flatten())
+                },
                 xcdevice_busy_note: probe.as_ref().and_then(|p| p.xcdevice_busy_note.clone()),
                 conflict_apps: probe
                     .as_ref()

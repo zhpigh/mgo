@@ -1,6 +1,6 @@
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{OriginalUri, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, OriginalUri, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{delete, get, post};
@@ -162,6 +162,9 @@ pub const DEFAULT_READINESS_CACHE_TTL_MS: u64 = 1_500;
 const MAX_READINESS_TRACKED_DEVICES: usize = 128;
 /// Maximum payload bytes accepted by `POST /api/v2/readiness/{device_id}/account-binding`.
 const MAX_ACCOUNT_BINDING_PAYLOAD_BYTES: usize = 4 * 1024;
+/// Route-level Axum body limit (64 KiB) on readiness write endpoints so oversized HTTP bodies
+/// are rejected before buffering/JSON parsing.
+const READINESS_ROUTE_BODY_LIMIT_BYTES: usize = 64 * 1024;
 
 #[cfg(target_os = "macos")]
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -188,6 +191,12 @@ struct StoredMobileSync {
     synced_at: Instant,
 }
 
+#[derive(Debug, Clone)]
+struct StoredAccountSlot {
+    slot: DeviceAccountSlot,
+    updated_at: Instant,
+}
+
 type ReadinessFleetCache = Arc<tokio::sync::RwLock<Option<(Instant, Vec<DeviceDescriptor>)>>>;
 
 /// Alias for [`AppState`] representing the full daemon runtime state.
@@ -211,7 +220,7 @@ pub struct AppState {
     readiness_cache_ttl: Duration,
     mobile_readiness_sync: Arc<Mutex<HashMap<String, StoredMobileSync>>>,
     mobile_sync_ttl: Duration,
-    account_slots: Arc<Mutex<HashMap<String, DeviceAccountSlot>>>,
+    account_slots: Arc<Mutex<HashMap<String, StoredAccountSlot>>>,
     last_discovered_device_ids: Arc<Mutex<HashSet<String>>>,
     state_events_tx: broadcast::Sender<String>,
     shutdown_tx: Arc<watch::Sender<bool>>,
@@ -834,11 +843,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v2/readiness/accounts", get(get_readiness_accounts))
         .route(
             "/api/v2/readiness/{device_id}/mobile-sync",
-            post(post_mobile_readiness_sync),
+            post(post_mobile_readiness_sync)
+                .layer(DefaultBodyLimit::max(READINESS_ROUTE_BODY_LIMIT_BYTES)),
         )
         .route(
             "/api/v2/readiness/{device_id}/account-binding",
-            post(post_account_binding),
+            post(post_account_binding)
+                .layer(DefaultBodyLimit::max(READINESS_ROUTE_BODY_LIMIT_BYTES)),
         )
         .route("/api/v2/sessions", post(create_session).get(list_sessions))
         .route(
@@ -1212,11 +1223,12 @@ impl AppState {
     }
 
     fn get_account_slot_cloned(&self, isolation_key: &str) -> Option<DeviceAccountSlot> {
+        let now = now_ms();
         self.account_slots
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(isolation_key)
-            .cloned()
+            .map(|s| s.slot.with_resolved_expiry(now))
     }
 
     /// Returns live or cached device descriptors for `/api/v2/readiness` without blocking
@@ -1299,13 +1311,16 @@ impl AppState {
                 });
                 let inject_denied =
                     detail_denied || probe.as_ref().is_some_and(|p| p.inject_events_denied);
-                let control_verified = if dev.is_mock {
-                    dev.state == ConnectionState::Ready && dev.capabilities.touch && !inject_denied
-                } else {
-                    probe
-                        .as_ref()
-                        .is_some_and(|p| p.stream_active && !p.inject_events_denied)
-                };
+                let is_ready = dev.state == ConnectionState::Ready;
+                let control_verified = is_ready
+                    && !inject_denied
+                    && if dev.is_mock {
+                        dev.capabilities.touch
+                    } else {
+                        probe
+                            .as_ref()
+                            .is_some_and(|p| p.stream_active && !p.inject_events_denied)
+                    };
                 evaluate_android_dynamic_readiness(
                     &AndroidHostProbeInput {
                         device_id: dev.id.clone(),
@@ -1327,7 +1342,9 @@ impl AppState {
                         os_version: probe.as_ref().and_then(|p| p.os_version.clone()),
                         has_scrcpy_server: has_scrcpy,
                         inject_events_denied: inject_denied,
-                        awake: probe.as_ref().and_then(|p| p.awake),
+                        awake: is_ready
+                            .then(|| probe.as_ref().and_then(|p| p.awake))
+                            .flatten(),
                         control_verified,
                         is_mock: dev.is_mock,
                     },
@@ -1342,28 +1359,42 @@ impl AppState {
                 let isolation_key = ios_account_isolation_key(udid);
                 let slot = self.get_account_slot_cloned(&isolation_key);
 
-                let usb_attached = probe
-                    .as_ref()
-                    .map(|p| p.usb_attached)
-                    .unwrap_or(dev.state != ConnectionState::Offline);
-                let available = probe
-                    .as_ref()
-                    .map(|p| p.available)
-                    .unwrap_or(dev.state != ConnectionState::Offline);
-                let runner_connected = probe
-                    .as_ref()
-                    .map(|p| p.runner_connected)
-                    .unwrap_or(dev.state == ConnectionState::Ready && dev.capabilities.touch);
-                let supervisor_diagnostic = probe
-                    .as_ref()
-                    .and_then(|p| p.supervisor_diagnostic.clone())
-                    .or_else(|| {
-                        if !runner_connected {
-                            dev.detail.clone()
-                        } else {
-                            None
-                        }
-                    });
+                // Strict Offline/Unauthorized guard: NEVER let stale cached probes or mobile-sync
+                // override an Offline/Unauthorized descriptor into fake-green Ready!
+                let is_offline = dev.state == ConnectionState::Offline;
+                let is_unauth = dev.state == ConnectionState::Unauthorized;
+                let usb_attached = if is_offline {
+                    false
+                } else {
+                    probe.as_ref().map(|p| p.usb_attached).unwrap_or(true)
+                };
+                let available = if is_offline {
+                    false
+                } else {
+                    probe.as_ref().map(|p| p.available).unwrap_or(true)
+                };
+                let runner_connected = if is_offline || is_unauth || !dev.capabilities.touch {
+                    false
+                } else {
+                    probe
+                        .as_ref()
+                        .map(|p| p.runner_connected)
+                        .unwrap_or(dev.state == ConnectionState::Ready)
+                };
+                let supervisor_diagnostic = if is_offline {
+                    dev.detail.clone()
+                } else {
+                    probe
+                        .as_ref()
+                        .and_then(|p| p.supervisor_diagnostic.clone())
+                        .or_else(|| {
+                            if !runner_connected {
+                                dev.detail.clone()
+                            } else {
+                                None
+                            }
+                        })
+                };
                 evaluate_ios_dynamic_readiness(
                     &IosHostProbeInput {
                         device_id: dev.id.clone(),
@@ -1475,18 +1506,19 @@ impl AppState {
                 self.evaluate_device_readiness(dev, sync.as_ref())
             })
             .collect();
+        let now = now_ms();
         let extra_slots: Vec<DeviceAccountSlot> = self
             .account_slots
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .values()
-            .cloned()
+            .map(|s| s.slot.with_resolved_expiry(now))
             .collect();
         FleetReadinessReport::from_devices(
             self.node_info.node_id.clone(),
             self.node_info.node_name.clone(),
             self.node_info.platform,
-            now_ms(),
+            now,
             self.node_info.is_mock,
             summaries,
             extra_slots,
@@ -1629,11 +1661,14 @@ async fn post_mobile_readiness_sync(
 
 async fn get_readiness_accounts(State(st): State<AppState>) -> Json<AccountSlotsResponse> {
     let devices = st.devices_for_readiness(false).await;
-    let bound_map = st
+    let now = now_ms();
+    let bound_map: HashMap<String, DeviceAccountSlot> = st
         .account_slots
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .clone();
+        .iter()
+        .map(|(k, v)| (k.clone(), v.slot.with_resolved_expiry(now)))
+        .collect();
 
     let mut accounts = Vec::new();
     let mut seen = HashSet::new();
@@ -1738,6 +1773,7 @@ async fn post_account_binding(
             None if bound_account_label.is_some() => AccountSlotStatus::SignedIn,
             None => AccountSlotStatus::Unbound,
         };
+        let now = now_ms();
         let slot = DeviceAccountSlot {
             required: is_ios,
             isolation_key: isolation_key.clone(),
@@ -1745,17 +1781,61 @@ async fn post_account_binding(
             team_id,
             expires_at_ms: req.expires_at_ms,
             status,
-        };
+        }
+        .with_resolved_expiry(now);
+        let active_keys: HashSet<String> = st
+            .last_discovered_device_ids
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|id| {
+                if id.starts_with("ios:") {
+                    ios_account_isolation_key(id)
+                } else {
+                    id.clone()
+                }
+            })
+            .collect();
         let mut map = st.account_slots.lock().unwrap_or_else(|p| p.into_inner());
         if !map.contains_key(&isolation_key) && map.len() >= MAX_READINESS_TRACKED_DEVICES {
-            return err_resp(
-                ErrorCode::InvalidInput,
-                format!(
-                    "account slot registry reached maximum {MAX_READINESS_TRACKED_DEVICES} entries"
-                ),
-            );
+            // Bounded stale-slot eviction: prefer oldest stale/unbound/expired non-active slot,
+            // then oldest non-active slot, then overall oldest slot so historical devices never
+            // permanently wedge the registry.
+            let evict_key = map
+                .iter()
+                .filter(|(k, v)| {
+                    !active_keys.contains(*k)
+                        && matches!(
+                            v.slot.resolve_status_at(now),
+                            AccountSlotStatus::Unbound
+                                | AccountSlotStatus::NotRequired
+                                | AccountSlotStatus::Expired
+                        )
+                })
+                .min_by_key(|(_, v)| v.updated_at)
+                .map(|(k, _)| k.clone())
+                .or_else(|| {
+                    map.iter()
+                        .filter(|(k, _)| !active_keys.contains(*k))
+                        .min_by_key(|(_, v)| v.updated_at)
+                        .map(|(k, _)| k.clone())
+                })
+                .or_else(|| {
+                    map.iter()
+                        .min_by_key(|(_, v)| v.updated_at)
+                        .map(|(k, _)| k.clone())
+                });
+            if let Some(key) = evict_key {
+                map.remove(&key);
+            }
         }
-        map.insert(isolation_key.clone(), slot.clone());
+        map.insert(
+            isolation_key.clone(),
+            StoredAccountSlot {
+                slot: slot.clone(),
+                updated_at: Instant::now(),
+            },
+        );
         slot
     };
 
@@ -6184,6 +6264,214 @@ mod tests {
             .unwrap();
         assert!(!audit_text.contains("a@example.com"));
         assert!(!audit_text.contains("b@example.com"));
+
+        // 7. Strict Offline guard: an Offline iPhone receiving an all-green mobile-sync POST
+        //    (even with a warm IOS_PROBE_CACHE reporting runner_connected=true) MUST NEVER report Ready!
+        let offline_udid = "00008101-OFFLINE-GUARD-0001";
+        mgo_backends::ios::record_ios_probe_snapshot(mgo_backends::ios::IosProbeSnapshot {
+            udid: offline_udid.into(),
+            name: "Offline iPhone".into(),
+            model_code: Some("iPhone13,3".into()),
+            os_version: Some("18.3.1".into()),
+            device_class: Some("iPhone".into()),
+            usb_attached: true,
+            available: true,
+            has_capture_toolchain: true,
+            runner_connected: true,
+            supervisor_diagnostic: None,
+            xcdevice_busy_note: None,
+            conflict_apps: vec![],
+            updated_at_ms: now_ms(),
+        });
+        let offline_sync = MobileReadinessReport {
+            device_id: format!("ios:{offline_udid}"),
+            platform: Platform::Ios,
+            app_version: Some("0.2.0".into()),
+            os_version: Some("18.3.1".into()),
+            manufacturer: Some("Apple".into()),
+            brand: Some("Apple".into()),
+            model: Some("iPhone13,3".into()),
+            reported_at_ms: now_ms(),
+            checks: vec![
+                MobileCheckItem {
+                    id: "ios_trust_computer".into(),
+                    title: "信任此电脑".into(),
+                    status: StepStatus::Completed,
+                    required: true,
+                    detail: None,
+                },
+                MobileCheckItem {
+                    id: "ios_developer_mode".into(),
+                    title: "开发者模式".into(),
+                    status: StepStatus::Completed,
+                    required: true,
+                    detail: None,
+                },
+                MobileCheckItem {
+                    id: "ios_trust_profile".into(),
+                    title: "信任开发证书".into(),
+                    status: StepStatus::Completed,
+                    required: true,
+                    detail: None,
+                },
+                MobileCheckItem {
+                    id: "ios_ui_automation".into(),
+                    title: "UI 自动化".into(),
+                    status: StepStatus::Completed,
+                    required: true,
+                    detail: None,
+                },
+                MobileCheckItem {
+                    id: "ios_local_network".into(),
+                    title: "本地网络".into(),
+                    status: StepStatus::Completed,
+                    required: true,
+                    detail: None,
+                },
+            ],
+        };
+        let offline_sync_resp: MobileSyncResponse = client
+            .post(format!(
+                "{base}/api/v2/readiness/ios:{offline_udid}/mobile-sync"
+            ))
+            .json(&offline_sync)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(offline_sync_resp.synced);
+        assert!(
+            !offline_sync_resp.device.all_ready,
+            "Offline iPhone must NEVER report all_ready=true even after all-green mobile-sync"
+        );
+        assert_eq!(
+            offline_sync_resp.device.overall_status,
+            OverallReadinessStatus::Offline
+        );
+        let offline_usb = offline_sync_resp
+            .device
+            .host_checks
+            .iter()
+            .find(|s| s.id == "usb_connected")
+            .unwrap();
+        assert_ne!(offline_usb.status, StepStatus::Completed);
+        let offline_e2e = offline_sync_resp
+            .device
+            .host_checks
+            .iter()
+            .find(|s| s.id == "e2e_control_verified")
+            .unwrap();
+        assert_ne!(offline_e2e.status, StepStatus::Completed);
+        mgo_backends::ios::evict_ios_probe_snapshots([offline_udid]);
+
+        // 8. Account slot expires_at_ms enforcement (Expired & ExpiringSoon) + bounded stale eviction
+        let past_ms = now_ms().saturating_sub(60_000);
+        let exp_slot: DeviceAccountSlot = client
+            .post(format!(
+                "{base}/api/v2/readiness/ios:{ios_a_udid}/account-binding"
+            ))
+            .json(&serde_json::json!({
+                "bound_account_label": "a@example.com",
+                "team_id": "TEAMA11111",
+                "expires_at_ms": past_ms,
+                "status": "signed_in"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            exp_slot.status,
+            AccountSlotStatus::Expired,
+            "past expires_at_ms must immediately resolve to Expired"
+        );
+        let rep_exp: FleetReadinessReport = client
+            .get(format!("{base}/api/v2/readiness?refresh=true"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let iphone_a_exp = rep_exp
+            .devices
+            .iter()
+            .find(|d| d.device_id == format!("ios:{ios_a_udid}"))
+            .unwrap();
+        assert!(!iphone_a_exp.all_ready, "Expired slot must block Ready");
+        assert_eq!(iphone_a_exp.account_slot.status, AccountSlotStatus::Expired);
+
+        // ExpiringSoon within 48h window
+        let soon_ms = now_ms() + 12 * 3_600 * 1_000;
+        let soon_slot: DeviceAccountSlot = client
+            .post(format!(
+                "{base}/api/v2/readiness/ios:{ios_a_udid}/account-binding"
+            ))
+            .json(&serde_json::json!({
+                "bound_account_label": "a@example.com",
+                "team_id": "TEAMA11111",
+                "expires_at_ms": soon_ms,
+                "status": "signed_in"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(soon_slot.status, AccountSlotStatus::ExpiringSoon);
+
+        // Bounded stale eviction: binding >128 historical devices evicts oldest stale entries cleanly
+        for i in 0..(MAX_READINESS_TRACKED_DEVICES + 4) {
+            let r = client
+                .post(format!(
+                    "{base}/api/v2/readiness/ios:HIST-UDID-{i:04}/account-binding"
+                ))
+                .json(&serde_json::json!({
+                    "bound_account_label": format!("hist{i}@example.com"),
+                    "expires_at_ms": past_ms,
+                    "status": "signed_in"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                reqwest::StatusCode::OK,
+                "bounded stale eviction must prevent hard failure at slot {i}"
+            );
+        }
+        let all_slots: AccountSlotsResponse = client
+            .get(format!("{base}/api/v2/readiness/accounts"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(all_slots.accounts.len() <= MAX_READINESS_TRACKED_DEVICES + 2);
+        assert!(
+            all_slots
+                .accounts
+                .iter()
+                .any(|s| s.isolation_key == format!("ios:{ios_a_udid}")),
+            "active connected iPhone slot must be preserved while historical expired slots evict"
+        );
+
+        // 9. Route-level DefaultBodyLimit rejects >64 KiB body before buffering
+        let huge = client
+            .post(format!(
+                "{base}/api/v2/readiness/ios:{ios_a_udid}/account-binding"
+            ))
+            .body(vec![b'a'; READINESS_ROUTE_BODY_LIMIT_BYTES + 1024])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(huge.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
 
         daemon.shutdown().await;
     }

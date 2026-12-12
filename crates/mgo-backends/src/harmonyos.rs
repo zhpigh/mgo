@@ -116,6 +116,17 @@ pub fn record_harmony_probe_snapshot(snapshot: HarmonyProbeSnapshot) {
         .insert(key, snapshot);
 }
 
+/// Evicts disconnected targets from the cached HarmonyOS probe snapshot table.
+pub fn evict_harmony_probe_snapshots<'a>(targets: impl IntoIterator<Item = &'a str>) {
+    let mut cache = harmony_probe_cache()
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    for target in targets {
+        let key = target.strip_prefix("harmony:").unwrap_or(target);
+        cache.remove(key);
+    }
+}
+
 /// Structured node parsed from HarmonyOS `uitest dumpLayout` JSON.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HarmonyLayoutNode {
@@ -1144,6 +1155,7 @@ pub struct HarmonyOsBackend {
     display_corner_radii_cache: Arc<RwLock<HashMap<String, [f32; 4]>>>,
     pointer_starts: Mutex<HashMap<String, PointerDragStart>>,
     latencies: Arc<RwLock<HashMap<String, Arc<Mutex<LatencyTracker>>>>>,
+    last_discovered_targets: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl HarmonyOsBackend {
@@ -1164,6 +1176,7 @@ impl HarmonyOsBackend {
             display_corner_radii_cache: Arc::new(RwLock::new(HashMap::new())),
             pointer_starts: Mutex::new(HashMap::new()),
             latencies: Arc::new(RwLock::new(HashMap::new())),
+            last_discovered_targets: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -1426,11 +1439,40 @@ impl ControlBackend for HarmonyOsBackend {
 
     async fn discover(&self) -> Vec<DeviceDescriptor> {
         if self.hdc_bin.is_none() {
+            let prev: Vec<String> = {
+                let mut guard = self
+                    .last_discovered_targets
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                guard.drain().collect()
+            };
+            evict_harmony_probe_snapshots(prev.iter().map(String::as_str));
             return Vec::new();
         }
         let Ok(targets) = self.list_targets().await else {
+            let prev: Vec<String> = {
+                let mut guard = self
+                    .last_discovered_targets
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                guard.drain().collect()
+            };
+            evict_harmony_probe_snapshots(prev.iter().map(String::as_str));
             return Vec::new();
         };
+        let present_targets: std::collections::HashSet<String> =
+            targets.iter().map(|t| t.target.clone()).collect();
+        let disconnected_targets: Vec<String> = {
+            let mut guard = self
+                .last_discovered_targets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let gone: Vec<String> = guard.difference(&present_targets).cloned().collect();
+            *guard = present_targets;
+            gone
+        };
+        evict_harmony_probe_snapshots(disconnected_targets.iter().map(String::as_str));
+
         let ready_targets: std::collections::HashSet<&str> = targets
             .iter()
             .filter(|t| t.state == ConnectionState::Ready)

@@ -11,7 +11,7 @@
 //!   machine-readable remediation object (`ai_remediation`) that fails closed whenever
 //!   any required prerequisite is not `Green`.
 
-use crate::domain::{ConnectionState, Platform, TargetKind};
+use crate::domain::{ConnectionState, Platform, TargetKind, now_ms};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -820,6 +820,10 @@ pub const MAX_MOBILE_SYNC_PAYLOAD_BYTES: usize = 16 * 1024;
 /// Default TTL (ms) for synced mobile readiness reports before eviction.
 pub const DEFAULT_MOBILE_SYNC_TTL_MS: u64 = 60_000;
 
+/// Remaining validity window (48 hours) before an Apple ID signing slot enters `ExpiringSoon`,
+/// matching Apple's 7-day free personal development certificate renewal cycle.
+pub const ACCOUNT_SLOT_EXPIRING_SOON_WINDOW_MS: u64 = 48 * 3_600 * 1_000;
+
 fn default_dynamic_schema_version() -> u32 {
     DYNAMIC_READINESS_SCHEMA_VERSION
 }
@@ -1010,6 +1014,43 @@ impl DeviceAccountSlot {
             expires_at_ms,
             status,
         }
+    }
+
+    /// Evaluates the effective [`AccountSlotStatus`] at `current_ms` by strictly enforcing
+    /// `expires_at_ms`:
+    /// - `current_ms >= expires_at_ms` => [`AccountSlotStatus::Expired`] (NEVER green!)
+    /// - `expires_at_ms - current_ms <= 48h` => [`AccountSlotStatus::ExpiringSoon`]
+    /// - Otherwise preserves the active status (upgrading stale `ExpiringSoon` back to `SignedIn`
+    ///   if a fresh future expiry >48h was recorded).
+    pub fn resolve_status_at(&self, current_ms: u64) -> AccountSlotStatus {
+        if !self.required || self.status == AccountSlotStatus::NotRequired {
+            return AccountSlotStatus::NotRequired;
+        }
+        let Some(exp) = self.expires_at_ms else {
+            return self.status;
+        };
+        if current_ms >= exp {
+            return AccountSlotStatus::Expired;
+        }
+        match self.status {
+            AccountSlotStatus::SignedIn
+            | AccountSlotStatus::ExpiringSoon
+            | AccountSlotStatus::Expired => {
+                if exp.saturating_sub(current_ms) <= ACCOUNT_SLOT_EXPIRING_SOON_WINDOW_MS {
+                    AccountSlotStatus::ExpiringSoon
+                } else {
+                    AccountSlotStatus::SignedIn
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Returns a clone of this slot with `status` dynamically reconciled against `current_ms`.
+    pub fn with_resolved_expiry(&self, current_ms: u64) -> Self {
+        let mut cloned = self.clone();
+        cloned.status = self.resolve_status_at(current_ms);
+        cloned
     }
 }
 
@@ -2057,6 +2098,17 @@ pub fn evaluate_ios_dynamic_readiness(
     account_slot: Option<&DeviceAccountSlot>,
     mobile_sync: Option<&MobileReadinessReport>,
 ) -> DeviceReadinessSummary {
+    evaluate_ios_dynamic_readiness_at(input, account_slot, mobile_sync, now_ms())
+}
+
+/// Deterministic clock-injected variant of [`evaluate_ios_dynamic_readiness`] evaluating
+/// `DeviceAccountSlot.expires_at_ms` against `current_ms`.
+pub fn evaluate_ios_dynamic_readiness_at(
+    input: &IosHostProbeInput,
+    account_slot: Option<&DeviceAccountSlot>,
+    mobile_sync: Option<&MobileReadinessReport>,
+    current_ms: u64,
+) -> DeviceReadinessSummary {
     let os_version = input
         .os_version
         .clone()
@@ -2071,9 +2123,26 @@ pub fn evaluate_ios_dynamic_readiness(
         .map(classify_ios_supervisor_diagnostic);
 
     let effective_slot = match account_slot {
-        Some(slot) => slot.clone(),
+        Some(slot) => slot.with_resolved_expiry(current_ms),
         None => DeviceAccountSlot::ios_unbound(&input.udid),
     };
+
+    let is_rebuilding = diag == Some(IosSupervisorDiagnosis::ProfileMissingDeviceOrExpired)
+        && input
+            .supervisor_diagnostic
+            .as_deref()
+            .is_some_and(|d| d.to_ascii_lowercase().contains("rebuilding"));
+
+    let expiring_soon_hint = effective_slot
+        .expires_at_ms
+        .filter(|&exp| exp > current_ms)
+        .map(|exp| {
+            let rem_hours = exp.saturating_sub(current_ms).div_ceil(3_600_000);
+            format!(
+                "该设备 Apple ID 签名将在约 {rem_hours} 小时后到期（免费个人证书每 7 天需续签），建议尽快刷新续签"
+            )
+        })
+        .unwrap_or_else(|| "该设备 Apple ID 签名即将到期，建议尽快刷新续签".to_string());
 
     let is_offline = !input.usb_attached && !input.available && !input.runner_connected;
     let mut host_checks = Vec::new();
@@ -2199,11 +2268,12 @@ pub fn evaluate_ios_dynamic_readiness(
                 .or_else(|| Some("Xcode / 签名槽位缺少可用 Apple ID 账号或开发证书".to_string())),
         )
     } else if diag == Some(IosSupervisorDiagnosis::ProfileMissingDeviceOrExpired) {
-        let rebuilding = input
-            .supervisor_diagnostic
-            .as_deref()
-            .is_some_and(|d| d.to_ascii_lowercase().contains("rebuilding"));
-        if rebuilding && matches!(effective_slot.status, AccountSlotStatus::SignedIn) {
+        if is_rebuilding
+            && matches!(
+                effective_slot.status,
+                AccountSlotStatus::SignedIn | AccountSlotStatus::ExpiringSoon
+            )
+        {
             (
                 StepStatus::InProgress,
                 StepActor::Auto,
@@ -2212,16 +2282,16 @@ pub fn evaluate_ios_dynamic_readiness(
             )
         } else {
             (
-                    StepStatus::NeedsHuman,
-                    StepActor::Human,
-                    Some(StepActionHint::SignInAppleId),
-                    input.supervisor_diagnostic.clone().or_else(|| {
-                        Some(format!(
-                            "当前描述文件未包含此设备 UDID（{}）或已过期，请为此设备绑定 Apple ID 重新签名",
-                            input.udid
-                        ))
-                    }),
-                )
+                StepStatus::NeedsHuman,
+                StepActor::Human,
+                Some(StepActionHint::SignInAppleId),
+                input.supervisor_diagnostic.clone().or_else(|| {
+                    Some(format!(
+                        "当前描述文件未包含此设备 UDID（{}）或已过期，请为此设备绑定 Apple ID 重新签名",
+                        input.udid
+                    ))
+                }),
+            )
         }
     } else if input.runner_connected {
         match effective_slot.status {
@@ -2241,7 +2311,7 @@ pub fn evaluate_ios_dynamic_readiness(
                 StepStatus::Completed,
                 StepActor::Auto,
                 None,
-                Some("签名证书即将到期，建议尽快刷新续签".to_string()),
+                Some(expiring_soon_hint.clone()),
             ),
             _ => (StepStatus::Completed, StepActor::Auto, None, None),
         }
@@ -2252,7 +2322,7 @@ pub fn evaluate_ios_dynamic_readiness(
                 StepStatus::Completed,
                 StepActor::Auto,
                 None,
-                Some("该设备 Apple ID 签名即将到期，建议及时续签".to_string()),
+                Some(expiring_soon_hint.clone()),
             ),
             AccountSlotStatus::Expired => (
                 StepStatus::NeedsHuman,
@@ -2424,6 +2494,11 @@ pub fn evaluate_ios_dynamic_readiness(
         )
     } else if diag == Some(IosSupervisorDiagnosis::BuildingOrLaunching)
         || input.xcdevice_busy_note.is_some()
+        || (is_rebuilding
+            && matches!(
+                effective_slot.status,
+                AccountSlotStatus::SignedIn | AccountSlotStatus::ExpiringSoon
+            ))
     {
         (
             StepStatus::InProgress,
@@ -3928,5 +4003,128 @@ mod tests {
                 .collect(),
         };
         assert!(too_many.validate().is_err());
+    }
+
+    #[test]
+    fn account_slot_expiry_enforces_expired_and_expiring_soon_against_now_ms() {
+        let base_now: u64 = 1_800_000_000_000;
+        let probe = IosHostProbeInput {
+            device_id: "ios:UDID-EXPIRY-TEST".into(),
+            device_name: "iPhone 12 Pro".into(),
+            udid: "UDID-EXPIRY-TEST".into(),
+            model_code: Some("iPhone13,3".into()),
+            os_version: Some("18.3".into()),
+            usb_attached: true,
+            available: true,
+            has_capture_toolchain: true,
+            runner_connected: true,
+            supervisor_diagnostic: None,
+            xcdevice_busy_note: None,
+            conflict_apps: vec![],
+            is_mock: false,
+        };
+
+        // 1. >48h remaining -> stays SignedIn and Ready
+        let fresh_slot = DeviceAccountSlot::for_ios(
+            "UDID-EXPIRY-TEST",
+            Some("fresh@example.com".into()),
+            Some("TEAM123456".into()),
+            Some(base_now + ACCOUNT_SLOT_EXPIRING_SOON_WINDOW_MS + 3_600_000),
+            AccountSlotStatus::SignedIn,
+        );
+        let fresh = evaluate_ios_dynamic_readiness_at(&probe, Some(&fresh_slot), None, base_now);
+        assert_eq!(fresh.account_slot.status, AccountSlotStatus::SignedIn);
+        assert!(fresh.all_ready);
+
+        // 2. <=48h remaining (e.g. 24h) -> dynamically becomes ExpiringSoon with renewal hint
+        let soon_slot = DeviceAccountSlot::for_ios(
+            "UDID-EXPIRY-TEST",
+            Some("soon@example.com".into()),
+            Some("TEAM123456".into()),
+            Some(base_now + 24 * 3_600 * 1_000),
+            AccountSlotStatus::SignedIn,
+        );
+        let soon = evaluate_ios_dynamic_readiness_at(&probe, Some(&soon_slot), None, base_now);
+        assert_eq!(soon.account_slot.status, AccountSlotStatus::ExpiringSoon);
+        let soon_step = soon
+            .host_checks
+            .iter()
+            .find(|s| s.id == "ios_apple_id_signing")
+            .unwrap();
+        assert_eq!(soon_step.status, StepStatus::Completed);
+        assert!(
+            soon_step
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("24") && d.contains("续签"))
+        );
+
+        // 3. now_ms >= expires_at_ms -> MUST flip to Expired + NeedsHuman (NEVER green, even if runner_connected!)
+        let expired_slot = DeviceAccountSlot::for_ios(
+            "UDID-EXPIRY-TEST",
+            Some("expired@example.com".into()),
+            Some("TEAM123456".into()),
+            Some(base_now),
+            AccountSlotStatus::SignedIn,
+        );
+        let expired =
+            evaluate_ios_dynamic_readiness_at(&probe, Some(&expired_slot), None, base_now);
+        assert_eq!(expired.account_slot.status, AccountSlotStatus::Expired);
+        assert!(
+            !expired.all_ready,
+            "Expired account slot must NEVER be Ready"
+        );
+        let exp_step = expired
+            .host_checks
+            .iter()
+            .find(|s| s.id == "ios_apple_id_signing")
+            .unwrap();
+        assert_eq!(exp_step.status, StepStatus::NeedsHuman);
+        assert_eq!(exp_step.action_hint, Some(StepActionHint::SignInAppleId));
+    }
+
+    #[test]
+    fn ios_rebuilding_supervisor_state_aligns_cleanly_to_in_progress() {
+        let base_now: u64 = 1_800_000_000_000;
+        let slot = DeviceAccountSlot::for_ios(
+            "UDID-REBUILD-TEST",
+            Some("builder@example.com".into()),
+            Some("TEAM123456".into()),
+            Some(base_now + 5 * 24 * 3_600 * 1_000),
+            AccountSlotStatus::SignedIn,
+        );
+        let probe = IosHostProbeInput {
+            device_id: "ios:UDID-REBUILD-TEST".into(),
+            device_name: "iPhone 12 Pro".into(),
+            udid: "UDID-REBUILD-TEST".into(),
+            model_code: Some("iPhone13,3".into()),
+            os_version: Some("16.7.10".into()),
+            usb_attached: true,
+            available: true,
+            has_capture_toolchain: true,
+            runner_connected: false,
+            supervisor_diagnostic: Some(
+                "Cached iOS XCUITest runner bundle is stale, expired, or missing this iPhone's provisioning profile; rebuilding once".into(),
+            ),
+            xcdevice_busy_note: None,
+            conflict_apps: vec![],
+            is_mock: false,
+        };
+        let summary = evaluate_ios_dynamic_readiness_at(&probe, Some(&slot), None, base_now);
+        let sign_step = summary
+            .host_checks
+            .iter()
+            .find(|s| s.id == "ios_apple_id_signing")
+            .unwrap();
+        let e2e_step = summary
+            .host_checks
+            .iter()
+            .find(|s| s.id == "e2e_control_verified")
+            .unwrap();
+        assert_eq!(sign_step.status, StepStatus::InProgress);
+        assert_eq!(sign_step.who_acts, StepActor::Auto);
+        assert_eq!(e2e_step.status, StepStatus::InProgress);
+        assert_eq!(e2e_step.who_acts, StepActor::Auto);
+        assert!(!summary.all_ready);
     }
 }

@@ -261,6 +261,17 @@ pub fn record_android_probe_snapshot(snapshot: AndroidProbeSnapshot) {
         .insert(key, snapshot);
 }
 
+/// Evicts disconnected serials from the cached Android probe snapshot table.
+pub fn evict_android_probe_snapshots<'a>(serials: impl IntoIterator<Item = &'a str>) {
+    let mut cache = android_probe_cache()
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    for serial in serials {
+        let key = serial.strip_prefix("android:").unwrap_or(serial);
+        cache.remove(key);
+    }
+}
+
 fn mark_android_probe_inject_denied(serial: &str) {
     let key = serial.strip_prefix("android:").unwrap_or(serial);
     if let Some(entry) = android_probe_cache()
@@ -1630,6 +1641,7 @@ pub struct AndroidBackend {
     display_meta_cache: RwLock<HashMap<String, AndroidDisplayMeta>>,
     power_state_cache: RwLock<HashMap<String, AndroidPowerState>>,
     pointer_starts: std::sync::Mutex<HashMap<String, AndroidPointerDragStart>>,
+    last_discovered_serials: std::sync::Mutex<HashSet<String>>,
 }
 
 impl AndroidBackend {
@@ -1648,6 +1660,7 @@ impl AndroidBackend {
             display_meta_cache: RwLock::new(HashMap::new()),
             power_state_cache: RwLock::new(HashMap::new()),
             pointer_starts: std::sync::Mutex::new(HashMap::new()),
+            last_discovered_serials: std::sync::Mutex::new(HashSet::new()),
         }
     }
 
@@ -1669,6 +1682,7 @@ impl AndroidBackend {
             display_meta_cache: RwLock::new(HashMap::new()),
             power_state_cache: RwLock::new(HashMap::new()),
             pointer_starts: std::sync::Mutex::new(HashMap::new()),
+            last_discovered_serials: std::sync::Mutex::new(HashSet::new()),
         }
     }
 
@@ -3112,6 +3126,14 @@ impl ControlBackend for AndroidBackend {
         if !self.adb.is_available() {
             self.display_meta_cache.write().await.clear();
             self.power_state_cache.write().await.clear();
+            let prev: Vec<String> = {
+                let mut guard = self
+                    .last_discovered_serials
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                guard.drain().collect()
+            };
+            evict_android_probe_snapshots(prev.iter().map(String::as_str));
             return Vec::new();
         }
         let args = vec!["devices".to_string(), "-l".to_string()];
@@ -3121,7 +3143,19 @@ impl ControlBackend for AndroidBackend {
         let has_scrcpy = self.scrcpy_jar.is_some();
         let parsed = parse_adb_devices_output(&String::from_utf8_lossy(&out.stdout));
 
-        // Evict cached display metadata and power state for any disconnected or non-ready serials immediately.
+        // Evict cached display metadata, power state, and probe snapshots for disconnected serials immediately.
+        let present_serials: HashSet<String> = parsed.iter().map(|d| d.serial.clone()).collect();
+        let disconnected_serials: Vec<String> = {
+            let mut guard = self
+                .last_discovered_serials
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let gone: Vec<String> = guard.difference(&present_serials).cloned().collect();
+            *guard = present_serials;
+            gone
+        };
+        evict_android_probe_snapshots(disconnected_serials.iter().map(String::as_str));
+
         let ready_serials: HashSet<&str> = parsed
             .iter()
             .filter(|d| d.state == ConnectionState::Ready)
@@ -3158,19 +3192,24 @@ impl ControlBackend for AndroidBackend {
             let display_corner_radii_px = meta.as_ref().map(|m| {
                 scale_corner_radii_for_stream(m.corner_radii_px, phys_w, phys_h, width, height)
             });
-            let (stream_active, inject_events_denied) = {
+            let (stream_active, inject_events_denied) = if ready {
                 let streams = self.streams.read().await;
                 match streams.get(&d.serial) {
                     Some(s) => (s.is_alive(), s.inject_events_denied.load(Ordering::Acquire)),
                     None => (false, false),
                 }
+            } else {
+                (false, false)
             };
-            let awake = self
-                .power_state_cache
-                .read()
-                .await
-                .get(&d.serial)
-                .map(|p| p.awake);
+            let awake = if ready {
+                self.power_state_cache
+                    .read()
+                    .await
+                    .get(&d.serial)
+                    .map(|p| p.awake)
+            } else {
+                None
+            };
             record_android_probe_snapshot(AndroidProbeSnapshot {
                 serial: d.serial.clone(),
                 model: d.model.clone(),
@@ -6796,6 +6835,14 @@ __MGO_PROP__ro.oplus.display.rc.size=102,102,102,102
             );
             assert!(cache.contains_key("OE106_AWAKE"));
         }
+        assert!(
+            cached_android_probe("OPPO_ASLEEP").is_none(),
+            "disconnected serial must be evicted from ANDROID_PROBE_CACHE"
+        );
+        assert!(
+            cached_android_probe("OE106_AWAKE").is_some(),
+            "still-connected serial must remain in ANDROID_PROBE_CACHE"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

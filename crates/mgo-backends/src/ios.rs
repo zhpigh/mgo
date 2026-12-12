@@ -1043,6 +1043,17 @@ pub fn record_ios_probe_snapshot(snapshot: IosProbeSnapshot) {
     }
 }
 
+/// Evicts disconnected UDIDs from the cached iOS probe snapshot table.
+pub fn evict_ios_probe_snapshots<'a>(udids: impl IntoIterator<Item = &'a str>) {
+    let mut cache = ios_probe_cache().write().unwrap_or_else(|p| p.into_inner());
+    for udid in udids {
+        let raw = udid.strip_prefix("ios:").unwrap_or(udid);
+        let norm = normalize_udid(raw);
+        cache.remove(&norm);
+        cache.remove(raw);
+    }
+}
+
 /// Builds a clean-room XML plist `GetValue` request for iOS `lockdownd` (port 62078).
 pub fn build_lockdown_get_value_plist(key: &str) -> String {
     format!(
@@ -2585,6 +2596,8 @@ pub struct IosBackend {
     lockdown_cache: std::sync::Mutex<HashMap<String, LockdownDeviceMetadata>>,
     #[cfg(target_os = "macos")]
     xcdevice_cache: Mutex<Option<CachedXcdeviceList>>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    last_discovered_udids: std::sync::Mutex<HashSet<String>>,
     #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
     test_runner_url: Option<String>,
 }
@@ -2619,6 +2632,8 @@ impl IosBackend {
             lockdown_cache: std::sync::Mutex::new(HashMap::new()),
             #[cfg(target_os = "macos")]
             xcdevice_cache: Mutex::new(None),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            last_discovered_udids: std::sync::Mutex::new(HashSet::new()),
             #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
             test_runner_url: None,
         }
@@ -3437,6 +3452,23 @@ impl ControlBackend for IosBackend {
                 &lockdown_snapshot,
             );
 
+            // Evict any previously discovered iOS devices that are no longer present from IOS_PROBE_CACHE.
+            let current_norm_udids: HashSet<String> = merged
+                .iter()
+                .map(|d| normalize_udid(&d.udid))
+                .filter(|u| !u.is_empty())
+                .collect();
+            let disconnected_udids: Vec<String> = {
+                let mut guard = self
+                    .last_discovered_udids
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let gone: Vec<String> = guard.difference(&current_norm_udids).cloned().collect();
+                *guard = current_norm_udids;
+                gone
+            };
+            evict_ios_probe_snapshots(disconnected_udids.iter().map(String::as_str));
+
             let present_udids: HashSet<&str> = merged
                 .iter()
                 .filter(|d| d.effective_available)
@@ -3602,9 +3634,32 @@ impl ControlBackend for IosBackend {
             };
             let Ok(devices) = usbmux_list_devices_tcp(&addr).await else {
                 // Apple Mobile Device Service (iTunes / usbmuxd TCP 127.0.0.1:27015) not running:
-                // strictly fail-closed with zero fabricated devices.
+                // strictly fail-closed with zero fabricated devices and evict previously seen snapshots.
+                let prev: Vec<String> = {
+                    let mut guard = self
+                        .last_discovered_udids
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.drain().collect()
+                };
+                evict_ios_probe_snapshots(prev.iter().map(String::as_str));
                 return Vec::new();
             };
+            let current_norm_udids: HashSet<String> = devices
+                .iter()
+                .map(|d| normalize_udid(&d.serial_number))
+                .filter(|u| !u.is_empty())
+                .collect();
+            let disconnected_udids: Vec<String> = {
+                let mut guard = self
+                    .last_discovered_udids
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let gone: Vec<String> = guard.difference(&current_norm_udids).cloned().collect();
+                *guard = current_norm_udids;
+                gone
+            };
+            evict_ios_probe_snapshots(disconnected_udids.iter().map(String::as_str));
             let present_udids: HashSet<&str> =
                 devices.iter().map(|d| d.serial_number.as_str()).collect();
             self.runner_pool.prune_absent_udids(&present_udids);
