@@ -4,7 +4,10 @@ mod mcp;
 mod verify;
 
 use clap::{Parser, Subcommand};
-use mgo_core::{Action, ApprovalToken, ControlOwner, DaemonMetrics, Platform, SessionView};
+use mgo_core::{
+    Action, ApprovalToken, ControlOwner, DaemonMetrics, FleetReadinessReport,
+    OverallReadinessStatus, Platform, SessionView, StepStatus,
+};
 use mgo_daemon::{DaemonConfig, start_daemon, wait_for_shutdown_signal};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -56,6 +59,15 @@ enum Commands {
         /// Exit non-zero if any diagnostic check reports status "missing"
         #[arg(long)]
         strict: bool,
+    },
+    /// Evaluate dynamic per-device dual-end readiness (exit 0=all ready, 1=error, 2=needs human action)
+    Readiness {
+        /// Force fresh device discovery instead of reusing daemon's cached snapshot
+        #[arg(long)]
+        refresh: bool,
+        /// Filter readiness output to a single device ID (e.g. `android:SERIAL`, `ios:UDID`, `desktop:macos-local`)
+        #[arg(long)]
+        device: Option<String>,
     },
     /// Run self-contained end-to-end invariant verification over loopback HTTP + WebSocket
     Verify {
@@ -239,18 +251,22 @@ async fn main() {
     let cli = Cli::parse();
     let as_json = cli.json;
     let is_doctor = matches!(cli.command, Commands::Doctor { .. });
-    if let Err(err) = run(cli).await {
-        if !as_json {
-            eprintln!("error: {err}");
+    let exit_code = match run(cli).await {
+        Ok(code) => code,
+        Err(err) => {
+            if !as_json {
+                eprintln!("error: {err}");
+            }
+            std::process::exit(1);
         }
-        std::process::exit(1);
-    }
-    if is_doctor {
+    };
+    if is_doctor || exit_code != 0 {
         // Flush and exit immediately so a timed-out OS tool probe whose detached
-        // grandchild holds an inherited stdio pipe cannot stall Tokio Runtime::drop().
+        // grandchild holds an inherited stdio pipe cannot stall Tokio Runtime::drop(),
+        // and non-zero structured exit codes (e.g. `2` = needs human action) propagate cleanly.
         let _ = std::io::Write::flush(&mut std::io::stdout());
         let _ = std::io::Write::flush(&mut std::io::stderr());
-        std::process::exit(0);
+        std::process::exit(exit_code);
     }
 }
 
@@ -275,7 +291,7 @@ async fn send_and_emit(req: reqwest::RequestBuilder, as_json: bool) -> Result<Va
     Ok(val)
 }
 
-async fn run(cli: Cli) -> Result<(), String> {
+async fn run(cli: Cli) -> Result<i32, String> {
     let base = cli.daemon_url.trim_end_matches('/').to_string();
     let as_json = cli.json;
     let http = reqwest::Client::builder()
@@ -319,7 +335,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 sessions_closed = report.sessions_closed,
                 "mgo daemon shutdown complete"
             );
-            Ok(())
+            Ok(0)
         }
         Commands::Doctor { strict } => {
             let report = doctor::run_doctor(&base).await;
@@ -329,7 +345,20 @@ async fn run(cli: Cli) -> Result<(), String> {
                 println!("{}", report.format_human());
             }
             report.evaluate_strict_exit(strict)?;
-            Ok(())
+            Ok(0)
+        }
+        Commands::Readiness { refresh, device } => {
+            let report = fetch_readiness(&http, &base, refresh, as_json).await?;
+            let report = match device {
+                Some(ref dev_id) => filter_readiness_by_device(report, dev_id, as_json)?,
+                None => report,
+            };
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                print!("{}", format_readiness_human(&report));
+            }
+            Ok(readiness_exit_code(&report))
         }
         Commands::Verify {
             mock,
@@ -357,11 +386,11 @@ async fn run(cli: Cli) -> Result<(), String> {
             if !report.passed {
                 return Err("verification failed".to_string());
             }
-            Ok(())
+            Ok(0)
         }
         Commands::Devices => {
             let _ = send_and_emit(http.get(format!("{base}/api/v2/devices")), as_json).await?;
-            Ok(())
+            Ok(0)
         }
         Commands::Sessions { cmd } => {
             match cmd {
@@ -392,7 +421,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     .await?;
                 }
             }
-            Ok(())
+            Ok(0)
         }
         Commands::Observe { session } => {
             let _ = send_and_emit(
@@ -400,7 +429,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 as_json,
             )
             .await?;
-            Ok(())
+            Ok(0)
         }
         Commands::Action {
             session,
@@ -447,7 +476,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 as_json,
             )
             .await?;
-            Ok(())
+            Ok(0)
         }
         Commands::Approve {
             session,
@@ -473,7 +502,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 as_json,
             )
             .await?;
-            Ok(())
+            Ok(0)
         }
         Commands::Takeover { session, reason } => {
             let _ = send_and_emit(
@@ -482,7 +511,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 as_json,
             )
             .await?;
-            Ok(())
+            Ok(0)
         }
         Commands::Release { session } => {
             let _ = send_and_emit(
@@ -490,7 +519,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 as_json,
             )
             .await?;
-            Ok(())
+            Ok(0)
         }
         Commands::Audit { session, limit } => {
             let mut url = format!("{base}/api/v2/audit");
@@ -506,7 +535,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 url.push_str(&qs.join("&"));
             }
             let _ = send_and_emit(http.get(url), as_json).await?;
-            Ok(())
+            Ok(0)
         }
         Commands::Stats => {
             let metrics = fetch_stats(&http, &base, as_json).await?;
@@ -515,7 +544,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             } else {
                 print!("{}", format_stats_human(&metrics));
             }
-            Ok(())
+            Ok(0)
         }
         Commands::Peer { cmd } => {
             let req = match cmd {
@@ -544,15 +573,15 @@ async fn run(cli: Cli) -> Result<(), String> {
                     .json(&json!({ "peer_id": peer_id })),
             };
             let _ = send_and_emit(req, as_json).await?;
-            Ok(())
+            Ok(0)
         }
-        Commands::Mcp => mcp::run_mcp_server(base).await,
+        Commands::Mcp => mcp::run_mcp_server(base).await.map(|()| 0),
         Commands::Ui {
             spawn_daemon,
             mock,
             mock_devices,
             smoke_mock,
-        } => launch_desktop_ui(&base, spawn_daemon, mock, mock_devices, smoke_mock),
+        } => launch_desktop_ui(&base, spawn_daemon, mock, mock_devices, smoke_mock).map(|()| 0),
     }
 }
 
@@ -600,6 +629,157 @@ fn launch_desktop_ui(
         return Err(format!("mgo-desktop exited with status {status}"));
     }
     Ok(())
+}
+
+async fn fetch_readiness(
+    http: &reqwest::Client,
+    base: &str,
+    refresh: bool,
+    as_json: bool,
+) -> Result<FleetReadinessReport, String> {
+    let url = if refresh {
+        format!("{base}/api/v2/readiness?refresh=true")
+    } else {
+        format!("{base}/api/v2/readiness")
+    };
+    let resp = http.get(&url).send().await.map_err(|e| {
+        if as_json {
+            println!("{}", json!({ "error": e.to_string() }));
+        }
+        e.to_string()
+    })?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        if as_json {
+            println!(
+                "{}",
+                json!({ "error": format!("HTTP {status}"), "body": body })
+            );
+        }
+        return Err(format!("daemon returned HTTP {status}"));
+    }
+    resp.json::<FleetReadinessReport>().await.map_err(|e| {
+        if as_json {
+            println!("{}", json!({ "error": e.to_string() }));
+        }
+        e.to_string()
+    })
+}
+
+fn filter_readiness_by_device(
+    report: FleetReadinessReport,
+    device_id: &str,
+    as_json: bool,
+) -> Result<FleetReadinessReport, String> {
+    let matched: Vec<_> = report
+        .devices
+        .into_iter()
+        .filter(|d| d.device_id == device_id)
+        .collect();
+    if matched.is_empty() {
+        let msg = format!("device `{device_id}` not found in readiness report");
+        if as_json {
+            println!("{}", json!({ "error": msg }));
+        }
+        return Err(msg);
+    }
+    Ok(FleetReadinessReport::from_devices(
+        report.node_id,
+        report.node_name,
+        report.host_platform,
+        report.generated_at_ms,
+        report.is_mock,
+        matched,
+        Vec::new(),
+    ))
+}
+
+/// Deterministic CLI exit code for `mgo readiness`:
+/// - `0`: all discovered devices are strictly `Ready` (zero fake green).
+/// - `2`: one or more devices require human action or are not yet ready.
+fn readiness_exit_code(report: &FleetReadinessReport) -> i32 {
+    if report.all_ready { 0 } else { 2 }
+}
+
+fn format_readiness_human(report: &FleetReadinessReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "mgo readiness — node={} ({:?}) ready={}/{} needs_human={}\n",
+        report.node_name,
+        report.host_platform,
+        report.ready_device_count,
+        report.total_device_count,
+        report.needs_human_count,
+    ));
+    if let Some(next) = &report.next_step {
+        out.push_str(&format!(
+            "next_step: {} ({}) [who_acts={:?}]\n  -> {}\n",
+            next.step_id, next.title, next.who_acts, next.instructions
+        ));
+    }
+    if report.devices.is_empty() {
+        out.push_str("\n(no devices discovered)\n");
+        return out;
+    }
+
+    for dev in &report.devices {
+        let status_badge = match dev.overall_status {
+            OverallReadinessStatus::Ready => "[READY]".to_string(),
+            OverallReadinessStatus::NeedsAttention { count } => {
+                format!("[NEEDS ATTENTION: {count}]")
+            }
+            OverallReadinessStatus::InProgress => "[IN PROGRESS]".to_string(),
+            OverallReadinessStatus::Offline => "[OFFLINE]".to_string(),
+        };
+        let os_note = dev
+            .os_version
+            .as_deref()
+            .map(|v| format!(" os={v}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "\n{} {} ({:?}{}) — {} ({}/{})\n",
+            status_badge,
+            dev.device_id,
+            dev.platform,
+            os_note,
+            dev.device_name,
+            dev.completed_required_count,
+            dev.total_required_count,
+        ));
+        if dev.account_slot.required {
+            out.push_str(&format!(
+                "  account_slot: {} status={:?} account={}\n",
+                dev.account_slot.isolation_key,
+                dev.account_slot.status,
+                dev.account_slot
+                    .bound_account_label
+                    .as_deref()
+                    .unwrap_or("unbound"),
+            ));
+        }
+        for step in &dev.steps {
+            let tag = match step.status {
+                StepStatus::Completed => "[OK]    ",
+                StepStatus::InProgress => "[WAIT]  ",
+                StepStatus::NeedsHuman => "[HUMAN] ",
+                StepStatus::Failed => "[FAIL]  ",
+                StepStatus::Unknown => "[?]     ",
+            };
+            let req_tag = if step.required { "" } else { " (optional)" };
+            out.push_str(&format!(
+                "  {tag} {:<30} {}{req_tag} [who={:?} stage={:?}]\n",
+                step.id, step.title, step.who_acts, step.stage
+            ));
+            if !step.status.is_completed() {
+                out.push_str(&format!("           guide: {}\n", step.instructions));
+                if let Some(detail) = &step.detail {
+                    out.push_str(&format!("           detail: {detail}\n"));
+                }
+            }
+        }
+    }
+    out
 }
 
 async fn fetch_stats(
@@ -895,6 +1075,106 @@ mod tests {
         assert_eq!(metrics.sessions[0].device_id, "mock-android-01");
         assert_eq!(metrics.sessions[0].owner_kind, "idle");
         assert_eq!(metrics.sessions[0].fence_epoch, 1);
+
+        daemon.shutdown().await;
+    }
+
+    #[test]
+    fn cli_parses_readiness_flags_and_exit_codes() {
+        let cli = Cli::try_parse_from(["mgo", "readiness"]).expect("parse readiness");
+        assert!(!cli.json);
+        assert!(matches!(
+            cli.command,
+            Commands::Readiness {
+                refresh: false,
+                device: None
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "mgo",
+            "readiness",
+            "--json",
+            "--refresh",
+            "--device",
+            "ios:UDID-1",
+        ])
+        .expect("parse readiness --json --refresh --device");
+        assert!(cli.json);
+        assert!(matches!(
+            cli.command,
+            Commands::Readiness {
+                refresh: true,
+                device: Some(ref d)
+            } if d == "ios:UDID-1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn fetch_readiness_returns_exit_0_when_ready_and_exit_2_when_needs_human() {
+        use mgo_core::{
+            DesktopHostProbeInput, DeviceReadinessSummary, evaluate_desktop_dynamic_readiness,
+        };
+
+        // 1. Live mock daemon where all mock devices are ready -> exit code 0
+        let daemon = start_daemon(DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            mock: true,
+            mock_devices: 1,
+            node_id: Some("node-cli-readiness".into()),
+            node_name: "cli-readiness".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("start mock daemon");
+        let base = daemon.base_url();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let ready_report = fetch_readiness(&http, &base, false, false)
+            .await
+            .expect("fetch_readiness ok");
+        assert!(ready_report.all_ready);
+        assert_eq!(readiness_exit_code(&ready_report), 0);
+        let human = format_readiness_human(&ready_report);
+        assert!(human.contains("[READY]"));
+
+        // Filtering unknown device returns Err (CLI exits 1)
+        assert!(filter_readiness_by_device(ready_report, "android:NOPE", false).is_err());
+
+        // 2. Report with NeedsHuman step -> exit code 2 + next_step & who_acts surfaced
+        let needs_human_dev: DeviceReadinessSummary =
+            evaluate_desktop_dynamic_readiness(&DesktopHostProbeInput {
+                device_id: "desktop:macos-local".into(),
+                device_name: "MacBook Pro".into(),
+                platform: Platform::Macos,
+                connection_state: mgo_core::ConnectionState::Unauthorized,
+                accessibility_trusted: Some(false),
+                screen_recording_granted: Some(true),
+                detail: None,
+                is_mock: false,
+            });
+        let blocked_report = FleetReadinessReport::from_devices(
+            "node-test",
+            "test-mac",
+            Platform::Macos,
+            1_750_000_000_000,
+            false,
+            vec![needs_human_dev],
+            vec![],
+        );
+        assert!(!blocked_report.all_ready);
+        assert_eq!(readiness_exit_code(&blocked_report), 2);
+        assert_eq!(
+            blocked_report
+                .next_step
+                .as_ref()
+                .map(|s| s.step_id.as_str()),
+            Some("desktop_macos_accessibility")
+        );
+        assert_eq!(blocked_report.who_acts, Some(mgo_core::StepActor::Human));
+        let blocked_human = format_readiness_human(&blocked_report);
+        assert!(blocked_human.contains("[NEEDS ATTENTION:"));
+        assert!(blocked_human.contains("desktop_macos_accessibility"));
 
         daemon.shutdown().await;
     }

@@ -18,10 +18,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
+use std::sync::{Arc, OnceLock};
 #[cfg(target_os = "macos")]
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -994,6 +994,52 @@ pub struct LockdownDeviceMetadata {
 impl LockdownDeviceMetadata {
     pub fn has_useful_fields(&self) -> bool {
         self.device_name.is_some() || self.product_type.is_some()
+    }
+}
+
+/// Cached, zero-blocking live iOS readiness snapshot published by [`IosBackend::discover`]
+/// so `GET /api/v2/readiness` accurately surfaces `usbmuxd` + `lockdownd` + `ios_runner_supervisor`
+/// state in <1ms without stalling the daemon or spawning `xcodebuild`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IosProbeSnapshot {
+    pub udid: String,
+    pub name: String,
+    pub model_code: Option<String>,
+    pub os_version: Option<String>,
+    pub device_class: Option<String>,
+    pub usb_attached: bool,
+    pub available: bool,
+    pub has_capture_toolchain: bool,
+    pub runner_connected: bool,
+    pub supervisor_diagnostic: Option<String>,
+    pub xcdevice_busy_note: Option<String>,
+    pub conflict_apps: Vec<String>,
+    pub updated_at_ms: u64,
+}
+
+static IOS_PROBE_CACHE: OnceLock<std::sync::RwLock<HashMap<String, IosProbeSnapshot>>> =
+    OnceLock::new();
+
+fn ios_probe_cache() -> &'static std::sync::RwLock<HashMap<String, IosProbeSnapshot>> {
+    IOS_PROBE_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+}
+
+/// Returns the latest cached live probe snapshot for an iOS UDID (O(1), non-blocking).
+pub fn cached_ios_probe(udid: &str) -> Option<IosProbeSnapshot> {
+    let raw = udid.strip_prefix("ios:").unwrap_or(udid);
+    let norm = normalize_udid(raw);
+    let cache = ios_probe_cache().read().unwrap_or_else(|p| p.into_inner());
+    cache.get(&norm).or_else(|| cache.get(raw)).cloned()
+}
+
+/// Records or updates a cached iOS probe snapshot keyed by normalized UDID.
+pub fn record_ios_probe_snapshot(snapshot: IosProbeSnapshot) {
+    let norm = normalize_udid(&snapshot.udid);
+    if !norm.is_empty() {
+        ios_probe_cache()
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(norm, snapshot);
     }
 }
 
@@ -3431,6 +3477,7 @@ impl ControlBackend for IosBackend {
             // discovery of iPhones #1, #3, #4, #5.
             let futures = merged.into_iter().map(|d| {
                 let conflict_apps_ref = &conflict_apps;
+                let ld_meta = lockdown_snapshot.get(&normalize_udid(&d.udid)).cloned();
                 async move {
                     let avail = d.effective_available;
                     let usb_attached = d.usb_attached;
@@ -3460,6 +3507,29 @@ impl ControlBackend for IosBackend {
                             self.runner_pool.clone(),
                         );
                     }
+                    let sup_diag = self.runner_supervisor.diagnostic(&d.udid);
+                    record_ios_probe_snapshot(IosProbeSnapshot {
+                        udid: d.udid.clone(),
+                        name: d.name.clone(),
+                        model_code: d
+                            .model_code
+                            .clone()
+                            .or_else(|| ld_meta.as_ref().and_then(|m| m.product_type.clone())),
+                        os_version: ld_meta.as_ref().and_then(|m| m.product_version.clone()),
+                        device_class: ld_meta.as_ref().and_then(|m| m.device_class.clone()),
+                        usb_attached,
+                        available: avail,
+                        has_capture_toolchain: has_capture,
+                        runner_connected: runner_health.as_ref().is_some_and(|h| h.ok),
+                        supervisor_diagnostic: sup_diag.clone(),
+                        xcdevice_busy_note: d.xcdevice_busy_note.clone(),
+                        conflict_apps: if usb_attached {
+                            conflict_apps_ref.iter().map(|s| (*s).to_string()).collect()
+                        } else {
+                            Vec::new()
+                        },
+                        updated_at_ms: now_ms(),
+                    });
                     let mut desc = build_ios_device_descriptor_with_transport(
                         &d.udid,
                         &d.name,
@@ -3471,7 +3541,7 @@ impl ControlBackend for IosBackend {
                         runner_health.as_ref(),
                     );
                     if runner_health.is_none() && avail && usb_attached {
-                        if let Some(sup_diag) = self.runner_supervisor.diagnostic(&d.udid) {
+                        if let Some(sup_diag) = sup_diag.as_deref() {
                             desc.detail = Some(format!(
                                 "USB CoreMediaIO live video ready; Apple XCUITest runner: {sup_diag}"
                             ));
@@ -3550,6 +3620,21 @@ impl ControlBackend for IosBackend {
                 let runner_health = self
                     .probe_runner_health(&dev.serial_number, Duration::from_millis(500))
                     .await;
+                record_ios_probe_snapshot(IosProbeSnapshot {
+                    udid: dev.serial_number.clone(),
+                    name: format!("iPhone ({})", dev.serial_number),
+                    model_code: runner_health.as_ref().and_then(|h| h.product_type.clone()),
+                    os_version: None,
+                    device_class: Some("iPhone".to_string()),
+                    usb_attached: true,
+                    available: true,
+                    has_capture_toolchain: false,
+                    runner_connected: runner_health.as_ref().is_some_and(|h| h.ok),
+                    supervisor_diagnostic: None,
+                    xcdevice_busy_note: None,
+                    conflict_apps: Vec::new(),
+                    updated_at_ms: now_ms(),
+                });
                 build_ios_device_descriptor(
                     &dev.serial_number,
                     &format!("iPhone ({})", dev.serial_number),

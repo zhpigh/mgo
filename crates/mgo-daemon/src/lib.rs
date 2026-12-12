@@ -9,18 +9,26 @@ use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use mgo_backends::{
     PEER_ACTION_AAD, PEER_ACTION_RESP_AAD, PEER_AUDIT_AAD, PEER_OBSERVE_AAD, RemotePeerBackend,
-    build_live_backends, build_mock_backends_with_count,
+    build_live_backends, build_mock_backends_with_count, macos_accessibility_trusted,
 };
 use mgo_core::{
-    Action, ActionOutcome, ApprovalRequiredInfo, ApprovalToken, AuditJournal, AuditReport,
+    AccountBindingRequest, AccountSlotStatus, AccountSlotsResponse, Action, ActionOutcome,
+    AndroidHostProbeInput, ApprovalRequiredInfo, ApprovalToken, AuditJournal, AuditReport,
     BackendError, CompositeBackend, ConnectionState, ControlBackend, ControlOwner,
-    DEFAULT_DISCOVERY_STALE_TTL_MS, DaemonMetrics, DeviceDescriptor, DiscoveredPeer,
-    EffectEvidence, EffectVerdict, EffectVerifyConfig, ErrorCode, HighRiskPolicy, HumanInputEvent,
-    LAN_DISCOVERY_MULTICAST_ADDR, LAN_DISCOVERY_PORT, MgoNodeInfo, NodeBeacon, ObserveSnapshot,
-    PairConfirmOptions, PeerAccessScope, PeerChallenge, PeerPublicView, PeerRegistry,
-    PendingApproval, Platform, SessionManager, SessionTelemetry, SessionView, TargetKind,
-    WS_HUMAN_INPUT_REASON, encode_rgba_to_png, hex_decode, hex_encode, now_ms, open_peer_envelope,
-    random_bytes_32, seal_peer_envelope, verify_frame_effect,
+    DEFAULT_DISCOVERY_STALE_TTL_MS, DEFAULT_MOBILE_SYNC_TTL_MS, DYNAMIC_READINESS_SCHEMA_VERSION,
+    DaemonMetrics, DesktopHostProbeInput, DeviceAccountSlot, DeviceDescriptor,
+    DeviceReadinessSummary, DiscoveredPeer, DynamicReadinessStep, EffectEvidence, EffectVerdict,
+    EffectVerifyConfig, ErrorCode, FleetReadinessReport, HarmonyHostProbeInput, HighRiskPolicy,
+    HumanInputEvent, IosHostProbeInput, LAN_DISCOVERY_MULTICAST_ADDR, LAN_DISCOVERY_PORT,
+    MAX_MOBILE_SYNC_PAYLOAD_BYTES, MgoNodeInfo, MobileReadinessReport, MobileSyncResponse,
+    NodeBeacon, ObserveSnapshot, PairConfirmOptions, PeerAccessScope, PeerChallenge,
+    PeerPublicView, PeerRegistry, PendingApproval, Platform, ReadinessStage, SessionManager,
+    SessionTelemetry, SessionView, StepActionHint, StepActor, StepStatus, TargetKind,
+    WS_HUMAN_INPUT_REASON, encode_rgba_to_png, evaluate_android_dynamic_readiness,
+    evaluate_desktop_dynamic_readiness, evaluate_harmonyos_dynamic_readiness,
+    evaluate_ios_dynamic_readiness, hex_decode, hex_encode, ios_account_isolation_key, now_ms,
+    open_peer_envelope, random_bytes_32, seal_peer_envelope, validate_account_label,
+    validate_readiness_device_id, validate_team_id, verify_frame_effect,
 };
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -148,6 +156,40 @@ pub struct ShutdownReport {
     pub already_shut_down: bool,
 }
 
+/// Default live readiness discovery cache TTL (1.5s) so `GET /api/v2/readiness` polls stay <1ms.
+pub const DEFAULT_READINESS_CACHE_TTL_MS: u64 = 1_500;
+/// Maximum number of tracked mobile sync reports or account slots kept in daemon memory.
+const MAX_READINESS_TRACKED_DEVICES: usize = 128;
+/// Maximum payload bytes accepted by `POST /api/v2/readiness/{device_id}/account-binding`.
+const MAX_ACCOUNT_BINDING_PAYLOAD_BYTES: usize = 4 * 1024;
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+}
+
+/// Strictly read-only macOS Screen Recording TCC probe (`CGPreflightScreenCaptureAccess`).
+/// Never prompts the user and executes in <1ms.
+pub fn macos_screen_recording_granted() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { CGPreflightScreenCaptureAccess() }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StoredMobileSync {
+    report: MobileReadinessReport,
+    synced_at: Instant,
+}
+
+type ReadinessFleetCache = Arc<tokio::sync::RwLock<Option<(Instant, Vec<DeviceDescriptor>)>>>;
+
 /// Alias for [`AppState`] representing the full daemon runtime state.
 pub type DaemonState = AppState;
 
@@ -165,6 +207,12 @@ pub struct AppState {
     active_mirror_streams: Arc<AtomicUsize>,
     active_device_mirror_streams: Arc<Mutex<HashMap<String, usize>>>,
     device_descriptors: Arc<Mutex<HashMap<String, (Instant, DeviceDescriptor)>>>,
+    readiness_fleet_cache: ReadinessFleetCache,
+    readiness_cache_ttl: Duration,
+    mobile_readiness_sync: Arc<Mutex<HashMap<String, StoredMobileSync>>>,
+    mobile_sync_ttl: Duration,
+    account_slots: Arc<Mutex<HashMap<String, DeviceAccountSlot>>>,
+    last_discovered_device_ids: Arc<Mutex<HashSet<String>>>,
     state_events_tx: broadcast::Sender<String>,
     shutdown_tx: Arc<watch::Sender<bool>>,
     shutdown_completed: Arc<AtomicBool>,
@@ -253,6 +301,18 @@ impl AppState {
     /// Active idle auto-release timeout (ms) for transient mirror WS human input.
     pub fn ws_human_idle_release_ms(&self) -> u64 {
         self.ws_human_idle_release_ms
+    }
+
+    /// Overrides the mobile readiness sync TTL (useful for deterministic eviction tests).
+    pub fn with_mobile_sync_ttl(mut self, ttl: Duration) -> Self {
+        self.mobile_sync_ttl = ttl;
+        self
+    }
+
+    /// Overrides the live fleet readiness discovery cache TTL.
+    pub fn with_readiness_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.readiness_cache_ttl = ttl;
+        self
     }
 
     /// Subscribes to device-scoped control-owner state change notifications (`device_id`).
@@ -442,6 +502,12 @@ impl AppState {
             active_mirror_streams: Arc::new(AtomicUsize::new(0)),
             active_device_mirror_streams: Arc::new(Mutex::new(HashMap::new())),
             device_descriptors: Arc::new(Mutex::new(HashMap::new())),
+            readiness_fleet_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            readiness_cache_ttl: Duration::from_millis(DEFAULT_READINESS_CACHE_TTL_MS),
+            mobile_readiness_sync: Arc::new(Mutex::new(HashMap::new())),
+            mobile_sync_ttl: Duration::from_millis(DEFAULT_MOBILE_SYNC_TTL_MS),
+            account_slots: Arc::new(Mutex::new(HashMap::new())),
+            last_discovered_device_ids: Arc::new(Mutex::new(HashSet::new())),
             state_events_tx,
             shutdown_tx: Arc::new(shutdown_tx),
             shutdown_completed: Arc::new(AtomicBool::new(false)),
@@ -764,6 +830,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v2/health", get(health))
         .route("/api/v2/metrics", get(get_metrics))
         .route("/api/v2/devices", get(list_devices))
+        .route("/api/v2/readiness", get(get_readiness))
+        .route("/api/v2/readiness/accounts", get(get_readiness_accounts))
+        .route(
+            "/api/v2/readiness/{device_id}/mobile-sync",
+            post(post_mobile_readiness_sync),
+        )
+        .route(
+            "/api/v2/readiness/{device_id}/account-binding",
+            post(post_account_binding),
+        )
         .route("/api/v2/sessions", post(create_session).get(list_sessions))
         .route(
             "/api/v2/sessions/{id}",
@@ -1072,10 +1148,629 @@ pub struct DevicesResponse {
 async fn list_devices(State(st): State<AppState>) -> Json<DevicesResponse> {
     let devices = st.backend.discover_all().await;
     st.cache_device_descriptors(&devices);
+    st.update_readiness_fleet_cache(&devices).await;
     Json(DevicesResponse {
         node: st.node_info.clone(),
         devices,
     })
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ReadinessQuery {
+    #[serde(default)]
+    refresh: Option<bool>,
+}
+
+impl AppState {
+    async fn update_readiness_fleet_cache(&self, devices: &[DeviceDescriptor]) {
+        let now = Instant::now();
+        {
+            let mut guard = self.readiness_fleet_cache.write().await;
+            *guard = Some((now, devices.to_vec()));
+        }
+        self.reconcile_mobile_sync_on_discovery(devices);
+    }
+
+    fn reconcile_mobile_sync_on_discovery(&self, devices: &[DeviceDescriptor]) {
+        let current_ids: HashSet<String> = devices.iter().map(|d| d.id.clone()).collect();
+        let disconnected: Vec<String> = {
+            let mut prev = self
+                .last_discovered_device_ids
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let gone: Vec<String> = prev.difference(&current_ids).cloned().collect();
+            *prev = current_ids;
+            gone
+        };
+        let mut syncs = self
+            .mobile_readiness_sync
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let ttl = self.mobile_sync_ttl;
+        syncs.retain(|id, stored| {
+            stored.synced_at.elapsed() <= ttl && !disconnected.iter().any(|gone| gone == id)
+        });
+    }
+
+    fn evict_expired_mobile_syncs(&self) {
+        let ttl = self.mobile_sync_ttl;
+        let mut syncs = self
+            .mobile_readiness_sync
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        syncs.retain(|_, stored| stored.synced_at.elapsed() <= ttl);
+    }
+
+    fn get_mobile_sync_cloned(&self, device_id: &str) -> Option<MobileReadinessReport> {
+        let ttl = self.mobile_sync_ttl;
+        let mut syncs = self
+            .mobile_readiness_sync
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        syncs.retain(|_, stored| stored.synced_at.elapsed() <= ttl);
+        syncs.get(device_id).map(|s| s.report.clone())
+    }
+
+    fn get_account_slot_cloned(&self, isolation_key: &str) -> Option<DeviceAccountSlot> {
+        self.account_slots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(isolation_key)
+            .cloned()
+    }
+
+    /// Returns live or cached device descriptors for `/api/v2/readiness` without blocking
+    /// the daemon on hot polls (<1ms cached, bounded 3s on cold refresh).
+    async fn devices_for_readiness(&self, force_refresh: bool) -> Vec<DeviceDescriptor> {
+        if !force_refresh && !self.node_info.is_mock {
+            let guard = self.readiness_fleet_cache.read().await;
+            if let Some((fetched_at, cached)) = guard.as_ref()
+                && fetched_at.elapsed() <= self.readiness_cache_ttl
+            {
+                return cached.clone();
+            }
+        }
+        match tokio::time::timeout(Duration::from_secs(3), self.backend.discover_all()).await {
+            Ok(devices) => {
+                self.cache_device_descriptors(&devices);
+                self.update_readiness_fleet_cache(&devices).await;
+                devices
+            }
+            Err(_) => {
+                warn!("readiness discovery timed out after 3s; serving cached fleet descriptors");
+                self.readiness_fleet_cache
+                    .read()
+                    .await
+                    .as_ref()
+                    .map(|(_, cached)| cached.clone())
+                    .unwrap_or_default()
+            }
+        }
+    }
+
+    fn evaluate_device_readiness(
+        &self,
+        dev: &DeviceDescriptor,
+        mobile_sync: Option<&MobileReadinessReport>,
+    ) -> DeviceReadinessSummary {
+        match (dev.target_kind, dev.platform) {
+            (TargetKind::LocalDesktop, _) => {
+                let (ax, sr) = if dev.platform == Platform::Macos {
+                    if dev.is_mock {
+                        let ok = dev.state == ConnectionState::Ready;
+                        (Some(ok), Some(ok))
+                    } else {
+                        (
+                            Some(macos_accessibility_trusted()),
+                            Some(macos_screen_recording_granted()),
+                        )
+                    }
+                } else {
+                    (None, None)
+                };
+                evaluate_desktop_dynamic_readiness(&DesktopHostProbeInput {
+                    device_id: dev.id.clone(),
+                    device_name: dev.name.clone(),
+                    platform: dev.platform,
+                    connection_state: dev.state,
+                    accessibility_trusted: ax,
+                    screen_recording_granted: sr,
+                    detail: dev.detail.clone(),
+                    is_mock: dev.is_mock,
+                })
+            }
+            (TargetKind::AttachedPhone, Platform::Android) => {
+                let serial = dev.id.strip_prefix("android:").unwrap_or(&dev.id);
+                let probe = (!dev.is_mock)
+                    .then(|| mgo_backends::android::cached_android_probe(serial))
+                    .flatten();
+                let detail_denied = dev.detail.as_deref().is_some_and(|d| {
+                    let l = d.to_ascii_lowercase();
+                    l.contains("inject_events")
+                        || l.contains("securityexception")
+                        || l.contains("permission monitoring")
+                });
+                let has_scrcpy = probe.as_ref().map(|p| p.has_scrcpy_jar).unwrap_or_else(|| {
+                    dev.capabilities.video_stream
+                        || !dev
+                            .detail
+                            .as_deref()
+                            .is_some_and(|d| d.contains("scrcpy-server"))
+                });
+                let inject_denied =
+                    detail_denied || probe.as_ref().is_some_and(|p| p.inject_events_denied);
+                let control_verified = if dev.is_mock {
+                    dev.state == ConnectionState::Ready && dev.capabilities.touch && !inject_denied
+                } else {
+                    probe
+                        .as_ref()
+                        .is_some_and(|p| p.stream_active && !p.inject_events_denied)
+                };
+                evaluate_android_dynamic_readiness(
+                    &AndroidHostProbeInput {
+                        device_id: dev.id.clone(),
+                        device_name: dev.name.clone(),
+                        serial: serial.to_string(),
+                        connection_state: dev.state,
+                        raw_adb_state: probe.as_ref().map(|p| p.raw_state.clone()).or_else(|| {
+                            dev.detail
+                                .as_deref()
+                                .and_then(|d| d.strip_prefix("adb state: "))
+                                .map(str::to_string)
+                        }),
+                        manufacturer: probe.as_ref().and_then(|p| p.manufacturer.clone()),
+                        brand: probe.as_ref().and_then(|p| p.brand.clone()),
+                        model: probe
+                            .as_ref()
+                            .map(|p| p.model.clone())
+                            .or_else(|| Some(dev.name.clone())),
+                        os_version: probe.as_ref().and_then(|p| p.os_version.clone()),
+                        has_scrcpy_server: has_scrcpy,
+                        inject_events_denied: inject_denied,
+                        awake: probe.as_ref().and_then(|p| p.awake),
+                        control_verified,
+                        is_mock: dev.is_mock,
+                    },
+                    mobile_sync,
+                )
+            }
+            (TargetKind::AttachedPhone, Platform::Ios) => {
+                let udid = dev.id.strip_prefix("ios:").unwrap_or(&dev.id);
+                let probe = (!dev.is_mock)
+                    .then(|| mgo_backends::ios::cached_ios_probe(udid))
+                    .flatten();
+                let isolation_key = ios_account_isolation_key(udid);
+                let slot = self.get_account_slot_cloned(&isolation_key);
+
+                let usb_attached = probe
+                    .as_ref()
+                    .map(|p| p.usb_attached)
+                    .unwrap_or(dev.state != ConnectionState::Offline);
+                let available = probe
+                    .as_ref()
+                    .map(|p| p.available)
+                    .unwrap_or(dev.state != ConnectionState::Offline);
+                let runner_connected = probe
+                    .as_ref()
+                    .map(|p| p.runner_connected)
+                    .unwrap_or(dev.state == ConnectionState::Ready && dev.capabilities.touch);
+                let supervisor_diagnostic = probe
+                    .as_ref()
+                    .and_then(|p| p.supervisor_diagnostic.clone())
+                    .or_else(|| {
+                        if !runner_connected {
+                            dev.detail.clone()
+                        } else {
+                            None
+                        }
+                    });
+                evaluate_ios_dynamic_readiness(
+                    &IosHostProbeInput {
+                        device_id: dev.id.clone(),
+                        device_name: dev.name.clone(),
+                        udid: udid.to_string(),
+                        model_code: probe.as_ref().and_then(|p| p.model_code.clone()),
+                        os_version: probe.as_ref().and_then(|p| p.os_version.clone()),
+                        usb_attached,
+                        available,
+                        has_capture_toolchain: probe
+                            .as_ref()
+                            .map(|p| p.has_capture_toolchain)
+                            .unwrap_or(dev.capabilities.video_stream),
+                        runner_connected,
+                        supervisor_diagnostic,
+                        xcdevice_busy_note: probe
+                            .as_ref()
+                            .and_then(|p| p.xcdevice_busy_note.clone()),
+                        conflict_apps: probe
+                            .as_ref()
+                            .map(|p| p.conflict_apps.clone())
+                            .unwrap_or_default(),
+                        is_mock: dev.is_mock,
+                    },
+                    slot.as_ref(),
+                    mobile_sync,
+                )
+            }
+            (TargetKind::AttachedPhone, Platform::HarmonyOs | Platform::HarmonyOsDesktop) => {
+                let target = dev.id.strip_prefix("harmony:").unwrap_or(&dev.id);
+                let probe = (!dev.is_mock)
+                    .then(|| mgo_backends::harmonyos::cached_harmony_probe(target))
+                    .flatten();
+                let is_desktop_2in1 = probe
+                    .as_ref()
+                    .map(|p| p.is_desktop_2in1)
+                    .unwrap_or(dev.platform == Platform::HarmonyOsDesktop);
+                evaluate_harmonyos_dynamic_readiness(
+                    &HarmonyHostProbeInput {
+                        device_id: dev.id.clone(),
+                        device_name: dev.name.clone(),
+                        target: target.to_string(),
+                        is_desktop_2in1,
+                        connection_state: dev.state,
+                        raw_hdc_state: probe.as_ref().map(|p| p.raw_state.clone()),
+                        hdc_available: probe.as_ref().map(|p| p.hdc_available).unwrap_or(true),
+                        os_version: None,
+                        is_mock: dev.is_mock,
+                    },
+                    mobile_sync,
+                )
+            }
+            _ => {
+                let ready = dev.state == ConnectionState::Ready;
+                let is_offline = dev.state == ConnectionState::Offline;
+                let step = DynamicReadinessStep {
+                    id: "e2e_control_verified".to_string(),
+                    title: "设备连接与控制通道就绪".to_string(),
+                    why: "确认本机或远程已配对设备的观察与控制通道处于可用状态。".to_string(),
+                    instructions: "检查设备在线状态与授权配置后点击刷新".to_string(),
+                    status: if ready {
+                        StepStatus::Completed
+                    } else if dev.state == ConnectionState::Unauthorized {
+                        StepStatus::NeedsHuman
+                    } else if is_offline {
+                        StepStatus::Failed
+                    } else {
+                        StepStatus::Unknown
+                    },
+                    required: true,
+                    who_acts: if ready {
+                        StepActor::Auto
+                    } else {
+                        StepActor::Human
+                    },
+                    stage: ReadinessStage::ControlReady,
+                    action_hint: (!ready).then_some(StepActionHint::RetryCheck),
+                    detail: dev.detail.clone(),
+                };
+                DeviceReadinessSummary::build(
+                    dev.id.clone(),
+                    dev.name.clone(),
+                    dev.platform,
+                    dev.target_kind,
+                    None,
+                    None,
+                    None,
+                    mobile_sync.and_then(|m| m.os_version.clone()),
+                    dev.is_mock,
+                    is_offline,
+                    mobile_sync.is_some(),
+                    mobile_sync.map(|m| m.reported_at_ms),
+                    DeviceAccountSlot::not_required(dev.id.clone()),
+                    vec![step],
+                    Vec::new(),
+                )
+            }
+        }
+    }
+
+    /// Computes the live fleet readiness report across all discovered devices.
+    pub async fn compute_fleet_readiness(&self, force_refresh: bool) -> FleetReadinessReport {
+        let devices = self.devices_for_readiness(force_refresh).await;
+        self.evict_expired_mobile_syncs();
+        let summaries: Vec<DeviceReadinessSummary> = devices
+            .iter()
+            .map(|dev| {
+                let sync = self.get_mobile_sync_cloned(&dev.id);
+                self.evaluate_device_readiness(dev, sync.as_ref())
+            })
+            .collect();
+        let extra_slots: Vec<DeviceAccountSlot> = self
+            .account_slots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        FleetReadinessReport::from_devices(
+            self.node_info.node_id.clone(),
+            self.node_info.node_name.clone(),
+            self.node_info.platform,
+            now_ms(),
+            self.node_info.is_mock,
+            summaries,
+            extra_slots,
+        )
+    }
+}
+
+async fn get_readiness(
+    State(st): State<AppState>,
+    Query(q): Query<ReadinessQuery>,
+) -> Json<FleetReadinessReport> {
+    let report = st.compute_fleet_readiness(q.refresh.unwrap_or(false)).await;
+    Json(report)
+}
+
+async fn post_mobile_readiness_sync(
+    State(st): State<AppState>,
+    Path(device_id): Path<String>,
+    body: Bytes,
+) -> axum::response::Response {
+    if let Err(msg) = validate_readiness_device_id(&device_id) {
+        return err_resp(ErrorCode::InvalidInput, msg);
+    }
+    if body.len() > MAX_MOBILE_SYNC_PAYLOAD_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(ApiError {
+                code: ErrorCode::InvalidInput,
+                error: format!(
+                    "mobile-sync payload {} bytes exceeds maximum {MAX_MOBILE_SYNC_PAYLOAD_BYTES} bytes",
+                    body.len()
+                ),
+                hint: None,
+                approval_id: None,
+                approval: None,
+            }),
+        )
+            .into_response();
+    }
+    let mut report: MobileReadinessReport = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return err_resp(
+                ErrorCode::InvalidInput,
+                format!("malformed mobile-sync JSON payload: {e}"),
+            );
+        }
+    };
+    if report.device_id != device_id {
+        return err_resp(
+            ErrorCode::InvalidInput,
+            format!(
+                "mobile-sync payload device_id ({}) does not match path device_id ({device_id})",
+                report.device_id
+            ),
+        );
+    }
+    if let Err(msg) = report.validate() {
+        return err_resp(ErrorCode::InvalidInput, msg);
+    }
+
+    let synced_at_ms = now_ms();
+    if report.reported_at_ms == 0 {
+        report.reported_at_ms = synced_at_ms;
+    }
+
+    {
+        let mut syncs = st
+            .mobile_readiness_sync
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let ttl = st.mobile_sync_ttl;
+        syncs.retain(|_, stored| stored.synced_at.elapsed() <= ttl);
+        if !syncs.contains_key(&device_id) && syncs.len() >= MAX_READINESS_TRACKED_DEVICES {
+            // Evict oldest entry to keep memory strictly bounded.
+            if let Some(oldest_key) = syncs
+                .iter()
+                .min_by_key(|(_, v)| v.synced_at)
+                .map(|(k, _)| k.clone())
+            {
+                syncs.remove(&oldest_key);
+            }
+        }
+        syncs.insert(
+            device_id.clone(),
+            StoredMobileSync {
+                report: report.clone(),
+                synced_at: Instant::now(),
+            },
+        );
+    }
+
+    st.audit_simple(
+        None,
+        &device_id,
+        "mobile_app",
+        "mobile_readiness_sync",
+        0,
+        format!("checks={}", report.checks.len()),
+        st.node_info.is_mock,
+    );
+
+    // Build synchronized host+mobile summary for the calling mobile app without stalling.
+    let devices = st.devices_for_readiness(false).await;
+    let summary = if let Some(dev) = devices.iter().find(|d| d.id == device_id) {
+        st.evaluate_device_readiness(dev, Some(&report))
+    } else {
+        // Device pushed mobile sync before USB discovery saw it (or over LAN):
+        // return an honest fail-closed host checklist alongside the synced mobile checks.
+        let synthetic_desc = DeviceDescriptor {
+            id: device_id.clone(),
+            name: report
+                .model
+                .clone()
+                .unwrap_or_else(|| format!("{:?} ({device_id})", report.platform)),
+            platform: report.platform,
+            target_kind: TargetKind::AttachedPhone,
+            state: ConnectionState::Offline,
+            is_mock: st.node_info.is_mock,
+            width: 0,
+            height: 0,
+            node_id: st.node_info.node_id.clone(),
+            remote_peer_id: None,
+            capabilities: Default::default(),
+            detail: Some("waiting for USB / host discovery".to_string()),
+            display_corner_radii_px: None,
+        };
+        st.evaluate_device_readiness(&synthetic_desc, Some(&report))
+    };
+
+    Json(MobileSyncResponse {
+        synced: true,
+        device_id,
+        synced_at_ms,
+        ttl_ms: st.mobile_sync_ttl.as_millis() as u64,
+        device: summary,
+    })
+    .into_response()
+}
+
+async fn get_readiness_accounts(State(st): State<AppState>) -> Json<AccountSlotsResponse> {
+    let devices = st.devices_for_readiness(false).await;
+    let bound_map = st
+        .account_slots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+
+    let mut accounts = Vec::new();
+    let mut seen = HashSet::new();
+
+    // Include every currently discovered iOS device's slot (bound or default unbound)
+    for dev in &devices {
+        if dev.platform == Platform::Ios {
+            let udid = dev.id.strip_prefix("ios:").unwrap_or(&dev.id);
+            let key = ios_account_isolation_key(udid);
+            if seen.insert(key.clone()) {
+                let slot = bound_map
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| DeviceAccountSlot::ios_unbound(udid));
+                accounts.push(slot);
+            }
+        }
+    }
+    // Include any additional bound slots (e.g. for unplugged or pre-configured iPhones)
+    let mut extra: Vec<DeviceAccountSlot> = bound_map
+        .into_values()
+        .filter(|slot| seen.insert(slot.isolation_key.clone()))
+        .collect();
+    extra.sort_by(|a, b| a.isolation_key.cmp(&b.isolation_key));
+    accounts.extend(extra);
+
+    Json(AccountSlotsResponse {
+        schema_version: DYNAMIC_READINESS_SCHEMA_VERSION,
+        accounts,
+    })
+}
+
+async fn post_account_binding(
+    State(st): State<AppState>,
+    Path(device_id): Path<String>,
+    body: Bytes,
+) -> axum::response::Response {
+    if let Err(msg) = validate_readiness_device_id(&device_id) {
+        return err_resp(ErrorCode::InvalidInput, msg);
+    }
+    if body.len() > MAX_ACCOUNT_BINDING_PAYLOAD_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(ApiError {
+                code: ErrorCode::InvalidInput,
+                error: format!(
+                    "account-binding payload {} bytes exceeds maximum {MAX_ACCOUNT_BINDING_PAYLOAD_BYTES} bytes",
+                    body.len()
+                ),
+                hint: None,
+                approval_id: None,
+                approval: None,
+            }),
+        )
+            .into_response();
+    }
+    let req: AccountBindingRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return err_resp(
+                ErrorCode::InvalidInput,
+                format!(
+                    "invalid metadata-only account-binding request (secrets/passwords/unknown fields are forbidden): {e}"
+                ),
+            );
+        }
+    };
+
+    let is_ios = device_id.starts_with("ios:");
+    let isolation_key = if is_ios {
+        ios_account_isolation_key(&device_id)
+    } else {
+        device_id.clone()
+    };
+
+    let slot = if req.clear {
+        let mut map = st.account_slots.lock().unwrap_or_else(|p| p.into_inner());
+        map.remove(&isolation_key);
+        if is_ios {
+            DeviceAccountSlot::ios_unbound(&device_id)
+        } else {
+            DeviceAccountSlot::not_required(isolation_key.clone())
+        }
+    } else {
+        let bound_account_label = match req.bound_account_label.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => match validate_account_label(raw) {
+                Ok(v) => Some(v),
+                Err(msg) => return err_resp(ErrorCode::InvalidInput, msg),
+            },
+            _ => None,
+        };
+        let team_id = match req.team_id.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => match validate_team_id(raw) {
+                Ok(v) => Some(v),
+                Err(msg) => return err_resp(ErrorCode::InvalidInput, msg),
+            },
+            _ => None,
+        };
+        let status = match req.status {
+            Some(explicit) => explicit,
+            None if !is_ios => AccountSlotStatus::NotRequired,
+            None if bound_account_label.is_some() => AccountSlotStatus::SignedIn,
+            None => AccountSlotStatus::Unbound,
+        };
+        let slot = DeviceAccountSlot {
+            required: is_ios,
+            isolation_key: isolation_key.clone(),
+            bound_account_label,
+            team_id,
+            expires_at_ms: req.expires_at_ms,
+            status,
+        };
+        let mut map = st.account_slots.lock().unwrap_or_else(|p| p.into_inner());
+        if !map.contains_key(&isolation_key) && map.len() >= MAX_READINESS_TRACKED_DEVICES {
+            return err_resp(
+                ErrorCode::InvalidInput,
+                format!(
+                    "account slot registry reached maximum {MAX_READINESS_TRACKED_DEVICES} entries"
+                ),
+            );
+        }
+        map.insert(isolation_key.clone(), slot.clone());
+        slot
+    };
+
+    // Redacted audit entry: records isolation_key and slot status ONLY (never email/label/secret).
+    st.audit_simple(
+        None,
+        &device_id,
+        "human",
+        "account_slot_updated",
+        0,
+        format!("slot={} status={:?}", slot.isolation_key, slot.status),
+        st.node_info.is_mock,
+    );
+
+    Json(slot).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -4910,6 +5605,586 @@ mod tests {
         );
 
         let _ = ws.close(None).await;
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn readiness_v2_fleet_multi_iphone_isolation_and_mobile_sync_lifecycle() {
+        use mgo_core::{
+            AccountSlotsResponse, DeviceCapabilities, FleetReadinessReport, MobileCheckItem,
+            MobileReadinessReport, MobileSyncResponse, OverallReadinessStatus,
+        };
+
+        struct DynamicFleetBackend {
+            devices: std::sync::Mutex<Vec<DeviceDescriptor>>,
+        }
+
+        impl ControlBackend for DynamicFleetBackend {
+            fn name(&self) -> &'static str {
+                "dynamic_fleet_test"
+            }
+
+            fn discover<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Vec<DeviceDescriptor>> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let devs = self.devices.lock().unwrap().clone();
+                Box::pin(async move { devs })
+            }
+
+            fn start_stream<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _device_id: &'life1 str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<mgo_core::StreamHandle, BackendError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Err(BackendError::Unavailable("not used".into())) })
+            }
+
+            fn stop_stream<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _device_id: &'life1 str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<(), BackendError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn latest_rgba<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _device_id: &'life1 str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<mgo_core::RgbaFrame, BackendError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Err(BackendError::Unavailable("not used".into())) })
+            }
+
+            fn ui_tree<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _device_id: &'life1 str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<Vec<mgo_core::UiNode>, BackendError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(vec![]) })
+            }
+
+            fn inject_human_input<'life0, 'life1, 'life2, 'async_trait>(
+                &'life0 self,
+                _device_id: &'life1 str,
+                _event: &'life2 HumanInputEvent,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<(), BackendError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn execute_action<'life0, 'life1, 'life2, 'async_trait>(
+                &'life0 self,
+                _device_id: &'life1 str,
+                _action: &'life2 Action,
+                _simulate_unknown: bool,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<mgo_core::ActionExecResult, BackendError>,
+                        > + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(mgo_core::ActionExecResult::ok("ok")) })
+            }
+
+            fn latency_stats<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _device_id: &'life1 str,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = mgo_core::LatencyStats> + Send + 'async_trait>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { mgo_core::LatencyStats::default() })
+            }
+        }
+
+        let oppo_serial = "TEST_OPPO_READY_01";
+        let ios_a_udid = "00008101-001122334455AAAA";
+        let ios_b_udid = "40charlegacy000000000000000000000000BBBB";
+
+        mgo_backends::android::record_android_probe_snapshot(
+            mgo_backends::android::AndroidProbeSnapshot {
+                serial: oppo_serial.into(),
+                model: "OPPO PDYM20".into(),
+                brand: Some("OPPO".into()),
+                manufacturer: Some("OPPO".into()),
+                os_version: Some("12".into()),
+                state: ConnectionState::Ready,
+                raw_state: "device".into(),
+                has_scrcpy_jar: true,
+                inject_events_denied: false,
+                awake: Some(true),
+                stream_active: false,
+                updated_at_ms: now_ms(),
+            },
+        );
+        mgo_backends::ios::record_ios_probe_snapshot(mgo_backends::ios::IosProbeSnapshot {
+            udid: ios_a_udid.into(),
+            name: "iPhone 12 Pro".into(),
+            model_code: Some("iPhone13,3".into()),
+            os_version: Some("18.3.1".into()),
+            device_class: Some("iPhone".into()),
+            usb_attached: true,
+            available: true,
+            has_capture_toolchain: true,
+            runner_connected: true,
+            supervisor_diagnostic: None,
+            xcdevice_busy_note: None,
+            conflict_apps: vec![],
+            updated_at_ms: now_ms(),
+        });
+        mgo_backends::ios::record_ios_probe_snapshot(mgo_backends::ios::IosProbeSnapshot {
+            udid: ios_b_udid.into(),
+            name: "iPhone 8 Plus".into(),
+            model_code: Some("iPhone10,2".into()),
+            os_version: Some("16.7.10".into()),
+            device_class: Some("iPhone".into()),
+            usb_attached: true,
+            available: true,
+            has_capture_toolchain: true,
+            runner_connected: false,
+            supervisor_diagnostic: Some("error: No Accounts".into()),
+            xcdevice_busy_note: None,
+            conflict_apps: vec![],
+            updated_at_ms: now_ms(),
+        });
+
+        let initial_devices = vec![
+            DeviceDescriptor {
+                id: format!("android:{oppo_serial}"),
+                name: "OPPO PDYM20".into(),
+                platform: Platform::Android,
+                target_kind: TargetKind::AttachedPhone,
+                state: ConnectionState::Ready,
+                is_mock: false,
+                width: 1080,
+                height: 2400,
+                node_id: "node-readiness-test".into(),
+                remote_peer_id: None,
+                capabilities: DeviceCapabilities {
+                    video_stream: true,
+                    touch: true,
+                    ..DeviceCapabilities::default()
+                },
+                detail: None,
+                display_corner_radii_px: None,
+            },
+            DeviceDescriptor {
+                id: format!("ios:{ios_a_udid}"),
+                name: "iPhone 12 Pro".into(),
+                platform: Platform::Ios,
+                target_kind: TargetKind::AttachedPhone,
+                state: ConnectionState::Ready,
+                is_mock: false,
+                width: 1170,
+                height: 2532,
+                node_id: "node-readiness-test".into(),
+                remote_peer_id: None,
+                capabilities: DeviceCapabilities {
+                    video_stream: true,
+                    touch: true,
+                    ..DeviceCapabilities::default()
+                },
+                detail: None,
+                display_corner_radii_px: None,
+            },
+            DeviceDescriptor {
+                id: format!("ios:{ios_b_udid}"),
+                name: "iPhone 8 Plus".into(),
+                platform: Platform::Ios,
+                target_kind: TargetKind::AttachedPhone,
+                state: ConnectionState::Ready,
+                is_mock: false,
+                width: 1080,
+                height: 1920,
+                node_id: "node-readiness-test".into(),
+                remote_peer_id: None,
+                capabilities: DeviceCapabilities {
+                    video_stream: true,
+                    touch: false,
+                    ..DeviceCapabilities::default()
+                },
+                detail: Some("Apple XCUITest runner: error: No Accounts".into()),
+                display_corner_radii_px: None,
+            },
+        ];
+
+        let fleet = Arc::new(DynamicFleetBackend {
+            devices: std::sync::Mutex::new(initial_devices),
+        });
+        let peers = Arc::new(PeerRegistry::new());
+        let composite = Arc::new(CompositeBackend::new(vec![
+            Arc::clone(&fleet) as Arc<dyn ControlBackend>
+        ]));
+        let cfg = DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            mock: false,
+            node_name: "readiness-test".into(),
+            ..DaemonConfig::default()
+        };
+        let state =
+            AppState::from_config_with_parts(&cfg, "node-readiness-test".into(), peers, composite)
+                .with_mobile_sync_ttl(Duration::from_millis(250));
+        let daemon = start_daemon_with_state(cfg, state).await.unwrap();
+        let base = daemon.base_url();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Bind two DIFFERENT Apple IDs on Device A vs Device B (strict per-UDID isolation)
+        let bind_a = client
+            .post(format!(
+                "{base}/api/v2/readiness/ios:{ios_a_udid}/account-binding"
+            ))
+            .json(&serde_json::json!({
+                "bound_account_label": "a@example.com",
+                "team_id": "TEAMA11111",
+                "status": "signed_in"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bind_a.status(), reqwest::StatusCode::OK);
+
+        let bind_b = client
+            .post(format!(
+                "{base}/api/v2/readiness/ios:{ios_b_udid}/account-binding"
+            ))
+            .json(&serde_json::json!({
+                "bound_account_label": "b@example.com",
+                "team_id": "TEAMB22222",
+                "status": "needs_two_factor"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bind_b.status(), reqwest::StatusCode::OK);
+
+        // Password / token fields MUST be rejected (metadata-only!)
+        let secret_reject = client
+            .post(format!(
+                "{base}/api/v2/readiness/ios:{ios_a_udid}/account-binding"
+            ))
+            .json(&serde_json::json!({
+                "bound_account_label": "a@example.com",
+                "password": "never-allow-plaintext"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(secret_reject.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // GET /api/v2/readiness/accounts confirms isolated per-UDID slots
+        let accounts: AccountSlotsResponse = client
+            .get(format!("{base}/api/v2/readiness/accounts"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let slot_a = accounts
+            .accounts
+            .iter()
+            .find(|s| s.isolation_key == format!("ios:{ios_a_udid}"))
+            .expect("slot A");
+        let slot_b = accounts
+            .accounts
+            .iter()
+            .find(|s| s.isolation_key == format!("ios:{ios_b_udid}"))
+            .expect("slot B");
+        assert_eq!(slot_a.bound_account_label.as_deref(), Some("a@example.com"));
+        assert_eq!(slot_a.status, AccountSlotStatus::SignedIn);
+        assert_eq!(slot_b.bound_account_label.as_deref(), Some("b@example.com"));
+        assert_eq!(slot_b.status, AccountSlotStatus::NeedsTwoFactor);
+
+        // 2. GET /api/v2/readiness returns dynamic steps + fast (<150ms) cached second poll
+        let report1: FleetReadinessReport = client
+            .get(format!("{base}/api/v2/readiness"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(report1.schema_version, DYNAMIC_READINESS_SCHEMA_VERSION);
+        assert_eq!(report1.total_device_count, 3);
+        assert!(!report1.all_ready);
+
+        let t0 = Instant::now();
+        let _report_cached: FleetReadinessReport = client
+            .get(format!("{base}/api/v2/readiness"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(150),
+            "cached GET /api/v2/readiness must complete in <150ms"
+        );
+
+        let oppo = report1
+            .devices
+            .iter()
+            .find(|d| d.device_id == format!("android:{oppo_serial}"))
+            .unwrap();
+        assert!(!oppo.all_ready, "OPPO Unknown OEM step must not fake green");
+        assert!(!oppo.mobile_app_installed);
+
+        let iphone_a = report1
+            .devices
+            .iter()
+            .find(|d| d.device_id == format!("ios:{ios_a_udid}"))
+            .unwrap();
+        let iphone_b = report1
+            .devices
+            .iter()
+            .find(|d| d.device_id == format!("ios:{ios_b_udid}"))
+            .unwrap();
+        assert!(iphone_a.all_ready);
+        assert!(!iphone_b.all_ready);
+        assert!(
+            iphone_a.host_checks.len() > iphone_b.host_checks.len(),
+            "iOS 18 iPhone 12 Pro must have more dynamic checks than iOS 16 iPhone 8 Plus"
+        );
+
+        // 3. POST /api/v2/readiness/{device_id}/mobile-sync merges mobile green lights
+        let sync_payload = MobileReadinessReport {
+            device_id: format!("android:{oppo_serial}"),
+            platform: Platform::Android,
+            app_version: Some("0.2.0".into()),
+            os_version: Some("12".into()),
+            manufacturer: Some("OPPO".into()),
+            brand: Some("OPPO".into()),
+            model: Some("OPPO PDYM20".into()),
+            reported_at_ms: now_ms(),
+            checks: vec![
+                MobileCheckItem {
+                    id: "android_oem_security_input".into(),
+                    title: "禁止权限监控".into(),
+                    status: StepStatus::Completed,
+                    required: true,
+                    detail: None,
+                },
+                MobileCheckItem {
+                    id: "mobile_accessibility".into(),
+                    title: "mgo 无障碍服务".into(),
+                    status: StepStatus::Completed,
+                    required: false,
+                    detail: None,
+                },
+            ],
+        };
+        let sync_resp: MobileSyncResponse = client
+            .post(format!(
+                "{base}/api/v2/readiness/android:{oppo_serial}/mobile-sync"
+            ))
+            .json(&sync_payload)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(sync_resp.synced);
+        assert!(sync_resp.device.mobile_app_installed);
+        assert!(sync_resp.device.all_ready);
+        assert_eq!(
+            sync_resp.device.overall_status,
+            OverallReadinessStatus::Ready
+        );
+
+        // Reject malformed JSON, mismatched device_id, and oversized payloads (>16 KiB)
+        let bad_json = client
+            .post(format!(
+                "{base}/api/v2/readiness/android:{oppo_serial}/mobile-sync"
+            ))
+            .body("{not valid json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_json.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let mismatch = client
+            .post(format!(
+                "{base}/api/v2/readiness/android:{oppo_serial}/mobile-sync"
+            ))
+            .json(&serde_json::json!({
+                "device_id": "android:OTHER",
+                "platform": "android",
+                "checks": []
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mismatch.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let oversized = client
+            .post(format!(
+                "{base}/api/v2/readiness/android:{oppo_serial}/mobile-sync"
+            ))
+            .body(vec![b' '; MAX_MOBILE_SYNC_PAYLOAD_BYTES + 1])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oversized.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 4. Disconnect eviction immediately drops mobile sync when a device unplugs
+        let re_sync = client
+            .post(format!(
+                "{base}/api/v2/readiness/android:{oppo_serial}/mobile-sync"
+            ))
+            .json(&sync_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(re_sync.status(), reqwest::StatusCode::OK);
+        let saved_oppo = {
+            let mut list = fleet.devices.lock().unwrap();
+            let pos = list
+                .iter()
+                .position(|d| d.id == format!("android:{oppo_serial}"))
+                .unwrap();
+            list.remove(pos)
+        };
+        let _after_unplug: FleetReadinessReport = client
+            .get(format!("{base}/api/v2/readiness?refresh=true"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        // Re-plugging OPPO must NOT inherit stale pre-disconnect mobile sync
+        fleet.devices.lock().unwrap().push(saved_oppo);
+        let after_replug: FleetReadinessReport = client
+            .get(format!("{base}/api/v2/readiness?refresh=true"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let oppo_after_replug = after_replug
+            .devices
+            .iter()
+            .find(|d| d.device_id == format!("android:{oppo_serial}"))
+            .unwrap();
+        assert!(
+            !oppo_after_replug.mobile_app_installed,
+            "disconnect must immediately evict mobile-sync before TTL expires"
+        );
+
+        // 5. TTL eviction expires stale mobile sync cleanly
+        let re_sync2 = client
+            .post(format!(
+                "{base}/api/v2/readiness/android:{oppo_serial}/mobile-sync"
+            ))
+            .json(&sync_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(re_sync2.status(), reqwest::StatusCode::OK);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let report_after_ttl: FleetReadinessReport = client
+            .get(format!("{base}/api/v2/readiness?refresh=true"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let oppo_after_ttl = report_after_ttl
+            .devices
+            .iter()
+            .find(|d| d.device_id == format!("android:{oppo_serial}"))
+            .unwrap();
+        assert!(
+            !oppo_after_ttl.mobile_app_installed,
+            "expired mobile-sync must be evicted after TTL"
+        );
+        assert!(!oppo_after_ttl.all_ready);
+
+        // 6. Audit log must NEVER leak account email labels in plaintext
+        let audit_text = client
+            .get(format!("{base}/api/v2/audit"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!audit_text.contains("a@example.com"));
+        assert!(!audit_text.contains("b@example.com"));
+
         daemon.shutdown().await;
     }
 }

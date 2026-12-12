@@ -44,8 +44,8 @@ use mgo_core::{
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
@@ -180,6 +180,7 @@ const ANDROID_OEM_CORNER_RADIUS_PROPS_AFTER_SPLIT: &[&str] = &[
 
 /// Single fast POSIX shell probe executed under [`ANDROID_DISPLAY_PROBE_TIMEOUT`]:
 /// runs `dumpsys window displays` and appends any non-empty explicit OEM corner-radius
+/// plus device identity (`ro.product.brand`, `ro.product.manufacturer`, `ro.build.version.release`)
 /// `getprop` keys in one ADB round-trip while preserving `dumpsys` exit status.
 const ANDROID_DISPLAY_PROBE_SHELL_CMD: &str = concat!(
     "dumpsys window displays; rc=$?; ",
@@ -193,17 +194,112 @@ const ANDROID_DISPLAY_PROBE_SHELL_CMD: &str = concat!(
     "ro.miui.rounded_corner_radius ",
     "ro.vivo.display.round_corner_radius ",
     "ro.vivo.screen.round_corner_radius ",
-    "hw.display.roundcorner",
+    "hw.display.roundcorner ",
+    "ro.product.brand ",
+    "ro.product.manufacturer ",
+    "ro.build.version.release",
     "; do v=$(getprop \"$k\"); if [ -n \"$v\" ]; then echo \"__MGO_PROP__$k=$v\"; fi; done; ",
     "exit $rc"
 );
 
-/// Parsed display metadata from a single bounded `dumpsys window displays` + OEM `getprop` probe.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Parsed display & device identity metadata from a single bounded `dumpsys window displays` + `getprop` probe.
+#[derive(Debug, Clone, PartialEq)]
 struct AndroidDisplayMeta {
     width: Option<u32>,
     height: Option<u32>,
     corner_radii_px: [f32; 4],
+    brand: Option<String>,
+    manufacturer: Option<String>,
+    os_version: Option<String>,
+}
+
+/// Cached, zero-blocking live Android readiness snapshot published by [`AndroidBackend::discover`]
+/// and updated immediately on live `INJECT_EVENTS` denials so `GET /api/v2/readiness` stays <1ms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AndroidProbeSnapshot {
+    pub serial: String,
+    pub model: String,
+    pub brand: Option<String>,
+    pub manufacturer: Option<String>,
+    pub os_version: Option<String>,
+    pub state: ConnectionState,
+    pub raw_state: String,
+    pub has_scrcpy_jar: bool,
+    pub inject_events_denied: bool,
+    pub awake: Option<bool>,
+    pub stream_active: bool,
+    pub updated_at_ms: u64,
+}
+
+static ANDROID_PROBE_CACHE: OnceLock<std::sync::RwLock<HashMap<String, AndroidProbeSnapshot>>> =
+    OnceLock::new();
+
+fn android_probe_cache() -> &'static std::sync::RwLock<HashMap<String, AndroidProbeSnapshot>> {
+    ANDROID_PROBE_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+}
+
+/// Returns the latest cached live probe snapshot for an Android serial (O(1), non-blocking).
+pub fn cached_android_probe(serial: &str) -> Option<AndroidProbeSnapshot> {
+    let key = serial.strip_prefix("android:").unwrap_or(serial);
+    android_probe_cache()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(key)
+        .cloned()
+}
+
+/// Records or updates a cached Android probe snapshot (used by [`AndroidBackend`] and tests).
+pub fn record_android_probe_snapshot(snapshot: AndroidProbeSnapshot) {
+    let key = snapshot
+        .serial
+        .strip_prefix("android:")
+        .unwrap_or(&snapshot.serial)
+        .to_string();
+    android_probe_cache()
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key, snapshot);
+}
+
+fn mark_android_probe_inject_denied(serial: &str) {
+    let key = serial.strip_prefix("android:").unwrap_or(serial);
+    if let Some(entry) = android_probe_cache()
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_mut(key)
+    {
+        entry.inject_events_denied = true;
+        entry.updated_at_ms = now_ms();
+    }
+}
+
+fn parse_android_identity_props(
+    probe_output: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let mut brand = None;
+    let mut manufacturer = None;
+    let mut os_version = None;
+    for raw_line in probe_output.lines() {
+        let line = raw_line.trim();
+        let Some(rest) = line.strip_prefix(ANDROID_OEM_PROP_PREFIX) else {
+            continue;
+        };
+        let Some((k, v)) = rest.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key {
+            "ro.product.brand" => brand = Some(val.to_string()),
+            "ro.product.manufacturer" => manufacturer = Some(val.to_string()),
+            "ro.build.version.release" => os_version = Some(val.to_string()),
+            _ => {}
+        }
+    }
+    (brand, manufacturer, os_version)
 }
 
 fn max_sane_corner_radius_px(dims: Option<(u32, u32)>) -> f32 {
@@ -1045,6 +1141,7 @@ where
             }
             if detect_scrcpy_inject_permission_denied(trimmed) {
                 inject_events_denied.store(true, Ordering::Release);
+                mark_android_probe_inject_denied(&serial);
                 warn!(
                     serial = %serial,
                     stream = stream_label,
@@ -2965,7 +3062,7 @@ impl AndroidBackend {
     }
 
     async fn probe_display_meta_cached(&self, serial: &str) -> AndroidDisplayMeta {
-        if let Some(cached) = self.display_meta_cache.read().await.get(serial).copied() {
+        if let Some(cached) = self.display_meta_cache.read().await.get(serial).cloned() {
             return cached;
         }
         let args = vec![
@@ -2978,21 +3075,28 @@ impl AndroidBackend {
             Ok(Ok(out)) if out.success => {
                 let text = String::from_utf8_lossy(&out.stdout);
                 let dims = parse_android_display_dimensions_px(&text);
+                let (brand, manufacturer, os_version) = parse_android_identity_props(&text);
                 let meta = AndroidDisplayMeta {
                     width: dims.map(|(w, _)| w),
                     height: dims.map(|(_, h)| h),
                     corner_radii_px: parse_android_display_corner_radii_with_dims_px(&text, dims),
+                    brand,
+                    manufacturer,
+                    os_version,
                 };
                 self.display_meta_cache
                     .write()
                     .await
-                    .insert(serial.to_string(), meta);
+                    .insert(serial.to_string(), meta.clone());
                 meta
             }
             _ => AndroidDisplayMeta {
                 width: None,
                 height: None,
                 corner_radii_px: [0.0, 0.0, 0.0, 0.0],
+                brand: None,
+                manufacturer: None,
+                os_version: None,
             },
         }
     }
@@ -3044,15 +3148,42 @@ impl ControlBackend for AndroidBackend {
             } else {
                 None
             };
-            let phys_w = meta.and_then(|m| m.width).unwrap_or(1080);
-            let phys_h = meta.and_then(|m| m.height).unwrap_or(2400);
+            let phys_w = meta.as_ref().and_then(|m| m.width).unwrap_or(1080);
+            let phys_h = meta.as_ref().and_then(|m| m.height).unwrap_or(2400);
             let (width, height) = if ready {
                 self.canonical_space_dims(&d.serial, phys_w, phys_h).await
             } else {
                 (phys_w, phys_h)
             };
-            let display_corner_radii_px = meta.map(|m| {
+            let display_corner_radii_px = meta.as_ref().map(|m| {
                 scale_corner_radii_for_stream(m.corner_radii_px, phys_w, phys_h, width, height)
+            });
+            let (stream_active, inject_events_denied) = {
+                let streams = self.streams.read().await;
+                match streams.get(&d.serial) {
+                    Some(s) => (s.is_alive(), s.inject_events_denied.load(Ordering::Acquire)),
+                    None => (false, false),
+                }
+            };
+            let awake = self
+                .power_state_cache
+                .read()
+                .await
+                .get(&d.serial)
+                .map(|p| p.awake);
+            record_android_probe_snapshot(AndroidProbeSnapshot {
+                serial: d.serial.clone(),
+                model: d.model.clone(),
+                brand: meta.as_ref().and_then(|m| m.brand.clone()),
+                manufacturer: meta.as_ref().and_then(|m| m.manufacturer.clone()),
+                os_version: meta.as_ref().and_then(|m| m.os_version.clone()),
+                state: d.state,
+                raw_state: d.raw_state.clone(),
+                has_scrcpy_jar: has_scrcpy,
+                inject_events_denied,
+                awake,
+                stream_active,
+                updated_at_ms: now_ms(),
             });
             DeviceDescriptor {
                 id: format!("android:{}", d.serial),
@@ -3081,13 +3212,7 @@ impl ControlBackend for AndroidBackend {
                     Some(format!("adb state: {}", d.raw_state))
                 } else if !has_scrcpy {
                     Some("scrcpy-server jar not found".into())
-                } else if self
-                    .streams
-                    .read()
-                    .await
-                    .get(&d.serial)
-                    .is_some_and(|s| s.inject_events_denied.load(Ordering::Acquire))
-                {
+                } else if inject_events_denied {
                     Some(ANDROID_OEM_PERMISSION_HINT.to_string())
                 } else {
                     None
@@ -5773,6 +5898,9 @@ __MGO_PROP__ro.oplus.display.rc.size=102,102,102,102
                 width: Some(1080),
                 height: Some(2400),
                 corner_radii_px: [102.0; 4],
+                brand: Some("OPPO".to_string()),
+                manufacturer: Some("OPPO".to_string()),
+                os_version: Some("12".to_string()),
             },
         );
 
