@@ -4,7 +4,13 @@ use mgo_backends::{
     AndroidBackend, IosBackend, discover_adb_binary, discover_ffmpeg_binary, discover_hdc_binary,
     discover_scrcpy_server_jar,
 };
-use mgo_core::{ConnectionState, ControlBackend, DeviceDescriptor, Platform};
+use mgo_core::{
+    AndroidHostProbeInput, ConnectionState, ControlBackend, DesktopHostProbeInput,
+    DeviceDescriptor, FleetReadinessReport, HarmonyHostProbeInput, IosHostProbeInput, Platform,
+    evaluate_android_dynamic_readiness, evaluate_desktop_dynamic_readiness,
+    evaluate_harmonyos_dynamic_readiness, evaluate_ios_dynamic_readiness, now_ms,
+};
+use mgo_daemon::macos_screen_recording_granted;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -163,6 +169,9 @@ pub struct DoctorReport {
     pub macos_display_size: Option<[u32; 2]>,
     pub daemon_url: String,
     pub daemon_reachable: bool,
+    /// Aligned v2 dynamic per-device readiness report (steps, next_step, who_acts, account slots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<FleetReadinessReport>,
 }
 
 impl DoctorReport {
@@ -1122,6 +1131,206 @@ pub fn apply_daemon_macos_desktop_state(
     }
 }
 
+async fn probe_daemon_readiness(daemon_url: &str) -> Option<FleetReadinessReport> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(LOOPBACK_TIMEOUT)
+        .build()
+        .ok()?;
+    let url = format!("{}/api/v2/readiness", daemon_url.trim_end_matches('/'));
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<FleetReadinessReport>().await.ok()
+}
+
+pub fn build_local_readiness_report(
+    host: &HostDiagnostics,
+    android: &AndroidDiagnostics,
+    android_devs: &[DeviceDescriptor],
+    ios_devs: &[DeviceDescriptor],
+    harmony_devs: &[DeviceDescriptor],
+    harmonyos: &HarmonyOsDiagnostics,
+) -> FleetReadinessReport {
+    let mut devices =
+        Vec::with_capacity(1 + android_devs.len() + ios_devs.len() + harmony_devs.len());
+
+    // 1. Local desktop host readiness
+    let (ax_trusted, sr_granted, desktop_state, desktop_detail) = match host.platform {
+        Platform::Macos => {
+            let mac = host.macos.as_ref();
+            let ax = mac.map(|m| m.accessibility_trusted);
+            let sr = Some(macos_screen_recording_granted());
+            let state = mac
+                .and_then(|m| m.daemon_desktop_state)
+                .unwrap_or(if host.desktop_ready {
+                    ConnectionState::Ready
+                } else if mac.is_some_and(|m| !m.accessibility_trusted) {
+                    ConnectionState::Unauthorized
+                } else {
+                    ConnectionState::Unavailable
+                });
+            let detail = mac
+                .and_then(|m| m.daemon_desktop_detail.clone())
+                .or_else(|| Some(host.desktop_summary.clone()));
+            (ax, sr, state, detail)
+        }
+        _ => (
+            None,
+            None,
+            if host.desktop_ready {
+                ConnectionState::Ready
+            } else {
+                ConnectionState::Unavailable
+            },
+            Some(host.desktop_summary.clone()),
+        ),
+    };
+    let desktop_id = match host.platform {
+        Platform::Macos => "desktop:macos-local",
+        Platform::Windows => "desktop:windows-local",
+        _ => "desktop:linux-local",
+    };
+    devices.push(evaluate_desktop_dynamic_readiness(&DesktopHostProbeInput {
+        device_id: desktop_id.to_string(),
+        device_name: format!("Local {:?} Desktop", host.platform),
+        platform: host.platform,
+        connection_state: desktop_state,
+        accessibility_trusted: ax_trusted,
+        screen_recording_granted: sr_granted,
+        detail: desktop_detail,
+        is_mock: false,
+    }));
+
+    // 2. Android attached devices
+    for dev in android_devs {
+        let serial = dev.id.strip_prefix("android:").unwrap_or(&dev.id);
+        let probe = mgo_backends::android::cached_android_probe(serial);
+        let detail_denied = dev.detail.as_deref().is_some_and(|d| {
+            let l = d.to_ascii_lowercase();
+            l.contains("inject_events") || l.contains("securityexception")
+        });
+        devices.push(evaluate_android_dynamic_readiness(
+            &AndroidHostProbeInput {
+                device_id: dev.id.clone(),
+                device_name: dev.name.clone(),
+                serial: serial.to_string(),
+                connection_state: dev.state,
+                raw_adb_state: probe.as_ref().map(|p| p.raw_state.clone()),
+                manufacturer: probe.as_ref().and_then(|p| p.manufacturer.clone()),
+                brand: probe.as_ref().and_then(|p| p.brand.clone()),
+                model: probe
+                    .as_ref()
+                    .map(|p| p.model.clone())
+                    .or_else(|| Some(dev.name.clone())),
+                os_version: probe.as_ref().and_then(|p| p.os_version.clone()),
+                has_scrcpy_server: android.scrcpy_server_path.is_some(),
+                inject_events_denied: detail_denied
+                    || probe.as_ref().is_some_and(|p| p.inject_events_denied),
+                awake: (dev.state == ConnectionState::Ready)
+                    .then(|| probe.as_ref().and_then(|p| p.awake))
+                    .flatten(),
+                control_verified: dev.state == ConnectionState::Ready
+                    && probe
+                        .as_ref()
+                        .is_some_and(|p| p.stream_active && !p.inject_events_denied),
+                is_mock: dev.is_mock,
+            },
+            None,
+        ));
+    }
+
+    // 3. iOS attached devices
+    for dev in ios_devs {
+        let udid = dev.id.strip_prefix("ios:").unwrap_or(&dev.id);
+        let probe = mgo_backends::ios::cached_ios_probe(udid);
+        let is_offline = dev.state == ConnectionState::Offline;
+        let is_unauth = dev.state == ConnectionState::Unauthorized;
+        let runner_connected = if is_offline || is_unauth || !dev.capabilities.touch {
+            false
+        } else {
+            probe
+                .as_ref()
+                .map(|p| p.runner_connected)
+                .unwrap_or(dev.state == ConnectionState::Ready)
+        };
+        devices.push(evaluate_ios_dynamic_readiness(
+            &IosHostProbeInput {
+                device_id: dev.id.clone(),
+                device_name: dev.name.clone(),
+                udid: udid.to_string(),
+                model_code: probe.as_ref().and_then(|p| p.model_code.clone()),
+                os_version: probe.as_ref().and_then(|p| p.os_version.clone()),
+                usb_attached: if is_offline {
+                    false
+                } else {
+                    probe.as_ref().map(|p| p.usb_attached).unwrap_or(true)
+                },
+                available: if is_offline {
+                    false
+                } else {
+                    probe.as_ref().map(|p| p.available).unwrap_or(true)
+                },
+                has_capture_toolchain: probe
+                    .as_ref()
+                    .map(|p| p.has_capture_toolchain)
+                    .unwrap_or(dev.capabilities.video_stream),
+                runner_connected,
+                supervisor_diagnostic: if is_offline {
+                    dev.detail.clone()
+                } else {
+                    probe
+                        .as_ref()
+                        .and_then(|p| p.supervisor_diagnostic.clone())
+                        .or_else(|| (!runner_connected).then(|| dev.detail.clone()).flatten())
+                },
+                xcdevice_busy_note: probe.as_ref().and_then(|p| p.xcdevice_busy_note.clone()),
+                conflict_apps: probe
+                    .as_ref()
+                    .map(|p| p.conflict_apps.clone())
+                    .unwrap_or_default(),
+                is_mock: dev.is_mock,
+            },
+            None,
+            None,
+        ));
+    }
+
+    // 4. HarmonyOS attached devices
+    for dev in harmony_devs {
+        let target = dev.id.strip_prefix("harmony:").unwrap_or(&dev.id);
+        let probe = mgo_backends::harmonyos::cached_harmony_probe(target);
+        devices.push(evaluate_harmonyos_dynamic_readiness(
+            &HarmonyHostProbeInput {
+                device_id: dev.id.clone(),
+                device_name: dev.name.clone(),
+                target: target.to_string(),
+                is_desktop_2in1: probe
+                    .as_ref()
+                    .map(|p| p.is_desktop_2in1)
+                    .unwrap_or(dev.platform == Platform::HarmonyOsDesktop),
+                connection_state: dev.state,
+                raw_hdc_state: probe.as_ref().map(|p| p.raw_state.clone()),
+                hdc_available: harmonyos.hdc_path.is_some(),
+                os_version: None,
+                is_mock: dev.is_mock,
+            },
+            None,
+        ));
+    }
+
+    FleetReadinessReport::from_devices(
+        "doctor-local",
+        "mgo-doctor",
+        host.platform,
+        now_ms(),
+        false,
+        devices,
+        Vec::new(),
+    )
+}
+
 async fn probe_daemon_health(daemon_url: &str) -> (bool, Option<u16>) {
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
@@ -1715,6 +1924,21 @@ pub async fn run_doctor(daemon_url: &str) -> DoctorReport {
         let daemon_macos = probe_daemon_macos_desktop_state(daemon_url).await;
         apply_daemon_macos_desktop_state(&mut host, daemon_macos);
     }
+    let daemon_readiness = if daemon_reachable {
+        probe_daemon_readiness(daemon_url).await
+    } else {
+        None
+    };
+    let readiness = Some(daemon_readiness.unwrap_or_else(|| {
+        build_local_readiness_report(
+            &host,
+            &android,
+            &android_devs,
+            &ios_devs,
+            &harmony_devs,
+            &harmonyos,
+        )
+    }));
     let runtime = RuntimeDiagnostics {
         daemon_url: daemon_url.to_string(),
         daemon_reachable,
@@ -1744,6 +1968,7 @@ pub async fn run_doctor(daemon_url: &str) -> DoctorReport {
         macos_display_size,
         daemon_url: daemon_url.to_string(),
         daemon_reachable,
+        readiness,
         host,
         android,
         ios,
@@ -1788,6 +2013,7 @@ mod tests {
             macos_display_size,
             daemon_url: runtime.daemon_url.clone(),
             daemon_reachable: runtime.daemon_reachable,
+            readiness: None,
             host,
             android,
             ios,
@@ -2486,5 +2712,48 @@ mod tests {
                 .unwrap_or("")
                 .contains("Privacy & Security")
         );
+    }
+
+    #[test]
+    fn build_local_readiness_report_aligns_doctor_json_with_dynamic_steps_and_next_step() {
+        let report = all_ready_macos_report();
+        let ios_dev = DeviceDescriptor {
+            id: "ios:00008101-DOCTOR-TEST".into(),
+            name: "iPhone 12 Pro".into(),
+            platform: Platform::Ios,
+            target_kind: mgo_core::TargetKind::AttachedPhone,
+            state: ConnectionState::Ready,
+            is_mock: false,
+            width: 1170,
+            height: 2532,
+            node_id: "doctor".into(),
+            remote_peer_id: None,
+            capabilities: mgo_core::DeviceCapabilities {
+                video_stream: true,
+                touch: false,
+                ..Default::default()
+            },
+            detail: Some("Apple XCUITest runner: error: No Accounts".into()),
+            display_corner_radii_px: None,
+        };
+        let fleet = build_local_readiness_report(
+            &report.host,
+            &report.android,
+            &[],
+            &[ios_dev],
+            &[],
+            &report.harmonyos,
+        );
+        assert_eq!(fleet.total_device_count, 2);
+        assert!(!fleet.all_ready);
+        assert!(fleet.next_step.is_some());
+        assert_eq!(fleet.who_acts, Some(mgo_core::StepActor::Human));
+        let ios = fleet
+            .devices
+            .iter()
+            .find(|d| d.device_id == "ios:00008101-DOCTOR-TEST")
+            .expect("ios device in doctor readiness");
+        assert!(ios.account_slot.required);
+        assert!(!ios.all_ready);
     }
 }

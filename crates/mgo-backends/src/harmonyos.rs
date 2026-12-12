@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{Mutex, RwLock, broadcast, oneshot};
@@ -73,6 +73,58 @@ pub struct ParsedHdcTarget {
     pub transport: Option<String>,
     pub state: ConnectionState,
     pub raw_state: String,
+}
+
+/// Cached, zero-blocking live HarmonyOS readiness snapshot published by [`HarmonyOsBackend::discover`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarmonyProbeSnapshot {
+    pub target: String,
+    pub state: ConnectionState,
+    pub raw_state: String,
+    pub hdc_available: bool,
+    pub is_desktop_2in1: bool,
+    pub updated_at_ms: u64,
+}
+
+static HARMONY_PROBE_CACHE: OnceLock<std::sync::RwLock<HashMap<String, HarmonyProbeSnapshot>>> =
+    OnceLock::new();
+
+fn harmony_probe_cache() -> &'static std::sync::RwLock<HashMap<String, HarmonyProbeSnapshot>> {
+    HARMONY_PROBE_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+}
+
+/// Returns the latest cached live probe snapshot for a HarmonyOS target (O(1), non-blocking).
+pub fn cached_harmony_probe(target: &str) -> Option<HarmonyProbeSnapshot> {
+    let key = target.strip_prefix("harmony:").unwrap_or(target);
+    harmony_probe_cache()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(key)
+        .cloned()
+}
+
+/// Records or updates a cached HarmonyOS probe snapshot.
+pub fn record_harmony_probe_snapshot(snapshot: HarmonyProbeSnapshot) {
+    let key = snapshot
+        .target
+        .strip_prefix("harmony:")
+        .unwrap_or(&snapshot.target)
+        .to_string();
+    harmony_probe_cache()
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key, snapshot);
+}
+
+/// Evicts disconnected targets from the cached HarmonyOS probe snapshot table.
+pub fn evict_harmony_probe_snapshots<'a>(targets: impl IntoIterator<Item = &'a str>) {
+    let mut cache = harmony_probe_cache()
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    for target in targets {
+        let key = target.strip_prefix("harmony:").unwrap_or(target);
+        cache.remove(key);
+    }
 }
 
 /// Structured node parsed from HarmonyOS `uitest dumpLayout` JSON.
@@ -1103,6 +1155,7 @@ pub struct HarmonyOsBackend {
     display_corner_radii_cache: Arc<RwLock<HashMap<String, [f32; 4]>>>,
     pointer_starts: Mutex<HashMap<String, PointerDragStart>>,
     latencies: Arc<RwLock<HashMap<String, Arc<Mutex<LatencyTracker>>>>>,
+    last_discovered_targets: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl HarmonyOsBackend {
@@ -1123,6 +1176,7 @@ impl HarmonyOsBackend {
             display_corner_radii_cache: Arc::new(RwLock::new(HashMap::new())),
             pointer_starts: Mutex::new(HashMap::new()),
             latencies: Arc::new(RwLock::new(HashMap::new())),
+            last_discovered_targets: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -1385,11 +1439,40 @@ impl ControlBackend for HarmonyOsBackend {
 
     async fn discover(&self) -> Vec<DeviceDescriptor> {
         if self.hdc_bin.is_none() {
+            let prev: Vec<String> = {
+                let mut guard = self
+                    .last_discovered_targets
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                guard.drain().collect()
+            };
+            evict_harmony_probe_snapshots(prev.iter().map(String::as_str));
             return Vec::new();
         }
         let Ok(targets) = self.list_targets().await else {
+            let prev: Vec<String> = {
+                let mut guard = self
+                    .last_discovered_targets
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                guard.drain().collect()
+            };
+            evict_harmony_probe_snapshots(prev.iter().map(String::as_str));
             return Vec::new();
         };
+        let present_targets: std::collections::HashSet<String> =
+            targets.iter().map(|t| t.target.clone()).collect();
+        let disconnected_targets: Vec<String> = {
+            let mut guard = self
+                .last_discovered_targets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let gone: Vec<String> = guard.difference(&present_targets).cloned().collect();
+            *guard = present_targets;
+            gone
+        };
+        evict_harmony_probe_snapshots(disconnected_targets.iter().map(String::as_str));
+
         let ready_targets: std::collections::HashSet<&str> = targets
             .iter()
             .filter(|t| t.state == ConnectionState::Ready)
@@ -1410,6 +1493,14 @@ impl ControlBackend for HarmonyOsBackend {
                 HarmonyFormFactor::Mobile
             };
             let is_desktop = form_factor == HarmonyFormFactor::Desktop;
+            record_harmony_probe_snapshot(HarmonyProbeSnapshot {
+                target: entry.target.clone(),
+                state: entry.state,
+                raw_state: entry.raw_state.clone(),
+                hdc_available: self.hdc_bin.is_some(),
+                is_desktop_2in1: is_desktop,
+                updated_at_ms: now_ms(),
+            });
             let display_corner_radii_px = if ready && !is_desktop {
                 Some(self.query_display_corner_radii_cached(&entry.target).await)
             } else if ready {
