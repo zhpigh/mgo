@@ -155,38 +155,47 @@ pub fn ios_display_corner_radii_px_for_product_type(product_type: &str) -> Optio
 }
 
 /// Resolves exact iOS physical display corner radii `[tl, tr, br, bl]` in pixels, preferring
-/// runtime `UIScreen.main` measurements from the XCUITest runner `/health` payload when present,
-/// and otherwise mapping Apple's hardware ProductType (`xcdevice` `modelCode` or runner `uname`).
+/// positive runtime `UIScreen.main` measurements from the XCUITest runner `/health` payload when
+/// present, and otherwise mapping Apple's hardware ProductType (`xcdevice` `modelCode` or runner
+/// `uname`). Never overwrites a positive `ProductType` radius (e.g. `iPhone13,3` -> `[142.0; 4]`)
+/// with an all-zero `[0.0; 4]` value from a legacy compatibility-mode runner.
 pub fn resolve_ios_display_corner_radii_px(
     product_type: Option<&str>,
     runner: Option<&RunnerHealth>,
 ) -> Option<[f32; 4]> {
+    let product_radii = product_type
+        .and_then(ios_display_corner_radii_px_for_product_type)
+        .or_else(|| {
+            runner
+                .and_then(|h| h.product_type.as_deref())
+                .and_then(ios_display_corner_radii_px_for_product_type)
+        });
+
     if let Some(h) = runner {
         if let Some(px) = h.display_corner_radius_px
             && px.is_finite()
-            && (0.0..=400.0).contains(&px)
+            && px > 0.0
+            && px <= 400.0
         {
             return Some([px; 4]);
         }
         if let Some(pt) = h.display_corner_radius_pt
             && pt.is_finite()
-            && (0.0..=120.0).contains(&pt)
+            && pt > 0.0
+            && pt <= 120.0
             && let Some(scale) = h.scale
             && scale.is_finite()
             && scale > 0.0
             && scale <= 6.0
         {
             let px = (pt * scale as f32).round();
-            return Some([px; 4]);
+            if px > 0.0 && px <= 400.0 {
+                return Some([px; 4]);
+            }
         }
     }
-    product_type
-        .and_then(ios_display_corner_radii_px_for_product_type)
-        .or_else(|| {
-            runner
-                .and_then(|h| h.product_type.as_deref())
-                .and_then(ios_display_corner_radii_px_for_product_type)
-        })
+
+    product_radii
 }
 
 /// Maps an Apple hardware `ProductType` (e.g. `"iPhone13,3"` -> iPhone 12 Pro) to its exact
@@ -216,10 +225,12 @@ pub fn ios_display_dimensions_px_for_product_type(product_type: &str) -> Option<
         "iPhone15,2" | "iPhone15,4" | "iPhone16,1" | "iPhone17,3" => Some((1179, 2556)),
         // iPhone 14 Pro Max / 15 Plus / 15 Pro Max / 16 Plus
         "iPhone15,3" | "iPhone15,5" | "iPhone16,2" | "iPhone17,4" => Some((1290, 2796)),
-        // iPhone 16 Pro / 17 Pro
-        "iPhone17,1" | "iPhone18,1" => Some((1206, 2622)),
+        // iPhone 16 Pro / 17 / 17 Pro
+        "iPhone17,1" | "iPhone18,1" | "iPhone18,3" => Some((1206, 2622)),
         // iPhone 16 Pro Max / 17 Pro Max
         "iPhone17,2" | "iPhone18,2" => Some((1320, 2868)),
+        // iPhone Air
+        "iPhone18,4" => Some((1260, 2736)),
         // iPhone 8 / SE 2nd gen / SE 3rd gen
         "iPhone10,1" | "iPhone10,4" | "iPhone12,8" | "iPhone14,6" => Some((750, 1334)),
         // iPhone 8 Plus
@@ -228,25 +239,140 @@ pub fn ios_display_dimensions_px_for_product_type(product_type: &str) -> Option<
     }
 }
 
+/// Maps an Apple hardware `ProductType` to its native UIKit portrait logical points and scale
+/// `(width_pt, height_pt, scale)`.
+pub fn ios_logical_screen_points_for_product_type(product_type: &str) -> Option<(f64, f64, f64)> {
+    let pt = product_type.trim();
+    if pt.is_empty() {
+        return None;
+    }
+    match pt {
+        "iPhone10,1" | "iPhone10,4" | "iPhone12,8" | "iPhone14,6" => Some((375.0, 667.0, 2.0)),
+        "iPhone10,2" | "iPhone10,5" => Some((414.0, 736.0, 3.0)),
+        "iPhone10,3" | "iPhone10,6" | "iPhone11,2" | "iPhone12,3" | "iPhone13,1" | "iPhone14,4" => {
+            Some((375.0, 812.0, 3.0))
+        }
+        "iPhone11,8" | "iPhone12,1" => Some((414.0, 896.0, 2.0)),
+        "iPhone11,4" | "iPhone11,6" | "iPhone12,5" => Some((414.0, 896.0, 3.0)),
+        "iPhone13,2" | "iPhone13,3" | "iPhone14,2" | "iPhone14,5" | "iPhone14,7" | "iPhone17,5" => {
+            Some((390.0, 844.0, 3.0))
+        }
+        "iPhone13,4" | "iPhone14,3" | "iPhone14,8" => Some((428.0, 926.0, 3.0)),
+        "iPhone15,2" | "iPhone15,4" | "iPhone16,1" | "iPhone17,3" => Some((393.0, 852.0, 3.0)),
+        "iPhone15,3" | "iPhone15,5" | "iPhone16,2" | "iPhone17,4" => Some((430.0, 932.0, 3.0)),
+        "iPhone17,1" | "iPhone18,1" | "iPhone18,3" => Some((402.0, 874.0, 3.0)),
+        "iPhone17,2" | "iPhone18,2" => Some((440.0, 956.0, 3.0)),
+        "iPhone18,4" => Some((420.0, 912.0, 3.0)),
+        _ => None,
+    }
+}
+
+/// Returns `true` if a runner `/health` payload reports iOS's legacy 3.5-inch `320x480pt`
+/// compatibility viewport (portrait or landscape: `320x480pt`, `640x960px` @2x, or `960x1440px` @3x).
+pub fn is_legacy_ios_compat_runner_dims(runner: &RunnerHealth) -> bool {
+    if let Some(pts) = runner.screen_points.as_ref() {
+        let (min_pt, max_pt) = (pts.width.min(pts.height), pts.width.max(pts.height));
+        if min_pt == 320 && max_pt == 480 {
+            return true;
+        }
+    }
+    if let Some(px) = runner.screen_pixels.as_ref() {
+        let (min_px, max_px) = (px.width.min(px.height), px.width.max(px.height));
+        if (min_px == 640 && max_px == 960) || (min_px == 960 && max_px == 1440) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Resolves iOS physical display `(width, height)`, preferring live XCUITest runner measurements
-/// and falling back to Apple's hardware `ProductType` table when the runner is offline.
+/// and falling back to Apple's hardware `ProductType` table when the runner is offline or stuck
+/// in legacy `320x480pt` compatibility mode (never shrinking known larger device dimensions).
 pub fn resolve_ios_display_dimensions_px(
     product_type: Option<&str>,
     runner: Option<&RunnerHealth>,
 ) -> Option<(u32, u32)> {
-    if let Some(px) = runner
-        .and_then(|h| h.screen_pixels.as_ref())
-        .filter(|d| d.width > 0 && d.height > 0)
-    {
-        return Some((px.width, px.height));
-    }
-    product_type
+    let product_dims = product_type
         .and_then(ios_display_dimensions_px_for_product_type)
         .or_else(|| {
             runner
                 .and_then(|h| h.product_type.as_deref())
                 .and_then(ios_display_dimensions_px_for_product_type)
-        })
+        });
+
+    if let Some(h) = runner
+        && let Some(px) = h
+            .screen_pixels
+            .as_ref()
+            .filter(|d| d.width > 0 && d.height > 0)
+    {
+        if is_legacy_ios_compat_runner_dims(h)
+            && let Some((pw, ph)) = product_dims
+            && (pw.max(ph) > px.width.max(px.height) || pw.min(ph) > px.width.min(px.height))
+        {
+            return if px.width > px.height {
+                Some((ph, pw))
+            } else {
+                Some((pw, ph))
+            };
+        }
+        return Some((px.width, px.height));
+    }
+    product_dims
+}
+
+/// Maps incoming canonical pixel coordinates `(x_px, y_px)` (in `frame_dims` pixel space from
+/// `mgo-desktop` or REST/AI callers) to exact UIKit/XCUITest logical points `(x_pt, y_pt)`.
+///
+/// Mirrors `MgoRunnerServer.swift`'s proportional mapping while guarding against legacy `320x480`
+/// runner dimensions overwriting a larger known `ProductType`.
+pub fn map_ios_pixel_to_logical_points(
+    x_px: f64,
+    y_px: f64,
+    frame_dims: (u32, u32),
+    product_type: Option<&str>,
+    runner: Option<&RunnerHealth>,
+) -> Option<(f64, f64)> {
+    let (fw, fh) = frame_dims;
+    if fw == 0 || fh == 0 || !x_px.is_finite() || !y_px.is_finite() {
+        return None;
+    }
+    let is_landscape = fw > fh;
+
+    let product_pts = product_type
+        .and_then(ios_logical_screen_points_for_product_type)
+        .or_else(|| {
+            runner
+                .and_then(|h| h.product_type.as_deref())
+                .and_then(ios_logical_screen_points_for_product_type)
+        });
+
+    let (width_pt, height_pt) = if let Some(h) = runner
+        && !is_legacy_ios_compat_runner_dims(h)
+        && let Some(pts) = h
+            .screen_points
+            .as_ref()
+            .filter(|d| d.width > 0 && d.height > 0)
+    {
+        let min_pt = pts.width.min(pts.height) as f64;
+        let max_pt = pts.width.max(pts.height) as f64;
+        if is_landscape {
+            (max_pt, min_pt)
+        } else {
+            (min_pt, max_pt)
+        }
+    } else if let Some((pw, ph, _)) = product_pts {
+        if is_landscape { (ph, pw) } else { (pw, ph) }
+    } else {
+        let scale = runner
+            .and_then(|h| h.scale)
+            .filter(|s| s.is_finite() && *s > 0.0 && *s <= 6.0)?;
+        (fw as f64 / scale, fh as f64 / scale)
+    };
+
+    let pt_x = ((x_px / fw as f64) * width_pt).clamp(0.0, (width_pt - 1.0).max(0.0));
+    let pt_y = ((y_px / fh as f64) * height_pt).clamp(0.0, (height_pt - 1.0).max(0.0));
+    Some((pt_x, pt_y))
 }
 
 /// Resolves a pre-bundled sibling `mgo-ios-capture` binary next to `current_exe()`
@@ -997,6 +1123,7 @@ pub async fn usbmux_connect_tcp_with_timeout(
         let mut conn_sock = TcpStream::connect(sock_addr).await.map_err(|e| {
             BackendError::Unavailable(format!("usbmuxd TCP connect to {sock_addr} failed: {e}"))
         })?;
+        let _ = conn_sock.set_nodelay(true);
         let connect_plist = build_usbmux_connect_plist(dev_id, port);
         let conn_xml =
             usbmux_rpc_with_timeout(&mut conn_sock, &connect_plist, 2, op_timeout).await?;
@@ -1364,10 +1491,7 @@ pub fn build_ios_device_descriptor_with_transport(
         ConnectionState::Unavailable
     };
 
-    let (width, height) = runner
-        .and_then(|r| r.screen_pixels.as_ref())
-        .map(|d| (d.width, d.height))
-        .unwrap_or((0, 0));
+    let (width, height) = resolve_ios_display_dimensions_px(None, runner).unwrap_or((0, 0));
 
     let detail = if !available {
         "discovered via xcdevice (offline)".to_string()
@@ -1553,7 +1677,7 @@ impl Drop for IosStreamState {
 struct PointerDragStart {
     x: i32,
     y: i32,
-    started_at_ms: u64,
+    started_at: std::time::Instant,
 }
 
 /// Default idle TTL for a pooled per-UDID HTTP/1.1 keep-alive connection.
@@ -1959,8 +2083,14 @@ pub enum IosPointerGesture {
     },
 }
 
+/// Minimum/maximum interactive swipe duration (ms) preserved faithfully from real user
+/// `PointerDown -> PointerUp` elapsed time (50ms crisp flick .. 1500ms gentle slow drag).
+pub const IOS_SWIPE_MIN_DURATION_MS: u64 = 50;
+pub const IOS_SWIPE_MAX_DURATION_MS: u64 = 1_500;
+
 /// Classifies a human `PointerUp` (paired with an optional prior `PointerDown`) into either a
-/// crisp tap (`distance <= 20px`) or an interactive swipe (`distance > 20px`, clamped `90..=350ms`).
+/// crisp tap (`distance <= 20px`) or an interactive swipe (`distance > 20px`) preserving the
+/// user's real measured elapsed duration (`50..=1500ms`).
 pub fn classify_ios_pointer_gesture(
     start: Option<(i32, i32, u64)>,
     end_x: i32,
@@ -1970,7 +2100,9 @@ pub fn classify_ios_pointer_gesture(
     if let Some((sx, sy, started_at_ms)) = start {
         let dist = ((end_x - sx) as f64).hypot((end_y - sy) as f64);
         if dist > IOS_TAP_MAX_DISTANCE_PX {
-            let duration_ms = now.saturating_sub(started_at_ms).clamp(90, 350);
+            let duration_ms = now
+                .saturating_sub(started_at_ms)
+                .clamp(IOS_SWIPE_MIN_DURATION_MS, IOS_SWIPE_MAX_DURATION_MS);
             return IosPointerGesture::Swipe {
                 x1: sx,
                 y1: sy,
@@ -2008,6 +2140,8 @@ pub struct IosBackend {
     runner_pool: RunnerConnPool<UsbmuxTransport>,
     #[cfg(target_os = "macos")]
     runner_supervisor: crate::ios_runner_supervisor::IosRunnerSupervisor,
+    #[cfg(target_os = "macos")]
+    model_codes: std::sync::Mutex<HashMap<String, String>>,
 }
 
 impl IosBackend {
@@ -2034,6 +2168,8 @@ impl IosBackend {
             runner_pool: RunnerConnPool::new(),
             #[cfg(target_os = "macos")]
             runner_supervisor: crate::ios_runner_supervisor::IosRunnerSupervisor::new(),
+            #[cfg(target_os = "macos")]
+            model_codes: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -2488,14 +2624,25 @@ impl IosBackend {
                 return (w, h);
             }
         }
-        if let Some(health) = self
+        #[cfg(target_os = "macos")]
+        let cached_model_code = self
+            .model_codes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(udid)
+            .cloned();
+        #[cfg(not(target_os = "macos"))]
+        let cached_model_code: Option<String> = None;
+
+        let health = self
             .probe_runner_health(udid, Duration::from_millis(800))
-            .await
-            && let Some(px) = health.screen_pixels
-            && px.width > 0
-            && px.height > 0
+            .await;
+        if let Some((w, h)) =
+            resolve_ios_display_dimensions_px(cached_model_code.as_deref(), health.as_ref())
+            && w > 0
+            && h > 0
         {
-            return (px.width, px.height);
+            return (w, h);
         }
         (0, 0)
     }
@@ -2666,6 +2813,20 @@ impl ControlBackend for IosBackend {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 starts.retain(|k, _| present_udids.contains(k.as_str()));
             }
+            {
+                let mut codes = self
+                    .model_codes
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                codes.retain(|k, _| present_udids.contains(k.as_str()));
+                for e in &physical {
+                    if let Some(code) = e.model_code.as_deref()
+                        && !code.trim().is_empty()
+                    {
+                        codes.insert(e.identifier.clone(), code.trim().to_string());
+                    }
+                }
+            }
 
             // Query `/var/run/usbmuxd` once per discovery cycle for actual USB-attached UDIDs.
             // Xcode's `xcdevice list` can report `"interface": "usb", "available": true` even for
@@ -2740,22 +2901,29 @@ impl ControlBackend for IosBackend {
                         e.model_code.as_deref(),
                         runner_health.as_ref(),
                     );
-                    if desc.width == 0
-                        && let Some(st) =
-                            get_live_stream_or_prune(&self.streams, &e.identifier).await
-                    {
-                        let (w, h) = st.dimensions();
+                    if let Some((w, h)) = resolve_ios_display_dimensions_px(
+                        e.model_code.as_deref(),
+                        runner_health.as_ref(),
+                    ) {
                         desc.width = w;
                         desc.height = h;
                     }
-                    if (desc.width == 0 || desc.height == 0)
-                        && let Some((w, h)) = resolve_ios_display_dimensions_px(
-                            e.model_code.as_deref(),
-                            runner_health.as_ref(),
-                        )
+                    if let Some(st) =
+                        get_live_stream_or_prune(&self.streams, &e.identifier).await
                     {
-                        desc.width = w;
-                        desc.height = h;
+                        let (sw, sh) = st.dimensions();
+                        if sw > 0
+                            && sh > 0
+                            && (desc.width == 0
+                                || desc.height == 0
+                                || (runner_health
+                                    .as_ref()
+                                    .is_some_and(is_legacy_ios_compat_runner_dims)
+                                    && sw.max(sh) > desc.width.max(desc.height)))
+                        {
+                            desc.width = sw;
+                            desc.height = sh;
+                        }
                     }
                     if usb_attached && !conflict_apps_ref.is_empty() {
                         let apps = conflict_apps_ref.join(", ");
@@ -2792,6 +2960,20 @@ impl ControlBackend for IosBackend {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 starts.retain(|k, _| present_udids.contains(k.as_str()));
+            }
+            {
+                let mut codes = self
+                    .model_codes
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                codes.retain(|k, _| present_udids.contains(k.as_str()));
+                for e in &physical {
+                    if let Some(code) = e.model_code.as_deref()
+                        && !code.trim().is_empty()
+                    {
+                        codes.insert(e.identifier.clone(), code.trim().to_string());
+                    }
+                }
             }
             // Probe all attached iPhones concurrently so one stalled device never delays others.
             let futures = devices.into_iter().map(|dev| async move {
@@ -3638,7 +3820,7 @@ impl ControlBackend for IosBackend {
                 HumanInputEvent::PointerDown { x, y } => {
                     // Fail closed if the XCUITest runner is not attached, while skipping redundant
                     // /health round-trips on hot pointer events when the runner responded recently.
-                    if !self.runner_pool.is_recently_ready(udid, 5_000)
+                    if !self.runner_pool.is_recently_ready(udid, 15_000)
                         && self
                             .probe_runner_health(udid, Duration::from_millis(600))
                             .await
@@ -3674,7 +3856,7 @@ impl ControlBackend for IosBackend {
                             PointerDragStart {
                                 x: *x,
                                 y: *y,
-                                started_at_ms: now_ms(),
+                                started_at: std::time::Instant::now(),
                             },
                         );
                     Ok(())
@@ -3685,11 +3867,17 @@ impl ControlBackend for IosBackend {
                         .pointer_starts
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .remove(udid)
-                        .map(|st| (st.x, st.y, st.started_at_ms));
+                        .remove(udid);
+                    let (start_tuple, elapsed_ms) = match start {
+                        Some(st) => (
+                            Some((st.x, st.y, 0u64)),
+                            st.started_at.elapsed().as_millis() as u64,
+                        ),
+                        None => (None, 0u64),
+                    };
                     let (fw, fh) = self.frame_dimensions_for_input(udid).await;
                     let (path, payload) =
-                        match classify_ios_pointer_gesture(start, *x, *y, now_ms()) {
+                        match classify_ios_pointer_gesture(start_tuple, *x, *y, elapsed_ms) {
                             IosPointerGesture::Swipe {
                                 x1,
                                 y1,
@@ -6030,7 +6218,7 @@ mod tests {
             classify_ios_pointer_gesture(Some((100, 200, 1_000)), 120, 200, 1_120),
             IosPointerGesture::Tap { x: 120, y: 200 }
         );
-        // Intentional drag (dx=21, dy=0 -> Euclidean 21.0px > 20px) -> Swipe with clamped duration
+        // Intentional brisk drag (dx=21, dy=0 -> Euclidean 21.0px > 20px) -> Swipe with min clamp 50ms
         assert_eq!(
             classify_ios_pointer_gesture(Some((100, 200, 1_000)), 121, 200, 1_040),
             IosPointerGesture::Swipe {
@@ -6038,10 +6226,10 @@ mod tests {
                 y1: 200,
                 x2: 121,
                 y2: 200,
-                duration_ms: 90,
+                duration_ms: 50,
             }
         );
-        // Long horizontal page swipe -> Swipe clamped to 350ms
+        // Deliberate 600ms drag preserves real measured 600ms pace (never artificially accelerated!)
         assert_eq!(
             classify_ios_pointer_gesture(Some((900, 1200, 1_000)), 250, 1210, 1_600),
             IosPointerGesture::Swipe {
@@ -6049,13 +6237,130 @@ mod tests {
                 y1: 1200,
                 x2: 250,
                 y2: 1210,
-                duration_ms: 350,
+                duration_ms: 600,
+            }
+        );
+        // Very slow 2400ms drag clamps cleanly to 1500ms upper bound
+        assert_eq!(
+            classify_ios_pointer_gesture(Some((500, 2000, 1_000)), 500, 800, 3_400),
+            IosPointerGesture::Swipe {
+                x1: 500,
+                y1: 2000,
+                x2: 500,
+                y2: 800,
+                duration_ms: 1_500,
             }
         );
         // Standalone PointerUp -> Tap
         assert_eq!(
             classify_ios_pointer_gesture(None, 300, 400, 1_000),
             IosPointerGesture::Tap { x: 300, y: 400 }
+        );
+    }
+
+    #[test]
+    fn iphone13_3_corner_radii_native_dims_and_legacy_320x480_guards() {
+        // 1. iPhone13,3 (iPhone 12 Pro) with runner reporting all-zero corner radii MUST preserve [142.0; 4].
+        let runner_zero_corners = RunnerHealth {
+            ok: true,
+            runner: Some("mgo-ios-xcuitest".into()),
+            screen_points: Some(RunnerDimensions {
+                width: 390,
+                height: 844,
+            }),
+            screen_pixels: Some(RunnerDimensions {
+                width: 1170,
+                height: 2532,
+            }),
+            scale: Some(3.0),
+            product_type: Some("iPhone13,3".into()),
+            display_corner_radius_px: Some(0.0),
+            display_corner_radius_pt: Some(0.0),
+        };
+        assert_eq!(
+            resolve_ios_display_corner_radii_px(Some("iPhone13,3"), Some(&runner_zero_corners)),
+            Some([142.0; 4])
+        );
+        assert_eq!(
+            resolve_ios_display_corner_radii_px(None, Some(&runner_zero_corners)),
+            Some([142.0; 4])
+        );
+        // Home-button iPhone SE 3 still resolves exact [0.0; 4] square corners.
+        let se3_runner = RunnerHealth {
+            product_type: Some("iPhone14,6".into()),
+            ..runner_zero_corners.clone()
+        };
+        assert_eq!(
+            resolve_ios_display_corner_radii_px(Some("iPhone14,6"), Some(&se3_runner)),
+            Some([0.0; 4])
+        );
+
+        // 2. iPhone13,3 with native 390x844pt @3x yields 1170x2532 and maps pixel (193, 924) -> (64.33pt, 308.0pt).
+        let dims =
+            resolve_ios_display_dimensions_px(Some("iPhone13,3"), Some(&runner_zero_corners));
+        assert_eq!(dims, Some((1170, 2532)));
+        let (pt_x, pt_y) = map_ios_pixel_to_logical_points(
+            193.0,
+            924.0,
+            (1170, 2532),
+            Some("iPhone13,3"),
+            Some(&runner_zero_corners),
+        )
+        .expect("logical point mapping");
+        assert!(
+            (pt_x - (193.0 / 3.0)).abs() < 0.01,
+            "expected ~64.33pt, got {pt_x}"
+        );
+        assert!((pt_y - 308.0).abs() < 0.01, "expected 308.0pt, got {pt_y}");
+
+        // 3. Even if an older runner reports legacy 320x480pt @3x (960x1440px), sanity guard
+        //    prevents shrinking known 1170x2532 iPhone13,3 dimensions or distorting coordinate mapping.
+        let legacy_compat_runner = RunnerHealth {
+            ok: true,
+            runner: Some("mgo-ios-xcuitest".into()),
+            screen_points: Some(RunnerDimensions {
+                width: 320,
+                height: 480,
+            }),
+            screen_pixels: Some(RunnerDimensions {
+                width: 960,
+                height: 1440,
+            }),
+            scale: Some(3.0),
+            product_type: Some("iPhone13,3".into()),
+            display_corner_radius_px: Some(0.0),
+            display_corner_radius_pt: Some(0.0),
+        };
+        assert!(is_legacy_ios_compat_runner_dims(&legacy_compat_runner));
+        assert_eq!(
+            resolve_ios_display_dimensions_px(Some("iPhone13,3"), Some(&legacy_compat_runner)),
+            Some((1170, 2532))
+        );
+        let desc = build_ios_device_descriptor_with_transport(
+            "00008101-000D0D9622B9003A",
+            "iPhone 12 Pro",
+            "node-mac",
+            true,
+            true,
+            true,
+            true,
+            Some(&legacy_compat_runner),
+        );
+        assert_eq!(desc.width, 1170);
+        assert_eq!(desc.height, 2532);
+        assert_eq!(desc.display_corner_radii_px, Some([142.0; 4]));
+
+        let (guarded_x, guarded_y) = map_ios_pixel_to_logical_points(
+            193.0,
+            924.0,
+            (1170, 2532),
+            Some("iPhone13,3"),
+            Some(&legacy_compat_runner),
+        )
+        .expect("guarded logical point mapping");
+        assert!(
+            (guarded_x - (193.0 / 3.0)).abs() < 0.01 && (guarded_y - 308.0).abs() < 0.01,
+            "legacy 320x480 runner must not shrink coordinate space: got ({guarded_x}, {guarded_y})"
         );
     }
 }

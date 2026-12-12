@@ -60,6 +60,7 @@ final class MgoRunnerServerTests: XCTestCase {
     private var cachedPortraitWidthPt: Double = 390.0
     private var cachedPortraitHeightPt: Double = 844.0
     private var cachedScale: Double = 3.0
+    private var usedGenericFallbackMetrics: Bool = false
     private var cachedDeviceOrientation: UIDeviceOrientation = .portrait
     private var orientationObserver: NSObjectProtocol?
 
@@ -85,23 +86,19 @@ final class MgoRunnerServerTests: XCTestCase {
     }
 
     func testRunMgoControlServer() throws {
-        // Compute exact hardware logical portrait points purely from `UIScreen.main.nativeBounds`
-        // and `UIScreen.main.nativeScale` with ZERO XCTest AX IPC at startup.
+        // Compute true full-screen hardware logical portrait points with ZERO XCTest AX IPC at startup.
         // Calling `XCUIApplication("com.apple.springboard").frame` at startup can stall for 60s+
         // on SpringBoard AX quiescence (e.g. while locked or during CoreMediaIO capture) before
         // `NWListener` even binds port 8187!
-        let nativeScale = Double(UIScreen.main.nativeScale)
-        self.cachedScale = nativeScale > 0 ? nativeScale : max(1.0, Double(UIScreen.main.scale))
-        let nativeBounds = UIScreen.main.nativeBounds.size
-        var pw = nativeBounds.width > 0 ? Double(nativeBounds.width) / self.cachedScale : Double(UIScreen.main.bounds.size.width)
-        var ph = nativeBounds.height > 0 ? Double(nativeBounds.height) / self.cachedScale : Double(UIScreen.main.bounds.size.height)
-        if pw > ph {
-            swap(&pw, &ph)
-        }
-        if pw >= 320.0 && ph >= 480.0 {
-            self.cachedPortraitWidthPt = pw
-            self.cachedPortraitHeightPt = ph
-        }
+        // Note: Apple's `XCTRunner.app` omits `UILaunchScreen`, which can cause `UIScreen.main`
+        // inside a UI test process to report legacy iPhone 4S `320x480pt` compatibility bounds
+        // (`960x1440px` @3x). `resolveNativePortraitScreenMetrics()` never falls back to `320x480`
+        // on modern iOS devices.
+        let resolved = resolveNativePortraitScreenMetrics()
+        self.cachedPortraitWidthPt = resolved.widthPt
+        self.cachedPortraitHeightPt = resolved.heightPt
+        self.cachedScale = resolved.scale
+        self.usedGenericFallbackMetrics = resolved.usedFallback
 
         // Track orientation passively via UIKit notification + UIScreen.main.bounds geometry
         // so `/health` and input requests perform ZERO XCTest AX IPCs.
@@ -501,6 +498,122 @@ final class MgoRunnerServerTests: XCTestCase {
         }
     }
 
+    /// Returns `true` when logical point dimensions match iOS's legacy 3.5-inch iPhone 4S
+    /// `320x480pt` compatibility viewport (which `XCTRunner.app` triggers when lacking `UILaunchScreen`).
+    private static func isLegacyCompatibilityViewport(widthPt: Double, heightPt: Double) -> Bool {
+        let minSide = min(widthPt, heightPt)
+        let maxSide = max(widthPt, heightPt)
+        return minSide <= 320.5 && maxSide <= 480.5
+    }
+
+    /// Maps Apple hardware `ProductType` (from POSIX `uname`, zero AX IPC) to exact native
+    /// portrait logical points `(widthPt, heightPt)` and UIKit Retina `scale`.
+    private static func hardwareDisplayMetrics(for productType: String?) -> (widthPt: Double, heightPt: Double, scale: Double)? {
+        guard let pt = productType?.trimmingCharacters(in: .whitespacesAndNewlines), !pt.isEmpty else {
+            return nil
+        }
+        switch pt {
+        // iPhone 5 / 5s / SE 1st gen (320x568pt @2x)
+        case "iPhone5,1", "iPhone5,2", "iPhone5,3", "iPhone5,4", "iPhone6,1", "iPhone6,2", "iPhone8,4":
+            return (320.0, 568.0, 2.0)
+        // iPhone 6 / 6s / 7 / 8 / SE 2nd gen / SE 3rd gen (375x667pt @2x = 750x1334px)
+        case "iPhone7,2", "iPhone8,1", "iPhone9,1", "iPhone9,3", "iPhone10,1", "iPhone10,4", "iPhone12,8", "iPhone14,6":
+            return (375.0, 667.0, 2.0)
+        // iPhone 6 Plus / 6s Plus / 7 Plus / 8 Plus (414x736pt @3x)
+        case "iPhone7,1", "iPhone8,2", "iPhone9,2", "iPhone9,4", "iPhone10,2", "iPhone10,5":
+            return (414.0, 736.0, 3.0)
+        // iPhone X / XS / 11 Pro / 12 mini / 13 mini (375x812pt @3x)
+        case "iPhone10,3", "iPhone10,6", "iPhone11,2", "iPhone12,3", "iPhone13,1", "iPhone14,4":
+            return (375.0, 812.0, 3.0)
+        // iPhone XR / 11 (414x896pt @2x = 828x1792px)
+        case "iPhone11,8", "iPhone12,1":
+            return (414.0, 896.0, 2.0)
+        // iPhone XS Max / 11 Pro Max (414x896pt @3x = 1242x2688px)
+        case "iPhone11,4", "iPhone11,6", "iPhone12,5":
+            return (414.0, 896.0, 3.0)
+        // iPhone 12 / 12 Pro / 13 / 13 Pro / 14 / 16e (390x844pt @3x = 1170x2532px)
+        case "iPhone13,2", "iPhone13,3", "iPhone14,2", "iPhone14,5", "iPhone14,7", "iPhone17,5":
+            return (390.0, 844.0, 3.0)
+        // iPhone 12 Pro Max / 13 Pro Max / 14 Plus (428x926pt @3x = 1284x2778px)
+        case "iPhone13,4", "iPhone14,3", "iPhone14,8":
+            return (428.0, 926.0, 3.0)
+        // iPhone 14 Pro / 15 / 15 Pro / 16 (393x852pt @3x = 1179x2556px)
+        case "iPhone15,2", "iPhone15,4", "iPhone16,1", "iPhone17,3":
+            return (393.0, 852.0, 3.0)
+        // iPhone 14 Pro Max / 15 Plus / 15 Pro Max / 16 Plus (430x932pt @3x = 1290x2796px)
+        case "iPhone15,3", "iPhone15,5", "iPhone16,2", "iPhone17,4":
+            return (430.0, 932.0, 3.0)
+        // iPhone 16 Pro / 17 / 17 Pro (402x874pt @3x = 1206x2622px)
+        case "iPhone17,1", "iPhone18,1", "iPhone18,3":
+            return (402.0, 874.0, 3.0)
+        // iPhone 16 Pro Max / 17 Pro Max (440x956pt @3x = 1320x2868px)
+        case "iPhone17,2", "iPhone18,2":
+            return (440.0, 956.0, 3.0)
+        // iPhone Air (420x912pt @3x = 1260x2736px)
+        case "iPhone18,4":
+            return (420.0, 912.0, 3.0)
+        default:
+            return nil
+        }
+    }
+
+    /// Resolves true full-screen native portrait logical points and scale purely in-process (0ms,
+    /// zero AX IPC), never falling back to legacy `320x480pt` compatibility dimensions.
+    private func resolveNativePortraitScreenMetrics() -> (widthPt: Double, heightPt: Double, scale: Double, usedFallback: Bool) {
+        let nativeScale = Double(UIScreen.main.nativeScale)
+        let scale = nativeScale > 0 ? nativeScale : max(1.0, Double(UIScreen.main.scale))
+
+        let nativeSize = UIScreen.main.nativeBounds.size
+        if nativeSize.width > 0 && nativeSize.height > 0 {
+            let pw = Double(min(nativeSize.width, nativeSize.height)) / scale
+            let ph = Double(max(nativeSize.width, nativeSize.height)) / scale
+            if !Self.isLegacyCompatibilityViewport(widthPt: pw, heightPt: ph) {
+                return (pw, ph, scale, false)
+            }
+        }
+
+        let boundsSize = UIScreen.main.bounds.size
+        if boundsSize.width > 0 && boundsSize.height > 0 {
+            let bw = Double(min(boundsSize.width, boundsSize.height))
+            let bh = Double(max(boundsSize.width, boundsSize.height))
+            if !Self.isLegacyCompatibilityViewport(widthPt: bw, heightPt: bh) {
+                return (bw, bh, scale, false)
+            }
+        }
+
+        // Check physical display modes (`preferredMode` / `availableModes`) when UIKit is in
+        // 320x480 compatibility mode.
+        var bestModeW = 0.0
+        var bestModeH = 0.0
+        var modes = UIScreen.main.availableModes
+        if let preferred = UIScreen.main.preferredMode {
+            modes.append(preferred)
+        }
+        for mode in modes {
+            let mw = Double(min(mode.size.width, mode.size.height))
+            let mh = Double(max(mode.size.width, mode.size.height))
+            if mw * mh > bestModeW * bestModeH {
+                bestModeW = mw
+                bestModeH = mh
+            }
+        }
+        if bestModeW > 0 && bestModeH > 0 {
+            let pw = bestModeW / scale
+            let ph = bestModeH / scale
+            if !Self.isLegacyCompatibilityViewport(widthPt: pw, heightPt: ph) {
+                return (pw, ph, scale, false)
+            }
+        }
+
+        // Hardware ProductType (`uname`) is never virtualized by UIKit compatibility mode.
+        if let hw = Self.hardwareDisplayMetrics(for: Self.hardwareProductType()) {
+            return (hw.widthPt, hw.heightPt, hw.scale, false)
+        }
+
+        // Modern iOS 16+ minimum deployment target has no 320x480 hardware; default to 390x844pt.
+        return (390.0, 844.0, scale, true)
+    }
+
     /// Zero-AX orientation check using `UIScreen.main.bounds` geometry and passive cached
     /// `UIDevice.orientationDidChangeNotification` state (zero `XCUIDevice.shared.orientation` AX IPC).
     private func zeroAxIsLandscape() -> Bool {
@@ -521,11 +634,9 @@ final class MgoRunnerServerTests: XCTestCase {
     /// and passive cached orientation state without triggering XCTest AX queries.
     private func healthScreenMetrics() -> (widthPt: Double, heightPt: Double, scale: Double, isLandscape: Bool) {
         let isLandscape = zeroAxIsLandscape()
-        let screenBounds = UIScreen.main.bounds.size
-        let screenScale = max(1.0, Double(UIScreen.main.nativeScale > 0 ? UIScreen.main.nativeScale : UIScreen.main.scale))
-        let scale = cachedScale > 0 ? cachedScale : screenScale
-        let basePortraitW = cachedPortraitWidthPt > 0 ? cachedPortraitWidthPt : Double(min(screenBounds.width, screenBounds.height))
-        let basePortraitH = cachedPortraitHeightPt > 0 ? cachedPortraitHeightPt : Double(max(screenBounds.width, screenBounds.height))
+        let scale = cachedScale > 0 ? cachedScale : max(1.0, Double(UIScreen.main.nativeScale > 0 ? UIScreen.main.nativeScale : UIScreen.main.scale))
+        let basePortraitW = cachedPortraitWidthPt > 0 ? cachedPortraitWidthPt : 390.0
+        let basePortraitH = cachedPortraitHeightPt > 0 ? cachedPortraitHeightPt : 844.0
         let w = isLandscape ? basePortraitH : basePortraitW
         let h = isLandscape ? basePortraitW : basePortraitH
         return (w, h, scale, isLandscape)
@@ -534,14 +645,24 @@ final class MgoRunnerServerTests: XCTestCase {
     private func screenMetrics(frameWidth: Double? = nil, frameHeight: Double? = nil) -> (widthPt: Double, heightPt: Double, scale: Double) {
         // Instant 0.001ms in-memory lookup using true logical portrait dimensions cached once at startup
         // and zero-AX orientation geometry (never invokes `XCUIDevice.shared.orientation`).
+        var portraitW = cachedPortraitWidthPt
+        var portraitH = cachedPortraitHeightPt
         let isLandscape: Bool
         if let fw = frameWidth, let fh = frameHeight, fw > 0, fh > 0 {
             isLandscape = fw > fh
+            if usedGenericFallbackMetrics && cachedScale > 0 {
+                let candidateW = min(fw, fh) / cachedScale
+                let candidateH = max(fw, fh) / cachedScale
+                if !Self.isLegacyCompatibilityViewport(widthPt: candidateW, heightPt: candidateH) {
+                    portraitW = candidateW
+                    portraitH = candidateH
+                }
+            }
         } else {
             isLandscape = zeroAxIsLandscape()
         }
-        let w = isLandscape ? cachedPortraitHeightPt : cachedPortraitWidthPt
-        let h = isLandscape ? cachedPortraitWidthPt : cachedPortraitHeightPt
+        let w = isLandscape ? portraitH : portraitW
+        let h = isLandscape ? portraitW : portraitH
         return (w, h, cachedScale)
     }
 
@@ -582,7 +703,7 @@ final class MgoRunnerServerTests: XCTestCase {
         end: CGPoint?,
         durationSec: Double,
         orientationRaw: Int,
-        holdSec: Double = 0.035
+        holdSec: Double = 0.0
     ) -> Bool {
         guard
             let recordCls = NSClassFromString("XCSynthesizedEventRecord") as? NSObject.Type,
@@ -650,19 +771,21 @@ final class MgoRunnerServerTests: XCTestCase {
 
         var totalEventSec = max(0.015, durationSec)
         if let endPt = end {
-            // Smooth multi-step path + optional settle/app-switcher hold at endPt before liftUp.
-            let dur = max(0.08, durationSec)
+            // Smooth 60-120Hz multi-step path starting immediately at t=0.0 with zero artificial
+            // pre-drag stall, plus optional hold at endPt ONLY when explicitly requested (e.g. AppSwitch).
+            // Keeping `holdSec == 0.0` for normal swipes preserves native iOS UIScrollView momentum!
+            let dur = max(0.05, durationSec)
             let clampedHold = max(0.0, holdSec)
-            let steps = clampedHold >= 0.10 ? 10 : 6
+            let steps = max(6, min(60, Int((dur * 90.0).rounded())))
             for s in 1...steps {
                 let frac = Double(s) / Double(steps)
                 let pt = CGPoint(
                     x: start.x + (endPt.x - start.x) * frac,
                     y: start.y + (endPt.y - start.y) * frac
                 )
-                moveTouch(pathObj, moveSel, pt, 0.004 + dur * frac)
+                moveTouch(pathObj, moveSel, pt, dur * frac)
             }
-            totalEventSec = 0.004 + dur + clampedHold
+            totalEventSec = dur + clampedHold
             if clampedHold > 0.0 {
                 moveTouch(pathObj, moveSel, endPt, totalEventSec)
             }
@@ -717,6 +840,8 @@ final class MgoRunnerServerTests: XCTestCase {
     }
 
     /// Safely reads `UIScreen.main` display corner radius in logical points when supported.
+    /// Returns `nil` when `0.0` (e.g. legacy 320x480 compatibility mode) so the host never
+    /// overwrites accurate hardware `ProductType` corner radii with `[0, 0, 0, 0]`.
     private static func displayCornerRadiusPt() -> Double? {
         let key = ["_", "display", "Corner", "Radius"].joined()
         let sel = NSSelectorFromString(key)
@@ -726,7 +851,7 @@ final class MgoRunnerServerTests: XCTestCase {
             return nil
         }
         let pt = num.doubleValue
-        guard pt.isFinite && pt >= 0.0 && pt <= 120.0 else { return nil }
+        guard pt.isFinite && pt > 0.0 && pt <= 120.0 else { return nil }
         return pt
     }
 
@@ -786,8 +911,9 @@ final class MgoRunnerServerTests: XCTestCase {
                 name: "mgo-tap",
                 start: CGPoint(x: pt.dx, y: pt.dy),
                 end: nil,
-                durationSec: 0.02,
-                orientationRaw: orient
+                durationSec: 0.015,
+                orientationRaw: orient,
+                holdSec: 0.0
             )
             if !fast {
                 fallbackSpringboardOrigin().withOffset(pt).tap()
@@ -804,17 +930,18 @@ final class MgoRunnerServerTests: XCTestCase {
             let p1 = mapToPoints(x: req.x1, y: req.y1, metrics: m, frameWidth: req.frame_width, frameHeight: req.frame_height)
             let p2 = mapToPoints(x: req.x2, y: req.y2, metrics: m, frameWidth: req.frame_width, frameHeight: req.frame_height)
             let dist = hypot(p2.dx - p1.dx, p2.dy - p1.dy)
-            let isInteractive = req.interactive ?? (req.duration_ms == nil || (req.duration_ms ?? 180.0) <= 350.0)
+            let isInteractive = req.interactive ?? (req.duration_ms == nil || (req.duration_ms ?? 180.0) <= 1500.0)
             let rawDurSec = (req.duration_ms ?? 180.0) / 1000.0
-            // Faithful velocity clamped gently to 220..550 pt/s for interactive swipes so a gentle
-            // swipe responds immediately without triggering SpringBoard multi-page ballistic flings.
+            // Faithful velocity matching across slow drags and brisk flicks (250..2500 pt/s)
+            // with zero pre-drag pause and zero end-of-swipe hold so iOS native inertia/momentum
+            // matches the user's real finger pace and amplitude.
             let velocityPtPerSec: Double
             let durSec: Double
             if isInteractive {
-                let clampedDur = max(0.09, min(0.35, rawDurSec))
+                let clampedDur = max(0.05, min(1.5, rawDurSec))
                 let rawVel = dist / clampedDur
-                velocityPtPerSec = max(220.0, min(550.0, rawVel))
-                durSec = dist > 1.0 ? max(0.09, min(0.45, dist / velocityPtPerSec)) : clampedDur
+                velocityPtPerSec = max(250.0, min(2500.0, rawVel))
+                durSec = dist > 1.0 ? max(0.05, min(1.5, dist / velocityPtPerSec)) : clampedDur
             } else {
                 durSec = max(0.05, min(3.0, rawDurSec))
                 velocityPtPerSec = max(120.0, dist / durSec)
@@ -825,14 +952,15 @@ final class MgoRunnerServerTests: XCTestCase {
                 start: CGPoint(x: p1.dx, y: p1.dy),
                 end: CGPoint(x: p2.dx, y: p2.dy),
                 durationSec: durSec,
-                orientationRaw: orient
+                orientationRaw: orient,
+                holdSec: 0.0
             )
             if !fast {
                 let origin = fallbackSpringboardOrigin()
                 let start = origin.withOffset(p1)
                 let end = origin.withOffset(p2)
                 let velocity = XCUIGestureVelocity(velocityPtPerSec)
-                start.press(forDuration: 0.005, thenDragTo: end, withVelocity: velocity, thenHoldForDuration: 0.035)
+                start.press(forDuration: 0.0, thenDragTo: end, withVelocity: velocity, thenHoldForDuration: 0.0)
             }
             let execMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
             return jsonResponse(status: "200 OK", object: [
@@ -862,13 +990,13 @@ final class MgoRunnerServerTests: XCTestCase {
             case "back", "escape", "esc":
                 let m = screenMetrics()
                 let orient = currentInterfaceOrientation(frameWidth: nil, frameHeight: nil)
-                let startPt = CGPoint(x: max(4.0, m.widthPt * 0.02), y: m.heightPt * 0.50)
-                let endPt = CGPoint(x: m.widthPt * 0.65, y: m.heightPt * 0.50)
+                let startPt = CGPoint(x: 2.0, y: m.heightPt * 0.50)
+                let endPt = CGPoint(x: m.widthPt * 0.55, y: m.heightPt * 0.50)
                 let fast = synthesizeFastTouchPath(
                     name: "mgo-back",
                     start: startPt,
                     end: endPt,
-                    durationSec: 0.12,
+                    durationSec: 0.14,
                     orientationRaw: orient,
                     holdSec: 0.0
                 )
@@ -876,27 +1004,27 @@ final class MgoRunnerServerTests: XCTestCase {
                     let origin = fallbackSpringboardOrigin()
                     let start = origin.withOffset(CGVector(dx: startPt.x, dy: startPt.y))
                     let end = origin.withOffset(CGVector(dx: endPt.x, dy: endPt.y))
-                    start.press(forDuration: 0.005, thenDragTo: end, withVelocity: XCUIGestureVelocity(1400.0), thenHoldForDuration: 0.0)
+                    start.press(forDuration: 0.01, thenDragTo: end, withVelocity: XCUIGestureVelocity(800.0), thenHoldForDuration: 0.0)
                 }
                 return jsonResponse(status: "200 OK", object: ["ok": true, "key": "back", "fast_synth": fast])
             case "appswitch", "app_switch", "appswitcher", "app_switcher", "recents", "recent", "recentapps", "recent_apps", "overview", "multitask":
                 let m = screenMetrics()
                 let orient = currentInterfaceOrientation(frameWidth: nil, frameHeight: nil)
-                let startPt = CGPoint(x: m.widthPt * 0.50, y: m.heightPt * 0.98)
-                let endPt = CGPoint(x: m.widthPt * 0.50, y: m.heightPt * 0.55)
+                let startPt = CGPoint(x: m.widthPt * 0.50, y: max(1.0, m.heightPt - 2.0))
+                let endPt = CGPoint(x: m.widthPt * 0.50, y: m.heightPt * 0.62)
                 let fast = synthesizeFastTouchPath(
                     name: "mgo-appswitch",
                     start: startPt,
                     end: endPt,
-                    durationSec: 0.24,
+                    durationSec: 0.40,
                     orientationRaw: orient,
-                    holdSec: 0.28
+                    holdSec: 0.45
                 )
                 if !fast {
                     let origin = fallbackSpringboardOrigin()
                     let start = origin.withOffset(CGVector(dx: startPt.x, dy: startPt.y))
                     let end = origin.withOffset(CGVector(dx: endPt.x, dy: endPt.y))
-                    start.press(forDuration: 0.005, thenDragTo: end, withVelocity: XCUIGestureVelocity(650.0), thenHoldForDuration: 0.28)
+                    start.press(forDuration: 0.02, thenDragTo: end, withVelocity: XCUIGestureVelocity(400.0), thenHoldForDuration: 0.45)
                 }
                 return jsonResponse(status: "200 OK", object: ["ok": true, "key": "appswitch", "fast_synth": fast])
             default:
