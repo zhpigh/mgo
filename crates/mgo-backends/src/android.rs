@@ -1,15 +1,16 @@
 use crate::android_protocol::{
     AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_UP, AMOTION_EVENT_ACTION_DOWN,
-    AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_UP, ANDROID_KEYCODE_TAP_HOLD_MS,
+    AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_UP, ANDROID_KEYCODE_POWER,
+    ANDROID_KEYCODE_SLEEP, ANDROID_KEYCODE_TAP_HOLD_MS, ANDROID_KEYCODE_WAKEUP,
     ANDROID_OEM_PERMISSION_HINT, DEV_MSG_TYPE_ACK_CLIPBOARD, DEV_MSG_TYPE_CLIPBOARD,
     DEV_MSG_TYPE_UHID_OUTPUT, DEVICE_NAME_FIELD_LENGTH, INJECT_TEXT_MAX_LENGTH,
     POINTER_ID_GENERIC_FINGER, SAFE_CLIPBOARD_TEXT_MAX_BYTES, SCRCPY_REMOTE_JAR_PATH,
     VideoHeaderPacket, build_scrcpy_server_args, clamp_touch_point,
     compute_scrcpy_target_dimensions, detect_scrcpy_inject_permission_denied,
     map_key_to_android_keycode, parse_adb_devices_output, parse_android_max_fps,
-    parse_android_max_size, parse_device_meta_name, parse_uiautomator_xml,
-    parse_video_packet_header, scale_corner_radii_for_stream, scale_stream_to_physical_point,
-    scale_ui_nodes_to_space,
+    parse_android_max_size, parse_android_screen_awake, parse_device_meta_name,
+    parse_uiautomator_xml, parse_video_packet_header, scale_corner_radii_for_stream,
+    scale_stream_to_physical_point, scale_ui_nodes_to_space,
 };
 /// Verified `scrcpy 5.0.1` binary control wire encoders (verified against
 /// `/opt/homebrew/share/scrcpy/scrcpy-server` `ControlMessageReader` + `Binary`):
@@ -21,11 +22,14 @@ use crate::android_protocol::{
 /// - `INJECT_SCROLL_EVENT` (type 3, 21B): `x:i32 BE`, `y:i32 BE`, `screen_w:u16 BE`,
 ///   `screen_h:u16 BE`, `hscroll:i16 BE` (`[-1.0, 1.0]` fp, server `* 16.0`),
 ///   `vscroll:i16 BE` (same), `buttons:i32 BE`
+/// - `BACK_OR_SCREEN_ON` (type 4, 2B): `action:u8 (DOWN=0/UP=1)`
 /// - `SET_CLIPBOARD` (type 9, 14+N B): `sequence:u64 BE` (non-zero requests ACK),
 ///   `paste:u8 (0|1)`, `text_len:u32 BE`, `utf8:[u8; text_len]`
+/// - `SET_DISPLAY_POWER` (type 10, 2B): `on:u8 (0=off/1=on)`
 pub use crate::android_protocol::{
-    encode_inject_keycode, encode_inject_scroll_event, encode_inject_text, encode_inject_touch,
-    encode_set_clipboard, float_to_i16_fixed_point,
+    encode_back_or_screen_on, encode_inject_keycode, encode_inject_scroll_event,
+    encode_inject_text, encode_inject_touch, encode_set_clipboard, encode_set_display_power,
+    encode_wakeup_keycode_pair, float_to_i16_fixed_point,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -60,9 +64,88 @@ const SCRCPY_BEFORE_MAX_AGE_MS: u64 = 1_500;
 const CONTROL_WRITE_TIMEOUT_MS: u64 = 2_500;
 const CLIPBOARD_ACK_TIMEOUT_MS: u64 = 500;
 const ANDROID_DISPLAY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const ANDROID_POWER_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
+const ANDROID_POWER_CACHE_TTL: Duration = Duration::from_millis(2_500);
+const ANDROID_STREAM_QUIET_THRESHOLD_MS: u64 = 1_500;
+const ANDROID_WAKE_COOLDOWN: Duration = Duration::from_millis(750);
+const ANDROID_POST_WAKE_ACTION_DELAY: Duration = Duration::from_millis(250);
+const ANDROID_DISMISS_KEYGUARD_TIMEOUT: Duration = Duration::from_millis(1_500);
 const ANDROID_MAX_CORNER_RADIUS_PX: f32 = 400.0;
 const ANDROID_MAX_CORNER_RADIUS_DIM_RATIO: f32 = 0.45;
 const ANDROID_OEM_PROP_PREFIX: &str = "__MGO_PROP__";
+
+/// Constant POSIX shell command (zero shell interpolation; serial passed via `-s <serial>`)
+/// that extracts Android wakefulness / display power state in a single bounded ADB round-trip.
+/// Verified on Smartisan OE106 (Android 8.1, SDK 27) and OPPO PDYM20 (Android 12, ColorOS V12.1).
+const ANDROID_POWER_PROBE_SHELL_CMD: &str = concat!(
+    "dumpsys power 2>/dev/null | grep -E 'mWakefulness=|Display Power: state=' ",
+    "|| dumpsys display 2>/dev/null | grep -E 'mScreenState=|Display Power: state='"
+);
+
+/// Constant POSIX shell command (zero shell interpolation) that invokes Android's official
+/// `wm dismiss-keyguard` ONLY when `KeyguardServiceDelegate` explicitly reports `secure=false`
+/// (swipe-only non-secure lockscreen). Never attempts to bypass secure PIN/pattern/password/biometric locks.
+const ANDROID_DISMISS_NON_SECURE_KEYGUARD_SHELL_CMD: &str = "if dumpsys window policy 2>/dev/null | grep -qE '^[[:space:]]*secure=false$'; then wm dismiss-keyguard >/dev/null 2>&1; fi";
+
+#[derive(Debug, Clone, Copy)]
+struct AndroidPowerState {
+    awake: bool,
+    last_checked: Instant,
+    last_wake_sent: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PowerCheckDecision {
+    /// Known awake (within TTL, wake cooldown, or live frames flowing): 0ms overhead.
+    AssumeAwake,
+    /// Known asleep (within TTL): emit `KEYCODE_WAKEUP` immediately without another probe.
+    KnownAsleep,
+    /// Stale cache or quiet video stream: run one bounded `dumpsys power` check.
+    ProbeRequired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeOutcome {
+    AlreadyAwake,
+    WokeNow,
+}
+
+fn decide_power_check(
+    cached: Option<AndroidPowerState>,
+    has_stream: bool,
+    stream_is_quiet: bool,
+    now: Instant,
+) -> PowerCheckDecision {
+    if let Some(st) = cached {
+        if st
+            .last_wake_sent
+            .is_some_and(|w| now.saturating_duration_since(w) < ANDROID_WAKE_COOLDOWN)
+        {
+            return PowerCheckDecision::AssumeAwake;
+        }
+        let fresh = now.saturating_duration_since(st.last_checked) < ANDROID_POWER_CACHE_TTL;
+        if !st.awake {
+            return if fresh {
+                PowerCheckDecision::KnownAsleep
+            } else {
+                PowerCheckDecision::ProbeRequired
+            };
+        }
+        if fresh {
+            return PowerCheckDecision::AssumeAwake;
+        }
+        if has_stream && !stream_is_quiet {
+            return PowerCheckDecision::AssumeAwake;
+        }
+        return PowerCheckDecision::ProbeRequired;
+    }
+
+    if has_stream && stream_is_quiet {
+        PowerCheckDecision::ProbeRequired
+    } else {
+        PowerCheckDecision::AssumeAwake
+    }
+}
 
 /// Explicit OEM corner-radius properties checked before the split top/bottom pair.
 /// Only explicit rounded-corner radius properties are allowed (never notch/cutout properties).
@@ -1010,6 +1093,7 @@ impl AdbRunner for SystemAdbRunner {
     async fn run_adb(&self, args: &[String]) -> Result<AdbOutput, BackendError> {
         let out = Command::new(self.adb()?)
             .args(args)
+            .kill_on_drop(true)
             .output()
             .await
             .map_err(|e| BackendError::Internal(format!("adb command failed: {e}")))?;
@@ -1087,6 +1171,7 @@ struct AndroidPointerDragStart {
     y: i32,
     started_at_ms: u64,
     fallback_mode: bool,
+    consumed_for_wake: bool,
 }
 
 struct ScrcpyStreamState {
@@ -1102,6 +1187,9 @@ struct ScrcpyStreamState {
     /// Retains the current GOP (`[latest_keyframe, delta1, ...]`, capped at `MAX_GOP_PACKETS`)
     /// so `ffmpeg` can decode the genuinely latest frame rather than a stale keyframe.
     gop_frames: Arc<RwLock<Vec<FramePacket>>>,
+    /// Epoch timestamp (ms) of the last non-config H.264 video frame (`0` if none yet).
+    /// Lock-free signal used to keep awake input paths at 0ms overhead while detecting sleep silence.
+    last_frame_at_ms: Arc<AtomicU64>,
     control_writer: Arc<Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>>,
     inject_events_denied: Arc<AtomicBool>,
     last_clipboard: Arc<RwLock<Option<String>>>,
@@ -1142,6 +1230,14 @@ impl ScrcpyStreamState {
                 .control_writer
                 .try_lock()
                 .map_or(true, |guard| guard.is_some())
+    }
+
+    fn is_video_quiet(&self, threshold_ms: u64) -> bool {
+        let last_ms = self.last_frame_at_ms.load(Ordering::Acquire);
+        if last_ms == 0 {
+            return true;
+        }
+        now_ms().saturating_sub(last_ms) >= threshold_ms
     }
 
     async fn write_ctrl(&self, data: &[u8]) -> Result<(), BackendError> {
@@ -1352,6 +1448,7 @@ pub struct AndroidBackend {
     streams: Arc<RwLock<HashMap<String, Arc<ScrcpyStreamState>>>>,
     serial_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     display_meta_cache: RwLock<HashMap<String, AndroidDisplayMeta>>,
+    power_state_cache: RwLock<HashMap<String, AndroidPowerState>>,
     pointer_starts: std::sync::Mutex<HashMap<String, AndroidPointerDragStart>>,
 }
 
@@ -1369,6 +1466,7 @@ impl AndroidBackend {
             streams: Arc::new(RwLock::new(HashMap::new())),
             serial_locks: Mutex::new(HashMap::new()),
             display_meta_cache: RwLock::new(HashMap::new()),
+            power_state_cache: RwLock::new(HashMap::new()),
             pointer_starts: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -1389,6 +1487,7 @@ impl AndroidBackend {
             streams: Arc::new(RwLock::new(HashMap::new())),
             serial_locks: Mutex::new(HashMap::new()),
             display_meta_cache: RwLock::new(HashMap::new()),
+            power_state_cache: RwLock::new(HashMap::new()),
             pointer_starts: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -1604,6 +1703,9 @@ impl AndroidBackend {
                     .into(),
             )
         })?;
+        if self.ensure_awake(serial, Some(&stream)).await? == WakeOutcome::WokeNow {
+            return Ok(());
+        }
         let t0 = now_ms();
         stream.send_scroll(x, y, hscroll, vscroll, buttons).await?;
         stream
@@ -2026,7 +2128,9 @@ impl AndroidBackend {
         let width = Arc::new(RwLock::new(init_w));
         let height = Arc::new(RwLock::new(init_h));
         let cached_config = Arc::new(RwLock::new(init_cfg));
+        let initial_last_frame_ms = init_gop.last().map(|p| p.timestamp_ms).unwrap_or(0);
         let gop_frames = Arc::new(RwLock::new(init_gop));
+        let last_frame_at_ms = Arc::new(AtomicU64::new(initial_last_frame_ms));
         let latency = Arc::new(Mutex::new(LatencyTracker::new(256)));
         let last_clipboard = Arc::new(RwLock::new(None));
         let last_clipboard_ack = Arc::new(AtomicU64::new(0));
@@ -2094,6 +2198,7 @@ impl AndroidBackend {
             tx: std::sync::Mutex::new(Some(tx.clone())),
             cached_config: Arc::clone(&cached_config),
             gop_frames: Arc::clone(&gop_frames),
+            last_frame_at_ms: Arc::clone(&last_frame_at_ms),
             control_writer: Arc::new(Mutex::new(Some(ctrl_write))),
             inject_events_denied,
             last_clipboard,
@@ -2115,12 +2220,13 @@ impl AndroidBackend {
             .await
             .insert(serial.clone(), Arc::clone(&state));
 
-        let (tx_c, w_c, h_c, cfg_c, gop_c, lat_c) = (
+        let (tx_c, w_c, h_c, cfg_c, gop_c, last_frame_c, lat_c) = (
             tx,
             Arc::clone(&width),
             Arc::clone(&height),
             Arc::clone(&cached_config),
             Arc::clone(&gop_frames),
+            Arc::clone(&last_frame_at_ms),
             Arc::clone(&latency),
         );
         let streams_c = Arc::clone(&self.streams);
@@ -2175,6 +2281,7 @@ impl AndroidBackend {
                         if is_config {
                             *cfg_c.write().await = Some(pkt.clone());
                         } else {
+                            last_frame_c.store(pkt.timestamp_ms, Ordering::Release);
                             let mut gop = gop_c.write().await;
                             if is_keyframe {
                                 gop.clear();
@@ -2429,6 +2536,212 @@ impl AndroidBackend {
         self.adb_screencap_rgba(serial).await
     }
 
+    async fn probe_power_state_and_cache(&self, serial: &str) -> Option<bool> {
+        let args = vec![
+            "-s".to_string(),
+            serial.to_string(),
+            "shell".to_string(),
+            ANDROID_POWER_PROBE_SHELL_CMD.to_string(),
+        ];
+        match timeout(ANDROID_POWER_PROBE_TIMEOUT, self.adb.run_adb(&args)).await {
+            Ok(Ok(out)) if out.success => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let awake = parse_android_screen_awake(&text)?;
+                let now = Instant::now();
+                let mut cache = self.power_state_cache.write().await;
+                let prev_wake = cache.get(serial).and_then(|s| s.last_wake_sent);
+                cache.insert(
+                    serial.to_string(),
+                    AndroidPowerState {
+                        awake,
+                        last_checked: now,
+                        last_wake_sent: prev_wake,
+                    },
+                );
+                Some(awake)
+            }
+            _ => None,
+        }
+    }
+
+    async fn refresh_power_state_if_stale(&self, serial: &str) {
+        let now = Instant::now();
+        let cached = self.power_state_cache.read().await.get(serial).copied();
+        if let Some(st) = cached {
+            if st
+                .last_wake_sent
+                .is_some_and(|w| now.saturating_duration_since(w) < ANDROID_WAKE_COOLDOWN)
+            {
+                return;
+            }
+            if now.saturating_duration_since(st.last_checked) < ANDROID_POWER_CACHE_TTL {
+                return;
+            }
+        }
+        if let Some(stream) = self.active_stream(serial).await
+            && !stream.is_video_quiet(ANDROID_STREAM_QUIET_THRESHOLD_MS)
+            && cached.is_none_or(|st| st.awake)
+        {
+            return;
+        }
+        let _ = self.probe_power_state_and_cache(serial).await;
+    }
+
+    async fn send_wakeup_keycode(
+        &self,
+        serial: &str,
+        stream_opt: Option<&Arc<ScrcpyStreamState>>,
+    ) -> Result<&'static str, BackendError> {
+        if let Some(stream) = stream_opt
+            && stream.is_control_usable()
+        {
+            let t0 = now_ms();
+            if stream
+                .send_keycode_tap(ANDROID_KEYCODE_WAKEUP)
+                .await
+                .is_ok()
+                && !stream.inject_events_denied.load(Ordering::Acquire)
+            {
+                stream
+                    .latency
+                    .lock()
+                    .await
+                    .record(now_ms().saturating_sub(t0));
+                return Ok("scrcpy");
+            }
+        }
+        self.adb_input_keyevent(serial, ANDROID_KEYCODE_WAKEUP)
+            .await?;
+        Ok("adb")
+    }
+
+    fn spawn_dismiss_non_secure_keyguard(&self, serial: &str) {
+        let adb = Arc::clone(&self.adb);
+        let serial = serial.to_string();
+        tokio::spawn(async move {
+            let args = vec![
+                "-s".to_string(),
+                serial.clone(),
+                "shell".to_string(),
+                ANDROID_DISMISS_NON_SECURE_KEYGUARD_SHELL_CMD.to_string(),
+            ];
+            match timeout(ANDROID_DISMISS_KEYGUARD_TIMEOUT, adb.run_adb(&args)).await {
+                Ok(Ok(_)) => {
+                    debug!(
+                        serial = %serial,
+                        "checked/dismissed non-secure Android keyguard after wake"
+                    );
+                }
+                Ok(Err(err)) => {
+                    debug!(
+                        serial = %serial,
+                        error = %err,
+                        "best-effort non-secure keyguard dismiss failed"
+                    );
+                }
+                Err(_) => {
+                    debug!(
+                        serial = %serial,
+                        "best-effort non-secure keyguard dismiss timed out"
+                    );
+                }
+            }
+        });
+    }
+
+    async fn ensure_awake(
+        &self,
+        serial: &str,
+        stream_opt: Option<&Arc<ScrcpyStreamState>>,
+    ) -> Result<WakeOutcome, BackendError> {
+        let cached = self.power_state_cache.read().await.get(serial).copied();
+        let (has_stream, stream_is_quiet) = match stream_opt {
+            Some(s) if s.is_alive() => (true, s.is_video_quiet(ANDROID_STREAM_QUIET_THRESHOLD_MS)),
+            _ => (false, false),
+        };
+        let is_asleep =
+            match decide_power_check(cached, has_stream, stream_is_quiet, Instant::now()) {
+                PowerCheckDecision::AssumeAwake => false,
+                PowerCheckDecision::KnownAsleep => true,
+                PowerCheckDecision::ProbeRequired => {
+                    matches!(self.probe_power_state_and_cache(serial).await, Some(false))
+                }
+            };
+        if !is_asleep {
+            return Ok(WakeOutcome::AlreadyAwake);
+        }
+
+        let transport = self.send_wakeup_keycode(serial, stream_opt).await?;
+        let now = Instant::now();
+        self.power_state_cache.write().await.insert(
+            serial.to_string(),
+            AndroidPowerState {
+                awake: true,
+                last_checked: now,
+                last_wake_sent: Some(now),
+            },
+        );
+        self.spawn_dismiss_non_secure_keyguard(serial);
+        debug!(
+            serial = %serial,
+            transport = transport,
+            "auto-woke asleep Android screen with KEYCODE_WAKEUP"
+        );
+        Ok(WakeOutcome::WokeNow)
+    }
+
+    async fn inject_key_with_auto_wake(
+        &self,
+        serial: &str,
+        code: u32,
+    ) -> Result<&'static str, BackendError> {
+        if code == ANDROID_KEYCODE_WAKEUP {
+            let was_known_asleep = self
+                .power_state_cache
+                .read()
+                .await
+                .get(serial)
+                .is_some_and(|st| !st.awake);
+            let transport = self.inject_keycode_with_fallback(serial, code).await?;
+            let now = Instant::now();
+            self.power_state_cache.write().await.insert(
+                serial.to_string(),
+                AndroidPowerState {
+                    awake: true,
+                    last_checked: now,
+                    last_wake_sent: Some(now),
+                },
+            );
+            if was_known_asleep {
+                self.spawn_dismiss_non_secure_keyguard(serial);
+            }
+            return Ok(transport);
+        }
+        if code == ANDROID_KEYCODE_SLEEP {
+            let transport = self.inject_keycode_with_fallback(serial, code).await?;
+            self.power_state_cache.write().await.insert(
+                serial.to_string(),
+                AndroidPowerState {
+                    awake: false,
+                    last_checked: Instant::now(),
+                    last_wake_sent: None,
+                },
+            );
+            return Ok(transport);
+        }
+        if code == ANDROID_KEYCODE_POWER {
+            let transport = self.inject_keycode_with_fallback(serial, code).await?;
+            self.power_state_cache.write().await.remove(serial);
+            return Ok(transport);
+        }
+
+        let stream_opt = self.active_stream(serial).await;
+        if self.ensure_awake(serial, stream_opt.as_ref()).await? == WakeOutcome::WokeNow {
+            sleep(ANDROID_POST_WAKE_ACTION_DELAY).await;
+        }
+        self.inject_keycode_with_fallback(serial, code).await
+    }
+
     async fn probe_display_meta_cached(&self, serial: &str) -> AndroidDisplayMeta {
         if let Some(cached) = self.display_meta_cache.read().await.get(serial).copied() {
             return cached;
@@ -2472,6 +2785,7 @@ impl ControlBackend for AndroidBackend {
     async fn discover(&self) -> Vec<DeviceDescriptor> {
         if !self.adb.is_available() {
             self.display_meta_cache.write().await.clear();
+            self.power_state_cache.write().await.clear();
             return Vec::new();
         }
         let args = vec!["devices".to_string(), "-l".to_string()];
@@ -2481,7 +2795,7 @@ impl ControlBackend for AndroidBackend {
         let has_scrcpy = self.scrcpy_jar.is_some();
         let parsed = parse_adb_devices_output(&String::from_utf8_lossy(&out.stdout));
 
-        // Evict cached display metadata for any disconnected or non-ready serials immediately.
+        // Evict cached display metadata and power state for any disconnected or non-ready serials immediately.
         let ready_serials: HashSet<&str> = parsed
             .iter()
             .filter(|d| d.state == ConnectionState::Ready)
@@ -2491,12 +2805,20 @@ impl ControlBackend for AndroidBackend {
             let mut cache = self.display_meta_cache.write().await;
             cache.retain(|serial, _| ready_serials.contains(serial.as_str()));
         }
+        {
+            let mut cache = self.power_state_cache.write().await;
+            cache.retain(|serial, _| ready_serials.contains(serial.as_str()));
+        }
 
         // Probe cold ready devices concurrently (cached steady-state hits are O(1) with zero adb exec).
         let futs = parsed.into_iter().map(|d| async move {
             let ready = d.state == ConnectionState::Ready;
             let meta = if ready {
-                Some(self.probe_display_meta_cached(&d.serial).await)
+                let (m, _) = tokio::join!(
+                    self.probe_display_meta_cached(&d.serial),
+                    self.refresh_power_state_if_stale(&d.serial)
+                );
+                Some(m)
             } else {
                 None
             };
@@ -2652,7 +2974,7 @@ impl ControlBackend for AndroidBackend {
                         "unsupported android key: {key}"
                     )));
                 }
-                self.inject_keycode_with_fallback(serial, code).await?;
+                self.inject_key_with_auto_wake(serial, code).await?;
                 Ok(())
             }
             HumanInputEvent::PointerDown { x, y } => {
@@ -2660,6 +2982,24 @@ impl ControlBackend for AndroidBackend {
                     Some(s) => Some(s),
                     None => self.ensure_stream(device_id).await.ok(),
                 };
+                if self.ensure_awake(serial, stream_opt.as_ref()).await? == WakeOutcome::WokeNow {
+                    // Consume the blind wake-up click cleanly so we never ghost-tap an unseen app
+                    // behind the black screen; subsequent Move/Up for this gesture are also ignored.
+                    self.pointer_starts
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(
+                            serial.to_string(),
+                            AndroidPointerDragStart {
+                                x: *x,
+                                y: *y,
+                                started_at_ms: now_ms(),
+                                fallback_mode: false,
+                                consumed_for_wake: true,
+                            },
+                        );
+                    return Ok(());
+                }
                 let mut used_scrcpy = false;
                 if let Some(ref stream) = stream_opt
                     && stream.is_control_usable()
@@ -2688,18 +3028,19 @@ impl ControlBackend for AndroidBackend {
                             y: *y,
                             started_at_ms: now_ms(),
                             fallback_mode: !used_scrcpy,
+                            consumed_for_wake: false,
                         },
                     );
                 Ok(())
             }
             HumanInputEvent::PointerMove { x, y } => {
-                let in_fallback = self
+                let pointer_state = self
                     .pointer_starts
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .get(serial)
-                    .is_some_and(|st| st.fallback_mode);
-                if in_fallback {
+                    .copied();
+                if pointer_state.is_some_and(|st| st.consumed_for_wake || st.fallback_mode) {
                     return Ok(());
                 }
                 if let Some(stream) = self.active_stream(serial).await
@@ -2736,6 +3077,9 @@ impl ControlBackend for AndroidBackend {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(serial);
+                if start.is_some_and(|st| st.consumed_for_wake) {
+                    return Ok(());
+                }
                 let stream_opt = self.active_stream(serial).await;
                 let fallback_needed = start.is_some_and(|st| st.fallback_mode);
                 if !fallback_needed
@@ -2793,6 +3137,10 @@ impl ControlBackend for AndroidBackend {
                         "invalid package name: {app_id}"
                     )));
                 }
+                let stream_opt = self.active_stream(serial).await;
+                if self.ensure_awake(serial, stream_opt.as_ref()).await? == WakeOutcome::WokeNow {
+                    sleep(ANDROID_POST_WAKE_ACTION_DELAY).await;
+                }
                 let args = vec![
                     "-s".to_string(),
                     serial.to_string(),
@@ -2820,7 +3168,7 @@ impl ControlBackend for AndroidBackend {
                         "unsupported android key: {key}"
                     )));
                 }
-                let transport = self.inject_keycode_with_fallback(serial, code).await?;
+                let transport = self.inject_key_with_auto_wake(serial, code).await?;
                 if transport == "scrcpy" {
                     Ok(ActionExecResult::ok(format!(
                         "scrcpy keycode {code} injected"
@@ -2832,7 +3180,7 @@ impl ControlBackend for AndroidBackend {
                 }
             }
             Action::Home => {
-                let transport = self.inject_keycode_with_fallback(serial, 3).await?;
+                let transport = self.inject_key_with_auto_wake(serial, 3).await?;
                 if transport == "scrcpy" {
                     Ok(ActionExecResult::ok("scrcpy home injected"))
                 } else {
@@ -2840,7 +3188,7 @@ impl ControlBackend for AndroidBackend {
                 }
             }
             Action::Back => {
-                let transport = self.inject_keycode_with_fallback(serial, 4).await?;
+                let transport = self.inject_key_with_auto_wake(serial, 4).await?;
                 if transport == "scrcpy" {
                     Ok(ActionExecResult::ok("scrcpy back injected"))
                 } else {
@@ -2867,6 +3215,9 @@ impl ControlBackend for AndroidBackend {
                             ANDROID_OEM_PERMISSION_HINT.to_string(),
                         ));
                     }
+                    if self.ensure_awake(serial, active.as_ref()).await? == WakeOutcome::WokeNow {
+                        sleep(ANDROID_POST_WAKE_ACTION_DELAY).await;
+                    }
                     self.adb_input_text(serial, text).await?;
                     return Ok(ActionExecResult::ok("adb shell ascii text injected"));
                 }
@@ -2879,6 +3230,9 @@ impl ControlBackend for AndroidBackend {
                     }
                     _ => None,
                 };
+                if self.ensure_awake(serial, stream_opt.as_ref()).await? == WakeOutcome::WokeNow {
+                    sleep(ANDROID_POST_WAKE_ACTION_DELAY).await;
+                }
                 if let Some(stream) = stream_opt {
                     let t0 = now_ms();
                     if is_scrcpy_injectable_ascii(text) {
@@ -2937,6 +3291,9 @@ impl ControlBackend for AndroidBackend {
                     Some(s) => Some(s),
                     None => self.ensure_stream(device_id).await.ok(),
                 };
+                if self.ensure_awake(serial, stream_opt.as_ref()).await? == WakeOutcome::WokeNow {
+                    sleep(ANDROID_POST_WAKE_ACTION_DELAY).await;
+                }
                 if let Some(ref stream) = stream_opt
                     && stream.is_control_usable()
                     && stream
@@ -2975,6 +3332,9 @@ impl ControlBackend for AndroidBackend {
                     Some(s) => Some(s),
                     None => self.ensure_stream(device_id).await.ok(),
                 };
+                if self.ensure_awake(serial, stream_opt.as_ref()).await? == WakeOutcome::WokeNow {
+                    sleep(ANDROID_POST_WAKE_ACTION_DELAY).await;
+                }
                 if let Some(ref stream) = stream_opt
                     && stream.is_control_usable()
                 {
@@ -3147,6 +3507,8 @@ mod tests {
         shell_commands: Mutex<Vec<Vec<String>>>,
         listeners: Mutex<HashMap<(String, u16), tokio::net::TcpListener>>,
         spawns: Mutex<HashMap<String, SpawnRecord>>,
+        power_dumpsys_stdout: Mutex<HashMap<String, String>>,
+        pause_video: Arc<AtomicBool>,
     }
 
     impl MockAdbRunner {
@@ -3161,6 +3523,8 @@ mod tests {
                 shell_commands: Mutex::new(Vec::new()),
                 listeners: Mutex::new(HashMap::new()),
                 spawns: Mutex::new(HashMap::new()),
+                power_dumpsys_stdout: Mutex::new(HashMap::new()),
+                pause_video: Arc::new(AtomicBool::new(false)),
             }
         }
 
@@ -3228,6 +3592,16 @@ mod tests {
                     }
                     "shell" => {
                         self.shell_commands.lock().await.push(args.to_vec());
+                        if args.get(3).map(String::as_str) == Some(ANDROID_POWER_PROBE_SHELL_CMD)
+                            && let Some(stdout) =
+                                self.power_dumpsys_stdout.lock().await.get(serial).cloned()
+                        {
+                            return Ok(AdbOutput {
+                                success: true,
+                                stdout: stdout.into_bytes(),
+                                stderr: Vec::new(),
+                            });
+                        }
                         return Ok(AdbOutput {
                             success: true,
                             stdout: Vec::new(),
@@ -3334,6 +3708,7 @@ mod tests {
             let ctrl_frames = Arc::clone(&control_frames);
             let accept_delay = self.accept_delay;
             let oversized_payload = self.oversized_initial_payload_size;
+            let pause_video = Arc::clone(&self.pause_video);
             tokio::spawn(async move {
                 use crate::android_protocol::{
                     PACKET_FLAG_CONFIG, PACKET_FLAG_KEY_FRAME, VIDEO_CODEC_ID_H264,
@@ -3416,9 +3791,10 @@ mod tests {
                 let mut ctrl_shutdown = shutdown_rx.clone();
                 tokio::spawn(async move {
                     use crate::android_protocol::{
-                        CTRL_TYPE_INJECT_KEYCODE, CTRL_TYPE_INJECT_SCROLL_EVENT,
-                        CTRL_TYPE_INJECT_TEXT, CTRL_TYPE_INJECT_TOUCH_EVENT,
-                        CTRL_TYPE_SET_CLIPBOARD,
+                        CTRL_TYPE_BACK_OR_SCREEN_ON, CTRL_TYPE_INJECT_KEYCODE,
+                        CTRL_TYPE_INJECT_SCROLL_EVENT, CTRL_TYPE_INJECT_TEXT,
+                        CTRL_TYPE_INJECT_TOUCH_EVENT, CTRL_TYPE_SET_CLIPBOARD,
+                        CTRL_TYPE_SET_DISPLAY_POWER,
                     };
 
                     async fn read_one_control_frame(
@@ -3449,6 +3825,11 @@ mod tests {
                             }
                             CTRL_TYPE_INJECT_SCROLL_EVENT => {
                                 let mut rest = [0u8; 20];
+                                stream.read_exact(&mut rest).await?;
+                                frame.extend_from_slice(&rest);
+                            }
+                            CTRL_TYPE_BACK_OR_SCREEN_ON | CTRL_TYPE_SET_DISPLAY_POWER => {
+                                let mut rest = [0u8; 1];
                                 stream.read_exact(&mut rest).await?;
                                 frame.extend_from_slice(&rest);
                             }
@@ -3503,9 +3884,19 @@ mod tests {
                     }
                 });
 
-                // Stream tagged keyframes until killed
+                // Stream tagged keyframes until killed (pauses when `pause_video` is set to simulate sleep)
                 let mut frame_idx = 0u64;
                 loop {
+                    if pause_video.load(Ordering::Acquire) {
+                        tokio::select! {
+                            res = shutdown_rx.changed() => {
+                                if res.is_err() || *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = sleep(Duration::from_millis(15)) => continue,
+                        }
+                    }
                     frame_idx += 1;
                     let payload = format!("KF:{serial_owned}:{frame_idx}");
                     let frame = build_fake_scrcpy_frame(
@@ -4262,6 +4653,7 @@ mod tests {
             tx: std::sync::Mutex::new(Some(tx)),
             cached_config: Arc::new(RwLock::new(None)),
             gop_frames: Arc::new(RwLock::new(Vec::new())),
+            last_frame_at_ms: Arc::new(AtomicU64::new(0)),
             control_writer: Arc::new(Mutex::new(Some(write_half))),
             inject_events_denied: Arc::new(AtomicBool::new(false)),
             last_clipboard: Arc::new(RwLock::new(None)),
@@ -5437,5 +5829,650 @@ __MGO_PROP__ro.oplus.display.rc.size=102,102,102,102
             "expected OEM permission hint, got {err}"
         );
         backend.stop_stream(&dev_id).await.unwrap();
+    }
+
+    #[test]
+    fn power_check_decision_enforces_zero_overhead_awake_and_wake_cooldown() {
+        let now = Instant::now();
+        let fresh_ts = now - Duration::from_millis(500);
+        let stale_ts = now - Duration::from_secs(5);
+
+        // 1. Fresh awake cache -> 0ms AssumeAwake (zero ADB probes)
+        assert_eq!(
+            decide_power_check(
+                Some(AndroidPowerState {
+                    awake: true,
+                    last_checked: fresh_ts,
+                    last_wake_sent: None,
+                }),
+                true,
+                true,
+                now
+            ),
+            PowerCheckDecision::AssumeAwake
+        );
+
+        // 2. Fresh asleep cache -> KnownAsleep (instant wake without another probe)
+        assert_eq!(
+            decide_power_check(
+                Some(AndroidPowerState {
+                    awake: false,
+                    last_checked: fresh_ts,
+                    last_wake_sent: None,
+                }),
+                true,
+                true,
+                now
+            ),
+            PowerCheckDecision::KnownAsleep
+        );
+
+        // 3. Stale asleep cache -> ProbeRequired (re-checks in case user physically woke phone)
+        assert_eq!(
+            decide_power_check(
+                Some(AndroidPowerState {
+                    awake: false,
+                    last_checked: stale_ts,
+                    last_wake_sent: None,
+                }),
+                true,
+                true,
+                now
+            ),
+            PowerCheckDecision::ProbeRequired
+        );
+
+        // 4. Stale awake cache + live non-quiet video stream -> AssumeAwake (0ms overhead)
+        assert_eq!(
+            decide_power_check(
+                Some(AndroidPowerState {
+                    awake: true,
+                    last_checked: stale_ts,
+                    last_wake_sent: None,
+                }),
+                true,
+                false,
+                now
+            ),
+            PowerCheckDecision::AssumeAwake
+        );
+
+        // 5. Stale awake cache + quiet video stream (>= 1.5s) -> ProbeRequired
+        assert_eq!(
+            decide_power_check(
+                Some(AndroidPowerState {
+                    awake: true,
+                    last_checked: stale_ts,
+                    last_wake_sent: None,
+                }),
+                true,
+                true,
+                now
+            ),
+            PowerCheckDecision::ProbeRequired
+        );
+
+        // 6. Uncached + active stream vs quiet stream
+        assert_eq!(
+            decide_power_check(None, true, false, now),
+            PowerCheckDecision::AssumeAwake
+        );
+        assert_eq!(
+            decide_power_check(None, true, true, now),
+            PowerCheckDecision::ProbeRequired
+        );
+
+        // 7. Wake cooldown (< 750ms since last_wake_sent) suppresses wake storms during drag/double-click
+        assert_eq!(
+            decide_power_check(
+                Some(AndroidPowerState {
+                    awake: false,
+                    last_checked: stale_ts,
+                    last_wake_sent: Some(now - Duration::from_millis(200)),
+                }),
+                true,
+                true,
+                now
+            ),
+            PowerCheckDecision::AssumeAwake
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn asleep_mirror_click_wakes_with_keycode_224_consumes_blind_click_and_forwards_next_click()
+     {
+        let serial = "OPPO-WAKE-01".to_string();
+        let dev_id = format!("android:{serial}");
+        let runner = Arc::new(MockAdbRunner::new(vec![serial.clone()]));
+        runner.power_dumpsys_stdout.lock().await.insert(
+            serial.clone(),
+            "  mWakefulness=Awake\nDisplay Power: com.android.server.power.PowerManagerService$1@32c9687\n"
+                .to_string(),
+        );
+        let backend = AndroidBackend::with_adb_runner(
+            "node-wake-test",
+            Arc::clone(&runner) as Arc<dyn AdbRunner>,
+            Some(PathBuf::from("/fake/scrcpy-server")),
+        );
+
+        let _handle = backend.start_stream(&dev_id).await.expect("start stream");
+
+        // 1. Awake device: PointerDown + PointerUp incurs ZERO dumpsys probes and forwards touch directly!
+        let shell_before_awake = runner.shell_commands.lock().await.len();
+        backend
+            .inject_human_input(&dev_id, &HumanInputEvent::PointerDown { x: 100, y: 200 })
+            .await
+            .expect("awake pointer down ok");
+        backend
+            .inject_human_input(&dev_id, &HumanInputEvent::PointerUp { x: 100, y: 200 })
+            .await
+            .expect("awake pointer up ok");
+        assert_eq!(
+            runner.shell_commands.lock().await.len(),
+            shell_before_awake,
+            "awake PointerDown/Up MUST run zero extra adb shell commands"
+        );
+
+        // Wait for loopback server to record the 2 touch frames (DOWN + UP)
+        let mut awake_frames = Vec::new();
+        for _ in 0..40 {
+            let spawns = runner.spawns.lock().await;
+            let got = spawns[&serial].control_frames.lock().await.clone();
+            if got.len() >= 2 {
+                awake_frames = got;
+                break;
+            }
+            drop(spawns);
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(awake_frames.len(), 2);
+        assert_eq!(
+            awake_frames[0],
+            encode_inject_touch(
+                AMOTION_EVENT_ACTION_DOWN,
+                POINTER_ID_GENERIC_FINGER,
+                100,
+                200,
+                1080,
+                2400,
+                0xffff,
+                0,
+                0
+            )
+        );
+        assert_eq!(
+            awake_frames[1],
+            encode_inject_touch(
+                AMOTION_EVENT_ACTION_UP,
+                POINTER_ID_GENERIC_FINGER,
+                100,
+                200,
+                1080,
+                2400,
+                0,
+                0,
+                0
+            )
+        );
+
+        // 2. Now simulate asleep OPPO ColorOS cached state (as populated by discover()).
+        {
+            let spawns = runner.spawns.lock().await;
+            spawns[&serial].control_frames.lock().await.clear();
+        }
+        runner.shell_commands.lock().await.clear();
+        backend.power_state_cache.write().await.insert(
+            serial.clone(),
+            AndroidPowerState {
+                awake: false,
+                last_checked: Instant::now(),
+                last_wake_sent: None,
+            },
+        );
+
+        // First click on asleep mirror: wakes with KEYCODE_WAKEUP (224), consumes blind Down/Move/Up!
+        backend
+            .inject_human_input(&dev_id, &HumanInputEvent::PointerDown { x: 250, y: 500 })
+            .await
+            .expect("wake pointer down ok");
+        backend
+            .inject_human_input(&dev_id, &HumanInputEvent::PointerMove { x: 255, y: 505 })
+            .await
+            .expect("wake pointer move consumed ok");
+        backend
+            .inject_human_input(&dev_id, &HumanInputEvent::PointerUp { x: 255, y: 505 })
+            .await
+            .expect("wake pointer up consumed ok");
+
+        // Cache must immediately reflect awake + last_wake_sent set
+        let st_after_wake = *backend
+            .power_state_cache
+            .read()
+            .await
+            .get(&serial)
+            .expect("power state cached after wake");
+        assert!(st_after_wake.awake);
+        assert!(st_after_wake.last_wake_sent.is_some());
+
+        // Immediately follow with a second click/drag within wake cooldown: MUST NOT re-wake, MUST forward!
+        backend
+            .inject_human_input(&dev_id, &HumanInputEvent::PointerDown { x: 300, y: 600 })
+            .await
+            .expect("post-wake pointer down ok");
+        backend
+            .inject_human_input(&dev_id, &HumanInputEvent::PointerMove { x: 320, y: 620 })
+            .await
+            .expect("post-wake pointer move ok");
+        backend
+            .inject_human_input(&dev_id, &HumanInputEvent::PointerUp { x: 320, y: 620 })
+            .await
+            .expect("post-wake pointer up ok");
+
+        // Expect exact 5 frames: [WAKEUP DOWN, WAKEUP UP, TOUCH DOWN(300,600), TOUCH MOVE(320,620), TOUCH UP(320,620)]
+        // Notably ZERO touch frames at (250, 500) — blind wake click was cleanly consumed!
+        let mut frames = Vec::new();
+        for _ in 0..40 {
+            let spawns = runner.spawns.lock().await;
+            let got = spawns[&serial].control_frames.lock().await.clone();
+            if got.len() >= 5 {
+                frames = got;
+                break;
+            }
+            drop(spawns);
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            frames.len(),
+            5,
+            "expected wakeup pair + 3 post-wake touch frames"
+        );
+        let (wake_down, wake_up) = encode_wakeup_keycode_pair();
+        assert_eq!(frames[0], wake_down);
+        assert_eq!(frames[1], wake_up);
+        assert_eq!(
+            frames[2],
+            encode_inject_touch(
+                AMOTION_EVENT_ACTION_DOWN,
+                POINTER_ID_GENERIC_FINGER,
+                300,
+                600,
+                1080,
+                2400,
+                0xffff,
+                0,
+                0
+            )
+        );
+        assert_eq!(
+            frames[3],
+            encode_inject_touch(
+                AMOTION_EVENT_ACTION_MOVE,
+                POINTER_ID_GENERIC_FINGER,
+                320,
+                620,
+                1080,
+                2400,
+                0xffff,
+                0,
+                0
+            )
+        );
+        assert_eq!(
+            frames[4],
+            encode_inject_touch(
+                AMOTION_EVENT_ACTION_UP,
+                POINTER_ID_GENERIC_FINGER,
+                320,
+                620,
+                1080,
+                2400,
+                0,
+                0,
+                0
+            )
+        );
+
+        // Wait briefly for detached best-effort non-secure keyguard dismiss shell task
+        let mut saw_keyguard_dismiss = false;
+        for _ in 0..30 {
+            let cmds = runner.shell_commands.lock().await.clone();
+            if cmds.iter().any(|c| {
+                c.get(3).map(String::as_str) == Some(ANDROID_DISMISS_NON_SECURE_KEYGUARD_SHELL_CMD)
+            }) {
+                saw_keyguard_dismiss = true;
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            saw_keyguard_dismiss,
+            "expected best-effort non-secure keyguard dismiss shell command after wake"
+        );
+        // Zero dumpsys power probe or adb input tap fallback during cached-asleep wake + post-wake drag
+        let cmds = runner.shell_commands.lock().await.clone();
+        assert!(
+            !cmds.iter().any(|c| c.iter().any(|a| a == "tap")),
+            "blind wake click must never trigger adb tap fallback: {cmds:?}"
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| c.get(3).map(String::as_str) == Some(ANDROID_POWER_PROBE_SHELL_CMD)),
+            "cached-asleep wake + post-wake drag within cooldown must run zero extra power probes: {cmds:?}"
+        );
+
+        backend.stop_stream(&dev_id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quiet_stream_probes_on_demand_and_wakes_before_ai_tap_and_human_key() {
+        let serial = "OPPO-QUIET-01".to_string();
+        let dev_id = format!("android:{serial}");
+        let runner = Arc::new(MockAdbRunner::new(vec![serial.clone()]));
+        runner.power_dumpsys_stdout.lock().await.insert(
+            serial.clone(),
+            "  mWakefulness=Asleep\nDisplay Power: com.android.server.power.PowerManagerService$1@32c9687\n"
+                .to_string(),
+        );
+        let backend = AndroidBackend::with_adb_runner(
+            "node-quiet-test",
+            Arc::clone(&runner) as Arc<dyn AdbRunner>,
+            Some(PathBuf::from("/fake/scrcpy-server")),
+        );
+
+        let _handle = backend.start_stream(&dev_id).await.expect("start stream");
+        // Pause mock video keyframes (simulating Android screen-off silence) and backdate
+        // last_frame_at_ms (> 1.5s quiet) so the quiet-stream probe path is 100% deterministic.
+        runner.pause_video.store(true, Ordering::Release);
+        sleep(Duration::from_millis(40)).await;
+        {
+            let st = backend.active_stream(&serial).await.expect("active stream");
+            st.last_frame_at_ms
+                .store(now_ms().saturating_sub(3_000), Ordering::Release);
+            let spawns = runner.spawns.lock().await;
+            spawns[&serial].control_frames.lock().await.clear();
+        }
+        runner.shell_commands.lock().await.clear();
+
+        // AI Action::Tap on quiet asleep stream: probes once, emits KEYCODE_WAKEUP (224), then Tap!
+        let res = backend
+            .execute_action(&dev_id, &Action::Tap { x: 120, y: 240 }, false)
+            .await
+            .expect("ai tap after wake ok");
+        assert_eq!(res.detail, "scrcpy tap injected");
+
+        let mut frames = Vec::new();
+        for _ in 0..40 {
+            let spawns = runner.spawns.lock().await;
+            let got = spawns[&serial].control_frames.lock().await.clone();
+            if got.len() >= 4 {
+                frames = got;
+                break;
+            }
+            drop(spawns);
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(frames.len(), 4, "expected WAKEUP pair + Tap DOWN/UP");
+        let (wake_down, wake_up) = encode_wakeup_keycode_pair();
+        assert_eq!(frames[0], wake_down);
+        assert_eq!(frames[1], wake_up);
+        assert_eq!(
+            frames[2],
+            encode_inject_touch(
+                AMOTION_EVENT_ACTION_DOWN,
+                POINTER_ID_GENERIC_FINGER,
+                120,
+                240,
+                1080,
+                2400,
+                0xffff,
+                0,
+                0
+            )
+        );
+        assert_eq!(
+            frames[3],
+            encode_inject_touch(
+                AMOTION_EVENT_ACTION_UP,
+                POINTER_ID_GENERIC_FINGER,
+                120,
+                240,
+                1080,
+                2400,
+                0,
+                0,
+                0
+            )
+        );
+
+        let power_probes = runner
+            .shell_commands
+            .lock()
+            .await
+            .iter()
+            .filter(|c| c.get(3).map(String::as_str) == Some(ANDROID_POWER_PROBE_SHELL_CMD))
+            .count();
+        assert_eq!(power_probes, 1, "expected exactly 1 on-demand power probe");
+
+        // Sleep key marks device asleep without waking it; subsequent Home key wakes first then sends Home!
+        {
+            let spawns = runner.spawns.lock().await;
+            spawns[&serial].control_frames.lock().await.clear();
+        }
+        backend
+            .execute_action(
+                &dev_id,
+                &Action::Key {
+                    key: "Sleep".into(),
+                },
+                false,
+            )
+            .await
+            .expect("sleep key ok");
+        assert!(
+            !backend.power_state_cache.read().await[&serial].awake,
+            "Sleep key must mark cached power state asleep"
+        );
+
+        backend
+            .inject_human_input(&dev_id, &HumanInputEvent::KeyPress { key: "Home".into() })
+            .await
+            .expect("human Home after sleep ok");
+
+        let mut key_frames = Vec::new();
+        for _ in 0..40 {
+            let spawns = runner.spawns.lock().await;
+            let got = spawns[&serial].control_frames.lock().await.clone();
+            if got.len() >= 6 {
+                key_frames = got;
+                break;
+            }
+            drop(spawns);
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            key_frames.len(),
+            6,
+            "expected SLEEP pair + WAKEUP pair + HOME pair"
+        );
+        assert_eq!(
+            key_frames[0],
+            encode_inject_keycode(AKEY_EVENT_ACTION_DOWN, ANDROID_KEYCODE_SLEEP, 0, 0)
+        );
+        assert_eq!(
+            key_frames[1],
+            encode_inject_keycode(AKEY_EVENT_ACTION_UP, ANDROID_KEYCODE_SLEEP, 0, 0)
+        );
+        assert_eq!(key_frames[2], wake_down);
+        assert_eq!(key_frames[3], wake_up);
+        assert_eq!(
+            key_frames[4],
+            encode_inject_keycode(AKEY_EVENT_ACTION_DOWN, 3, 0, 0)
+        );
+        assert_eq!(
+            key_frames[5],
+            encode_inject_keycode(AKEY_EVENT_ACTION_UP, 3, 0, 0)
+        );
+
+        backend.stop_stream(&dev_id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn adb_fallback_wakes_asleep_device_and_disconnect_evicts_power_state_cache() {
+        struct PowerEvictAdbRunner {
+            devices_output: Mutex<String>,
+            shell_cmds: Mutex<Vec<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl AdbRunner for PowerEvictAdbRunner {
+            fn is_available(&self) -> bool {
+                true
+            }
+
+            async fn run_adb(&self, args: &[String]) -> Result<AdbOutput, BackendError> {
+                if args.first().map(String::as_str) == Some("devices") {
+                    return Ok(AdbOutput {
+                        success: true,
+                        stdout: self.devices_output.lock().await.clone().into_bytes(),
+                        stderr: Vec::new(),
+                    });
+                }
+                if args.len() >= 4 && args[2] == "shell" {
+                    self.shell_cmds.lock().await.push(args.to_vec());
+                    let serial = &args[1];
+                    if args[3] == ANDROID_POWER_PROBE_SHELL_CMD {
+                        let out = if serial == "OPPO_ASLEEP" {
+                            "  mWakefulness=Asleep\n"
+                        } else {
+                            "  mWakefulness=Awake\nDisplay Power: state=ON\n"
+                        };
+                        return Ok(AdbOutput {
+                            success: true,
+                            stdout: out.as_bytes().to_vec(),
+                            stderr: Vec::new(),
+                        });
+                    }
+                    if args[3].starts_with("dumpsys window displays") {
+                        return Ok(AdbOutput {
+                            success: true,
+                            stdout: b"init=1080x2400 cur=1080x2400\n".to_vec(),
+                            stderr: Vec::new(),
+                        });
+                    }
+                    return Ok(AdbOutput {
+                        success: true,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    });
+                }
+                Ok(AdbOutput {
+                    success: false,
+                    stdout: Vec::new(),
+                    stderr: b"unsupported".to_vec(),
+                })
+            }
+
+            async fn spawn_scrcpy_server(
+                &self,
+                _serial: &str,
+                _scid: u32,
+                _local_port: u16,
+                _server_args: &[String],
+            ) -> Result<Box<dyn ScrcpyProcess>, BackendError> {
+                Err(BackendError::Unavailable("not used".into()))
+            }
+
+            fn remove_forward_sync(&self, _serial: &str, _local_port: u16) {}
+        }
+
+        let runner = Arc::new(PowerEvictAdbRunner {
+            devices_output: Mutex::new(
+                "List of devices attached\nOPPO_ASLEEP device model:PDYM20\nOE106_AWAKE device model:OE106\n"
+                    .to_string(),
+            ),
+            shell_cmds: Mutex::new(Vec::new()),
+        });
+        let backend = AndroidBackend::with_adb_runner(
+            "node-evict-test",
+            Arc::clone(&runner) as Arc<dyn AdbRunner>,
+            None,
+        );
+
+        // 1. discover() populates power_state_cache for both devices
+        let devs = backend.discover().await;
+        assert_eq!(devs.len(), 2);
+        {
+            let cache = backend.power_state_cache.read().await;
+            assert!(!cache["OPPO_ASLEEP"].awake);
+            assert!(cache["OE106_AWAKE"].awake);
+        }
+
+        // 2. Second discover() within TTL hits cache with ZERO additional power probes
+        let probes_after_first = runner
+            .shell_cmds
+            .lock()
+            .await
+            .iter()
+            .filter(|c| c.get(3).map(String::as_str) == Some(ANDROID_POWER_PROBE_SHELL_CMD))
+            .count();
+        assert_eq!(probes_after_first, 2);
+        let _ = backend.discover().await;
+        let probes_after_second = runner
+            .shell_cmds
+            .lock()
+            .await
+            .iter()
+            .filter(|c| c.get(3).map(String::as_str) == Some(ANDROID_POWER_PROBE_SHELL_CMD))
+            .count();
+        assert_eq!(probes_after_second, 2);
+
+        // 3. Click on asleep OPPO without scrcpy stream -> falls back to `adb shell input keyevent 224`,
+        //    consumes blind click (no ghost `input tap`).
+        runner.shell_cmds.lock().await.clear();
+        backend
+            .inject_human_input(
+                "android:OPPO_ASLEEP",
+                &HumanInputEvent::PointerDown { x: 400, y: 800 },
+            )
+            .await
+            .expect("adb fallback wake down ok");
+        backend
+            .inject_human_input(
+                "android:OPPO_ASLEEP",
+                &HumanInputEvent::PointerUp { x: 400, y: 800 },
+            )
+            .await
+            .expect("adb fallback wake up consumed ok");
+        let cmds = runner.shell_cmds.lock().await.clone();
+        assert!(
+            cmds.iter().any(|c| {
+                c.ends_with(&[
+                    "shell".into(),
+                    "input".into(),
+                    "keyevent".into(),
+                    "224".into(),
+                ])
+            }),
+            "expected adb fallback keyevent 224 wake, got {cmds:?}"
+        );
+        assert!(
+            !cmds.iter().any(|c| c.iter().any(|a| a == "tap")),
+            "blind wake click must NOT emit adb tap: {cmds:?}"
+        );
+
+        // 4. Disconnect OPPO_ASLEEP -> power_state_cache evicts OPPO_ASLEEP immediately!
+        *runner.devices_output.lock().await =
+            "List of devices attached\nOE106_AWAKE device model:OE106\n".to_string();
+        let remaining = backend.discover().await;
+        assert_eq!(remaining.len(), 1);
+        {
+            let cache = backend.power_state_cache.read().await;
+            assert!(
+                !cache.contains_key("OPPO_ASLEEP"),
+                "disconnected serial must be evicted from power_state_cache"
+            );
+            assert!(cache.contains_key("OE106_AWAKE"));
+        }
     }
 }
