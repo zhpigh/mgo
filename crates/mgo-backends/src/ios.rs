@@ -1742,20 +1742,82 @@ fn extract_plist_key_integer(xml: &str, key: &str) -> Option<i64> {
         .ok()
 }
 
-/// Normalizes cross-platform key names (case-insensitive) into canonical `MgoRunnerServer`
-/// `/key` tokens: `"home"`, `"back"`, `"appswitch"`, `"volume_up"`, `"volume_down"`.
+/// Normalizes cross-platform key names (case-insensitive, optional `KEYCODE_` prefix) into
+/// canonical `MgoRunnerServer` `/key` tokens: `"home"`, `"back"`, `"appswitch"`, `"volume_up"`,
+/// `"volume_down"`, `"enter"`, `"backspace"`, `"delete"`, `"tab"`, `"space"`, `"escape"`,
+/// `"up"`, `"down"`, `"left"`, `"right"`, `"select_all"`, `"copy"`, `"paste"`, `"cut"`, `"undo"`,
+/// and `"wake"`.
 pub fn normalize_ios_key_name(key: &str) -> String {
     let normalized = key.trim().to_ascii_lowercase();
     let k = normalized.strip_prefix("keycode_").unwrap_or(&normalized);
     match k {
         "home" => "home".to_string(),
-        "back" | "escape" | "esc" => "back".to_string(),
+        "back" => "back".to_string(),
+        "escape" | "esc" => "escape".to_string(),
+        "enter" | "return" => "enter".to_string(),
+        "backspace" | "del" => "backspace".to_string(),
+        "delete" | "forward_del" | "forwarddelete" | "forward_delete" => "delete".to_string(),
+        "tab" => "tab".to_string(),
+        "space" => "space".to_string(),
+        "up" | "arrowup" | "arrow_up" | "dpad_up" => "up".to_string(),
+        "down" | "arrowdown" | "arrow_down" | "dpad_down" => "down".to_string(),
+        "left" | "arrowleft" | "arrow_left" | "dpad_left" => "left".to_string(),
+        "right" | "arrowright" | "arrow_right" | "dpad_right" => "right".to_string(),
+        "select_all" | "selectall" | "ctrl_a" | "cmd_a" => "select_all".to_string(),
+        "copy" | "ctrl_c" | "cmd_c" => "copy".to_string(),
+        "paste" | "ctrl_v" | "cmd_v" => "paste".to_string(),
+        "cut" | "ctrl_x" | "cmd_x" => "cut".to_string(),
+        "undo" | "ctrl_z" | "cmd_z" => "undo".to_string(),
+        "wake" | "wakeup" | "wake_up" => "wake".to_string(),
         "appswitch" | "app_switch" | "appswitcher" | "app_switcher" | "recents" | "recent"
         | "recentapps" | "recent_apps" | "overview" | "multitask" => "appswitch".to_string(),
         "volumeup" | "volume_up" | "vol_up" => "volume_up".to_string(),
         "volumedown" | "volume_down" | "vol_down" => "volume_down".to_string(),
         other => other.to_string(),
     }
+}
+
+fn extract_ios_runner_error_detail(body: &[u8]) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let obj = val.as_object()?;
+    let err_code = obj.get("error").and_then(|v| v.as_str()).map(str::trim);
+    let detail = obj.get("detail").and_then(|v| v.as_str()).map(str::trim);
+    let combined = match (err_code, detail) {
+        (Some(e), Some(d)) if !e.is_empty() && !d.is_empty() => format!("{e}: {d}"),
+        (_, Some(d)) if !d.is_empty() => d.to_string(),
+        (Some(e), _) if !e.is_empty() => e.to_string(),
+        _ => return None,
+    };
+    const MAX_DETAIL_CHARS: usize = 240;
+    if combined.chars().count() <= MAX_DETAIL_CHARS {
+        Some(combined)
+    } else {
+        Some(combined.chars().take(MAX_DETAIL_CHARS).collect())
+    }
+}
+
+/// Classifies a non-200 HTTP response from the iOS XCUITest runner into `(BackendError, should_invalidate_pool)`.
+///
+/// HTTP 4xx responses (such as `400 Bad Request` for an unsupported key or `422 Unprocessable Entity`
+/// for an XCUITest focus/action failure) prove the HTTP keep-alive connection is healthy, so
+/// `should_invalidate_pool` is `false`. Only 5xx or non-4xx unexpected statuses invalidate the pool.
+pub fn classify_ios_runner_http_error(
+    path: &str,
+    status: u16,
+    body: &[u8],
+) -> (BackendError, bool) {
+    let is_client_error = (400..500).contains(&status);
+    let should_invalidate = !is_client_error;
+    let msg = match extract_ios_runner_error_detail(body) {
+        Some(detail) => format!("iOS XCUITest runner rejected {path} with HTTP {status}: {detail}"),
+        None => format!("iOS XCUITest runner rejected {path} with HTTP {status}"),
+    };
+    let err = if status == 400 {
+        BackendError::InvalidInput(msg)
+    } else {
+        BackendError::Unavailable(msg)
+    };
+    (err, should_invalidate)
 }
 
 /// Returns `true` if `udid` (case-insensitive, hyphen-tolerant) is present in the set of
@@ -2268,6 +2330,26 @@ impl<S> RunnerConnPool<S> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len()
     }
+
+    /// Evaluates an HTTP status returned by the iOS runner for `udid`.
+    /// Only invalidates the per-UDID pool on 5xx / non-4xx server failures; HTTP 400/422 client
+    /// or action-level errors preserve the warm keep-alive socket and readiness state.
+    pub fn handle_http_status(
+        &self,
+        udid: &str,
+        path: &str,
+        status: u16,
+        body: &[u8],
+    ) -> Result<(), BackendError> {
+        if status == 200 {
+            return Ok(());
+        }
+        let (err, should_invalidate) = classify_ios_runner_http_error(path, status, body);
+        if should_invalidate {
+            self.invalidate_device(udid);
+        }
+        Err(err)
+    }
 }
 
 impl<S: KeepAliveStream> RunnerConnPool<S> {
@@ -2457,6 +2539,8 @@ pub struct IosBackend {
     lockdown_cache: std::sync::Mutex<HashMap<String, LockdownDeviceMetadata>>,
     #[cfg(target_os = "macos")]
     xcdevice_cache: Mutex<Option<CachedXcdeviceList>>,
+    #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+    test_runner_url: Option<String>,
 }
 
 impl IosBackend {
@@ -2489,7 +2573,16 @@ impl IosBackend {
             lockdown_cache: std::sync::Mutex::new(HashMap::new()),
             #[cfg(target_os = "macos")]
             xcdevice_cache: Mutex::new(None),
+            #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+            test_runner_url: None,
         }
+    }
+
+    #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+    fn with_test_runner_url(node_id: impl Into<String>, base_url: String) -> Self {
+        let mut backend = Self::new(node_id);
+        backend.test_runner_url = Some(base_url.trim_end_matches('/').to_string());
+        backend
     }
 
     #[cfg(target_os = "macos")]
@@ -2877,7 +2970,14 @@ impl IosBackend {
         body: Option<&[u8]>,
         req_timeout: Duration,
     ) -> Result<(u16, Vec<u8>), BackendError> {
-        Self::runner_http_request_with(
+        #[cfg(test)]
+        let override_url = self
+            .test_runner_url
+            .clone()
+            .or_else(Self::runner_url_override);
+        #[cfg(not(test))]
+        let override_url = Self::runner_url_override();
+        Self::runner_http_request_with_override(
             &self.http_client,
             &self.runner_pool,
             udid,
@@ -2885,6 +2985,7 @@ impl IosBackend {
             path,
             body,
             req_timeout,
+            override_url,
         )
         .await
     }
@@ -2899,7 +3000,32 @@ impl IosBackend {
         body: Option<&[u8]>,
         req_timeout: Duration,
     ) -> Result<(u16, Vec<u8>), BackendError> {
-        if let Some(base) = Self::runner_url_override() {
+        Self::runner_http_request_with_override(
+            http_client,
+            pool,
+            udid,
+            method,
+            path,
+            body,
+            req_timeout,
+            Self::runner_url_override(),
+        )
+        .await
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[allow(clippy::too_many_arguments)]
+    async fn runner_http_request_with_override(
+        http_client: &reqwest::Client,
+        pool: &RunnerConnPool<UsbmuxTransport>,
+        udid: &str,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        req_timeout: Duration,
+        runner_url_override: Option<String>,
+    ) -> Result<(u16, Vec<u8>), BackendError> {
+        if let Some(base) = runner_url_override {
             let url = format!("{base}{path}");
             let req = match method {
                 "GET" => http_client.get(&url),
@@ -3137,6 +3263,43 @@ impl IosBackend {
             BackendError::Internal("iOS runner /screenshot returned invalid PNG header".into())
         })?;
         Ok((w, h, png_bytes, now_ms().saturating_sub(t0)))
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    async fn ensure_runner_ready_fast(
+        &self,
+        device_id: &str,
+        udid: &str,
+    ) -> Result<(), BackendError> {
+        if self.runner_pool.is_recently_ready(udid, 15_000) {
+            return Ok(());
+        }
+        if self
+            .probe_runner_health(udid, Duration::from_millis(600))
+            .await
+            .is_some()
+        {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if Self::runner_url_override().is_none() && Self::is_usb_device_connected(udid).await {
+            self.runner_supervisor.ensure_started(
+                udid,
+                Self::runner_port(),
+                self.runner_pool.clone(),
+            );
+        }
+        #[cfg(target_os = "macos")]
+        let extra = self
+            .runner_supervisor
+            .diagnostic(udid)
+            .map(|d| format!(" ({d})"))
+            .unwrap_or_default();
+        #[cfg(not(target_os = "macos"))]
+        let extra = String::new();
+        Err(BackendError::Unavailable(format!(
+            "iOS human input for {device_id} fails closed: XCUITest runner not connected{extra}. {IOS_RUNNER_REMEDIATION_HINT}"
+        )))
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -4197,12 +4360,8 @@ impl ControlBackend for IosBackend {
             let (status, body) = self
                 .runner_http_request(udid, "GET", "/tree", None, Duration::from_secs(5))
                 .await?;
-            if status != 200 {
-                self.runner_pool.invalidate_device(udid);
-                return Err(BackendError::Unavailable(format!(
-                    "iOS XCUITest runner /tree returned HTTP {status}"
-                )));
-            }
+            self.runner_pool
+                .handle_http_status(udid, "/tree", status, &body)?;
             let resp: RunnerTreeResponse = serde_json::from_slice(&body)
                 .map_err(|e| BackendError::Internal(format!("invalid /tree JSON: {e}")))?;
             Ok(resp.nodes)
@@ -4227,34 +4386,7 @@ impl ControlBackend for IosBackend {
                 HumanInputEvent::PointerDown { x, y } => {
                     // Fail closed if the XCUITest runner is not attached, while skipping redundant
                     // /health round-trips on hot pointer events when the runner responded recently.
-                    if !self.runner_pool.is_recently_ready(udid, 15_000)
-                        && self
-                            .probe_runner_health(udid, Duration::from_millis(600))
-                            .await
-                            .is_none()
-                    {
-                        #[cfg(target_os = "macos")]
-                        if Self::runner_url_override().is_none()
-                            && Self::is_usb_device_connected(udid).await
-                        {
-                            self.runner_supervisor.ensure_started(
-                                udid,
-                                Self::runner_port(),
-                                self.runner_pool.clone(),
-                            );
-                        }
-                        #[cfg(target_os = "macos")]
-                        let extra = self
-                            .runner_supervisor
-                            .diagnostic(udid)
-                            .map(|d| format!(" ({d})"))
-                            .unwrap_or_default();
-                        #[cfg(not(target_os = "macos"))]
-                        let extra = String::new();
-                        return Err(BackendError::Unavailable(format!(
-                            "iOS human input for {device_id} fails closed: XCUITest runner not connected{extra}. {IOS_RUNNER_REMEDIATION_HINT}"
-                        )));
-                    }
+                    self.ensure_runner_ready_fast(device_id, udid).await?;
                     self.pointer_starts
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -4316,7 +4448,7 @@ impl ControlBackend for IosBackend {
                         };
                     let body = serde_json::to_vec(&payload)
                         .map_err(|e| BackendError::Internal(e.to_string()))?;
-                    let (status, _) = self
+                    let (status, resp_body) = self
                         .runner_http_request(
                             udid,
                             "POST",
@@ -4325,12 +4457,8 @@ impl ControlBackend for IosBackend {
                             Duration::from_secs(5),
                         )
                         .await?;
-                    if status != 200 {
-                        self.runner_pool.invalidate_device(udid);
-                        return Err(BackendError::Unavailable(format!(
-                            "iOS XCUITest runner {path} failed with HTTP {status}"
-                        )));
-                    }
+                    self.runner_pool
+                        .handle_http_status(udid, path, status, &resp_body)?;
                     Ok(())
                 }
                 HumanInputEvent::KeyPress { key } => {
@@ -4346,7 +4474,7 @@ impl ControlBackend for IosBackend {
                             Duration::from_secs(5),
                         )
                         .await;
-                    let (status, _) = match res {
+                    let (status, resp_body) = match res {
                         Ok(ok) => ok,
                         Err(err) => {
                             #[cfg(target_os = "macos")]
@@ -4362,12 +4490,8 @@ impl ControlBackend for IosBackend {
                             return Err(err);
                         }
                     };
-                    if status != 200 {
-                        self.runner_pool.invalidate_device(udid);
-                        return Err(BackendError::Unavailable(format!(
-                            "iOS XCUITest runner /key failed with HTTP {status}"
-                        )));
-                    }
+                    self.runner_pool
+                        .handle_http_status(udid, "/key", status, &resp_body)?;
                     Ok(())
                 }
             }
@@ -4377,6 +4501,50 @@ impl ControlBackend for IosBackend {
             let _ = event;
             Err(BackendError::Unavailable(format!(
                 "iOS input injection for {device_id} is fail-closed on this host"
+            )))
+        }
+    }
+
+    async fn inject_human_text(&self, device_id: &str, text: &str) -> Result<(), BackendError> {
+        if text.is_empty() {
+            return Err(BackendError::InvalidInput("text must not be empty".into()));
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let udid = Self::parse_udid(device_id);
+            // Fast path: reuse `is_recently_ready(udid, 15_000)` to skip blocking `GET /health`
+            // round-trips before every keystroke while still failing closed when runner is offline.
+            self.ensure_runner_ready_fast(device_id, udid).await?;
+            let body = serde_json::to_vec(&serde_json::json!({ "text": text }))
+                .map_err(|e| BackendError::Internal(e.to_string()))?;
+            let res = self
+                .runner_http_request(udid, "POST", "/text", Some(&body), Duration::from_secs(6))
+                .await;
+            let (status, resp_body) = match res {
+                Ok(ok) => ok,
+                Err(err) => {
+                    #[cfg(target_os = "macos")]
+                    if Self::runner_url_override().is_none()
+                        && Self::is_usb_device_connected(udid).await
+                    {
+                        self.runner_supervisor.ensure_started(
+                            udid,
+                            Self::runner_port(),
+                            self.runner_pool.clone(),
+                        );
+                    }
+                    return Err(err);
+                }
+            };
+            self.runner_pool
+                .handle_http_status(udid, "/text", status, &resp_body)?;
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = text;
+            Err(BackendError::Unavailable(format!(
+                "iOS text injection for {device_id} is fail-closed on this host"
             )))
         }
     }
@@ -4475,15 +4643,11 @@ impl ControlBackend for IosBackend {
 
             let body =
                 serde_json::to_vec(&payload).map_err(|e| BackendError::Internal(e.to_string()))?;
-            let (status, _) = self
+            let (status, resp_body) = self
                 .runner_http_request(udid, "POST", path, Some(&body), Duration::from_secs(8))
                 .await?;
-            if status != 200 {
-                self.runner_pool.invalidate_device(udid);
-                return Err(BackendError::Unavailable(format!(
-                    "iOS XCUITest runner rejected {path} with HTTP {status}"
-                )));
-            }
+            self.runner_pool
+                .handle_http_status(udid, path, status, &resp_body)?;
             Ok(ActionExecResult::ok(detail))
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -6501,8 +6665,33 @@ mod tests {
             ("home", "home"),
             ("KEYCODE_HOME", "home"),
             ("Back", "back"),
-            ("Escape", "back"),
-            ("Esc", "back"),
+            ("Escape", "escape"),
+            ("Esc", "escape"),
+            ("Enter", "enter"),
+            ("Return", "enter"),
+            ("Backspace", "backspace"),
+            ("Del", "backspace"),
+            ("Delete", "delete"),
+            ("ForwardDelete", "delete"),
+            ("forward_del", "delete"),
+            ("Tab", "tab"),
+            ("Space", "space"),
+            ("ArrowUp", "up"),
+            ("ArrowDown", "down"),
+            ("ArrowLeft", "left"),
+            ("ArrowRight", "right"),
+            ("up", "up"),
+            ("down", "down"),
+            ("left", "left"),
+            ("right", "right"),
+            ("SelectAll", "select_all"),
+            ("select_all", "select_all"),
+            ("Copy", "copy"),
+            ("Paste", "paste"),
+            ("Cut", "cut"),
+            ("Undo", "undo"),
+            ("Wake", "wake"),
+            ("WakeUp", "wake"),
             ("VolumeUp", "volume_up"),
             ("VolumeDown", "volume_down"),
         ] {
@@ -7062,6 +7251,218 @@ mod tests {
                 .await;
         assert_eq!(val.as_deref(), Some("iPhone10,2"));
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ios_runner_http_400_and_422_preserve_warm_pool_while_500_invalidates() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+
+            // 1. 400 Bad Request (unsupported_key) on keep-alive connection
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body_400 = r#"{"ok":false,"error":"unsupported_key"}"#;
+            let resp_400 = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body_400}",
+                body_400.len()
+            );
+            sock.write_all(resp_400.as_bytes()).await.unwrap();
+
+            // 2. 422 Unprocessable Entity (xcuitest_failure) reused on SAME keep-alive socket!
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body_422 =
+                r#"{"ok":false,"error":"xcuitest_failure","detail":"No keyboard focus"}"#;
+            let resp_422 = format!(
+                "HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body_422}",
+                body_422.len()
+            );
+            sock.write_all(resp_422.as_bytes()).await.unwrap();
+
+            // 3. 500 Internal Server Error -> MUST invalidate the pool!
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body_500 = r#"{"ok":false,"error":"internal"}"#;
+            let resp_500 = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body_500}",
+                body_500.len()
+            );
+            sock.write_all(resp_500.as_bytes()).await.unwrap();
+        });
+
+        let pool: RunnerConnPool<TcpStream> = RunnerConnPool::new();
+        let udid = "00008101-POOL-4XX-TEST";
+        let connect_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let make_conn = || {
+            let c = Arc::clone(&connect_count);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                TcpStream::connect(addr)
+                    .await
+                    .map_err(|e| BackendError::Unavailable(e.to_string()))
+            }
+        };
+
+        // Request 1 -> HTTP 400 -> InvalidInput, pool remains warm & ready
+        let (s1, b1) = pool
+            .execute_request(
+                udid,
+                addr.port(),
+                "POST",
+                "/key",
+                Some(br#"{"key":"bogus"}"#),
+                Duration::from_secs(2),
+                POOLED_CONN_MAX_IDLE,
+                make_conn,
+            )
+            .await
+            .unwrap();
+        let err1 = pool
+            .handle_http_status(udid, "/key", s1, &b1)
+            .expect_err("400 must error");
+        assert!(matches!(err1, BackendError::InvalidInput(m) if m.contains("unsupported_key")));
+        assert!(
+            pool.is_recently_ready(udid, 15_000),
+            "HTTP 400 must NOT clear readiness"
+        );
+        assert!(
+            pool.has_pooled_conn(udid),
+            "HTTP 400 must NOT invalidate pooled keep-alive socket"
+        );
+
+        // Request 2 -> HTTP 422 -> Unavailable with real XCTIssue detail, pool STILL warm!
+        let (s2, b2) = pool
+            .execute_request(
+                udid,
+                addr.port(),
+                "POST",
+                "/text",
+                Some(br#"{"text":"hi"}"#),
+                Duration::from_secs(2),
+                POOLED_CONN_MAX_IDLE,
+                make_conn,
+            )
+            .await
+            .unwrap();
+        let err2 = pool
+            .handle_http_status(udid, "/text", s2, &b2)
+            .expect_err("422 must error");
+        assert!(matches!(err2, BackendError::Unavailable(m) if m.contains("No keyboard focus")));
+        assert!(
+            pool.is_recently_ready(udid, 15_000),
+            "HTTP 422 must NOT clear readiness"
+        );
+        assert!(
+            pool.has_pooled_conn(udid),
+            "HTTP 422 must NOT invalidate pooled keep-alive socket"
+        );
+        assert_eq!(
+            connect_count.load(Ordering::SeqCst),
+            1,
+            "both requests must reuse the same single keep-alive socket"
+        );
+
+        // Request 3 -> HTTP 500 -> Unavailable AND invalidates pool + readiness!
+        let (s3, b3) = pool
+            .execute_request(
+                udid,
+                addr.port(),
+                "POST",
+                "/text",
+                Some(br#"{"text":"hi"}"#),
+                Duration::from_secs(2),
+                POOLED_CONN_MAX_IDLE,
+                make_conn,
+            )
+            .await
+            .unwrap();
+        let err3 = pool
+            .handle_http_status(udid, "/text", s3, &b3)
+            .expect_err("500 must error");
+        assert!(matches!(err3, BackendError::Unavailable(_)));
+        assert!(
+            !pool.is_recently_ready(udid, 15_000),
+            "HTTP 500 MUST clear readiness"
+        );
+        assert!(
+            !pool.has_pooled_conn(udid),
+            "HTTP 500 MUST invalidate pooled keep-alive socket"
+        );
+
+        server.await.unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[tokio::test]
+    async fn ios_fast_inject_human_text_skips_health_when_recently_ready() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let health_calls = Arc::new(AtomicUsize::new(0));
+        let text_calls = Arc::new(AtomicUsize::new(0));
+        let health_srv = Arc::clone(&health_calls);
+        let text_srv = Arc::clone(&text_calls);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /health") {
+                    health_srv.fetch_add(1, Ordering::SeqCst);
+                    r#"{"ok":true,"runner":"mgo-ios-xcuitest"}"#
+                } else if req.starts_with("POST /text") {
+                    text_srv.fetch_add(1, Ordering::SeqCst);
+                    r#"{"ok":true,"action":"text"}"#
+                } else {
+                    r#"{"ok":false,"error":"not_found"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let backend = IosBackend::with_test_runner_url("node-ios-fast", format!("http://{addr}"));
+        let dev_id = "ios:00008101-FAST-TEXT";
+
+        // First call probes `/health` once (cold), then sends `/text`.
+        backend
+            .inject_human_text(dev_id, "你")
+            .await
+            .expect("first fast text ok");
+        assert_eq!(health_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(text_calls.load(Ordering::SeqCst), 1);
+
+        // Next two calls reuse `is_recently_ready(udid, 15_000)` -> ZERO extra `/health` calls!
+        backend
+            .inject_human_text(dev_id, "好")
+            .await
+            .expect("second fast text ok");
+        backend
+            .inject_human_text(dev_id, "123")
+            .await
+            .expect("third fast text ok");
+        assert_eq!(
+            health_calls.load(Ordering::SeqCst),
+            1,
+            "inject_human_text must skip /health round-trips while runner is recently ready"
+        );
+        assert_eq!(text_calls.load(Ordering::SeqCst), 3);
+
+        server.await.unwrap();
     }
 
     #[cfg(target_os = "macos")]

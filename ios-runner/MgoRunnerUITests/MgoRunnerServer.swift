@@ -63,6 +63,8 @@ final class MgoRunnerServerTests: XCTestCase {
     private var usedGenericFallbackMetrics: Bool = false
     private var cachedDeviceOrientation: UIDeviceOrientation = .portrait
     private var orientationObserver: NSObjectProtocol?
+    private var servingRequests: Bool = false
+    private var lastRequestIssue: String? = nil
 
     private static let maxHeaderBytes = 16 * 1024
     private static let maxBodyBytes = 1_048_576
@@ -72,6 +74,20 @@ final class MgoRunnerServerTests: XCTestCase {
     override func setUp() {
         super.setUp()
         continueAfterFailure = true
+    }
+
+    override func record(_ issue: XCTIssue) {
+        let desc = issue.compactDescription
+        if servingRequests {
+            if let existing = lastRequestIssue {
+                lastRequestIssue = "\(existing); \(desc)"
+            } else {
+                lastRequestIssue = desc
+            }
+            NSLog("MGO_IOS_RUNNER_XCTISSUE: %@", desc)
+            return
+        }
+        super.record(issue)
     }
 
     private func fallbackSpringboardOrigin() -> XCUICoordinate {
@@ -155,11 +171,13 @@ final class MgoRunnerServerTests: XCTestCase {
         nwListener.start(queue: netQueue)
 
         // Pump main RunLoop so main-thread XCTest API calls execute promptly without blocking.
+        servingRequests = true
         while keepRunning {
             autoreleasepool {
                 RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
             }
         }
+        servingRequests = false
         if let obs = self.orientationObserver {
             NotificationCenter.default.removeObserver(obs)
             self.orientationObserver = nil
@@ -809,6 +827,324 @@ final class MgoRunnerServerTests: XCTestCase {
         return sema.wait(timeout: .now() + waitSec) == .success
     }
 
+    /// Dispatches a prepared `XCPointerEventPath` through `XCUIDevice.shared.eventSynthesizer`
+    /// (`XCSynthesizedEventRecord` + `synthesizeEvent:completion:`), completely bypassing
+    /// per-app AX quiescence and stale `activeBundleId` lookups.
+    private func dispatchFastEventPath(
+        name: String,
+        pathObj: AnyObject,
+        orientationRaw: Int,
+        waitSec: Double
+    ) -> Bool {
+        guard let recordCls = NSClassFromString("XCSynthesizedEventRecord") as? NSObject.Type else {
+            return false
+        }
+        let synthSel = Selector(("eventSynthesizer"))
+        guard XCUIDevice.shared.responds(to: synthSel),
+              let synthObj = XCUIDevice.shared.perform(synthSel)?.takeUnretainedValue()
+        else {
+            return false
+        }
+
+        let allocSel = Selector(("alloc"))
+        let initRecordSel = Selector(("initWithName:interfaceOrientation:"))
+        let addPathSel = Selector(("addPointerEventPath:"))
+        let execSel = Selector(("synthesizeEvent:completion:"))
+
+        guard
+            let recordAllocMethod = class_getClassMethod(recordCls, allocSel),
+            let initRecordMethod = class_getInstanceMethod(recordCls, initRecordSel),
+            let addPathMethod = class_getInstanceMethod(recordCls, addPathSel),
+            let synthClass: AnyClass = object_getClass(synthObj),
+            let execMethod = class_getInstanceMethod(synthClass, execSel)
+        else {
+            return false
+        }
+
+        typealias AllocFn = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>
+        typealias InitRecordFn = @convention(c) (Unmanaged<AnyObject>, Selector, NSString, Int) -> Unmanaged<AnyObject>?
+        typealias AddPathFn = @convention(c) (AnyObject, Selector, AnyObject) -> Void
+        typealias CompletionBlock = @convention(block) (UInt, Unmanaged<AnyObject>?) -> Void
+        typealias ExecFn = @convention(c) (AnyObject, Selector, AnyObject, CompletionBlock) -> Unmanaged<AnyObject>?
+
+        let allocRecord = unsafeBitCast(method_getImplementation(recordAllocMethod), to: AllocFn.self)
+        let initRecord = unsafeBitCast(method_getImplementation(initRecordMethod), to: InitRecordFn.self)
+        let addPath = unsafeBitCast(method_getImplementation(addPathMethod), to: AddPathFn.self)
+        let execEvent = unsafeBitCast(method_getImplementation(execMethod), to: ExecFn.self)
+
+        let rawRecord = allocRecord(recordCls, allocSel)
+        guard let recordObj = initRecord(rawRecord, initRecordSel, name as NSString, orientationRaw)?.takeRetainedValue() else {
+            return false
+        }
+        addPath(recordObj, addPathSel, pathObj)
+
+        let sema = DispatchSemaphore(value: 0)
+        let block: CompletionBlock = { _, _ in
+            sema.signal()
+        }
+        _ = execEvent(synthObj, execSel, recordObj, block)
+        return sema.wait(timeout: .now() + waitSec) == .success
+    }
+
+    /// App-agnostic zero-AX text injection via `XCPointerEventPath.initForTextInput` +
+    /// `typeText:atOffset:typingSpeed:shouldRedact:`. Works regardless of which app is foreground
+    /// (including apps opened by tapping an icon without `/launch`) and redacts text from XCTest logs.
+    private func synthesizeFastText(
+        _ text: String,
+        typingSpeed: UInt = 60,
+        orientationRaw: Int
+    ) -> Bool {
+        guard let pathCls = NSClassFromString("XCPointerEventPath") as? NSObject.Type else {
+            return false
+        }
+        let allocSel = Selector(("alloc"))
+        let initTextSel = Selector(("initForTextInput"))
+        let typeTextSel = Selector(("typeText:atOffset:typingSpeed:shouldRedact:"))
+        guard
+            let pathAllocMethod = class_getClassMethod(pathCls, allocSel),
+            let initTextMethod = class_getInstanceMethod(pathCls, initTextSel),
+            let typeTextMethod = class_getInstanceMethod(pathCls, typeTextSel)
+        else {
+            return false
+        }
+
+        typealias AllocFn = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>
+        typealias InitTextFn = @convention(c) (Unmanaged<AnyObject>, Selector) -> Unmanaged<AnyObject>?
+        typealias TypeTextFn = @convention(c) (AnyObject, Selector, NSString, Double, UInt, Bool) -> Void
+
+        let allocPath = unsafeBitCast(method_getImplementation(pathAllocMethod), to: AllocFn.self)
+        let initText = unsafeBitCast(method_getImplementation(initTextMethod), to: InitTextFn.self)
+        let typeText = unsafeBitCast(method_getImplementation(typeTextMethod), to: TypeTextFn.self)
+
+        let rawPath = allocPath(pathCls, allocSel)
+        guard let pathObj = initText(rawPath, initTextSel)?.takeRetainedValue() else {
+            return false
+        }
+        typeText(pathObj, typeTextSel, text as NSString, 0.0, typingSpeed, true)
+        let waitSec = max(2.0, Double(text.count) / 40.0 + 2.0)
+        return dispatchFastEventPath(
+            name: "mgo-text",
+            pathObj: pathObj,
+            orientationRaw: orientationRaw,
+            waitSec: waitSec
+        )
+    }
+
+    /// App-agnostic zero-AX key + modifier synthesis via `XCPointerEventPath.initForTextInput` +
+    /// `typeKey:modifiers:atOffset:`. Works for Enter, Backspace, Delete, Tab, Escape, Arrows, and
+    /// `Cmd+A/C/V/X/Z` across all foreground apps on iOS 16..18+.
+    private func synthesizeFastKey(
+        _ key: String,
+        modifiers: UInt,
+        orientationRaw: Int
+    ) -> Bool {
+        guard let pathCls = NSClassFromString("XCPointerEventPath") as? NSObject.Type else {
+            return false
+        }
+        let allocSel = Selector(("alloc"))
+        let initTextSel = Selector(("initForTextInput"))
+        let typeKeySel = Selector(("typeKey:modifiers:atOffset:"))
+        guard
+            let pathAllocMethod = class_getClassMethod(pathCls, allocSel),
+            let initTextMethod = class_getInstanceMethod(pathCls, initTextSel),
+            let typeKeyMethod = class_getInstanceMethod(pathCls, typeKeySel)
+        else {
+            return false
+        }
+
+        typealias AllocFn = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>
+        typealias InitTextFn = @convention(c) (Unmanaged<AnyObject>, Selector) -> Unmanaged<AnyObject>?
+        typealias TypeKeyFn = @convention(c) (AnyObject, Selector, NSString, UInt, Double) -> Void
+
+        let allocPath = unsafeBitCast(method_getImplementation(pathAllocMethod), to: AllocFn.self)
+        let initText = unsafeBitCast(method_getImplementation(initTextMethod), to: InitTextFn.self)
+        let typeKey = unsafeBitCast(method_getImplementation(typeKeyMethod), to: TypeKeyFn.self)
+
+        let rawPath = allocPath(pathCls, allocSel)
+        guard let pathObj = initText(rawPath, initTextSel)?.takeRetainedValue() else {
+            return false
+        }
+        typeKey(pathObj, typeKeySel, key as NSString, modifiers, 0.0)
+        return dispatchFastEventPath(
+            name: "mgo-key",
+            pathObj: pathObj,
+            orientationRaw: orientationRaw,
+            waitSec: 2.0
+        )
+    }
+
+    /// Resolves the true currently foreground iOS application via `XCUIDevice.accessibilityInterface`
+    /// (iOS 17/18+) or `XCAXClient_iOS.sharedClient` (iOS 16) so fallback `typeText`/`typeKey` and
+    /// `/tree` never target a stale `"com.apple.springboard"` bundle ID after the user taps an app icon.
+    private func resolveForegroundApplication() -> XCUIApplication {
+        if let fgBundleId = resolveActiveForegroundBundleId() {
+            activeBundleId = fgBundleId
+            return XCUIApplication(bundleIdentifier: fgBundleId)
+        }
+        return XCUIApplication(bundleIdentifier: activeBundleId)
+    }
+
+    private func resolveActiveForegroundBundleId() -> String? {
+        var axClient: AnyObject? = nil
+        let accessSel = Selector(("accessibilityInterface"))
+        if XCUIDevice.shared.responds(to: accessSel) {
+            axClient = XCUIDevice.shared.perform(accessSel)?.takeUnretainedValue()
+        }
+        if axClient == nil, let cls = NSClassFromString("XCAXClient_iOS") as? NSObject.Type {
+            let sharedSel = Selector(("sharedClient"))
+            if cls.responds(to: sharedSel) {
+                axClient = cls.perform(sharedSel)?.takeUnretainedValue()
+            }
+        }
+        guard let client = axClient else {
+            return nil
+        }
+
+        let activeApps: [AnyObject]
+        let fgSel = Selector(("activeForegroundApplications"))
+        let allSel = Selector(("activeApplications"))
+        if client.responds(to: fgSel),
+           let arr = client.perform(fgSel)?.takeUnretainedValue() as? [AnyObject],
+           !arr.isEmpty
+        {
+            activeApps = arr
+        } else if client.responds(to: allSel),
+                  let arr = client.perform(allSel)?.takeUnretainedValue() as? [AnyObject]
+        {
+            activeApps = arr
+        } else {
+            return nil
+        }
+
+        let selfBundle = Bundle.main.bundleIdentifier ?? ""
+        for entry in activeApps {
+            if let bid = extractBundleId(from: entry),
+               !bid.isEmpty,
+               bid != "com.apple.springboard",
+               bid != selfBundle
+            {
+                return bid
+            }
+        }
+        return nil
+    }
+
+    private func extractBundleId(from entry: AnyObject) -> String? {
+        for selName in ["bundleID", "bundleIdentifier"] {
+            let sel = Selector((selName))
+            if entry.responds(to: sel),
+               let str = entry.perform(sel)?.takeUnretainedValue() as? String,
+               !str.isEmpty
+            {
+                return str
+            }
+        }
+        let pidSel = Selector(("processIdentifier"))
+        if let entryCls: AnyClass = object_getClass(entry),
+           let pidMethod = class_getInstanceMethod(entryCls, pidSel)
+        {
+            typealias PidFn = @convention(c) (AnyObject, Selector) -> Int32
+            let getPid = unsafeBitCast(method_getImplementation(pidMethod), to: PidFn.self)
+            let pid = getPid(entry, pidSel)
+            if pid > 0, let bid = bundleIdForProcessIdentifier(pid) {
+                return bid
+            }
+        }
+        return nil
+    }
+
+    private func bundleIdForProcessIdentifier(_ pid: Int32) -> String? {
+        let monSel = Selector(("applicationMonitor"))
+        guard XCUIDevice.shared.responds(to: monSel),
+              let monitor = XCUIDevice.shared.perform(monSel)?.takeUnretainedValue(),
+              let monCls: AnyClass = object_getClass(monitor)
+        else {
+            return nil
+        }
+        let procSel = Selector(("applicationProcessWithPID:"))
+        guard let procMethod = class_getInstanceMethod(monCls, procSel) else {
+            return nil
+        }
+        typealias ProcFn = @convention(c) (AnyObject, Selector, Int32) -> Unmanaged<AnyObject>?
+        let getProc = unsafeBitCast(method_getImplementation(procMethod), to: ProcFn.self)
+        guard let proc = getProc(monitor, procSel, pid)?.takeUnretainedValue() else {
+            return nil
+        }
+        let bidSel = Selector(("bundleID"))
+        if proc.responds(to: bidSel),
+           let bid = proc.perform(bidSel)?.takeUnretainedValue() as? String,
+           !bid.isEmpty
+        {
+            return bid
+        }
+        return nil
+    }
+
+    /// Returns `true` when text should be delivered via `UIPasteboard.general` + `Cmd+V` instead
+    /// of direct HID `typeText`:
+    /// - Any non-ASCII text (Chinese/CJK, Unicode, Emoji) or control/multiline (`\n`, `\r`, `\t`)
+    /// - Any multi-character non-digit string (prevents iOS Chinese Pinyin soft IME preedit
+    ///   interception on pasted words/URLs while keeping single ASCII chars and all-digit PIN
+    ///   codes on direct HID typing so lockscreen passcodes work without clipboard support).
+    private static func shouldUseClipboardPaste(_ text: String) -> Bool {
+        if text.isEmpty {
+            return false
+        }
+        let hasNonAsciiOrControl = text.unicodeScalars.contains { scalar in
+            !scalar.isASCII || scalar.value < 0x20 || scalar.value == 0x7F
+        }
+        if hasNonAsciiOrControl {
+            return true
+        }
+        if text.count == 1 {
+            return false
+        }
+        let allDigits = text.unicodeScalars.allSatisfy { $0.value >= 48 && $0.value <= 57 }
+        return !allDigits
+    }
+
+    private func performKeyInput(_ key: String, modifiers: UInt) -> Bool {
+        let orient = currentInterfaceOrientation(frameWidth: nil, frameHeight: nil)
+        if synthesizeFastKey(key, modifiers: modifiers, orientationRaw: orient) {
+            return true
+        }
+        let app = resolveForegroundApplication()
+        app.typeKey(key, modifierFlags: XCUIElement.KeyModifierFlags(rawValue: modifiers))
+        return false
+    }
+
+    private func performUniversalWake() -> String {
+        // Best-effort user-presence nudge on iOS versions supporting it, followed by
+        // `XCUIDevice.shared.press(.home)` which reliably wakes sleeping screens on both
+        // Face ID and Home-button iPhones without ever toggling an awake screen to sleep.
+        let presenceSel = Selector(("_simulateUserPresence:"))
+        if let devCls: AnyClass = object_getClass(XCUIDevice.shared),
+           let method = class_getInstanceMethod(devCls, presenceSel)
+        {
+            typealias PresenceFn = @convention(c) (AnyObject, Selector, Bool) -> Void
+            let fn = unsafeBitCast(method_getImplementation(method), to: PresenceFn.self)
+            fn(XCUIDevice.shared, presenceSel, true)
+        }
+        XCUIDevice.shared.press(.home)
+        activeBundleId = "com.apple.springboard"
+        return "presence_and_home"
+    }
+
+    private func recordedFailureResponse(action: String) -> (String, String, Data)? {
+        guard let detail = lastRequestIssue, !detail.isEmpty else {
+            return nil
+        }
+        return jsonResponse(
+            status: "422 Unprocessable Entity",
+            object: [
+                "ok": false,
+                "error": "xcuitest_failure",
+                "action": action,
+                "detail": detail,
+            ]
+        )
+    }
+
     private func mapToPoints(
         x: Double,
         y: Double,
@@ -877,6 +1213,7 @@ final class MgoRunnerServerTests: XCTestCase {
     }
 
     private func executeOnMain(method: String, path: String, body: Data) -> (String, String, Data) {
+        lastRequestIssue = nil
         switch (method, path) {
         case ("GET", "/health"):
             let m = healthScreenMetrics()
@@ -907,7 +1244,7 @@ final class MgoRunnerServerTests: XCTestCase {
 
         case ("GET", "/tree"):
             let m = screenMetrics()
-            let app = XCUIApplication(bundleIdentifier: activeBundleId)
+            let app = resolveForegroundApplication()
             var nodes: [UiNodePayload] = []
             if let root = try? app.snapshot() {
                 Self.collectNodes(snapshot: root, scale: m.scale, depth: 0, out: &nodes)
@@ -938,6 +1275,9 @@ final class MgoRunnerServerTests: XCTestCase {
             )
             if !fast {
                 fallbackSpringboardOrigin().withOffset(pt).tap()
+            }
+            if let fail = recordedFailureResponse(action: "tap") {
+                return fail
             }
             let execMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
             return jsonResponse(status: "200 OK", object: ["ok": true, "action": "tap", "pt_x": pt.dx, "pt_y": pt.dy, "fast_synth": fast, "exec_ms": execMs])
@@ -983,6 +1323,9 @@ final class MgoRunnerServerTests: XCTestCase {
                 let velocity = XCUIGestureVelocity(velocityPtPerSec)
                 start.press(forDuration: 0.0, thenDragTo: end, withVelocity: velocity, thenHoldForDuration: 0.0)
             }
+            if let fail = recordedFailureResponse(action: "swipe") {
+                return fail
+            }
             let execMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
             return jsonResponse(status: "200 OK", object: [
                 "ok": true,
@@ -997,18 +1340,23 @@ final class MgoRunnerServerTests: XCTestCase {
             guard let req = try? JSONDecoder().decode(KeyRequest.self, from: body) else {
                 return jsonResponse(status: "400 Bad Request", object: ["ok": false, "error": "invalid_key_json"])
             }
-            switch req.key.lowercased() {
+            let normalizedKey = req.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let cmdFlag = XCUIElement.KeyModifierFlags.command.rawValue
+            switch normalizedKey {
             case "home":
                 XCUIDevice.shared.press(.home)
                 activeBundleId = "com.apple.springboard"
+                if let fail = recordedFailureResponse(action: "key") { return fail }
                 return jsonResponse(status: "200 OK", object: ["ok": true, "key": "home"])
             case "volume_up":
                 XCUIDevice.shared.press(.volumeUp)
+                if let fail = recordedFailureResponse(action: "key") { return fail }
                 return jsonResponse(status: "200 OK", object: ["ok": true, "key": "volume_up"])
             case "volume_down":
                 XCUIDevice.shared.press(.volumeDown)
+                if let fail = recordedFailureResponse(action: "key") { return fail }
                 return jsonResponse(status: "200 OK", object: ["ok": true, "key": "volume_down"])
-            case "back", "escape", "esc":
+            case "back":
                 let m = screenMetrics()
                 let orient = currentInterfaceOrientation(frameWidth: nil, frameHeight: nil)
                 let startPt = CGPoint(x: 2.0, y: m.heightPt * 0.50)
@@ -1027,11 +1375,13 @@ final class MgoRunnerServerTests: XCTestCase {
                     let end = origin.withOffset(CGVector(dx: endPt.x, dy: endPt.y))
                     start.press(forDuration: 0.01, thenDragTo: end, withVelocity: XCUIGestureVelocity(800.0), thenHoldForDuration: 0.0)
                 }
+                if let fail = recordedFailureResponse(action: "key") { return fail }
                 return jsonResponse(status: "200 OK", object: ["ok": true, "key": "back", "fast_synth": fast])
             case "appswitch", "app_switch", "appswitcher", "app_switcher", "recents", "recent", "recentapps", "recent_apps", "overview", "multitask":
                 if Self.isHomeButtonIPhone(Self.hardwareProductType()) {
                     XCUIDevice.shared.press(.home)
                     XCUIDevice.shared.press(.home)
+                    if let fail = recordedFailureResponse(action: "key") { return fail }
                     return jsonResponse(status: "200 OK", object: ["ok": true, "key": "appswitch", "method": "double_home"])
                 }
                 let m = screenMetrics()
@@ -1052,7 +1402,72 @@ final class MgoRunnerServerTests: XCTestCase {
                     let end = origin.withOffset(CGVector(dx: endPt.x, dy: endPt.y))
                     start.press(forDuration: 0.02, thenDragTo: end, withVelocity: XCUIGestureVelocity(400.0), thenHoldForDuration: 0.45)
                 }
+                if let fail = recordedFailureResponse(action: "key") { return fail }
                 return jsonResponse(status: "200 OK", object: ["ok": true, "key": "appswitch", "fast_synth": fast])
+            case "enter", "return":
+                let fast = performKeyInput(XCUIKeyboardKey.return.rawValue, modifiers: 0)
+                if let fail = recordedFailureResponse(action: "key") { return fail }
+                return jsonResponse(status: "200 OK", object: ["ok": true, "key": "enter", "fast_synth": fast])
+            case "backspace", "del":
+                let fast = performKeyInput(XCUIKeyboardKey.delete.rawValue, modifiers: 0)
+                if let fail = recordedFailureResponse(action: "key") { return fail }
+                return jsonResponse(status: "200 OK", object: ["ok": true, "key": "backspace", "fast_synth": fast])
+            case "delete", "forward_del", "forwarddelete", "forward_delete":
+                let fast = performKeyInput(XCUIKeyboardKey.forwardDelete.rawValue, modifiers: 0)
+                if let fail = recordedFailureResponse(action: "key") { return fail }
+                return jsonResponse(status: "200 OK", object: ["ok": true, "key": "delete", "fast_synth": fast])
+            case "tab":
+                let fast = performKeyInput(XCUIKeyboardKey.tab.rawValue, modifiers: 0)
+                if let fail = recordedFailureResponse(action: "key") { return fail }
+                return jsonResponse(status: "200 OK", object: ["ok": true, "key": "tab", "fast_synth": fast])
+            case "space":
+                let fast = performKeyInput(XCUIKeyboardKey.space.rawValue, modifiers: 0)
+                if let fail = recordedFailureResponse(action: "key") { return fail }
+                return jsonResponse(status: "200 OK", object: ["ok": true, "key": "space", "fast_synth": fast])
+            case "escape", "esc":
+                let fast = performKeyInput(XCUIKeyboardKey.escape.rawValue, modifiers: 0)
+                if let fail = recordedFailureResponse(action: "key") { return fail }
+                return jsonResponse(status: "200 OK", object: ["ok": true, "key": "escape", "fast_synth": fast])
+            case "up", "arrowup", "arrow_up", "dpad_up":
+                let fast = performKeyInput(XCUIKeyboardKey.upArrow.rawValue, modifiers: 0)
+                if let fail = recordedFailureResponse(action: "key") { return fail }
+                return jsonResponse(status: "200 OK", object: ["ok": true, "key": "up", "fast_synth": fast])
+            case "down", "arrowdown", "arrow_down", "dpad_down":
+                let fast = performKeyInput(XCUIKeyboardKey.downArrow.rawValue, modifiers: 0)
+                if let fail = recordedFailureResponse(action: "key") { return fail }
+                return jsonResponse(status: "200 OK", object: ["ok": true, "key": "down", "fast_synth": fast])
+            case "left", "arrowleft", "arrow_left", "dpad_left":
+                let fast = performKeyInput(XCUIKeyboardKey.leftArrow.rawValue, modifiers: 0)
+                if let fail = recordedFailureResponse(action: "key") { return fail }
+                return jsonResponse(status: "200 OK", object: ["ok": true, "key": "left", "fast_synth": fast])
+            case "right", "arrowright", "arrow_right", "dpad_right":
+                let fast = performKeyInput(XCUIKeyboardKey.rightArrow.rawValue, modifiers: 0)
+                if let fail = recordedFailureResponse(action: "key") { return fail }
+                return jsonResponse(status: "200 OK", object: ["ok": true, "key": "right", "fast_synth": fast])
+            case "select_all", "selectall", "ctrl_a", "cmd_a":
+                let fast = performKeyInput("a", modifiers: cmdFlag)
+                if let fail = recordedFailureResponse(action: "key") { return fail }
+                return jsonResponse(status: "200 OK", object: ["ok": true, "key": "select_all", "fast_synth": fast])
+            case "copy", "ctrl_c", "cmd_c":
+                let fast = performKeyInput("c", modifiers: cmdFlag)
+                if let fail = recordedFailureResponse(action: "key") { return fail }
+                return jsonResponse(status: "200 OK", object: ["ok": true, "key": "copy", "fast_synth": fast])
+            case "paste", "ctrl_v", "cmd_v":
+                let fast = performKeyInput("v", modifiers: cmdFlag)
+                if let fail = recordedFailureResponse(action: "key") { return fail }
+                return jsonResponse(status: "200 OK", object: ["ok": true, "key": "paste", "fast_synth": fast])
+            case "cut", "ctrl_x", "cmd_x":
+                let fast = performKeyInput("x", modifiers: cmdFlag)
+                if let fail = recordedFailureResponse(action: "key") { return fail }
+                return jsonResponse(status: "200 OK", object: ["ok": true, "key": "cut", "fast_synth": fast])
+            case "undo", "ctrl_z", "cmd_z":
+                let fast = performKeyInput("z", modifiers: cmdFlag)
+                if let fail = recordedFailureResponse(action: "key") { return fail }
+                return jsonResponse(status: "200 OK", object: ["ok": true, "key": "undo", "fast_synth": fast])
+            case "wake", "wakeup", "wake_up":
+                let method = performUniversalWake()
+                if let fail = recordedFailureResponse(action: "key") { return fail }
+                return jsonResponse(status: "200 OK", object: ["ok": true, "key": "wake", "method": method])
             default:
                 return jsonResponse(status: "400 Bad Request", object: ["ok": false, "error": "unsupported_key"])
             }
@@ -1061,9 +1476,45 @@ final class MgoRunnerServerTests: XCTestCase {
             guard let req = try? JSONDecoder().decode(TextRequest.self, from: body) else {
                 return jsonResponse(status: "400 Bad Request", object: ["ok": false, "error": "invalid_text_json"])
             }
-            let app = XCUIApplication(bundleIdentifier: activeBundleId)
-            app.typeText(req.text)
-            return jsonResponse(status: "200 OK", object: ["ok": true, "action": "text"])
+            guard !req.text.isEmpty else {
+                return jsonResponse(status: "400 Bad Request", object: ["ok": false, "error": "empty_text"])
+            }
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            let orient = currentInterfaceOrientation(frameWidth: nil, frameHeight: nil)
+            let usePaste = Self.shouldUseClipboardPaste(req.text)
+            let fast: Bool
+            if usePaste {
+                UIPasteboard.general.string = req.text
+                // Brief settle so iOS pasteboardd publishes the clipboard before Cmd+V is dispatched.
+                usleep(35_000)
+                let cmdFlag = XCUIElement.KeyModifierFlags.command.rawValue
+                if synthesizeFastKey("v", modifiers: cmdFlag, orientationRaw: orient) {
+                    fast = true
+                } else {
+                    let app = resolveForegroundApplication()
+                    app.typeKey("v", modifierFlags: .command)
+                    fast = false
+                }
+            } else {
+                if synthesizeFastText(req.text, typingSpeed: 60, orientationRaw: orient) {
+                    fast = true
+                } else {
+                    let app = resolveForegroundApplication()
+                    app.typeText(req.text)
+                    fast = false
+                }
+            }
+            if let fail = recordedFailureResponse(action: "text") {
+                return fail
+            }
+            let execMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
+            return jsonResponse(status: "200 OK", object: [
+                "ok": true,
+                "action": "text",
+                "mode": usePaste ? "clipboard_paste" : "direct_hid",
+                "fast_synth": fast,
+                "exec_ms": execMs,
+            ])
 
         case ("POST", "/launch"):
             guard let req = try? JSONDecoder().decode(LaunchRequest.self, from: body) else {
@@ -1074,6 +1525,9 @@ final class MgoRunnerServerTests: XCTestCase {
             }
             let app = XCUIApplication(bundleIdentifier: req.bundle_id)
             app.activate()
+            if let fail = recordedFailureResponse(action: "launch") {
+                return fail
+            }
             activeBundleId = req.bundle_id
             return jsonResponse(status: "200 OK", object: ["ok": true, "action": "launch", "bundle_id": req.bundle_id])
 

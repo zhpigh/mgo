@@ -129,6 +129,29 @@ pub trait ControlBackend: Send + Sync {
         event: &HumanInputEvent,
     ) -> Result<(), BackendError>;
 
+    /// Fast-path human text / clipboard paste injection (skips heavy pre-flight checks when
+    /// the live control transport is already warm). Defaults to `execute_action(Action::Text)`
+    /// and converts `ActionExecResult::unknown_outcome` into an explicit error so failures are
+    /// never silently swallowed.
+    async fn inject_human_text(&self, device_id: &str, text: &str) -> Result<(), BackendError> {
+        let res = self
+            .execute_action(
+                device_id,
+                &Action::Text {
+                    text: text.to_string(),
+                },
+                false,
+            )
+            .await?;
+        if res.unknown_outcome {
+            return Err(BackendError::Unavailable(format!(
+                "text injection outcome unknown: {}",
+                res.detail
+            )));
+        }
+        Ok(())
+    }
+
     async fn execute_action(
         &self,
         device_id: &str,
@@ -309,6 +332,13 @@ impl ControlBackend for CompositeBackend {
             .await
     }
 
+    async fn inject_human_text(&self, device_id: &str, text: &str) -> Result<(), BackendError> {
+        self.resolve(device_id)
+            .await?
+            .inject_human_text(device_id, text)
+            .await
+    }
+
     async fn execute_action(
         &self,
         device_id: &str,
@@ -346,5 +376,196 @@ impl ControlBackend for CompositeBackend {
             Ok(b) => b.latency_stats(device_id).await,
             Err(_) => LatencyStats::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{ConnectionState, DeviceCapabilities, Platform, TargetKind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct UnknownTextBackend {
+        execute_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ControlBackend for UnknownTextBackend {
+        fn name(&self) -> &'static str {
+            "unknown_text"
+        }
+
+        async fn discover(&self) -> Vec<DeviceDescriptor> {
+            vec![DeviceDescriptor {
+                id: "test:unknown".into(),
+                name: "Unknown Text Device".into(),
+                platform: Platform::Android,
+                target_kind: TargetKind::AttachedPhone,
+                state: ConnectionState::Ready,
+                is_mock: true,
+                width: 1080,
+                height: 2400,
+                node_id: "node-1".into(),
+                remote_peer_id: None,
+                capabilities: DeviceCapabilities {
+                    text_input: true,
+                    ..DeviceCapabilities::default()
+                },
+                detail: None,
+                display_corner_radii_px: None,
+            }]
+        }
+
+        async fn start_stream(&self, _device_id: &str) -> Result<StreamHandle, BackendError> {
+            Err(BackendError::Unavailable("not implemented".into()))
+        }
+
+        async fn stop_stream(&self, _device_id: &str) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        async fn latest_rgba(&self, _device_id: &str) -> Result<RgbaFrame, BackendError> {
+            Err(BackendError::Unavailable("not implemented".into()))
+        }
+
+        async fn ui_tree(&self, _device_id: &str) -> Result<Vec<UiNode>, BackendError> {
+            Ok(Vec::new())
+        }
+
+        async fn inject_human_input(
+            &self,
+            _device_id: &str,
+            _event: &HumanInputEvent,
+        ) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        async fn execute_action(
+            &self,
+            _device_id: &str,
+            _action: &Action,
+            _simulate_unknown: bool,
+        ) -> Result<ActionExecResult, BackendError> {
+            self.execute_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ActionExecResult::unknown("clipboard ack timed out"))
+        }
+
+        async fn latency_stats(&self, _device_id: &str) -> LatencyStats {
+            LatencyStats::default()
+        }
+    }
+
+    struct FastTextBackend {
+        fast_text_calls: AtomicUsize,
+        execute_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ControlBackend for FastTextBackend {
+        fn name(&self) -> &'static str {
+            "fast_text"
+        }
+
+        async fn discover(&self) -> Vec<DeviceDescriptor> {
+            vec![DeviceDescriptor {
+                id: "test:fast".into(),
+                name: "Fast Text Device".into(),
+                platform: Platform::Ios,
+                target_kind: TargetKind::AttachedPhone,
+                state: ConnectionState::Ready,
+                is_mock: true,
+                width: 1170,
+                height: 2532,
+                node_id: "node-1".into(),
+                remote_peer_id: None,
+                capabilities: DeviceCapabilities {
+                    text_input: true,
+                    ..DeviceCapabilities::default()
+                },
+                detail: None,
+                display_corner_radii_px: None,
+            }]
+        }
+
+        async fn start_stream(&self, _device_id: &str) -> Result<StreamHandle, BackendError> {
+            Err(BackendError::Unavailable("not implemented".into()))
+        }
+
+        async fn stop_stream(&self, _device_id: &str) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        async fn latest_rgba(&self, _device_id: &str) -> Result<RgbaFrame, BackendError> {
+            Err(BackendError::Unavailable("not implemented".into()))
+        }
+
+        async fn ui_tree(&self, _device_id: &str) -> Result<Vec<UiNode>, BackendError> {
+            Ok(Vec::new())
+        }
+
+        async fn inject_human_input(
+            &self,
+            _device_id: &str,
+            _event: &HumanInputEvent,
+        ) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        async fn inject_human_text(
+            &self,
+            _device_id: &str,
+            _text: &str,
+        ) -> Result<(), BackendError> {
+            self.fast_text_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn execute_action(
+            &self,
+            _device_id: &str,
+            _action: &Action,
+            _simulate_unknown: bool,
+        ) -> Result<ActionExecResult, BackendError> {
+            self.execute_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ActionExecResult::ok("fallback"))
+        }
+
+        async fn latency_stats(&self, _device_id: &str) -> LatencyStats {
+            LatencyStats::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn composite_and_default_inject_human_text_forward_fast_path_and_fail_closed_on_unknown()
+    {
+        let unknown = Arc::new(UnknownTextBackend {
+            execute_calls: AtomicUsize::new(0),
+        });
+        let fast = Arc::new(FastTextBackend {
+            fast_text_calls: AtomicUsize::new(0),
+            execute_calls: AtomicUsize::new(0),
+        });
+        let composite = CompositeBackend::new(vec![
+            Arc::clone(&unknown) as Arc<dyn ControlBackend>,
+            Arc::clone(&fast) as Arc<dyn ControlBackend>,
+        ]);
+
+        // 1. Default `inject_human_text` converts `ActionExecResult::unknown` into explicit error.
+        let err = composite
+            .inject_human_text("test:unknown", "你好")
+            .await
+            .expect_err("unknown_outcome must fail closed instead of being swallowed");
+        assert!(
+            matches!(err, BackendError::Unavailable(m) if m.contains("clipboard ack timed out"))
+        );
+        assert_eq!(unknown.execute_calls.load(Ordering::SeqCst), 1);
+
+        // 2. `CompositeBackend::inject_human_text` routes directly to child's fast `inject_human_text`.
+        composite
+            .inject_human_text("test:fast", "hello")
+            .await
+            .expect("fast text ok");
+        assert_eq!(fast.fast_text_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fast.execute_calls.load(Ordering::SeqCst), 0);
     }
 }
