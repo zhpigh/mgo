@@ -32,12 +32,15 @@
 //!     rounded-glass bottom SDF vector pill with a crisp green check button (Approve) and subtle X
 //!     button (Dismiss).
 
-use crate::client::{TileSnapshot, is_input_error_active, is_pending_approval_active};
+use crate::client::{
+    InputErrorNotice, TileSnapshot, is_input_error_active, is_pending_approval_active,
+};
 use crate::cursor::SdfTouchCursor;
 use crate::decoder::FramePixelFormat;
 use crate::layout::{
     OuterChromeLayout, Rect, TRAFFIC_LIGHT_SPACING, TileLayout, TopNavButton, WindowLayout,
 };
+use crate::toast_text::{RasterizedToastText, format_input_error_notice, rasterize_toast_text};
 use bytemuck::{Pod, Zeroable};
 use mgo_core::{ControlOwner, now_ms};
 use std::collections::HashMap;
@@ -56,13 +59,26 @@ const UNIFORM_STRIDE: usize = 256;
 pub const IDLE_TOP_TRIGGER_ALPHA: f32 = 0.004;
 /// Maximum obsidian fill opacity of the single hover-bloom frame at `hover_progress == 1.0`.
 pub const HOVER_FRAME_FILL_ALPHA: f32 = 0.94;
-/// Default subtle translucent white glass hairline opacity (`rgba(255, 255, 255, 0.16)`) for Idle
-/// state on THE ONE AND ONLY 1.0pt continuous hairline tracing the outer edge of the unified bloom
-/// frame at ALL progress values `p in [0.0..=1.0]`: hugs `screen_rect` tightly at idle (`p == 0.0`)
-/// and expands seamlessly outward with the dark border as `p: 0.0 -> 1.0`.
-pub const HOVER_FRAME_BORDER_ALPHA: f32 = 0.16;
+/// Ultra-subtle translucent white glass hairline opacity (`rgba(255, 255, 255, 0.075)`) for Idle
+/// state at rest (`hover_progress == 0.0`) on THE ONE AND ONLY 1.0pt continuous hairline tracing
+/// the outer edge of the unified bloom frame, matching Apple's native macOS iPhone Mirroring
+/// whisper-light glass rim.
+pub const HOVER_FRAME_BORDER_ALPHA: f32 = 0.075;
+/// Gentle hover-expanded translucent white glass hairline opacity (`rgba(255, 255, 255, 0.10)`)
+/// for Idle state at `hover_progress == 1.0` so the bloom transition stays silky and understated.
+pub const HOVER_FRAME_EXPANDED_BORDER_ALPHA: f32 = 0.10;
 /// Subtle outer hairline width in logical points on the single unified bloom frame.
 pub const HOVER_FRAME_BORDER_WIDTH: f32 = 1.0;
+/// Smooth fade-in duration (ms) for the transient input-error toast pill.
+pub const INPUT_ERROR_FADE_IN_MS: u64 = 160;
+/// Smooth fade-out duration (ms) preceding `expires_at_ms` for the transient input-error toast pill.
+pub const INPUT_ERROR_FADE_OUT_MS: u64 = 280;
+
+const ERROR_PILL_HEIGHT_PT: f32 = 30.0;
+const ERROR_PILL_LEFT_PAD_PT: f32 = 10.0;
+const ERROR_PILL_BADGE_MAX_R_PT: f32 = 7.5;
+const ERROR_PILL_BADGE_TEXT_GAP_PT: f32 = 6.0;
+const ERROR_PILL_RIGHT_PAD_PT: f32 = 12.0;
 
 const QUAD_WGSL: &str = r#"
 struct QuadUniform {
@@ -331,48 +347,69 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (mode > 7.5) {
-        // Mode 8: Sleek minimal translucent bottom input-error indicator pill (4s transient TTL,
-        // auto-clears once input succeeds; zero visual clutter during normal operation).
+        // Mode 8: Frosted dark obsidian bottom input-error toast pill with subtle red `!` badge,
+        // whisper-subtle frosted glass rim (NO awkward bright red outer box), crisp Retina-sharp
+        // rasterized text (`t_diffuse`), and smooth fade-in / fade-out.
+        // Sample `t_diffuse` up front in strictly uniform control flow for WGSL/Naga validity.
+        let text_origin = vec2<f32>(u.extra.x, u.extra.y);
+        let text_size = max(vec2<f32>(u.extra.z, u.extra.w), vec2<f32>(0.001, 0.001));
+        let text_uv = (pos - text_origin) / text_size;
+        let text_sample = textureSample(
+            t_diffuse,
+            s_diffuse,
+            clamp(text_uv, vec2<f32>(0.0), vec2<f32>(1.0))
+        );
+
         let sf = max(u.viewport.w, 1.0);
         let px_aa = 0.5 / sf;
         let aa = 1.0 - smoothstep(-px_aa, px_aa, dist);
-        if (aa <= 0.001) {
+        let fade_a = clamp(u.params.z, 0.0, 1.0);
+        if (aa <= 0.001 || fade_a <= 0.001) {
             discard;
         }
-        let rim_cov = smoothstep(-1.0 - px_aa, -1.0 + px_aa, dist);
-        var rgb = mix(u.fill_color.rgb, u.border_color.rgb, rim_cov * u.border_color.a);
-        var alpha = max(u.fill_color.a, rim_cov * u.border_color.a);
+        let is_srgb = u.params.y > 0.5;
 
-        // Left warm coral/amber warning circle + analytical SDF `!` mark.
-        let badge_r = half_size.y * 0.60;
-        let badge_c = vec2<f32>(-half_size.x + half_size.y * 1.02, 0.0);
+        // Frosted dark obsidian pill + whisper-subtle 1.0pt white glass rim.
+        let rim_cov = smoothstep(-1.0 - px_aa, -1.0 + px_aa, dist);
+        let glass_rim_a = 0.14;
+        var rgb = mix(u.fill_color.rgb, vec3<f32>(1.0, 1.0, 1.0), rim_cov * glass_rim_a);
+        var alpha = max(u.fill_color.a, rim_cov * glass_rim_a);
+
+        // Subtle red `!` circular badge on left + crisp analytical SDF white exclamation mark.
+        let badge_r = min(7.5, half_size.y * 0.54);
+        let badge_c = vec2<f32>(-half_size.x + 10.0 + badge_r, 0.0);
         let p_badge = local - badge_c;
         let d_badge = length(p_badge) - badge_r;
         let badge_cov = 1.0 - smoothstep(-px_aa, px_aa, d_badge);
-        rgb = mix(rgb, u.border_color.rgb, badge_cov * 0.92);
-        alpha = max(alpha, badge_cov);
+        rgb = mix(rgb, u.border_color.rgb, badge_cov * u.border_color.a);
+        alpha = max(alpha, badge_cov * u.border_color.a);
 
         let d_bar = sd_segment(
             p_badge,
             vec2<f32>(0.0, -badge_r * 0.44),
             vec2<f32>(0.0, badge_r * 0.08)
-        ) - max(badge_r * 0.14, 0.85);
-        let d_dot = length(p_badge - vec2<f32>(0.0, badge_r * 0.42)) - max(badge_r * 0.15, 0.90);
+        ) - max(badge_r * 0.14, 0.80);
+        let d_dot = length(p_badge - vec2<f32>(0.0, badge_r * 0.42)) - max(badge_r * 0.15, 0.85);
         let excl_cov = (1.0 - smoothstep(-px_aa, px_aa, min(d_bar, d_dot))) * badge_cov;
-        rgb = mix(rgb, vec3<f32>(0.98, 0.98, 0.99), excl_cov);
+        let white_rgb = select(
+            vec3<f32>(0.97, 0.97, 0.99),
+            vec3<f32>(0.934, 0.934, 0.978),
+            is_srgb
+        );
+        rgb = mix(rgb, white_rgb, excl_cov);
 
-        // Minimal frosted indicator bar to the right of the warning badge.
-        let bar_left = badge_c.x + badge_r + 7.0;
-        let bar_right = half_size.x - half_size.y * 0.85;
-        let bar_half_w = (bar_right - bar_left) * 0.5;
-        if (bar_half_w >= 4.0) {
-            let bar_c = vec2<f32>((bar_left + bar_right) * 0.5, 0.0);
-            let bar_d = sd_rounded_box(local - bar_c, vec2<f32>(bar_half_w, 1.8), 1.8);
-            let bar_cov = (1.0 - smoothstep(-px_aa, px_aa, bar_d)) * 0.62;
-            rgb = mix(rgb, mix(vec3<f32>(0.96, 0.92, 0.92), u.border_color.rgb, 0.35), bar_cov);
-        }
+        // Crisp Retina text composited inside its pixel-aligned sub-rect `[extra.xy, extra.zw]`.
+        let in_text = u.extra.z > 0.5
+            && u.extra.w > 0.5
+            && text_uv.x >= 0.0
+            && text_uv.x <= 1.0
+            && text_uv.y >= 0.0
+            && text_uv.y <= 1.0;
+        let text_a = select(0.0, text_sample.a, in_text);
+        rgb = mix(rgb, white_rgb, text_a);
+        alpha = max(alpha, text_a);
 
-        return vec4<f32>(rgb, alpha * aa * clamp(u.params.z, 0.0, 1.0));
+        return vec4<f32>(rgb, alpha * aa * fade_a);
     }
 
     if (mode > 6.5 && mode < 7.5) {
@@ -701,6 +738,18 @@ struct GpuTextureEntry {
     bind_group: wgpu::BindGroup,
 }
 
+/// Cached GPU texture for the active error toast message so text is rasterized and uploaded ONLY
+/// when the message text, available pill width, or HiDPI scale factor actually changes.
+struct ToastTextTextureEntry {
+    text: String,
+    max_text_w_q: u32,
+    scale_factor_q: u32,
+    logical_width: f32,
+    logical_height: f32,
+    _texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
 /// Shared GPU resources initialized ONCE lazily on first window creation and reused across all
 /// `1..=15` independent phone windows (`SurfaceRenderer` instances).
 pub struct GpuContext {
@@ -944,6 +993,7 @@ impl GpuContext {
             uniform_buf,
             uniform_bg,
             video_texture: None,
+            toast_text_texture: None,
             surface_is_srgb,
         })
     }
@@ -991,6 +1041,7 @@ pub struct SurfaceRenderer {
     uniform_buf: wgpu::Buffer,
     uniform_bg: wgpu::BindGroup,
     video_texture: Option<GpuTextureEntry>,
+    toast_text_texture: Option<ToastTextTextureEntry>,
     surface_is_srgb: bool,
 }
 
@@ -1007,6 +1058,7 @@ impl SurfaceRenderer {
     /// waiting placeholder after the last phone is physically unplugged).
     pub fn clear_video_texture(&mut self) {
         self.video_texture = None;
+        self.toast_text_texture = None;
     }
 
     fn color(&self, r: u8, g: u8, b: u8, a: f32) -> [f32; 4] {
@@ -1083,6 +1135,7 @@ impl SurfaceRenderer {
         enum TexKind {
             Dummy,
             Video,
+            ToastText,
         }
         let mut draws: Vec<(QuadUniform, TexKind)> = Vec::with_capacity(8);
         let chrome_alpha = chrome.alpha.clamp(0.0, 1.0);
@@ -1197,19 +1250,71 @@ impl SurfaceRenderer {
                     },
                     TexKind::Dummy,
                 ));
-            } else if should_render_input_error_pill(tile, now) {
-                // Sleek minimal transient coral/amber bottom indicator pill ONLY when daemon
-                // reported an input injection error (4s TTL, auto-clears once input succeeds).
-                draws.push((
-                    build_input_error_pill_uniform(
-                        logical_w,
-                        logical_h,
-                        tile_layout,
-                        chrome.scale_factor,
-                        self.surface_is_srgb,
-                    ),
-                    TexKind::Dummy,
-                ));
+            } else if should_render_input_error_pill(tile, now)
+                && let Some(err) = tile.last_input_error.as_ref()
+            {
+                // Frosted dark obsidian transient error toast pill with subtle red `!` badge and
+                // crisp Retina-sharp text (4s TTL, smooth fade-in/fade-out, cached GPU texture).
+                let fade_alpha = input_error_fade_alpha(err, now);
+                if fade_alpha > 0.001 {
+                    let display_text = format_input_error_notice(err);
+                    let max_text_w = input_error_pill_max_text_width(tile_layout);
+                    let max_text_w_q = max_text_w.floor().max(16.0) as u32;
+                    let sf_q = (chrome.scale_factor.clamp(1.0, 4.0) * 100.0).round() as u32;
+
+                    let needs_rasterize = match &self.toast_text_texture {
+                        Some(entry) => {
+                            entry.text != display_text
+                                || entry.max_text_w_q != max_text_w_q
+                                || entry.scale_factor_q != sf_q
+                        }
+                        None => true,
+                    };
+                    if needs_rasterize {
+                        self.toast_text_texture =
+                            rasterize_toast_text(&display_text, max_text_w, chrome.scale_factor)
+                                .map(|img| {
+                                    let (tex, bg) = create_toast_text_texture(
+                                        &ctx.device,
+                                        &ctx.queue,
+                                        &ctx.tex_bgl,
+                                        &ctx.sampler,
+                                        &img,
+                                    );
+                                    ToastTextTextureEntry {
+                                        text: display_text,
+                                        max_text_w_q,
+                                        scale_factor_q: sf_q,
+                                        logical_width: img.logical_width,
+                                        logical_height: img.logical_height,
+                                        _texture: tex,
+                                        bind_group: bg,
+                                    }
+                                });
+                    }
+
+                    let text_dims = self
+                        .toast_text_texture
+                        .as_ref()
+                        .map(|e| (e.logical_width, e.logical_height));
+                    let tex_kind = if text_dims.is_some() {
+                        TexKind::ToastText
+                    } else {
+                        TexKind::Dummy
+                    };
+                    draws.push((
+                        build_input_error_pill_uniform(
+                            logical_w,
+                            logical_h,
+                            tile_layout,
+                            chrome.scale_factor,
+                            self.surface_is_srgb,
+                            fade_alpha,
+                            text_dims,
+                        ),
+                        tex_kind,
+                    ));
+                }
             }
         } else {
             // 2. Minimalist 0-device waiting placeholder using the exact same single unified
@@ -1308,6 +1413,11 @@ impl SurfaceRenderer {
                         .as_ref()
                         .map(|e| &e.bind_group)
                         .unwrap_or(&ctx.dummy_tex_bg),
+                    TexKind::ToastText => self
+                        .toast_text_texture
+                        .as_ref()
+                        .map(|e| &e.bind_group)
+                        .unwrap_or(&ctx.dummy_tex_bg),
                 };
                 pass.set_bind_group(1, bg, &[]);
                 pass.draw(0..6, 0..1);
@@ -1347,29 +1457,85 @@ pub fn wgpu_texture_format_for_frame(pixel_format: FramePixelFormat) -> wgpu::Te
     }
 }
 
+/// Computes smooth ease-out fade-in / ease-in-out fade-out opacity in `[0.0..=1.0]` for an
+/// active [`InputErrorNotice`].
+pub fn input_error_fade_alpha(err: &InputErrorNotice, now: u64) -> f32 {
+    if now >= err.expires_at_ms {
+        return 0.0;
+    }
+    let elapsed = now.saturating_sub(err.received_at_ms);
+    let remaining = err.expires_at_ms.saturating_sub(now);
+    let fade_in = if elapsed < INPUT_ERROR_FADE_IN_MS {
+        let t = (elapsed as f32 / INPUT_ERROR_FADE_IN_MS as f32).clamp(0.0, 1.0);
+        1.0 - (1.0 - t).powi(3)
+    } else {
+        1.0
+    };
+    let fade_out = if remaining < INPUT_ERROR_FADE_OUT_MS {
+        let t = (remaining as f32 / INPUT_ERROR_FADE_OUT_MS as f32).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    } else {
+        1.0
+    };
+    (fade_in * fade_out).clamp(0.0, 1.0)
+}
+
+fn input_error_pill_metrics(tile_layout: &TileLayout) -> (f32, f32, f32, f32) {
+    let sr = tile_layout.screen_rect;
+    let pill_h = ERROR_PILL_HEIGHT_PT.min((sr.h * 0.10).max(24.0));
+    let badge_r = ERROR_PILL_BADGE_MAX_R_PT.min(pill_h * 0.5 * 0.54);
+    let text_x_local = ERROR_PILL_LEFT_PAD_PT + badge_r * 2.0 + ERROR_PILL_BADGE_TEXT_GAP_PT;
+    let max_pill_w = (sr.w - 20.0).max(84.0);
+    (pill_h, badge_r, text_x_local, max_pill_w)
+}
+
+fn input_error_pill_max_text_width(tile_layout: &TileLayout) -> f32 {
+    let (_pill_h, _badge_r, text_x_local, max_pill_w) = input_error_pill_metrics(tile_layout);
+    (max_pill_w - text_x_local - ERROR_PILL_RIGHT_PAD_PT).max(24.0)
+}
+
+fn snap_to_physical_pixel(v: f32, scale_factor: f32) -> f32 {
+    let sf = scale_factor.max(1.0);
+    (v * sf).round() / sf
+}
+
 fn build_input_error_pill_uniform(
     logical_w: f32,
     logical_h: f32,
     tile_layout: &TileLayout,
     scale_factor: f32,
     surface_is_srgb: bool,
+    fade_alpha: f32,
+    text_dims: Option<(f32, f32)>,
 ) -> QuadUniform {
     let sr = tile_layout.screen_rect;
-    let pill_h = 26.0_f32.min((sr.h * 0.08).max(18.0));
-    let pill_w = (sr.w * 0.42)
-        .clamp(96.0, 148.0)
-        .min((sr.w - 24.0).max(48.0));
-    let pill_x = sr.x + (sr.w - pill_w) * 0.5;
-    let pill_y = (sr.bottom() - pill_h - 16.0).max(sr.y + 8.0);
+    let sf = scale_factor.max(1.0);
+    let (pill_h, _badge_r, raw_text_x_local, max_pill_w) = input_error_pill_metrics(tile_layout);
+    let max_text_w = (max_pill_w - raw_text_x_local - ERROR_PILL_RIGHT_PAD_PT).max(24.0);
+
+    let (text_w, text_h) = text_dims
+        .map(|(w, h)| (w.min(max_text_w).max(0.0), h.min(pill_h - 4.0).max(0.0)))
+        .unwrap_or((0.0, 0.0));
+    let desired_pill_w = if text_w > 0.5 {
+        raw_text_x_local + text_w + ERROR_PILL_RIGHT_PAD_PT
+    } else {
+        (sr.w * 0.42).clamp(96.0, 148.0)
+    };
+    let pill_w = desired_pill_w.min(max_pill_w).max(64.0);
+    let pill_x = snap_to_physical_pixel(sr.x + (sr.w - pill_w) * 0.5, sf).max(sr.x + 4.0);
+    let pill_y = snap_to_physical_pixel((sr.bottom() - pill_h - 16.0).max(sr.y + 8.0), sf);
     let pill_r = pill_h * 0.5;
+    let text_x_local = snap_to_physical_pixel(raw_text_x_local, sf);
+    let text_y_local = snap_to_physical_pixel(((pill_h - text_h) * 0.5).max(0.0), sf);
     let srgb_flag = if surface_is_srgb { 1.0 } else { 0.0 };
+
     QuadUniform {
         rect: [pill_x, pill_y, pill_w, pill_h],
-        viewport: [logical_w, logical_h, pill_r, scale_factor.max(1.0)],
-        fill_color: srgb_rgba_for_surface([28, 18, 20], 0.90, surface_is_srgb),
-        border_color: srgb_rgba_for_surface([239, 98, 86], 0.78, surface_is_srgb),
-        params: [8.0, srgb_flag, 1.0, 0.0],
-        extra: [0.0; 4],
+        viewport: [logical_w, logical_h, pill_r, sf],
+        fill_color: srgb_rgba_for_surface([22, 22, 26], 0.90, surface_is_srgb),
+        border_color: srgb_rgba_for_surface([239, 83, 80], 0.92, surface_is_srgb),
+        params: [8.0, srgb_flag, fade_alpha.clamp(0.0, 1.0), 0.0],
+        extra: [text_x_local, text_y_local, text_w, text_h],
         corner_radii: [pill_r; 4],
     }
 }
@@ -1380,7 +1546,9 @@ fn build_input_error_pill_uniform(
 /// - Reconnecting: `rgba(245, 176, 65, 0.62)` (amber)
 /// - AI-controlled (`ControlOwner::Ai`): `rgba(96, 184, 244, 0.58)` (AI blue)
 /// - Human-focused (`ControlOwner::Human`): `rgba(52, 199, 138, 0.58)` (Human green)
-/// - Idle (`ControlOwner::Idle`): `rgba(255, 255, 255, 0.16)` (subtle translucent white glass)
+/// - Idle (`ControlOwner::Idle`): whisper-subtle translucent white glass rim interpolating
+///   smoothly from `rgba(255, 255, 255, 0.075)` at rest (`p == 0.0`) to `rgba(255, 255, 255, 0.10)`
+///   when hover-expanded (`p == 1.0`).
 ///
 /// At idle (`p == 0.0`) this single hairline hugs `screen_rect` tightly with exact hardware
 /// `screen_radii`; on hover (`p: 0.0 -> 1.0`) the exact same hairline expands smoothly outward
@@ -1388,6 +1556,19 @@ fn build_input_error_pill_uniform(
 pub fn resolve_bezel_rim_style(
     owner: &ControlOwner,
     reconnecting: bool,
+    surface_is_srgb: bool,
+) -> ([f32; 4], f32) {
+    resolve_bezel_rim_style_at_progress(owner, reconnecting, 0.0, surface_is_srgb)
+}
+
+/// Progress-aware variant of [`resolve_bezel_rim_style`] that interpolates the Idle white glass
+/// hairline smoothly from [`HOVER_FRAME_BORDER_ALPHA`] (`0.075`) at rest to
+/// [`HOVER_FRAME_EXPANDED_BORDER_ALPHA`] (`0.10`) when hover-expanded while keeping active
+/// ownership status colors (Human / AI / Reconnecting) crisp and constant.
+pub fn resolve_bezel_rim_style_at_progress(
+    owner: &ControlOwner,
+    reconnecting: bool,
+    hover_progress: f32,
     surface_is_srgb: bool,
 ) -> ([f32; 4], f32) {
     let color = |r: u8, g: u8, b: u8, a: f32| -> [f32; 4] {
@@ -1399,10 +1580,12 @@ pub fn resolve_bezel_rim_style(
     }
 
     match owner {
-        ControlOwner::Idle => (
-            color(255, 255, 255, HOVER_FRAME_BORDER_ALPHA),
-            HOVER_FRAME_BORDER_WIDTH,
-        ),
+        ControlOwner::Idle => {
+            let p = hover_progress.clamp(0.0, 1.0);
+            let alpha = HOVER_FRAME_BORDER_ALPHA
+                + (HOVER_FRAME_EXPANDED_BORDER_ALPHA - HOVER_FRAME_BORDER_ALPHA) * p;
+            (color(255, 255, 255, alpha), HOVER_FRAME_BORDER_WIDTH)
+        }
         ControlOwner::Ai { .. } => (color(96, 184, 244, 0.58), HOVER_FRAME_BORDER_WIDTH),
         ControlOwner::Human { .. } => (color(52, 199, 138, 0.58), HOVER_FRAME_BORDER_WIDTH),
     }
@@ -1487,7 +1670,8 @@ fn build_hover_frame_uniform(
         HOVER_FRAME_FILL_ALPHA * progress,
         surface_is_srgb,
     );
-    let (border, border_w) = resolve_bezel_rim_style(owner, reconnecting, surface_is_srgb);
+    let (border, border_w) =
+        resolve_bezel_rim_style_at_progress(owner, reconnecting, progress, surface_is_srgb);
     build_unified_bezel_uniform(
         logical_w,
         logical_h,
@@ -1760,6 +1944,48 @@ fn create_video_texture(
     (texture, bind_group)
 }
 
+fn create_toast_text_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    img: &RasterizedToastText,
+) -> (wgpu::Texture, wgpu::BindGroup) {
+    let width = img.width_px.max(1);
+    let height = img.height_px.max(1);
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("mgo-toast-text-tex"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    upload_rgba(queue, &texture, width, height, &img.rgba);
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("mgo-toast-text-bg"),
+        layout: bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    (texture, bind_group)
+}
+
 fn upload_rgba(queue: &wgpu::Queue, texture: &wgpu::Texture, width: u32, height: u32, rgba: &[u8]) {
     let expected = (width as usize) * (height as usize) * 4;
     if rgba.len() < expected {
@@ -1789,13 +2015,15 @@ fn upload_rgba(queue: &wgpu::Queue, texture: &wgpu::Texture, width: u32, height:
 #[cfg(test)]
 mod tests {
     use super::{
-        HOVER_FRAME_BORDER_ALPHA, HOVER_FRAME_BORDER_WIDTH, HOVER_FRAME_FILL_ALPHA,
-        IDLE_TOP_TRIGGER_ALPHA, OuterChromeRenderState, QUAD_WGSL, QuadUniform, UNIFORM_STRIDE,
+        HOVER_FRAME_BORDER_ALPHA, HOVER_FRAME_BORDER_WIDTH, HOVER_FRAME_EXPANDED_BORDER_ALPHA,
+        HOVER_FRAME_FILL_ALPHA, IDLE_TOP_TRIGGER_ALPHA, INPUT_ERROR_FADE_IN_MS,
+        INPUT_ERROR_FADE_OUT_MS, OuterChromeRenderState, QUAD_WGSL, QuadUniform, UNIFORM_STRIDE,
         build_hover_frame_body_uniform, build_hover_frame_hairline_uniform,
         build_hover_frame_uniform, build_input_error_pill_uniform, build_screen_quad_uniform,
         build_sdf_cursor_uniform, build_top_hover_hit_floor_uniform, build_top_nav_buttons_uniform,
-        resolve_bezel_rim_style, select_transparent_alpha_mode, should_render_approval_pill,
-        should_render_input_error_pill, wgpu_texture_format_for_frame,
+        input_error_fade_alpha, resolve_bezel_rim_style, resolve_bezel_rim_style_at_progress,
+        select_transparent_alpha_mode, should_render_approval_pill, should_render_input_error_pill,
+        wgpu_texture_format_for_frame,
     };
     use crate::client::{InputErrorNotice, TileSnapshot};
     use crate::cursor::{SdfTouchCursor, TouchCursorStyle};
@@ -1922,11 +2150,19 @@ mod tests {
         assert_eq!(human.1, HOVER_FRAME_BORDER_WIDTH);
         assert_eq!(reconnecting_idle.1, HOVER_FRAME_BORDER_WIDTH);
 
-        // Idle: translucent white glass hairline rgba(255, 255, 255, 0.16)
+        // Idle: ultra-subtle translucent white glass hairline rgba(255, 255, 255, 0.075)
         assert!((idle.0[0] - 1.0).abs() < 1e-5);
         assert!((idle.0[1] - 1.0).abs() < 1e-5);
         assert!((idle.0[2] - 1.0).abs() < 1e-5);
         assert!((idle.0[3] - HOVER_FRAME_BORDER_ALPHA).abs() < 1e-5);
+        assert!((idle.0[3] - 0.075).abs() < 1e-6);
+        assert!(idle.0[3] <= 0.08);
+
+        // Idle hover-expanded gently interpolates to rgba(255, 255, 255, 0.10)
+        let idle_hovered =
+            resolve_bezel_rim_style_at_progress(&ControlOwner::Idle, false, 1.0, false);
+        assert!((idle_hovered.0[3] - HOVER_FRAME_EXPANDED_BORDER_ALPHA).abs() < 1e-5);
+        assert!((idle_hovered.0[3] - 0.10).abs() < 1e-6);
 
         // AI: blue rgba(96, 184, 244, 0.58)
         assert!((ai.0[0] - 96.0 / 255.0).abs() < 1e-5);
@@ -2006,7 +2242,9 @@ mod tests {
         assert_eq!(BEZEL_PAD, 0.0);
         assert_eq!(FRAME_PAD, 6.0);
         assert_eq!(OUTER_SHELL_MARGIN, 6.0);
-        assert!((HOVER_FRAME_BORDER_ALPHA - 0.16).abs() < 1e-6);
+        assert!((HOVER_FRAME_BORDER_ALPHA - 0.075).abs() < 1e-6);
+        const { assert!(HOVER_FRAME_BORDER_ALPHA <= 0.08) };
+        assert!((HOVER_FRAME_EXPANDED_BORDER_ALPHA - 0.10).abs() < 1e-6);
         for (spec, expected_top_range) in [
             (
                 TileSpec {
@@ -2114,7 +2352,8 @@ mod tests {
 
             // 2. Mid-bloom (`progress == 0.5`): smoothly expands halfway outward (+3pt sides/bottom,
             //    +18pt top), top corners interpolate toward 12pt, bottom corners to screen_bottom + 3pt,
-            //    fill alpha = 0.47, and THE EXACT SAME white hairline stays constant at 0.16!
+            //    fill alpha = 0.47, and the white glass hairline interpolates smoothly halfway
+            //    between 0.075 and 0.10 (0.0875)!
             let mid_state = OuterChromeRenderState {
                 layout: &wl.chrome,
                 alpha: 0.5,
@@ -2127,7 +2366,9 @@ mod tests {
             let u_mid =
                 build_hover_frame_uniform(vw, vh, mid_state, &ControlOwner::Idle, false, false);
             assert!((u_mid.fill_color[3] - HOVER_FRAME_FILL_ALPHA * 0.5).abs() < 1e-5);
-            assert!((u_mid.border_color[3] - HOVER_FRAME_BORDER_ALPHA).abs() < 1e-5);
+            let expected_mid_border_a =
+                (HOVER_FRAME_BORDER_ALPHA + HOVER_FRAME_EXPANDED_BORDER_ALPHA) * 0.5;
+            assert!((u_mid.border_color[3] - expected_mid_border_a).abs() < 1e-5);
             assert!((u_mid.rect[0] - FRAME_PAD * 0.5).abs() < 1e-4);
             assert!((u_mid.rect[1] - OUTER_HEADER_HEIGHT * 0.5).abs() < 1e-4);
             assert!((u_mid.rect[2] - (vw - FRAME_PAD)).abs() < 1e-4);
@@ -2151,7 +2392,7 @@ mod tests {
 
             // 3. Fully bloomed (`progress == 1.0`): ONE single unified frame spanning (0, 0, vw, vh)
             //    with crisp 12.0pt top corners, concentric `screen_bottom + 6.0pt` bottom corners,
-            //    fill alpha = 0.94, same 1.0pt outer white hairline alpha = 0.16, and traffic lights
+            //    fill alpha = 0.94, gentle 1.0pt outer white hairline alpha = 0.10, and traffic lights
             //    centered at (19/39/59, 18) strictly above screen_rect!
             let full_state = OuterChromeRenderState {
                 layout: &wl.chrome,
@@ -2166,7 +2407,7 @@ mod tests {
                 build_hover_frame_uniform(vw, vh, full_state, &ControlOwner::Idle, false, false);
             assert_eq!(u_full.params, [3.0, 0.0, 1.0, 1.0]);
             assert!((u_full.fill_color[3] - HOVER_FRAME_FILL_ALPHA).abs() < 1e-5);
-            assert!((u_full.border_color[3] - HOVER_FRAME_BORDER_ALPHA).abs() < 1e-5);
+            assert!((u_full.border_color[3] - HOVER_FRAME_EXPANDED_BORDER_ALPHA).abs() < 1e-5);
             assert_eq!(u_full.rect[0], 0.0);
             assert_eq!(u_full.rect[1], 0.0);
             assert!((u_full.rect[2] - vw).abs() < 1e-4);
@@ -2356,6 +2597,7 @@ mod tests {
                 ControlOwner::Idle,
                 false,
                 [1.0, 1.0, 1.0, HOVER_FRAME_BORDER_ALPHA],
+                [1.0, 1.0, 1.0, HOVER_FRAME_EXPANDED_BORDER_ALPHA],
             ),
             (
                 "human",
@@ -2364,6 +2606,7 @@ mod tests {
                     since_ms: 100,
                 },
                 false,
+                [52.0 / 255.0, 199.0 / 255.0, 138.0 / 255.0, 0.58],
                 [52.0 / 255.0, 199.0 / 255.0, 138.0 / 255.0, 0.58],
             ),
             (
@@ -2375,6 +2618,7 @@ mod tests {
                 },
                 false,
                 [96.0 / 255.0, 184.0 / 255.0, 244.0 / 255.0, 0.58],
+                [96.0 / 255.0, 184.0 / 255.0, 244.0 / 255.0, 0.58],
             ),
             (
                 "reconnecting",
@@ -2384,10 +2628,11 @@ mod tests {
                 },
                 true,
                 [245.0 / 255.0, 176.0 / 255.0, 65.0 / 255.0, 0.62],
+                [245.0 / 255.0, 176.0 / 255.0, 65.0 / 255.0, 0.62],
             ),
         ];
 
-        for (label, owner, reconnecting, expected_rgba) in cases {
+        for (label, owner, reconnecting, expected_idle_rgba, expected_hover_rgba) in cases {
             // 1. Live video screen quad ALWAYS has zero border (no inner status rim ever!).
             let u_screen = build_screen_quad_uniform(vw, vh, tile, 2.0);
             assert_eq!(
@@ -2400,7 +2645,7 @@ mod tests {
             );
 
             // 2. Single continuous hairline at idle (p == 0.0, hugging screen_rect) and expanded
-            //    hover (p == 1.0, outer frame) carries the EXACT SAME ownership/status color.
+            //    hover (p == 1.0, outer frame) carries the ownership/status color cleanly.
             let idle_chrome = OuterChromeRenderState {
                 layout: &wl.chrome,
                 alpha: 0.0,
@@ -2447,7 +2692,10 @@ mod tests {
                 false,
             );
 
-            for (phase, u) in [("p=0.0", u_idle_hairline), ("p=1.0", u_hover_hairline)] {
+            for (phase, u, expected_rgba) in [
+                ("p=0.0", u_idle_hairline, expected_idle_rgba),
+                ("p=1.0", u_hover_hairline, expected_hover_rgba),
+            ] {
                 assert_eq!(
                     u.fill_color, [0.0; 4],
                     "{label} {phase}: hairline pass must have zero fill"
@@ -2466,15 +2714,17 @@ mod tests {
                 }
             }
 
-            // Geometry: hugs screen_rect at p == 0.0, expands to full outer frame at p == 1.0,
-            // with IDENTICAL border_color across the entire bloom transition.
+            // Geometry: hugs screen_rect at p == 0.0, expands to full outer frame at p == 1.0.
             assert_eq!(u_idle_hairline.rect, u_screen.rect);
             assert_eq!(
                 u_idle_hairline.corner_radii,
                 tile.screen_radii.to_wgsl_vec4()
             );
             assert_eq!(u_hover_hairline.rect, [0.0, 0.0, vw, vh]);
-            assert_eq!(u_idle_hairline.border_color, u_hover_hairline.border_color);
+            assert_eq!(
+                u_idle_hairline.border_color[..3],
+                u_hover_hairline.border_color[..3]
+            );
         }
     }
 
@@ -2550,9 +2800,33 @@ mod tests {
         });
         assert!(!should_render_input_error_pill(&t, now));
 
-        let u_err = build_input_error_pill_uniform(vw, vh, tile, 2.0, true);
+        let err_notice = InputErrorNotice {
+            code: "IOS_SIGNING".to_string(),
+            message: "No Accounts".to_string(),
+            hint: None,
+            received_at_ms: now,
+            expires_at_ms: now + 4_000,
+        };
+        assert_eq!(input_error_fade_alpha(&err_notice, now), 0.0);
+        let mid_in = input_error_fade_alpha(&err_notice, now + INPUT_ERROR_FADE_IN_MS / 2);
+        assert!(mid_in > 0.1 && mid_in < 1.0);
+        assert!(
+            (input_error_fade_alpha(&err_notice, now + INPUT_ERROR_FADE_IN_MS + 100) - 1.0).abs()
+                < 1e-5
+        );
+        let mid_out =
+            input_error_fade_alpha(&err_notice, now + 4_000 - INPUT_ERROR_FADE_OUT_MS / 2);
+        assert!(mid_out > 0.1 && mid_out < 1.0);
+        assert_eq!(input_error_fade_alpha(&err_notice, now + 4_000), 0.0);
+
+        let u_err =
+            build_input_error_pill_uniform(vw, vh, tile, 2.0, false, 0.85, Some((180.0, 16.0)));
         assert_eq!(u_err.params[0], 8.0);
+        assert!((u_err.params[2] - 0.85).abs() < 1e-5);
+        assert!((u_err.fill_color[3] - 0.90).abs() < 1e-5);
+        assert!(u_err.extra[2] > 0.5 && u_err.extra[3] > 0.5);
         assert!(u_err.rect[0] >= tile.screen_rect.x);
+        assert!(u_err.rect[0] + u_err.rect[2] <= tile.screen_rect.right());
         assert!(u_err.rect[1] + u_err.rect[3] <= tile.screen_rect.bottom());
     }
 }

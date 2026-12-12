@@ -37,7 +37,10 @@ use crate::layout::{
     WindowLayout, WindowPlacementPlanner, compute_ideal_window_size, compute_window_layout,
     hit_test_physical, map_logical_to_device, monitor_work_area_bounds, physical_to_logical,
 };
-use crate::renderer::{GpuContext, OuterChromeRenderState, SurfaceRenderer};
+use crate::renderer::{
+    GpuContext, INPUT_ERROR_FADE_IN_MS, INPUT_ERROR_FADE_OUT_MS, OuterChromeRenderState,
+    SurfaceRenderer,
+};
 use mgo_core::{ControlOwner, HumanInputEvent, now_ms};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -2187,7 +2190,8 @@ struct PhoneWindow {
     last_logical_rect: Rect,
     last_rendered_sig: Option<WindowRenderSignature>,
     optimistically_cleared_approval: Option<Uuid>,
-    active_input_error_expires_at_ms: Option<u64>,
+    /// Active `(received_at_ms, expires_at_ms)` window for smooth toast fade-in / fade-out.
+    active_input_error_window: Option<(u64, u64)>,
     needs_redraw: bool,
     redraw_in_flight: bool,
 }
@@ -2502,7 +2506,7 @@ impl MirrorApp {
             last_logical_rect: placement.rect(ideal_w, ideal_h),
             last_rendered_sig: None,
             optimistically_cleared_approval: None,
-            active_input_error_expires_at_ms: None,
+            active_input_error_window: None,
             needs_redraw: true,
             redraw_in_flight: false,
         };
@@ -2565,7 +2569,7 @@ impl MirrorApp {
                 pw.surface_renderer.clear_video_texture();
                 pw.last_device_dims = Some((spec.device_width, spec.device_height));
                 pw.optimistically_cleared_approval = None;
-                pw.active_input_error_expires_at_ms = None;
+                pw.active_input_error_window = None;
                 pw.resize_to_ideal(gpu, Some(&spec));
                 pw.last_rendered_sig = None;
                 pw.needs_redraw = true;
@@ -2596,7 +2600,7 @@ impl MirrorApp {
             pw.surface_renderer.clear_video_texture();
             pw.last_device_dims = None;
             pw.optimistically_cleared_approval = None;
-            pw.active_input_error_expires_at_ms = None;
+            pw.active_input_error_window = None;
             let effects = pw.input.reset_for_placeholder(Instant::now());
             pw.window.set_window_level(WindowLevel::Normal);
             pw.apply_cursor_effects(effects);
@@ -2659,10 +2663,10 @@ impl MirrorApp {
                 .sync_tile_and_cursor(snap, &pw.layout, pw.cursor_phys, sf, now);
             pw.apply_os_cursor_effects(effects);
 
-            pw.active_input_error_expires_at_ms = snap
+            pw.active_input_error_window = snap
                 .and_then(|s| s.last_input_error.as_ref())
                 .filter(|e| is_input_error_active(e, now))
-                .map(|e| e.expires_at_ms);
+                .map(|e| (e.received_at_ms, e.expires_at_ms));
 
             let sig = WindowRenderSignature::from_state(
                 pw.device_id.as_deref(),
@@ -2814,8 +2818,8 @@ impl MirrorApp {
                                 "Device mirror stream is not ready for input",
                                 None,
                             );
-                            pw.active_input_error_expires_at_ms =
-                                Some(now.saturating_add(crate::client::INPUT_ERROR_TTL_MS));
+                            pw.active_input_error_window =
+                                Some((now, now.saturating_add(crate::client::INPUT_ERROR_TTL_MS)));
                         }
                         pw.needs_redraw = true;
                     }
@@ -2887,8 +2891,8 @@ impl MirrorApp {
                                 "Device mirror stream is not ready for touch input",
                                 None,
                             );
-                            pw.active_input_error_expires_at_ms =
-                                Some(now.saturating_add(crate::client::INPUT_ERROR_TTL_MS));
+                            pw.active_input_error_window =
+                                Some((now, now.saturating_add(crate::client::INPUT_ERROR_TTL_MS)));
                         }
                         pw.needs_redraw = true;
                     }
@@ -3236,15 +3240,24 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                 pw.needs_redraw = true;
             }
 
-            // 3. Expire transient 4s daemon `input_error` indicator pill cleanly without polling.
-            if let Some(exp_ms) = pw.active_input_error_expires_at_ms {
+            // 3. Drive smooth fade-in/fade-out and expire transient 4s daemon `input_error` toast
+            //    pill cleanly without polling during the steady full-opacity plateau.
+            if let Some((rec_ms, exp_ms)) = pw.active_input_error_window {
                 if now >= exp_ms {
-                    pw.active_input_error_expires_at_ms = None;
+                    pw.active_input_error_window = None;
                     pw.needs_redraw = true;
                     pruned_any_input_error = true;
                 } else {
-                    let rem_ms = exp_ms.saturating_sub(now).min(10_000);
-                    let deadline = now_inst + StdDuration::from_millis(rem_ms.max(1));
+                    let fade_in_end = rec_ms.saturating_add(INPUT_ERROR_FADE_IN_MS);
+                    let fade_out_start = exp_ms.saturating_sub(INPUT_ERROR_FADE_OUT_MS);
+                    let in_fade_animation = now < fade_in_end || now >= fade_out_start;
+                    let wait_ms = if in_fade_animation {
+                        pw.needs_redraw = true;
+                        16u64
+                    } else {
+                        fade_out_start.saturating_sub(now).clamp(1, 10_000)
+                    };
+                    let deadline = now_inst + StdDuration::from_millis(wait_ms);
                     earliest_deadline = Some(match earliest_deadline {
                         Some(prev) => prev.min(deadline),
                         None => deadline,
@@ -3488,10 +3501,10 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
 
                 let snap_owned = pw.effective_snapshot(raw_snap.as_ref());
                 let snap = snap_owned.as_ref();
-                pw.active_input_error_expires_at_ms = snap
+                pw.active_input_error_window = snap
                     .and_then(|s| s.last_input_error.as_ref())
                     .filter(|e| is_input_error_active(e, now))
-                    .map(|e| e.expires_at_ms);
+                    .map(|e| (e.received_at_ms, e.expires_at_ms));
 
                 // Ensure layout & cursor state reflect latest snapshot for THIS window.
                 let (_, _, sf) = pw.logical_viewport();
