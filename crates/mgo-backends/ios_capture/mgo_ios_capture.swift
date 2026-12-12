@@ -827,14 +827,40 @@ if !oncePng {
     if let bestRange = ranges.max(by: { $0.maxFrameRate < $1.maxFrameRate }),
        bestRange.maxFrameRate >= 30.0
     {
+        let minDur = bestRange.minFrameDuration
+        let maxDur = bestRange.maxFrameDuration
         let desiredFps = min(maxFps, bestRange.maxFrameRate)
-        if desiredFps >= bestRange.minFrameRate && desiredFps > 0 {
-            let targetDuration = CMTime(value: 1, timescale: CMTimeScale(desiredFps.rounded()))
+        if desiredFps >= bestRange.minFrameRate,
+           desiredFps > 0,
+           minDur.isValid && minDur.isNumeric,
+           maxDur.isValid && maxDur.isNumeric,
+           CMTimeCompare(minDur, maxDur) <= 0
+        {
+            // Use `bestRange.minFrameDuration` directly when targeting max frame rate so
+            // fractional hardware rates like 59.94fps (`1001/60000`) never round below
+            // `minFrameDuration` and trigger an uncaught Obj-C `NSInvalidArgumentException`.
+            let targetDuration: CMTime
+            if desiredFps + 0.001 >= bestRange.maxFrameRate {
+                targetDuration = minDur
+            } else {
+                let computed = CMTimeMakeWithSeconds(1.0 / desiredFps, preferredTimescale: 60000)
+                if computed.isValid && computed.isNumeric {
+                    targetDuration = CMTimeMinimum(CMTimeMaximum(computed, minDur), maxDur)
+                } else {
+                    targetDuration = minDur
+                }
+            }
             do {
                 try device.lockForConfiguration()
-                device.activeVideoMinFrameDuration = targetDuration
-                device.activeVideoMaxFrameDuration = targetDuration
-                device.unlockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                let currentMax = device.activeVideoMaxFrameDuration
+                if currentMax.isValid && currentMax.isNumeric && CMTimeCompare(targetDuration, currentMax) > 0 {
+                    device.activeVideoMaxFrameDuration = targetDuration
+                    device.activeVideoMinFrameDuration = targetDuration
+                } else {
+                    device.activeVideoMinFrameDuration = targetDuration
+                    device.activeVideoMaxFrameDuration = targetDuration
+                }
             } catch {
                 // Muxed CoreMediaIO iOS screen devices may manage cadence automatically; continue cleanly.
             }

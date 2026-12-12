@@ -269,20 +269,43 @@ pub fn find_ios_runner_project() -> Option<PathBuf> {
     )
 }
 
-fn collect_source_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+const MAX_RUNNER_SOURCE_HASH_DEPTH: usize = 16;
+
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn is_regular_non_symlink_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+fn collect_source_files_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > MAX_RUNNER_SOURCE_HASH_DEPTH || !is_regular_non_symlink_dir(dir) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         if let Some(name) = path.file_name().and_then(|n| n.to_str())
             && name.starts_with('.')
         {
             continue;
         }
-        if path.is_dir() {
-            collect_source_files_recursive(&path, out);
-        } else if path.is_file() {
+        if ft.is_dir() {
+            collect_source_files_recursive(&path, depth + 1, out);
+        } else if ft.is_file() {
             out.push(path);
         }
     }
@@ -292,20 +315,25 @@ fn collect_source_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
 /// (`project.yml`, `project.pbxproj`, `MgoHostApp/**`, `MgoRunnerUITests/**`) so any edit to
 /// `MgoRunnerServer.swift`, `MgoHostApp/Info.plist`, `project.yml`, or `project.pbxproj`
 /// automatically invalidates the cached `.xctestrun` and triggers a clean rebuild.
+///
+/// Strictly skips all symlinks and caps directory traversal depth (`MAX_RUNNER_SOURCE_HASH_DEPTH`)
+/// to prevent symlink escape outside `ios-runner/` or symlink-cycle stack overflows.
 pub fn compute_ios_runner_source_fingerprint(project_path: &Path) -> Option<String> {
     let runner_dir = project_path.parent()?;
     let mut files: Vec<PathBuf> = Vec::new();
 
     let project_yml = runner_dir.join("project.yml");
-    if project_yml.is_file() {
+    if is_regular_non_symlink_file(&project_yml) {
         files.push(project_yml);
     }
-    let pbxproj = project_path.join("project.pbxproj");
-    if pbxproj.is_file() {
-        files.push(pbxproj);
+    if is_regular_non_symlink_dir(project_path) {
+        let pbxproj = project_path.join("project.pbxproj");
+        if is_regular_non_symlink_file(&pbxproj) {
+            files.push(pbxproj);
+        }
     }
-    collect_source_files_recursive(&runner_dir.join("MgoHostApp"), &mut files);
-    collect_source_files_recursive(&runner_dir.join("MgoRunnerUITests"), &mut files);
+    collect_source_files_recursive(&runner_dir.join("MgoHostApp"), 0, &mut files);
+    collect_source_files_recursive(&runner_dir.join("MgoRunnerUITests"), 0, &mut files);
 
     if files.is_empty() {
         return None;
@@ -1972,6 +2000,60 @@ mod tests {
         )
         .unwrap();
         assert!(!is_cached_xctestrun_fresh(&cache_dir, Some(&project_path)));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn xctestrun_source_hash_skips_symlinks_and_caps_recursion_depth() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mgo-source-hash-symlink-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let runner_dir = tmp.join("ios-runner");
+        let project_path = runner_dir.join("MgoIosRunner.xcodeproj");
+        let host_dir = runner_dir.join("MgoHostApp");
+        let tests_dir = runner_dir.join("MgoRunnerUITests");
+        let outside_file = tmp.join("outside-secret.txt");
+        std::fs::create_dir_all(&project_path).unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+        std::fs::create_dir_all(&tests_dir).unwrap();
+        std::fs::write(&outside_file, b"must-never-be-hashed").unwrap();
+        std::fs::write(runner_dir.join("project.yml"), b"name: MgoIosRunner\n").unwrap();
+        std::fs::write(project_path.join("project.pbxproj"), b"// pbx").unwrap();
+        std::fs::write(host_dir.join("MgoHostApp.swift"), b"import UIKit\n").unwrap();
+        std::fs::write(tests_dir.join("MgoRunnerServer.swift"), b"// server\n").unwrap();
+
+        let baseline = compute_ios_runner_source_fingerprint(&project_path).expect("baseline hash");
+
+        // Symlinks to outside files and cyclic directory symlinks MUST be skipped cleanly without
+        // traversing outside `runner_dir` or overflowing the stack.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_file, host_dir.join("escape.swift")).unwrap();
+            std::os::unix::fs::symlink(&host_dir, host_dir.join("loop")).unwrap();
+            std::os::unix::fs::symlink(&runner_dir, tests_dir.join("parent_loop")).unwrap();
+            let after_symlinks =
+                compute_ios_runner_source_fingerprint(&project_path).expect("hash with symlinks");
+            assert_eq!(
+                baseline, after_symlinks,
+                "symlinks (including cycles and external targets) must not affect source hash"
+            );
+        }
+
+        // Files nested deeper than `MAX_RUNNER_SOURCE_HASH_DEPTH` are ignored safely.
+        let mut deep_dir = tests_dir.clone();
+        for i in 0..=(MAX_RUNNER_SOURCE_HASH_DEPTH + 2) {
+            deep_dir = deep_dir.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep_dir).unwrap();
+        std::fs::write(deep_dir.join("too_deep.swift"), b"// beyond cap").unwrap();
+        let after_deep =
+            compute_ios_runner_source_fingerprint(&project_path).expect("hash with deep dir");
+        assert_eq!(
+            baseline, after_deep,
+            "files beyond MAX_RUNNER_SOURCE_HASH_DEPTH must be skipped safely"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
