@@ -519,9 +519,9 @@ final class MgoRunnerServerTests: XCTestCase {
         // iPhone 6 / 6s / 7 / 8 / SE 2nd gen / SE 3rd gen (375x667pt @2x = 750x1334px)
         case "iPhone7,2", "iPhone8,1", "iPhone9,1", "iPhone9,3", "iPhone10,1", "iPhone10,4", "iPhone12,8", "iPhone14,6":
             return (375.0, 667.0, 2.0)
-        // iPhone 6 Plus / 6s Plus / 7 Plus / 8 Plus (414x736pt @3x)
+        // iPhone 6 Plus / 6s Plus / 7 Plus / 8 Plus (414x736pt logical, 1080x1920 physical @~2.6087x downsampled)
         case "iPhone7,1", "iPhone8,2", "iPhone9,2", "iPhone9,4", "iPhone10,2", "iPhone10,5":
-            return (414.0, 736.0, 3.0)
+            return (414.0, 736.0, 1080.0 / 414.0)
         // iPhone X / XS / 11 Pro / 12 mini / 13 mini (375x812pt @3x)
         case "iPhone10,3", "iPhone10,6", "iPhone11,2", "iPhone12,3", "iPhone13,1", "iPhone14,4":
             return (375.0, 812.0, 3.0)
@@ -839,6 +839,27 @@ final class MgoRunnerServerTests: XCTestCase {
         return identifier.isEmpty ? nil : identifier
     }
 
+    /// Returns `true` for physical Home-button iPhones (iPhone 1..8 Plus, SE 1/2/3) where bottom
+    /// edge swipe opens Control Center instead of App Switcher and `appswitch` uses double Home.
+    private static func isHomeButtonIPhone(_ productType: String?) -> Bool {
+        guard let pt = productType?.trimmingCharacters(in: .whitespacesAndNewlines), !pt.isEmpty else {
+            return false
+        }
+        switch pt {
+        case "iPhone10,1", "iPhone10,2", "iPhone10,4", "iPhone10,5", "iPhone12,8", "iPhone14,6":
+            return true
+        default:
+            if pt.hasPrefix("iPhone"),
+               let majorPart = pt.dropFirst("iPhone".count).split(separator: ",").first,
+               let major = Int(majorPart),
+               major <= 9
+            {
+                return true
+            }
+            return false
+        }
+    }
+
     /// Safely reads `UIScreen.main` display corner radius in logical points when supported.
     /// Returns `nil` when `0.0` (e.g. legacy 320x480 compatibility mode) so the host never
     /// overwrites accurate hardware `ProductType` corner radii with `[0, 0, 0, 0]`.
@@ -1008,6 +1029,11 @@ final class MgoRunnerServerTests: XCTestCase {
                 }
                 return jsonResponse(status: "200 OK", object: ["ok": true, "key": "back", "fast_synth": fast])
             case "appswitch", "app_switch", "appswitcher", "app_switcher", "recents", "recent", "recentapps", "recent_apps", "overview", "multitask":
+                if Self.isHomeButtonIPhone(Self.hardwareProductType()) {
+                    XCUIDevice.shared.press(.home)
+                    XCUIDevice.shared.press(.home)
+                    return jsonResponse(status: "200 OK", object: ["ok": true, "key": "appswitch", "method": "double_home"])
+                }
                 let m = screenMetrics()
                 let orient = currentInterfaceOrientation(frameWidth: nil, frameHeight: nil)
                 let startPt = CGPoint(x: m.widthPt * 0.50, y: max(1.0, m.heightPt - 2.0))

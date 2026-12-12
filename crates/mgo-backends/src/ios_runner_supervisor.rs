@@ -128,6 +128,24 @@ pub fn resolve_ios_runner_cache_dir() -> PathBuf {
     default_ios_runner_cache_dir(home.as_deref(), override_dir.as_deref())
 }
 
+/// Resolves an isolated per-UDID `-derivedDataPath` under `<cache_dir>/runs/<normalized_udid>`
+/// for `xcodebuild test-without-building` so multiple simultaneously plugged iPhones never collide
+/// on shared DerivedData `Logs/Test` locks while still sharing the prebuilt `.xctestrun` bundle.
+pub fn runner_session_derived_data_dir(cache_dir: &Path, udid: &str) -> PathBuf {
+    let norm = normalize_udid_local(udid);
+    let safe_key: String = norm
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(64)
+        .collect();
+    let leaf = if safe_key.is_empty() {
+        "default".to_string()
+    } else {
+        safe_key
+    };
+    cache_dir.join("runs").join(leaf)
+}
+
 /// Locates the newest device (`iphoneos`) `.xctestrun` manifest inside `<cache_dir>/Build/Products/`.
 ///
 /// Prefers physical `iphoneos` manifests over `iphonesimulator`, breaking ties by most recent mtime.
@@ -741,7 +759,23 @@ pub fn classify_xcodebuild_diagnostic(output: &str) -> (RunnerFailureKind, Strin
         );
     }
 
+    if (lower.contains("is busy:") && lower.contains("preparing"))
+        || (lower.contains("preparing") && lower.contains("for development"))
+        || lower.contains("making the device ready for development")
+    {
+        return (
+            RunnerFailureKind::Transient,
+            "iPhone is preparing for development in Xcode; retrying automatically".into(),
+        );
+    }
+
     if lower.contains("provisioning profile") && lower.contains("expired")
+        || lower.contains("a valid provisioning profile for this executable was not found")
+        || lower.contains("doesn't include the currently selected device")
+        || lower.contains("does not include the currently selected device")
+        || lower.contains("is not included in the provisioning profile")
+        || (lower.contains("unable to install")
+            && (lower.contains("provisioning") || lower.contains("code signature")))
         || lower.contains("failed to load the test bundle")
         || lower.contains("xctestrun")
             && (lower.contains("does not exist") || lower.contains("missing"))
@@ -749,7 +783,7 @@ pub fn classify_xcodebuild_diagnostic(output: &str) -> (RunnerFailureKind, Strin
     {
         return (
             RunnerFailureKind::NeedsRebuild,
-            "Cached iOS XCUITest runner bundle is stale or expired; rebuilding once".into(),
+            "Cached iOS XCUITest runner bundle is stale, expired, or missing this iPhone's provisioning profile; rebuilding once".into(),
         );
     }
 
@@ -1696,9 +1730,13 @@ async fn run_supervised_ios_runner(
         guard.phase = RunnerPhase::Launching;
     }
 
+    let session_dd = runner_session_derived_data_dir(&cache_dir, &udid);
+    let _ = tokio::fs::create_dir_all(&session_dd).await;
+
     info!(
         udid = %udid,
         xctestrun = %xctestrun_path.display(),
+        session_derived_data = %session_dd.display(),
         port = runner_port,
         "launching supervised Apple XCUITest runner via test-without-building"
     );
@@ -1710,7 +1748,7 @@ async fn run_supervised_ios_runner(
         .arg("-destination")
         .arg(format!("id={udid}"))
         .arg("-derivedDataPath")
-        .arg(&cache_dir)
+        .arg(&session_dd)
         .arg(format!("-only-testing:{IOS_RUNNER_ONLY_TESTING}"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2283,5 +2321,35 @@ mod tests {
             .map(|s| s.success())
             .unwrap_or(false);
         assert!(!alive, "supervised child pid {pid} leaked after stop_all()");
+    }
+
+    #[test]
+    fn per_udid_session_derived_data_isolates_concurrent_iphones_and_classifies_new_device_errors()
+    {
+        let base = Path::new("/tmp/mgo-ios-runner-dd");
+        let dd_a = runner_session_derived_data_dir(base, "00008101-000D0D9622B9003A");
+        let dd_b =
+            runner_session_derived_data_dir(base, "c0242e3e55435f344b5e933ce3dc67988e07d4e0");
+        assert_ne!(dd_a, dd_b);
+        assert!(dd_a.starts_with(base.join("runs")));
+        assert!(dd_b.starts_with(base.join("runs")));
+
+        // Swapping to a new iPhone whose UDID is not in the cached provisioning profile triggers NeedsRebuild.
+        let (kind, _) = classify_xcodebuild_diagnostic(
+            "Unable to install \"MgoHostApp\": A valid provisioning profile for this executable was not found.",
+        );
+        assert_eq!(kind, RunnerFailureKind::NeedsRebuild);
+
+        let (kind2, _) = classify_xcodebuild_diagnostic(
+            "error: Provisioning profile \"iOS Team Provisioning Profile\" doesn't include the currently selected device \"詹平的iPhone 8 Plus\".",
+        );
+        assert_eq!(kind2, RunnerFailureKind::NeedsRebuild);
+
+        // Xcode busy preparing symbols is classified as Transient with actionable diagnostic.
+        let (kind3, diag3) = classify_xcodebuild_diagnostic(
+            "xcodebuild: error: Device c0242e3e55435f344b5e933ce3dc67988e07d4e0 is busy: Preparing 詹平的iPhone 8 Plus for development (100% completed)",
+        );
+        assert_eq!(kind3, RunnerFailureKind::Transient);
+        assert!(diag3.contains("preparing for development"));
     }
 }
