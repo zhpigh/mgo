@@ -56,16 +56,20 @@ pub const PACKET_FLAG_KEY_FRAME: u64 = 1u64 << 61;
 //                                 [w:u16 BE][h:u16 BE][pressure:u16 BE][action_btn:i32 BE][buttons:i32 BE] (32B)
 // - TYPE_INJECT_SCROLL_EVENT (3): [type:u8][x:i32 BE][y:i32 BE][w:u16 BE][h:u16 BE]
 //                                 [hscroll:i16 BE fp][vscroll:i16 BE fp][buttons:i32 BE] (21B)
+// - TYPE_BACK_OR_SCREEN_ON   (4): [type:u8][action:u8] (2B; DOWN=0 wakes when screen off, else BACK)
 // - TYPE_GET_CLIPBOARD       (8): [type:u8][copy_key:u8] (2B)
 // - TYPE_SET_CLIPBOARD       (9): [type:u8][seq:u64 BE][paste:u8][len:u32 BE][utf8:len B]
 //                                 (server max 262_130B per CLIPBOARD_TEXT_MAX_LENGTH)
+// - TYPE_SET_DISPLAY_POWER  (10): [type:u8][on:u8] (2B; boolean 0=off/1=on -> POWER_MODE_OFF/NORMAL)
 // - TYPE_START_APP          (16): [type:u8][len:u8][utf8:len B]
 pub const CTRL_TYPE_INJECT_KEYCODE: u8 = 0;
 pub const CTRL_TYPE_INJECT_TEXT: u8 = 1;
 pub const CTRL_TYPE_INJECT_TOUCH_EVENT: u8 = 2;
 pub const CTRL_TYPE_INJECT_SCROLL_EVENT: u8 = 3;
+pub const CTRL_TYPE_BACK_OR_SCREEN_ON: u8 = 4;
 pub const CTRL_TYPE_GET_CLIPBOARD: u8 = 8;
 pub const CTRL_TYPE_SET_CLIPBOARD: u8 = 9;
+pub const CTRL_TYPE_SET_DISPLAY_POWER: u8 = 10;
 pub const CTRL_TYPE_START_APP: u8 = 16;
 
 /// Verified `ControlMessageReader.INJECT_TEXT_MAX_LENGTH` in scrcpy 5.0.1.
@@ -87,6 +91,11 @@ pub const AMOTION_EVENT_ACTION_MOVE: u8 = 2;
 pub const AKEY_EVENT_ACTION_DOWN: u8 = 0;
 pub const AKEY_EVENT_ACTION_UP: u8 = 1;
 pub const POINTER_ID_GENERIC_FINGER: i64 = -2;
+
+// Android KeyEvent power/wake keycodes
+pub const ANDROID_KEYCODE_POWER: u32 = 26;
+pub const ANDROID_KEYCODE_SLEEP: u32 = 223;
+pub const ANDROID_KEYCODE_WAKEUP: u32 = 224;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VideoHeaderPacket {
@@ -445,6 +454,27 @@ pub fn encode_get_clipboard(copy_key: u8) -> [u8; 2] {
     [CTRL_TYPE_GET_CLIPBOARD, copy_key]
 }
 
+/// Encodes `TYPE_BACK_OR_SCREEN_ON` (2 bytes) verified against scrcpy 5.0.1
+/// `ControlMessageReader.parseBackOrScreenOnEvent`: `[type=4:u8][action:u8]`.
+pub fn encode_back_or_screen_on(action: u8) -> [u8; 2] {
+    [CTRL_TYPE_BACK_OR_SCREEN_ON, action]
+}
+
+/// Encodes `TYPE_SET_DISPLAY_POWER` (2 bytes) verified against scrcpy 5.0.1
+/// `ControlMessageReader.parseSetDisplayPower`: `[type=10:u8][on:u8]` (`0` = off, `1` = on).
+pub fn encode_set_display_power(on: bool) -> [u8; 2] {
+    [CTRL_TYPE_SET_DISPLAY_POWER, u8::from(on)]
+}
+
+/// Builds the `(ACTION_DOWN, ACTION_UP)` scrcpy `TYPE_INJECT_KEYCODE` frame pair for
+/// idempotent Android wake (`KEYCODE_WAKEUP = 224`).
+pub fn encode_wakeup_keycode_pair() -> ([u8; 14], [u8; 14]) {
+    (
+        encode_inject_keycode(AKEY_EVENT_ACTION_DOWN, ANDROID_KEYCODE_WAKEUP, 0, 0),
+        encode_inject_keycode(AKEY_EVENT_ACTION_UP, ANDROID_KEYCODE_WAKEUP, 0, 0),
+    )
+}
+
 /// Encodes `TYPE_START_APP` (`1 + 1 + utf8.len()` bytes) per scrcpy 5.0.1.
 pub fn encode_start_app(app_name: &str) -> Result<Vec<u8>, String> {
     let bytes = app_name.as_bytes();
@@ -474,7 +504,7 @@ pub fn map_key_to_android_keycode(key: &str) -> u32 {
         "center" | "dpad_center" => 23,
         "volumeup" | "volume_up" | "vol_up" => 24,
         "volumedown" | "volume_down" | "vol_down" => 25,
-        "power" => 26,
+        "power" => ANDROID_KEYCODE_POWER,
         "tab" => 61,
         "space" => 62,
         "enter" | "return" => 66,
@@ -489,13 +519,89 @@ pub fn map_key_to_android_keycode(key: &str) -> u32 {
         "mute" | "volume_mute" | "volumemute" => 164,
         "recent" | "recents" | "recentapps" | "recent_apps" | "app_switch" | "appswitch"
         | "app_switcher" | "appswitcher" | "overview" | "multitask" => 187,
-        "sleep" => 223,
-        "wake" | "wakeup" | "wake_up" => 224,
+        "sleep" => ANDROID_KEYCODE_SLEEP,
+        "wake" | "wakeup" | "wake_up" => ANDROID_KEYCODE_WAKEUP,
         other => other
             .parse::<u32>()
             .ok()
             .filter(|&c| c > 0 && c <= i32::MAX as u32)
             .unwrap_or(0),
+    }
+}
+
+/// Parses `dumpsys power` / `dumpsys display` output to determine whether the Android screen
+/// is currently interactive/awake (`Some(true)`) or asleep/off/dozing/dreaming (`Some(false)`).
+///
+/// Supports both legacy Android 8.x (`mWakefulness=...`, `Display Power: state=ON|OFF`) and
+/// Android 12+ / OEM ROMs (e.g. ColorOS `mWakefulness=Asleep` where `Display Power:` prints a
+/// Java object reference, plus `dumpsys display` `mScreenState=ON|OFF|DOZE`).
+///
+/// Returns `None` when output is empty or unrecognized so callers fail safe instead of falsely
+/// assuming the screen is asleep.
+pub fn parse_android_screen_awake(output: &str) -> Option<bool> {
+    let mut display_power_state: Option<bool> = None;
+    let mut screen_state: Option<bool> = None;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("mWakefulness=").or_else(|| {
+            line.find("mWakefulness=")
+                .map(|i| &line[i + "mWakefulness=".len()..])
+        }) {
+            let token = val
+                .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if token.eq_ignore_ascii_case("awake") {
+                return Some(true);
+            }
+            if token.eq_ignore_ascii_case("asleep")
+                || token.eq_ignore_ascii_case("dozing")
+                || token.eq_ignore_ascii_case("dreaming")
+            {
+                return Some(false);
+            }
+        }
+        if display_power_state.is_none()
+            && let Some(idx) = line.find("Display Power: state=")
+        {
+            let token = line[idx + "Display Power: state=".len()..]
+                .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            display_power_state = parse_android_display_state_token(token);
+        }
+        if screen_state.is_none()
+            && let Some(idx) = line.find("mScreenState=")
+        {
+            let token = line[idx + "mScreenState=".len()..]
+                .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            screen_state = parse_android_display_state_token(token);
+        }
+    }
+
+    display_power_state.or(screen_state)
+}
+
+fn parse_android_display_state_token(token: &str) -> Option<bool> {
+    if token.eq_ignore_ascii_case("on") || token.eq_ignore_ascii_case("vr") {
+        Some(true)
+    } else if token.eq_ignore_ascii_case("off")
+        || token.eq_ignore_ascii_case("doze")
+        || token.eq_ignore_ascii_case("doze_suspend")
+        || token.eq_ignore_ascii_case("suspend")
+    {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -812,5 +918,131 @@ R5CW10ABCD             unauthorized usb:1-1 transport_id:2
         let [x1, y1, x2, y2] = scaled_nodes[0].bounds;
         assert_eq!((x1 + x2) / 2, 288);
         assert_eq!((y1 + y2) / 2, 640);
+    }
+
+    #[test]
+    fn encodes_scrcpy_501_wakeup_back_or_screen_on_and_set_display_power() {
+        let (down, up) = encode_wakeup_keycode_pair();
+        assert_eq!(down.len(), 14);
+        assert_eq!(up.len(), 14);
+        assert_eq!(down[0], CTRL_TYPE_INJECT_KEYCODE);
+        assert_eq!(down[1], AKEY_EVENT_ACTION_DOWN);
+        assert_eq!(
+            u32::from_be_bytes(down[2..6].try_into().unwrap()),
+            ANDROID_KEYCODE_WAKEUP
+        );
+        assert_eq!(up[0], CTRL_TYPE_INJECT_KEYCODE);
+        assert_eq!(up[1], AKEY_EVENT_ACTION_UP);
+        assert_eq!(
+            u32::from_be_bytes(up[2..6].try_into().unwrap()),
+            ANDROID_KEYCODE_WAKEUP
+        );
+
+        assert_eq!(
+            encode_back_or_screen_on(AKEY_EVENT_ACTION_DOWN),
+            [CTRL_TYPE_BACK_OR_SCREEN_ON, AKEY_EVENT_ACTION_DOWN]
+        );
+        assert_eq!(
+            encode_back_or_screen_on(AKEY_EVENT_ACTION_UP),
+            [CTRL_TYPE_BACK_OR_SCREEN_ON, AKEY_EVENT_ACTION_UP]
+        );
+        assert_eq!(
+            encode_set_display_power(true),
+            [CTRL_TYPE_SET_DISPLAY_POWER, 1]
+        );
+        assert_eq!(
+            encode_set_display_power(false),
+            [CTRL_TYPE_SET_DISPLAY_POWER, 0]
+        );
+
+        for alias in ["Wake", "WakeUp", "wake_up", "KEYCODE_WAKEUP", "224"] {
+            assert_eq!(
+                map_key_to_android_keycode(alias),
+                ANDROID_KEYCODE_WAKEUP,
+                "alias {alias} must map to KEYCODE_WAKEUP (224)"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_android_screen_awake_across_smartisan_android8_and_oppo_android12() {
+        // Real Smartisan OE106 (Android 8.1, SDK 27) awake & asleep outputs
+        let smartisan_awake = "\
+Power Manager State:
+  mDirty=0x0
+  mWakefulness=Awake
+  mWakefulnessChanging=false
+Display Power: state=ON
+";
+        assert_eq!(parse_android_screen_awake(smartisan_awake), Some(true));
+
+        let smartisan_asleep = "\
+Power Manager State:
+  mWakefulness=Asleep
+  mWakefulnessChanging=false
+Display Power: state=OFF
+";
+        assert_eq!(parse_android_screen_awake(smartisan_asleep), Some(false));
+
+        // Real OPPO PDYM20 (Android 12, SDK 31, ColorOS V12.1): Display Power prints Java object ref
+        let oppo_asleep = "\
+Power Manager State:
+  mWakefulness=Asleep
+  mWakefulnessChanging=false
+Display Power: com.android.server.power.PowerManagerService$1@32c9687
+";
+        assert_eq!(parse_android_screen_awake(oppo_asleep), Some(false));
+
+        let oppo_awake = "\
+Power Manager State:
+  mWakefulness=Awake
+Display Power: com.android.server.power.PowerManagerService$1@32c9687
+";
+        assert_eq!(parse_android_screen_awake(oppo_awake), Some(true));
+
+        // Dozing & Dreaming states must be treated as asleep so mirror click wakes cleanly
+        assert_eq!(
+            parse_android_screen_awake("  mWakefulness=Dozing\n"),
+            Some(false)
+        );
+        assert_eq!(
+            parse_android_screen_awake("  mWakefulness=Dreaming\n"),
+            Some(false)
+        );
+
+        // Fallback to Display Power: state=... and dumpsys display mScreenState=...
+        assert_eq!(
+            parse_android_screen_awake("Display Power: state=OFF\n"),
+            Some(false)
+        );
+        assert_eq!(
+            parse_android_screen_awake("Display Power: state=DOZE\n"),
+            Some(false)
+        );
+        assert_eq!(
+            parse_android_screen_awake("Display Power: state=ON\n"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_android_screen_awake("  mScreenState=OFF\n"),
+            Some(false)
+        );
+        assert_eq!(
+            parse_android_screen_awake("  mScreenState=DOZE_SUSPEND\n"),
+            Some(false)
+        );
+        assert_eq!(
+            parse_android_screen_awake("  mScreenState=ON\n"),
+            Some(true)
+        );
+
+        // Unrecognized / empty / mWakefulnessChanging-only output must return None (fail safe)
+        assert_eq!(parse_android_screen_awake(""), None);
+        assert_eq!(
+            parse_android_screen_awake(
+                "  mWakefulnessChanging=false\nDisplay Power: com.android.server.power.PowerManagerService$1@32c9687\n"
+            ),
+            None
+        );
     }
 }
