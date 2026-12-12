@@ -1492,12 +1492,13 @@ async fn run_device_worker(
             }
         };
 
-        // 2. Connect live mirror WebSocket (cancellable on shutdown).
+        // 2. Connect live mirror WebSocket (cancellable on shutdown; disable Nagle so live 60Hz
+        //    PointerMove/PointerUp frames are never coalesced into artificial velocity bursts).
         let ws_url = http_to_ws_url(&base_url, session_id);
         let ws_connect = tokio::select! {
             biased;
             _ = wait_for_cancel(&mut cancel_rx) => break,
-            res = tokio_tungstenite::connect_async(&ws_url) => res,
+            res = tokio_tungstenite::connect_async_with_config(&ws_url, None, true) => res,
         };
         let ws_stream = match ws_connect {
             Ok((stream, _)) => stream,

@@ -41,7 +41,7 @@ use crate::renderer::{GpuContext, OuterChromeRenderState, SurfaceRenderer};
 use mgo_core::{ControlOwner, HumanInputEvent, now_ms};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration as StdDuration, Instant};
 use tokio::time::Duration;
 use tracing::{error, info, warn};
@@ -79,129 +79,183 @@ pub const POINTER_MOVE_COALESCE_INTERVAL: StdDuration = StdDuration::from_millis
 /// reveal) before top-bar Close/Minimize/Pin/NavButton clicks become active, preventing blind
 /// accidental misfires when clicking the invisible idle 36pt top gutter.
 pub const HEADER_INTERACTIVE_MIN_ALPHA: f32 = 0.15;
-const TRACKPAD_TRIGGER_THRESHOLD_PT: f32 = 26.0;
-const TRACKPAD_END_MIN_PT: f32 = 12.0;
-const TRACKPAD_COOLDOWN_MS: u128 = 220;
-const TRACKPAD_SWIPE_STEPS: usize = 7;
-const TRACKPAD_SWIPE_STEP_MS: u64 = 14;
-const TRACKPAD_SWIPE_TAIL_MS: u64 = 10;
+/// Safety idle timeout for an active continuous scroll gesture whose `TouchPhase::Ended` was
+/// dropped by the OS, guaranteeing the virtual finger NEVER gets stuck down.
+pub const SCROLL_IDLE_SAFETY_TIMEOUT: StdDuration = StdDuration::from_millis(250);
+/// Coalescing debounce window for discrete notched physical mouse-wheel ticks so multi-notch
+/// spinning stays ONE smooth continuous drag with a settled zero-fling release.
+pub const WHEEL_DEBOUNCE_DURATION: StdDuration = StdDuration::from_millis(140);
+/// Minimum stationary pause at the target position before emitting `PointerUp` for a discrete
+/// physical mouse wheel so Android's `VelocityTracker` sees ~0 velocity (no violent accidental
+/// multi-page fling).
+pub const WHEEL_SETTLE_PAUSE: StdDuration = StdDuration::from_millis(55);
+/// Fraction of phone screen width/height scrolled per single discrete physical mouse-wheel notch
+/// (~10% per detent — predictable, smooth, never jumps multiple pages).
+pub const WHEEL_NOTCH_SCREEN_FRACTION: f64 = 0.10;
+/// Cap on a single discrete wheel tick's displacement (35% of screen dimension) so OS acceleration
+/// spikes cannot teleport across multiple screens.
+const WHEEL_SINGLE_TICK_MAX_FRACTION: f64 = 0.35;
+/// Minimum elapsed gap before flushing a buffered final `PointerMove` immediately ahead of
+/// `PointerUp` so Android's `VelocityTracker` captures the final position without 0ms dt spikes.
+const MIN_FINAL_MOVE_GAP: StdDuration = StdDuration::from_millis(2);
 
-const SCROLL_STATE_ACTIVE: u8 = 0;
-const SCROLL_STATE_FINISHED: u8 = 1;
-const SCROLL_STATE_CANCELLED: u8 = 2;
-
-fn pack_xy(x: i32, y: i32) -> u64 {
-    ((x as u32 as u64) << 32) | (y as u32 as u64)
-}
-
-fn unpack_xy(packed: u64) -> (i32, i32) {
-    (
-        (packed >> 32) as u32 as i32,
-        (packed & 0xFFFF_FFFF) as u32 as i32,
-    )
-}
-
-/// Race-free atomic handle for an in-flight async paced trackpad scroll swipe.
+/// Returns `true` iff AppKit's live `NSEvent` is a `ScrollWheel` event with a non-zero
+/// `momentumPhase` (macOS inertial glide after fingers leave the trackpad).
 ///
-/// Guarantees via `compare_exchange` that either the background swipe finishes naturally with its
-/// final `PointerUp` OR a preempting caller (`PhoneTouch`, overlapping scroll, window close) takes
-/// ownership synchronously — a cancelled scroll task can NEVER emit a delayed `PointerMove` or
-/// `PointerUp` on top of a new `PhoneTouch`!
-#[derive(Debug)]
-pub(crate) struct ActiveScrollHandle {
-    state: AtomicU8,
-    last_xy: AtomicU64,
-}
+/// Why this is critical: `winit 0.30` maps `NSEvent.momentumPhase == Began` directly onto
+/// `TouchPhase::Started` (giving momentum priority over `phase`), which otherwise starts a second
+/// synthetic gesture on every single flick and causes double-inertia multi-page jumps on Android
+/// and iOS. Because `winit` dispatches `WindowEvent::MouseWheel` synchronously from
+/// `-[WinitView scrollWheel:]`, `[NSApp currentEvent]` is the exact live `NSEvent`.
+#[cfg(target_os = "macos")]
+fn current_scroll_event_is_macos_momentum() -> bool {
+    use std::ffi::{c_char, c_void};
 
-impl ActiveScrollHandle {
-    pub(crate) fn new(start_x: i32, start_y: i32) -> Self {
-        Self {
-            state: AtomicU8::new(SCROLL_STATE_ACTIVE),
-            last_xy: AtomicU64::new(pack_xy(start_x, start_y)),
+    const NSEVENT_TYPE_SCROLL_WHEEL: usize = 22;
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *const c_void;
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        fn objc_msgSend();
+    }
+
+    type MsgSendPtr = unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void;
+    type MsgSendUsize = unsafe extern "C" fn(*const c_void, *const c_void) -> usize;
+
+    unsafe {
+        let send_ptr = std::mem::transmute::<*const (), MsgSendPtr>(objc_msgSend as *const ());
+        let send_usize = std::mem::transmute::<*const (), MsgSendUsize>(objc_msgSend as *const ());
+
+        let ns_app_cls = objc_getClass(c"NSApplication".as_ptr());
+        if ns_app_cls.is_null() {
+            return false;
         }
-    }
-
-    fn is_active(&self) -> bool {
-        self.state.load(Ordering::Acquire) == SCROLL_STATE_ACTIVE
-    }
-
-    pub(crate) fn is_done(&self) -> bool {
-        !self.is_active()
-    }
-
-    fn record_xy(&self, x: i32, y: i32) {
-        self.last_xy.store(pack_xy(x, y), Ordering::Release);
-    }
-
-    /// Atomically transitions `ACTIVE -> FINISHED`. Returns `true` iff this swipe has NOT been
-    /// preempted/cancelled and therefore owns emitting the final `PointerUp`.
-    fn try_finish(&self) -> bool {
-        self.state
-            .compare_exchange(
-                SCROLL_STATE_ACTIVE,
-                SCROLL_STATE_FINISHED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    /// Atomically transitions `ACTIVE -> CANCELLED` for synchronous preemption (e.g. `PhoneTouch`
-    /// or a new scroll gesture). Returns `Some((last_x, last_y))` iff the scroll was still active
-    /// (so the preemptor can immediately emit `PointerUp(last_x, last_y)` BEFORE its own
-    /// `PointerDown`), and guarantees the background task will emit ZERO further events.
-    pub(crate) fn cancel_for_takeover(&self) -> Option<(i32, i32)> {
-        self.state
-            .compare_exchange(
-                SCROLL_STATE_ACTIVE,
-                SCROLL_STATE_CANCELLED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .ok()
-            .map(|_| unpack_xy(self.last_xy.load(Ordering::Acquire)))
+        let app = send_ptr(ns_app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+        if app.is_null() {
+            return false;
+        }
+        let ev = send_ptr(app, sel_registerName(c"currentEvent".as_ptr()));
+        if ev.is_null() {
+            return false;
+        }
+        let ev_type = send_usize(ev, sel_registerName(c"type".as_ptr()));
+        if ev_type != NSEVENT_TYPE_SCROLL_WHEEL {
+            return false;
+        }
+        let momentum_phase = send_usize(ev, sel_registerName(c"momentumPhase".as_ptr()));
+        momentum_phase != 0
     }
 }
 
-/// Runs a smooth multi-step paced touch swipe (`PointerDown -> N eased PointerMoves -> PointerUp`)
-/// guarded by [`ActiveScrollHandle`] so cancellation/preemption can never emit delayed `PointerMove`
-/// or `PointerUp` events after a new `PhoneTouch` takes over.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_paced_trackpad_swipe<F>(
-    handle: Arc<ActiveScrollHandle>,
-    x1: i32,
-    y1: i32,
-    x2: i32,
-    y2: i32,
-    steps: Vec<(i32, i32)>,
-    step_delay: Duration,
-    tail_delay: Duration,
-    send: F,
-) where
-    F: Fn(HumanInputEvent) -> bool,
-{
-    if !handle.is_active() {
-        return;
-    }
-    if !send(HumanInputEvent::PointerDown { x: x1, y: y1 }) {
-        let _ = handle.try_finish();
-        return;
-    }
-    handle.record_xy(x1, y1);
+#[cfg(not(target_os = "macos"))]
+fn current_scroll_event_is_macos_momentum() -> bool {
+    false
+}
 
-    for (mx, my) in steps {
-        tokio::time::sleep(step_delay).await;
-        if !handle.is_active() {
-            return;
-        }
-        handle.record_xy(mx, my);
-        let _ = send(HumanInputEvent::PointerMove { x: mx, y: my });
-    }
+/// Converts a logical desktop trackpad scroll delta `(dx_logical, dy_logical)` in window points
+/// into exact **1:1** device-pixel displacement matching the mirror window's screen-rect scale
+/// (ZERO arbitrary amplification). Moving two fingers `100pt` on a `320pt` wide mirror window
+/// moves the virtual finger `100/320` of the phone screen width, matching direct dragging 1:1.
+pub(crate) fn trackpad_delta_to_device(
+    tile: &TileLayout,
+    dx_logical: f64,
+    dy_logical: f64,
+) -> (f64, f64) {
+    let max_x = tile.device_width.saturating_sub(1).max(1) as f64;
+    let max_y = tile.device_height.saturating_sub(1).max(1) as f64;
+    let scale_x = max_x / (tile.screen_rect.w.max(1.0) as f64);
+    let scale_y = max_y / (tile.screen_rect.h.max(1.0) as f64);
+    (dx_logical * scale_x, dy_logical * scale_y)
+}
 
-    tokio::time::sleep(tail_delay).await;
-    if handle.try_finish() {
-        let _ = send(HumanInputEvent::PointerUp { x: x2, y: y2 });
+/// Converts a discrete notched physical mouse-wheel tick `(line_x, line_y)` into a modest,
+/// bounded device-pixel displacement (`~10%` of phone screen width/height per detent).
+pub(crate) fn wheel_line_delta_to_device(
+    tile: &TileLayout,
+    line_x: f32,
+    line_y: f32,
+) -> (f64, f64) {
+    let w = tile.device_width.saturating_sub(1).max(1) as f64;
+    let h = tile.device_height.saturating_sub(1).max(1) as f64;
+    let max_dx = w * WHEEL_SINGLE_TICK_MAX_FRACTION;
+    let max_dy = h * WHEEL_SINGLE_TICK_MAX_FRACTION;
+    let dx = ((line_x as f64) * w * WHEEL_NOTCH_SCREEN_FRACTION).clamp(-max_dx, max_dx);
+    let dy = ((line_y as f64) * h * WHEEL_NOTCH_SCREEN_FRACTION).clamp(-max_dy, max_dy);
+    (dx, dy)
+}
+
+/// Computes an edge-safe starting touch anchor `(x0, y0)` in device pixels for a continuous
+/// scroll gesture initiated with initial displacement `(dx_dev, dy_dev)`:
+/// - Keeps the cross-axis anchored on the pointer so horizontal carousels / panes under the cursor
+///   are scrolled accurately.
+/// - Stays strictly inside Android/iOS system edge-gesture margins (`[12%, 88%]` X, `[10%, 90%]`
+///   Y) so trackpad scrolling never accidentally triggers Android edge-Back or Notification Shade.
+/// - Guarantees at least `65%` of screen width/height of travel room in the initial swipe
+///   direction even when the pointer happens to rest near the trailing bezel.
+pub(crate) fn compute_scroll_origin(
+    tile: &TileLayout,
+    cursor_lx: f32,
+    cursor_ly: f32,
+    dx_dev: f64,
+    dy_dev: f64,
+) -> (i32, i32) {
+    let max_x = tile.device_width.saturating_sub(1).max(1) as f64;
+    let max_y = tile.device_height.saturating_sub(1).max(1) as f64;
+    let (cur_x_i, cur_y_i) = map_logical_to_device(tile, cursor_lx, cursor_ly);
+    let cur_x = cur_x_i as f64;
+    let cur_y = cur_y_i as f64;
+
+    let min_x = max_x * 0.12;
+    let hi_x = max_x * 0.88;
+    let min_y = max_y * 0.10;
+    let hi_y = max_y * 0.90;
+
+    let (ox, oy) = if dx_dev.abs() >= dy_dev.abs() {
+        let oy = cur_y.clamp(min_y, hi_y);
+        let ox = if dx_dev < 0.0 {
+            cur_x.max(max_x * 0.65).clamp(min_x, hi_x)
+        } else if dx_dev > 0.0 {
+            cur_x.min(max_x * 0.35).clamp(min_x, hi_x)
+        } else {
+            cur_x.clamp(min_x, hi_x)
+        };
+        (ox, oy)
+    } else {
+        let ox = cur_x.clamp(min_x, hi_x);
+        let oy = if dy_dev < 0.0 {
+            cur_y.max(max_y * 0.65).clamp(min_y, hi_y)
+        } else if dy_dev > 0.0 {
+            cur_y.min(max_y * 0.35).clamp(min_y, hi_y)
+        } else {
+            cur_y.clamp(min_y, hi_y)
+        };
+        (ox, oy)
+    };
+
+    (ox.round() as i32, oy.round() as i32)
+}
+
+fn device_touch_bounds(tile: &TileLayout) -> (f64, f64, f64, f64) {
+    let max_x = tile.device_width.saturating_sub(1).max(1) as f64;
+    let max_y = tile.device_height.saturating_sub(1).max(1) as f64;
+    let bound_min_x = 1.0_f64.min(max_x);
+    let bound_max_x = (max_x - 1.0).max(bound_min_x);
+    let bound_min_y = 1.0_f64.min(max_y);
+    let bound_max_y = (max_y - 1.0).max(bound_min_y);
+    (bound_min_x, bound_max_x, bound_min_y, bound_max_y)
+}
+
+fn advance_wheel_position(cur_x: f64, cur_y: f64, target_x: f64, target_y: f64) -> (f64, f64) {
+    let rem_x = target_x - cur_x;
+    let rem_y = target_y - cur_y;
+    let dist = rem_x.hypot(rem_y);
+    if dist <= 4.0 {
+        return (target_x, target_y);
     }
+    let step = (dist * 0.38).max(2.0).min(dist);
+    let frac = step / dist;
+    (cur_x + rem_x * frac, cur_y + rem_y * frac)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -862,85 +916,576 @@ impl<W: Copy + Ord> MultiWindowCoordinator<W> {
     }
 }
 
+/// Continuous 1:1 scroll-to-touch gesture tracker for one independent phone window.
+///
+/// Supports both:
+/// - **Precise trackpad (`MouseScrollDelta::PixelDelta`)**: maps two-finger displacement 1:1 into
+///   phone screen pixels as ONE continuous finger contact (`PointerDown -> real-time PointerMoves
+///   -> PointerUp`) while strictly ignoring post-lift macOS `momentumPhase` inertia events so
+///   Android/iOS receives exact human distance, force, and velocity without double-inertia
+///   multi-screen jumps.
+/// - **Discrete physical mouse wheel (`MouseScrollDelta::LineDelta`)**: coalesces rapid wheel
+///   notches into ONE smooth eased drag (~10% screen per detent) with a brief settled pause before
+///   `PointerUp` so notched scrolling never fires violent accidental multi-page flings.
 #[derive(Debug, Default)]
-struct TrackpadSwipeState {
-    acc_dx: f32,
-    acc_dy: f32,
-    fired_in_gesture: bool,
-    last_event_at: Option<Instant>,
-    last_fired_at: Option<Instant>,
+pub(crate) struct ContinuousScrollState {
+    phase: ScrollPhaseInner,
 }
 
-impl TrackpadSwipeState {
-    fn reset(&mut self) {
-        self.acc_dx = 0.0;
-        self.acc_dy = 0.0;
-        self.fired_in_gesture = false;
-        self.last_event_at = None;
+#[derive(Debug, Default)]
+enum ScrollPhaseInner {
+    #[default]
+    Idle,
+    TrackpadArmed {
+        device_id: String,
+        pending_dx_dev: f64,
+        pending_dy_dev: f64,
+        last_event_at: Instant,
+    },
+    TrackpadDown {
+        device_id: String,
+        current_x: f64,
+        current_y: f64,
+        min_x: f64,
+        max_x: f64,
+        min_y: f64,
+        max_y: f64,
+        last_sent_x: i32,
+        last_sent_y: i32,
+        last_sent_at: Instant,
+        sent_any_move: bool,
+        pending_move: bool,
+        last_event_at: Instant,
+    },
+    MouseWheelDown {
+        device_id: String,
+        current_x: f64,
+        current_y: f64,
+        target_x: f64,
+        target_y: f64,
+        min_x: f64,
+        max_x: f64,
+        min_y: f64,
+        max_y: f64,
+        last_sent_x: i32,
+        last_sent_y: i32,
+        last_sent_at: Instant,
+        last_moved_at: Instant,
+        last_event_at: Instant,
+        release_at: Instant,
+    },
+}
+
+impl ContinuousScrollState {
+    #[cfg(test)]
+    pub(crate) fn is_pointer_down(&self) -> bool {
+        matches!(
+            self.phase,
+            ScrollPhaseInner::TrackpadDown { .. } | ScrollPhaseInner::MouseWheelDown { .. }
+        )
     }
 
-    /// Consumes a scroll delta event and returns `Some((dx, dy))` at most once per two-finger flick.
-    fn on_scroll(
-        &mut self,
-        dx: f32,
-        dy: f32,
-        phase: TouchPhase,
-        now: Instant,
-    ) -> Option<(f32, f32)> {
-        let gap_expired = self
-            .last_event_at
-            .is_some_and(|t| now.duration_since(t).as_millis() > TRACKPAD_COOLDOWN_MS);
-        if phase == TouchPhase::Started || gap_expired {
-            self.acc_dx = 0.0;
-            self.acc_dy = 0.0;
-            self.fired_in_gesture = false;
+    /// Cancels any active scroll gesture synchronously. If a virtual finger is currently down,
+    /// returns `Some((device_id, PointerUp))` so the caller can release it BEFORE starting a new
+    /// `PhoneTouch`, losing focus, or closing the window.
+    pub(crate) fn cancel(&mut self) -> Option<(String, HumanInputEvent)> {
+        match std::mem::take(&mut self.phase) {
+            ScrollPhaseInner::TrackpadDown {
+                device_id,
+                current_x,
+                current_y,
+                ..
+            }
+            | ScrollPhaseInner::MouseWheelDown {
+                device_id,
+                current_x,
+                current_y,
+                ..
+            } => Some((
+                device_id,
+                HumanInputEvent::PointerUp {
+                    x: current_x.round() as i32,
+                    y: current_y.round() as i32,
+                },
+            )),
+            ScrollPhaseInner::Idle | ScrollPhaseInner::TrackpadArmed { .. } => None,
         }
-        self.last_event_at = Some(now);
+    }
 
-        match phase {
-            TouchPhase::Started | TouchPhase::Moved => {
-                if self.fired_in_gesture {
-                    return None;
-                }
-                if self
-                    .last_fired_at
-                    .is_some_and(|t| now.duration_since(t).as_millis() < TRACKPAD_COOLDOWN_MS)
-                {
-                    return None;
-                }
-                self.acc_dx += dx;
-                self.acc_dy += dy;
-                if self.acc_dx.hypot(self.acc_dy) >= TRACKPAD_TRIGGER_THRESHOLD_PT {
-                    let out = (self.acc_dx, self.acc_dy);
-                    self.fired_in_gesture = true;
-                    self.last_fired_at = Some(now);
-                    self.acc_dx = 0.0;
-                    self.acc_dy = 0.0;
-                    return Some(out);
-                }
-                None
+    /// Earliest `Instant` at which `tick()` has work to do (60Hz move flush, smooth wheel ease
+    /// step, settled wheel release, or 250ms stuck-finger safety timeout).
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        match &self.phase {
+            ScrollPhaseInner::Idle => None,
+            ScrollPhaseInner::TrackpadArmed { last_event_at, .. } => {
+                Some(*last_event_at + SCROLL_IDLE_SAFETY_TIMEOUT)
             }
-            TouchPhase::Ended => {
-                let out = if !self.fired_in_gesture
-                    && self.acc_dx.hypot(self.acc_dy) >= TRACKPAD_END_MIN_PT
-                    && self
-                        .last_fired_at
-                        .is_none_or(|t| now.duration_since(t).as_millis() >= TRACKPAD_COOLDOWN_MS)
-                {
-                    self.last_fired_at = Some(now);
-                    Some((self.acc_dx, self.acc_dy))
+            ScrollPhaseInner::TrackpadDown {
+                last_sent_at,
+                pending_move,
+                last_event_at,
+                ..
+            } => {
+                let safety = *last_event_at + SCROLL_IDLE_SAFETY_TIMEOUT;
+                if *pending_move {
+                    Some((*last_sent_at + POINTER_MOVE_COALESCE_INTERVAL).min(safety))
                 } else {
-                    None
-                };
-                self.acc_dx = 0.0;
-                self.acc_dy = 0.0;
-                self.fired_in_gesture = false;
-                out
+                    Some(safety)
+                }
             }
-            TouchPhase::Cancelled => {
-                self.reset();
-                None
+            ScrollPhaseInner::MouseWheelDown {
+                current_x,
+                current_y,
+                target_x,
+                target_y,
+                last_sent_at,
+                last_moved_at,
+                release_at,
+                ..
+            } => {
+                if (*current_x - *target_x).hypot(*current_y - *target_y) > 0.5 {
+                    Some(*last_sent_at + POINTER_MOVE_COALESCE_INTERVAL)
+                } else {
+                    Some((*release_at).max(*last_moved_at + WHEEL_SETTLE_PAUSE))
+                }
             }
+        }
+    }
+
+    /// Advances scheduled coalesced moves, discrete mouse-wheel easing steps, settled wheel
+    /// releases, and the 250ms idle safety timeout.
+    pub(crate) fn tick(&mut self, now: Instant) -> Vec<(String, HumanInputEvent)> {
+        let mut out = Vec::new();
+        match &mut self.phase {
+            ScrollPhaseInner::Idle => {}
+            ScrollPhaseInner::TrackpadArmed { last_event_at, .. } => {
+                if now.saturating_duration_since(*last_event_at) >= SCROLL_IDLE_SAFETY_TIMEOUT {
+                    self.phase = ScrollPhaseInner::Idle;
+                }
+            }
+            ScrollPhaseInner::TrackpadDown {
+                device_id,
+                current_x,
+                current_y,
+                last_sent_x,
+                last_sent_y,
+                last_sent_at,
+                sent_any_move,
+                pending_move,
+                last_event_at,
+                ..
+            } => {
+                let cx = current_x.round() as i32;
+                let cy = current_y.round() as i32;
+                if now.saturating_duration_since(*last_event_at) >= SCROLL_IDLE_SAFETY_TIMEOUT {
+                    let dev = device_id.clone();
+                    if (*pending_move || (cx, cy) != (*last_sent_x, *last_sent_y))
+                        && (!*sent_any_move
+                            || now.saturating_duration_since(*last_sent_at) >= MIN_FINAL_MOVE_GAP)
+                    {
+                        out.push((dev.clone(), HumanInputEvent::PointerMove { x: cx, y: cy }));
+                    }
+                    out.push((dev, HumanInputEvent::PointerUp { x: cx, y: cy }));
+                    self.phase = ScrollPhaseInner::Idle;
+                } else if *pending_move
+                    && now.saturating_duration_since(*last_sent_at)
+                        >= POINTER_MOVE_COALESCE_INTERVAL
+                {
+                    *pending_move = false;
+                    if (cx, cy) != (*last_sent_x, *last_sent_y) {
+                        *last_sent_x = cx;
+                        *last_sent_y = cy;
+                        *last_sent_at = now;
+                        *sent_any_move = true;
+                        out.push((
+                            device_id.clone(),
+                            HumanInputEvent::PointerMove { x: cx, y: cy },
+                        ));
+                    }
+                }
+            }
+            ScrollPhaseInner::MouseWheelDown {
+                device_id,
+                current_x,
+                current_y,
+                target_x,
+                target_y,
+                last_sent_x,
+                last_sent_y,
+                last_sent_at,
+                last_moved_at,
+                last_event_at,
+                release_at,
+                ..
+            } => {
+                let dist = (*current_x - *target_x).hypot(*current_y - *target_y);
+                if dist > 0.5 {
+                    if now.saturating_duration_since(*last_sent_at)
+                        >= POINTER_MOVE_COALESCE_INTERVAL
+                    {
+                        let (nx, ny) =
+                            advance_wheel_position(*current_x, *current_y, *target_x, *target_y);
+                        *current_x = nx;
+                        *current_y = ny;
+                        let cx = nx.round() as i32;
+                        let cy = ny.round() as i32;
+                        *last_sent_at = now;
+                        if (cx, cy) != (*last_sent_x, *last_sent_y) {
+                            *last_sent_x = cx;
+                            *last_sent_y = cy;
+                            *last_moved_at = now;
+                            out.push((
+                                device_id.clone(),
+                                HumanInputEvent::PointerMove { x: cx, y: cy },
+                            ));
+                        }
+                    }
+                } else {
+                    let settled = now >= *release_at
+                        && now.saturating_duration_since(*last_moved_at) >= WHEEL_SETTLE_PAUSE;
+                    let timed_out = now.saturating_duration_since(*last_event_at)
+                        >= SCROLL_IDLE_SAFETY_TIMEOUT * 2;
+                    if settled || timed_out {
+                        let dev = device_id.clone();
+                        let cx = current_x.round() as i32;
+                        let cy = current_y.round() as i32;
+                        out.push((dev, HumanInputEvent::PointerUp { x: cx, y: cy }));
+                        self.phase = ScrollPhaseInner::Idle;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Processes a `winit` `MouseWheel` event into ordered touch events (`PointerDown`,
+    /// `PointerMove`, `PointerUp`). Pure & deterministic for unit testing.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_wheel_event(
+        &mut self,
+        tile: &TileLayout,
+        cursor_lx: f32,
+        cursor_ly: f32,
+        delta: MouseScrollDelta,
+        scale_factor: f64,
+        phase: TouchPhase,
+        is_macos_momentum: bool,
+        now: Instant,
+    ) -> Vec<(String, HumanInputEvent)> {
+        let mut out = Vec::new();
+        let sf = sanitize_scale_factor(scale_factor);
+
+        match delta {
+            MouseScrollDelta::PixelDelta(pos) => {
+                if !pos.x.is_finite() || !pos.y.is_finite() {
+                    return out;
+                }
+                if is_macos_momentum {
+                    // macOS inertial momentum after fingers lift: NEVER start or advance a touch
+                    // gesture (prevents double-inertia multi-screen jumps). If a live trackpad
+                    // touch somehow missed its `Ended` event, cleanly release it now.
+                    if matches!(self.phase, ScrollPhaseInner::TrackpadDown { .. })
+                        && let Some(up) = self.cancel()
+                    {
+                        out.push(up);
+                    } else if matches!(self.phase, ScrollPhaseInner::TrackpadArmed { .. }) {
+                        self.phase = ScrollPhaseInner::Idle;
+                    }
+                    return out;
+                }
+
+                let (dx_dev, dy_dev) = trackpad_delta_to_device(tile, pos.x / sf, pos.y / sf);
+                match phase {
+                    TouchPhase::Started => {
+                        let same_armed = matches!(
+                            &self.phase,
+                            ScrollPhaseInner::TrackpadArmed { device_id, .. }
+                                if device_id == &tile.device_id
+                        );
+                        if !same_armed {
+                            if let Some(up) = self.cancel() {
+                                out.push(up);
+                            }
+                            self.phase = ScrollPhaseInner::TrackpadArmed {
+                                device_id: tile.device_id.clone(),
+                                pending_dx_dev: 0.0,
+                                pending_dy_dev: 0.0,
+                                last_event_at: now,
+                            };
+                        }
+                        if dx_dev != 0.0 || dy_dev != 0.0 {
+                            self.apply_trackpad_motion(
+                                tile, cursor_lx, cursor_ly, dx_dev, dy_dev, now, &mut out,
+                            );
+                        }
+                    }
+                    TouchPhase::Moved => {
+                        // Only advance an active (`Armed` or `Down`) trackpad gesture on the same
+                        // device — strictly ignores post-`Ended` momentum `Moved` events on all OSes.
+                        let matches_active = matches!(
+                            &self.phase,
+                            ScrollPhaseInner::TrackpadArmed { device_id, .. }
+                            | ScrollPhaseInner::TrackpadDown { device_id, .. }
+                                if device_id == &tile.device_id
+                        );
+                        if matches_active {
+                            self.apply_trackpad_motion(
+                                tile, cursor_lx, cursor_ly, dx_dev, dy_dev, now, &mut out,
+                            );
+                        }
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        if matches!(self.phase, ScrollPhaseInner::MouseWheelDown { .. }) {
+                            return out;
+                        }
+                        match std::mem::take(&mut self.phase) {
+                            ScrollPhaseInner::TrackpadDown {
+                                device_id,
+                                mut current_x,
+                                mut current_y,
+                                min_x,
+                                max_x,
+                                min_y,
+                                max_y,
+                                last_sent_x,
+                                last_sent_y,
+                                last_sent_at,
+                                sent_any_move,
+                                mut pending_move,
+                                ..
+                            } => {
+                                if phase == TouchPhase::Ended && (dx_dev != 0.0 || dy_dev != 0.0) {
+                                    current_x = (current_x + dx_dev).clamp(min_x, max_x);
+                                    current_y = (current_y + dy_dev).clamp(min_y, max_y);
+                                    if (current_x.round() as i32, current_y.round() as i32)
+                                        != (last_sent_x, last_sent_y)
+                                    {
+                                        pending_move = true;
+                                    }
+                                }
+                                let cx = current_x.round() as i32;
+                                let cy = current_y.round() as i32;
+                                if (pending_move || (cx, cy) != (last_sent_x, last_sent_y))
+                                    && (!sent_any_move
+                                        || now.saturating_duration_since(last_sent_at)
+                                            >= MIN_FINAL_MOVE_GAP)
+                                {
+                                    out.push((
+                                        device_id.clone(),
+                                        HumanInputEvent::PointerMove { x: cx, y: cy },
+                                    ));
+                                }
+                                out.push((device_id, HumanInputEvent::PointerUp { x: cx, y: cy }));
+                            }
+                            ScrollPhaseInner::Idle
+                            | ScrollPhaseInner::TrackpadArmed { .. }
+                            | ScrollPhaseInner::MouseWheelDown { .. } => {}
+                        }
+                    }
+                }
+            }
+            MouseScrollDelta::LineDelta(lx, ly) => {
+                if is_macos_momentum || !lx.is_finite() || !ly.is_finite() {
+                    return out;
+                }
+                let (dx_dev, dy_dev) = wheel_line_delta_to_device(tile, lx, ly);
+                if dx_dev.hypot(dy_dev) < 1.0 {
+                    return out;
+                }
+                let same_wheel = matches!(
+                    &self.phase,
+                    ScrollPhaseInner::MouseWheelDown { device_id, .. }
+                        if device_id == &tile.device_id
+                );
+                if same_wheel {
+                    if let ScrollPhaseInner::MouseWheelDown {
+                        device_id,
+                        current_x,
+                        current_y,
+                        target_x,
+                        target_y,
+                        min_x,
+                        max_x,
+                        min_y,
+                        max_y,
+                        last_sent_x,
+                        last_sent_y,
+                        last_sent_at,
+                        last_moved_at,
+                        last_event_at,
+                        release_at,
+                    } = &mut self.phase
+                    {
+                        *target_x = (*target_x + dx_dev).clamp(*min_x, *max_x);
+                        *target_y = (*target_y + dy_dev).clamp(*min_y, *max_y);
+                        *last_event_at = now;
+                        *release_at = now + WHEEL_DEBOUNCE_DURATION;
+                        if now.saturating_duration_since(*last_sent_at)
+                            >= POINTER_MOVE_COALESCE_INTERVAL
+                        {
+                            let (nx, ny) = advance_wheel_position(
+                                *current_x, *current_y, *target_x, *target_y,
+                            );
+                            *current_x = nx;
+                            *current_y = ny;
+                            let cx = nx.round() as i32;
+                            let cy = ny.round() as i32;
+                            *last_sent_at = now;
+                            if (cx, cy) != (*last_sent_x, *last_sent_y) {
+                                *last_sent_x = cx;
+                                *last_sent_y = cy;
+                                *last_moved_at = now;
+                                out.push((
+                                    device_id.clone(),
+                                    HumanInputEvent::PointerMove { x: cx, y: cy },
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    if let Some(up) = self.cancel() {
+                        out.push(up);
+                    }
+                    let (ox, oy) =
+                        compute_scroll_origin(tile, cursor_lx, cursor_ly, dx_dev, dy_dev);
+                    let (min_x, max_x, min_y, max_y) = device_touch_bounds(tile);
+                    let target_x = (ox as f64 + dx_dev).clamp(min_x, max_x);
+                    let target_y = (oy as f64 + dy_dev).clamp(min_y, max_y);
+                    out.push((
+                        tile.device_id.clone(),
+                        HumanInputEvent::PointerDown { x: ox, y: oy },
+                    ));
+                    let (nx, ny) = advance_wheel_position(ox as f64, oy as f64, target_x, target_y);
+                    let cx = nx.round() as i32;
+                    let cy = ny.round() as i32;
+                    let (last_sent_x, last_sent_y) = if (cx, cy) != (ox, oy) {
+                        out.push((
+                            tile.device_id.clone(),
+                            HumanInputEvent::PointerMove { x: cx, y: cy },
+                        ));
+                        (cx, cy)
+                    } else {
+                        (ox, oy)
+                    };
+                    self.phase = ScrollPhaseInner::MouseWheelDown {
+                        device_id: tile.device_id.clone(),
+                        current_x: nx,
+                        current_y: ny,
+                        target_x,
+                        target_y,
+                        min_x,
+                        max_x,
+                        min_y,
+                        max_y,
+                        last_sent_x,
+                        last_sent_y,
+                        last_sent_at: now,
+                        last_moved_at: now,
+                        last_event_at: now,
+                        release_at: now + WHEEL_DEBOUNCE_DURATION,
+                    };
+                }
+            }
+        }
+
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_trackpad_motion(
+        &mut self,
+        tile: &TileLayout,
+        cursor_lx: f32,
+        cursor_ly: f32,
+        dx_dev: f64,
+        dy_dev: f64,
+        now: Instant,
+        out: &mut Vec<(String, HumanInputEvent)>,
+    ) {
+        match &mut self.phase {
+            ScrollPhaseInner::TrackpadArmed {
+                device_id,
+                pending_dx_dev,
+                pending_dy_dev,
+                last_event_at,
+            } => {
+                *pending_dx_dev += dx_dev;
+                *pending_dy_dev += dy_dev;
+                *last_event_at = now;
+                if pending_dx_dev.hypot(*pending_dy_dev) >= 1.0 {
+                    let total_dx = *pending_dx_dev;
+                    let total_dy = *pending_dy_dev;
+                    let dev = device_id.clone();
+                    let (ox, oy) =
+                        compute_scroll_origin(tile, cursor_lx, cursor_ly, total_dx, total_dy);
+                    let (min_x, max_x, min_y, max_y) = device_touch_bounds(tile);
+                    let cur_x = (ox as f64 + total_dx).clamp(min_x, max_x);
+                    let cur_y = (oy as f64 + total_dy).clamp(min_y, max_y);
+                    let cx = cur_x.round() as i32;
+                    let cy = cur_y.round() as i32;
+                    out.push((dev.clone(), HumanInputEvent::PointerDown { x: ox, y: oy }));
+                    let (last_sent_x, last_sent_y, sent_any_move) = if (cx, cy) != (ox, oy) {
+                        out.push((dev.clone(), HumanInputEvent::PointerMove { x: cx, y: cy }));
+                        (cx, cy, true)
+                    } else {
+                        (ox, oy, false)
+                    };
+                    self.phase = ScrollPhaseInner::TrackpadDown {
+                        device_id: dev,
+                        current_x: cur_x,
+                        current_y: cur_y,
+                        min_x,
+                        max_x,
+                        min_y,
+                        max_y,
+                        last_sent_x,
+                        last_sent_y,
+                        last_sent_at: now,
+                        sent_any_move,
+                        pending_move: false,
+                        last_event_at: now,
+                    };
+                }
+            }
+            ScrollPhaseInner::TrackpadDown {
+                device_id,
+                current_x,
+                current_y,
+                min_x,
+                max_x,
+                min_y,
+                max_y,
+                last_sent_x,
+                last_sent_y,
+                last_sent_at,
+                sent_any_move,
+                pending_move,
+                last_event_at,
+            } => {
+                *current_x = (*current_x + dx_dev).clamp(*min_x, *max_x);
+                *current_y = (*current_y + dy_dev).clamp(*min_y, *max_y);
+                *last_event_at = now;
+                let cx = current_x.round() as i32;
+                let cy = current_y.round() as i32;
+                if (cx, cy) != (*last_sent_x, *last_sent_y) {
+                    if now.saturating_duration_since(*last_sent_at)
+                        >= POINTER_MOVE_COALESCE_INTERVAL
+                    {
+                        *last_sent_x = cx;
+                        *last_sent_y = cy;
+                        *last_sent_at = now;
+                        *sent_any_move = true;
+                        *pending_move = false;
+                        out.push((
+                            device_id.clone(),
+                            HumanInputEvent::PointerMove { x: cx, y: cy },
+                        ));
+                    } else {
+                        *pending_move = true;
+                    }
+                }
+            }
+            ScrollPhaseInner::Idle | ScrollPhaseInner::MouseWheelDown { .. } => {}
         }
     }
 }
@@ -977,7 +1522,7 @@ pub struct InteractionState {
     has_active_approval: bool,
     is_ai_busy: bool,
     ime_composing: bool,
-    trackpad: TrackpadSwipeState,
+    scroll: ContinuousScrollState,
     modifiers: Modifiers,
 }
 
@@ -1003,7 +1548,7 @@ impl Default for InteractionState {
             has_active_approval: false,
             is_ai_busy: false,
             ime_composing: false,
-            trackpad: TrackpadSwipeState::default(),
+            scroll: ContinuousScrollState::default(),
             modifiers: Modifiers::default(),
         }
     }
@@ -1074,7 +1619,8 @@ impl InteractionState {
     }
 
     /// Earliest `Instant` when a transient interaction timer on THIS window expires
-    /// (nav-button press flash or pending coalesced `PointerMove` flush).
+    /// (nav-button press flash, pending coalesced drag `PointerMove` flush, or active continuous
+    /// trackpad/wheel timer).
     pub fn next_timer_deadline(&self) -> Option<Instant> {
         let nav_deadline = self.pressed_nav_button.map(|(_, exp)| exp);
         let move_deadline = if self.dragging && self.pending_move.is_some() {
@@ -1083,10 +1629,81 @@ impl InteractionState {
         } else {
             None
         };
-        match (nav_deadline, move_deadline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        let scroll_deadline = self.scroll.next_deadline();
+        [nav_deadline, move_deadline, scroll_deadline]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// Cancels any active continuous scroll/wheel touch synchronously, returning `Some((device_id,
+    /// PointerUp))` if a virtual finger was physically down so it is released BEFORE a new
+    /// `PhoneTouch`, focus loss, cursor exit, or window close.
+    pub(crate) fn cancel_active_scroll(&mut self) -> Option<(String, HumanInputEvent)> {
+        self.scroll.cancel()
+    }
+
+    /// Processes a continuous trackpad or discrete mouse-wheel scroll event while not dragging.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_wheel_scroll(
+        &mut self,
+        tile: &TileLayout,
+        cursor_lx: f32,
+        cursor_ly: f32,
+        delta: MouseScrollDelta,
+        scale_factor: f64,
+        phase: TouchPhase,
+        is_macos_momentum: bool,
+        now: Instant,
+    ) -> Vec<(String, HumanInputEvent)> {
+        if self.dragging {
+            return Vec::new();
         }
+        self.scroll.on_wheel_event(
+            tile,
+            cursor_lx,
+            cursor_ly,
+            delta,
+            scale_factor,
+            phase,
+            is_macos_momentum,
+            now,
+        )
+    }
+
+    /// Advances scheduled continuous scroll timers (60Hz trackpad coalesced flush, smooth wheel
+    /// easing steps, settled wheel release, and 250ms stuck-finger safety timeout).
+    pub(crate) fn tick_scroll(&mut self, now: Instant) -> Vec<(String, HumanInputEvent)> {
+        self.scroll.tick(now)
+    }
+
+    /// Finalizes an active left-button touch drag at `(dx, dy)`, returning an optional final
+    /// `PointerMove` (when the cursor moved >= 2px since the last sent move and >= 2ms elapsed so
+    /// fast flicks are never dropped and Android's `VelocityTracker` never sees a 0ms dt spike)
+    /// plus `true` iff `PointerUp` must be emitted.
+    pub fn finish_drag(&mut self, dx: i32, dy: i32, now: Instant) -> (Option<(i32, i32)>, bool) {
+        if !self.dragging {
+            self.last_sent_move = None;
+            self.last_sent_move_at = None;
+            self.pending_move = None;
+            return (None, false);
+        }
+        self.dragging = false;
+        let moved_enough = self
+            .last_sent_move
+            .is_none_or(|(px, py)| (px - dx).abs() + (py - dy).abs() >= 2);
+        let gap_safe = self
+            .last_sent_move_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= MIN_FINAL_MOVE_GAP);
+        let final_move = if moved_enough && gap_safe {
+            Some((dx, dy))
+        } else {
+            None
+        };
+        self.last_sent_move = None;
+        self.last_sent_move_at = None;
+        self.pending_move = None;
+        (final_move, true)
     }
 
     /// Marks window focus & pointer-inside state on an incoming left mouse press so an unfocused
@@ -1171,7 +1788,7 @@ impl InteractionState {
         self.has_active_approval = false;
         self.is_ai_busy = false;
         self.ime_composing = false;
-        self.trackpad.reset();
+        let _ = self.scroll.cancel();
         self.hover_chrome.reset_hidden(now);
         self.hovering_traffic_lights = false;
         self.hovered_nav_button = None;
@@ -1310,6 +1927,7 @@ impl InteractionState {
     ) -> (Option<(String, HumanInputEvent)>, bool, CursorSyncEffects) {
         let pointer_up = if self.dragging {
             self.dragging = false;
+            let _ = self.scroll.cancel();
             tile.map(|t| {
                 let (lx, ly) = physical_to_logical(cursor_phys.0, cursor_phys.1, scale_factor);
                 let (dx, dy) = map_logical_to_device(t, lx, ly);
@@ -1319,7 +1937,7 @@ impl InteractionState {
                 )
             })
         } else {
-            None
+            self.scroll.cancel()
         };
         self.last_sent_move = None;
         self.last_sent_move_at = None;
@@ -1335,7 +1953,6 @@ impl InteractionState {
         self.pressed_nav_button = None;
         self.modifiers = Modifiers::default();
         self.ime_composing = false;
-        self.trackpad.reset();
         self.window_focused = false;
         self.cursor_inside_window = false;
         let effects =
@@ -1351,7 +1968,7 @@ impl InteractionState {
         now: Instant,
     ) -> (bool, CursorSyncEffects) {
         self.cursor_inside_window = false;
-        self.trackpad.reset();
+        let _ = self.scroll.cancel();
         let had_hover = self.hover_chrome.set_target(false, now)
             || self.hover_chrome.alpha() > 0.001
             || self.hover_chrome.is_animating()
@@ -1378,7 +1995,7 @@ impl InteractionState {
         self.hovered_nav_button = None;
         self.pressed_nav_button = None;
         self.ime_composing = false;
-        self.trackpad.reset();
+        let _ = self.scroll.cancel();
         self.apply_resolved_cursor(ResolvedCursorTarget::os(CursorState::Outside), cursor_phys)
     }
 
@@ -1440,65 +2057,10 @@ impl InteractionState {
             self.pending_move = None;
             self.has_active_approval = false;
             self.is_ai_busy = false;
-            self.trackpad.reset();
+            let _ = self.scroll.cancel();
             self.apply_resolved_cursor(ResolvedCursorTarget::os(CursorState::Outside), cursor_phys)
         }
     }
-}
-
-/// Converts a trackpad scroll vector `(dx, dy)` into device-pixel swipe endpoints `(x1, y1, x2, y2)`
-/// aligned to the dominant axis for crisp iOS SpringBoard horizontal paging and vertical scrolling.
-fn compute_trackpad_swipe_points(
-    tile: &TileLayout,
-    cursor_lx: f32,
-    cursor_ly: f32,
-    dx: f32,
-    dy: f32,
-) -> (i32, i32, i32, i32) {
-    let w = tile.device_width.max(2) as f32;
-    let h = tile.device_height.max(2) as f32;
-    let (cur_x, cur_y) = map_logical_to_device(tile, cursor_lx, cursor_ly);
-
-    if dx.abs() >= dy.abs() {
-        let y = (cur_y as f32).clamp(h * 0.22, h * 0.78).round() as i32;
-        if dx < 0.0 {
-            ((w * 0.72).round() as i32, y, (w * 0.28).round() as i32, y)
-        } else {
-            ((w * 0.28).round() as i32, y, (w * 0.72).round() as i32, y)
-        }
-    } else {
-        let x = (cur_x as f32).clamp(w * 0.20, w * 0.80).round() as i32;
-        if dy < 0.0 {
-            (x, (h * 0.72).round() as i32, x, (h * 0.28).round() as i32)
-        } else {
-            (x, (h * 0.28).round() as i32, x, (h * 0.72).round() as i32)
-        }
-    }
-}
-
-/// Computes smooth ease-out intermediate `PointerMove` coordinates between `(x1, y1)` and
-/// `(x2, y2)` so trackpad two-finger scrolls inject realistic multi-step touch swipes instead of
-/// 0ms Down->Up teleports.
-pub fn compute_trackpad_swipe_steps(
-    x1: i32,
-    y1: i32,
-    x2: i32,
-    y2: i32,
-    steps: usize,
-) -> Vec<(i32, i32)> {
-    let n = steps.clamp(2, 16);
-    let mut out = Vec::with_capacity(n);
-    let dx = (x2 - x1) as f32;
-    let dy = (y2 - y1) as f32;
-    for i in 1..=n {
-        let t = (i as f32) / (n as f32);
-        // Smooth ease-out quadratic deceleration matching natural human finger scroll physics.
-        let eased = 1.0 - (1.0 - t) * (1.0 - t);
-        let px = (x1 as f32 + dx * eased).round() as i32;
-        let py = (y1 as f32 + dy * eased).round() as i32;
-        out.push((px, py));
-    }
-    out
 }
 
 /// Sanitizes committed IME text (Chinese/Japanese/Korean/emoji/Latin) for forwarding via
@@ -1549,7 +2111,6 @@ pub fn run_native_window(rt: tokio::runtime::Handle, cfg: DesktopAppConfig) -> R
         title: resolve_window_title(&cfg.window_title),
         window_order: Vec::new(),
         user_dismissed_devices: HashSet::new(),
-        active_scroll_cancels: HashMap::new(),
         cleaned_up: false,
     };
 
@@ -1773,7 +2334,6 @@ struct MirrorApp {
     title: String,
     window_order: Vec<WindowId>,
     user_dismissed_devices: HashSet<String>,
-    active_scroll_cancels: HashMap<String, Arc<ActiveScrollHandle>>,
     cleaned_up: bool,
 }
 
@@ -2026,10 +2586,8 @@ impl MirrorApp {
             && let (Some(pw), Some(gpu)) = (self.windows.get_mut(&wid), self.gpu.as_ref())
         {
             let prev = pw.device_id.take();
-            if let Some(ref dev_id) = prev
-                && let Some(scroll) = self.active_scroll_cancels.remove(dev_id)
-            {
-                let _ = scroll.cancel_for_takeover();
+            if let Some((dev_id, up_ev)) = pw.input.cancel_active_scroll() {
+                let _ = self.client.send_input(&dev_id, up_ev);
             }
             pw.surface_renderer.clear_video_texture();
             pw.last_device_dims = None;
@@ -2046,10 +2604,8 @@ impl MirrorApp {
         // 4. Close ONLY unplugged phone windows (leaving all remaining phone windows untouched).
         for wid in plan.close_windows {
             if let Some(mut pw) = self.windows.remove(&wid) {
-                if let Some(ref dev_id) = pw.device_id
-                    && let Some(scroll) = self.active_scroll_cancels.remove(dev_id)
-                {
-                    let _ = scroll.cancel_for_takeover();
+                if let Some((dev_id, up_ev)) = pw.input.cancel_active_scroll() {
+                    let _ = self.client.send_input(&dev_id, up_ev);
                 }
                 let effects = pw.input.on_shutdown(pw.cursor_phys);
                 pw.apply_os_cursor_effects(effects);
@@ -2125,16 +2681,22 @@ impl MirrorApp {
     /// leaves all other phone windows alive, and exits cleanly when the LAST window closes.
     fn close_single_window(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId) {
         if let Some(mut pw) = self.windows.remove(&window_id) {
+            if let Some((dev_id, up_ev)) = pw.input.cancel_active_scroll() {
+                let _ = self.client.send_input(&dev_id, up_ev);
+            }
+            if pw.input.dragging
+                && let Some(tile) = pw.layout.tile.as_ref()
+            {
+                let (_, _, sf) = pw.logical_viewport();
+                let (lx, ly) = physical_to_logical(pw.cursor_phys.0, pw.cursor_phys.1, sf);
+                let (dx, dy) = map_logical_to_device(tile, lx, ly);
+                let _ = self
+                    .client
+                    .send_input(&tile.device_id, HumanInputEvent::PointerUp { x: dx, y: dy });
+            }
             let effects = pw.input.on_shutdown(pw.cursor_phys);
             pw.apply_os_cursor_effects(effects);
             if let Some(dev_id) = pw.device_id.take() {
-                if let Some(scroll) = self.active_scroll_cancels.remove(&dev_id)
-                    && let Some((ux, uy)) = scroll.cancel_for_takeover()
-                {
-                    let _ = self
-                        .client
-                        .send_input(&dev_id, HumanInputEvent::PointerUp { x: ux, y: uy });
-                }
                 self.user_dismissed_devices.insert(dev_id.clone());
                 self.client.dismiss_device(&dev_id);
                 info!(?window_id, device_id = %dev_id, remaining = self.windows.len(), "user closed independent phone window");
@@ -2183,6 +2745,11 @@ impl MirrorApp {
                 // First-click on an unfocused floating window immediately marks focus & inside
                 // state so cursor feedback and top-bar/screen hit-testing act on the very first click.
                 pw.input.on_pointer_press_focus();
+                if let Some((scroll_dev, up_ev)) = pw.input.cancel_active_scroll() {
+                    // Close any active trackpad/wheel touch synchronously BEFORE routing the new
+                    // click so the virtual finger is cleanly lifted first.
+                    let _ = self.client.send_input(&scroll_dev, up_ev);
+                }
                 let outcome = route_pointer_press(
                     tile_snap,
                     &pw.layout,
@@ -2290,17 +2857,6 @@ impl MirrorApp {
                         device_x,
                         device_y,
                     } => {
-                        if let Some(prev_scroll) = self.active_scroll_cancels.remove(&device_id)
-                            && let Some((ux, uy)) = prev_scroll.cancel_for_takeover()
-                        {
-                            // Close the preempted scroll synchronously BEFORE sending PointerDown
-                            // so the cancelled task can never emit a delayed PointerUp on top of
-                            // this new PhoneTouch!
-                            let _ = self.client.send_input(
-                                &device_id,
-                                HumanInputEvent::PointerUp { x: ux, y: uy },
-                            );
-                        }
                         pw.input.begin_drag(device_x, device_y, now_inst);
                         let effects = pw.input.sync_tile_and_cursor(
                             tile_snap,
@@ -2335,18 +2891,23 @@ impl MirrorApp {
                 }
             }
             ElementState::Released => {
-                pw.input.last_sent_move = None;
-                pw.input.last_sent_move_at = None;
-                pw.input.pending_move = None;
-                if pw.input.dragging {
-                    pw.input.dragging = false;
-                    if let Some(tile) = pw.layout.tile.as_ref() {
-                        let (dx, dy) = map_logical_to_device(tile, lx, ly);
+                if let Some(tile) = pw.layout.tile.as_ref() {
+                    let (dx, dy) = map_logical_to_device(tile, lx, ly);
+                    let (final_move, was_dragging) = pw.input.finish_drag(dx, dy, now_inst);
+                    if was_dragging {
+                        if let Some((mx, my)) = final_move {
+                            let _ = self.client.send_input(
+                                &tile.device_id,
+                                HumanInputEvent::PointerMove { x: mx, y: my },
+                            );
+                        }
                         let _ = self.client.send_input(
                             &tile.device_id,
                             HumanInputEvent::PointerUp { x: dx, y: dy },
                         );
                     }
+                } else {
+                    let _ = pw.input.finish_drag(0, 0, now_inst);
                 }
                 let effects =
                     pw.input
@@ -2408,56 +2969,26 @@ impl MirrorApp {
         delta: MouseScrollDelta,
         phase: TouchPhase,
     ) {
-        let Some(pw) = self.windows.get_mut(&window_id) else {
-            return;
+        let is_macos_momentum = current_scroll_event_is_macos_momentum();
+        let now_inst = Instant::now();
+        let events = {
+            let Some(pw) = self.windows.get_mut(&window_id) else {
+                return;
+            };
+            if pw.input.dragging {
+                return;
+            }
+            let Some(tile) = pw.layout.tile.as_ref() else {
+                return;
+            };
+            let (_, _, sf) = pw.logical_viewport();
+            let (lx, ly) = physical_to_logical(pw.cursor_phys.0, pw.cursor_phys.1, sf);
+            pw.input
+                .on_wheel_scroll(tile, lx, ly, delta, sf, phase, is_macos_momentum, now_inst)
         };
-        if pw.input.dragging {
-            return;
+        for (device_id, ev) in events {
+            let _ = self.client.send_input(&device_id, ev);
         }
-        let (_, _, sf) = pw.logical_viewport();
-        let (lx, ly) = physical_to_logical(pw.cursor_phys.0, pw.cursor_phys.1, sf);
-        let (dx, dy) = match delta {
-            MouseScrollDelta::PixelDelta(pos) => ((pos.x / sf) as f32, (pos.y / sf) as f32),
-            MouseScrollDelta::LineDelta(x, y) => (x * 24.0, y * 24.0),
-        };
-
-        let Some((sx, sy)) = pw.input.trackpad.on_scroll(dx, dy, phase, Instant::now()) else {
-            return;
-        };
-        let Some(tile) = pw.layout.tile.as_ref() else {
-            return;
-        };
-        let device_id = tile.device_id.clone();
-        let (x1, y1, x2, y2) = compute_trackpad_swipe_points(tile, lx, ly, sx, sy);
-        let steps = compute_trackpad_swipe_steps(x1, y1, x2, y2, TRACKPAD_SWIPE_STEPS);
-        if let Some(prev_scroll) = self.active_scroll_cancels.remove(&device_id)
-            && let Some((ux, uy)) = prev_scroll.cancel_for_takeover()
-        {
-            let _ = self
-                .client
-                .send_input(&device_id, HumanInputEvent::PointerUp { x: ux, y: uy });
-        }
-        let scroll_handle = Arc::new(ActiveScrollHandle::new(x1, y1));
-        self.active_scroll_cancels
-            .insert(device_id.clone(), Arc::clone(&scroll_handle));
-        let client = self.client.clone();
-        // Inject a smooth multi-step paced touch swipe (PointerDown -> 7 eased PointerMoves over
-        // ~100ms -> PointerUp) off the winit main thread so scrolling lists/TikTok/Settings works
-        // reliably on both Android and iOS without ever blocking the UI event loop.
-        self.rt.spawn(async move {
-            run_paced_trackpad_swipe(
-                scroll_handle,
-                x1,
-                y1,
-                x2,
-                y2,
-                steps,
-                Duration::from_millis(TRACKPAD_SWIPE_STEP_MS),
-                Duration::from_millis(TRACKPAD_SWIPE_TAIL_MS),
-                move |ev| client.send_input(&device_id, ev),
-            )
-            .await;
-        });
     }
 
     fn handle_ime(&mut self, window_id: WindowId, ime: Ime) {
@@ -2620,13 +3151,27 @@ impl MirrorApp {
     }
 
     fn ensure_cleanup(&mut self) {
-        for scroll in self.active_scroll_cancels.values() {
-            let _ = scroll.cancel_for_takeover();
-        }
-        self.active_scroll_cancels.clear();
+        let mut pending_ups: Vec<(String, HumanInputEvent)> = Vec::new();
         for pw in self.windows.values_mut() {
+            if let Some(up) = pw.input.cancel_active_scroll() {
+                pending_ups.push(up);
+            }
+            if pw.input.dragging
+                && let Some(tile) = pw.layout.tile.as_ref()
+            {
+                let (_, _, sf) = pw.logical_viewport();
+                let (lx, ly) = physical_to_logical(pw.cursor_phys.0, pw.cursor_phys.1, sf);
+                let (dx, dy) = map_logical_to_device(tile, lx, ly);
+                pending_ups.push((
+                    tile.device_id.clone(),
+                    HumanInputEvent::PointerUp { x: dx, y: dy },
+                ));
+            }
             let effects = pw.input.on_shutdown(pw.cursor_phys);
             pw.apply_os_cursor_effects(effects);
+        }
+        for (dev_id, ev) in pending_ups {
+            let _ = self.client.send_input(&dev_id, ev);
         }
         // Drop all per-window surfaces cleanly BEFORE shutting down daemon / dropping GpuContext.
         self.windows.clear();
@@ -2664,21 +3209,23 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
         let now_inst = Instant::now();
         let now = now_ms();
         let mut earliest_deadline: Option<Instant> = None;
-        let mut flushed_moves: Vec<(String, i32, i32)> = Vec::new();
+        let mut flushed_events: Vec<(String, HumanInputEvent)> = Vec::new();
         let mut pruned_any_input_error = false;
-
-        // Prune only already-finished scroll handles; NEVER cancel active in-flight scroll swipes
-        // during normal event-loop turns!
-        self.active_scroll_cancels
-            .retain(|_, handle| !handle.is_done());
 
         for pw in self.windows.values_mut() {
             // 1. Flush any coalesced 60Hz drag move whose 16ms cadence just came due.
             if let Some((mx, my)) = pw.input.flush_due_drag_move(now_inst)
                 && let Some(dev_id) = pw.device_id.as_deref()
             {
-                flushed_moves.push((dev_id.to_string(), mx, my));
+                flushed_events.push((
+                    dev_id.to_string(),
+                    HumanInputEvent::PointerMove { x: mx, y: my },
+                ));
             }
+
+            // 1b. Advance active continuous trackpad/wheel timers (60Hz coalesced flush, smooth
+            //     wheel easing, settled wheel release, and 250ms stuck-finger safety timeout).
+            flushed_events.extend(pw.input.tick_scroll(now_inst));
 
             // 2. Expire crisp 130ms nav-button press flash cleanly without polling.
             if pw.input.prune_expired_nav_press(now_inst) {
@@ -2717,10 +3264,8 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
         if pruned_any_input_error {
             let _ = self.client.prune_expired_input_errors(now);
         }
-        for (dev_id, mx, my) in flushed_moves {
-            let _ = self
-                .client
-                .send_input(&dev_id, HumanInputEvent::PointerMove { x: mx, y: my });
+        for (dev_id, ev) in flushed_events {
+            let _ = self.client.send_input(&dev_id, ev);
         }
 
         // Suspend strictly on ControlFlow::Wait when idle (0 redraws, <1% CPU), or wake exactly
@@ -2880,13 +3425,20 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
                 self.handle_pointer_move(window_id, position.x, position.y);
             }
             WindowEvent::CursorLeft { .. } => {
-                if let Some(pw) = self.windows.get_mut(&window_id) {
+                let scroll_up = if let Some(pw) = self.windows.get_mut(&window_id) {
+                    let up = pw.input.cancel_active_scroll();
                     let (needs_chrome_redraw, effects) =
                         pw.input.on_cursor_left(pw.cursor_phys, Instant::now());
                     pw.apply_cursor_effects(effects);
                     if needs_chrome_redraw {
                         pw.needs_redraw = true;
                     }
+                    up
+                } else {
+                    None
+                };
+                if let Some((dev_id, ev)) = scroll_up {
+                    let _ = self.client.send_input(&dev_id, ev);
                 }
             }
             WindowEvent::MouseInput {
@@ -3004,16 +3556,16 @@ impl ApplicationHandler<UserWakeEvent> for MirrorApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        APP_DISPLAY_NAME, ActiveScrollHandle, ApprovalClickOutcome, CloseWindowOutcome,
+        APP_DISPLAY_NAME, ApprovalClickOutcome, CloseWindowOutcome, ContinuousScrollState,
         CursorSyncEffects, HEADER_INTERACTIVE_MIN_ALPHA, HOVER_CHROME_HIDE_SECS,
         HOVER_CHROME_REVEAL_SECS, HoverChromeAnimation, InteractionState, KeyDispatchAction,
         MultiWindowCoordinator, NAV_BUTTON_PRESS_FLASH_MS, POINTER_MOVE_COALESCE_INTERVAL,
-        PointerPressOutcome, TRACKPAD_SWIPE_STEPS, TrackpadSwipeState,
-        active_pending_approval_for_window, compute_trackpad_swipe_points,
-        compute_trackpad_swipe_steps, ease_in_out_cubic, ease_out_cubic, rescale_cursor_physical,
+        PointerPressOutcome, SCROLL_IDLE_SAFETY_TIMEOUT, WHEEL_DEBOUNCE_DURATION,
+        WHEEL_NOTCH_SCREEN_FRACTION, WHEEL_SETTLE_PAUSE, active_pending_approval_for_window,
+        compute_scroll_origin, ease_in_out_cubic, ease_out_cubic, rescale_cursor_physical,
         resolve_key_action, resolve_key_action_with_approval, resolve_window_title,
-        route_approval_pill_click, route_pointer_press, run_paced_trackpad_swipe,
-        sanitize_ime_commit_text, should_skip_redraw,
+        route_approval_pill_click, route_pointer_press, sanitize_ime_commit_text,
+        should_skip_redraw, trackpad_delta_to_device, wheel_line_delta_to_device,
     };
     use crate::client::TileSnapshot;
     use crate::cursor::{CursorState, TouchCursorStyle, resolve_cursor_state_with_approvals};
@@ -3026,7 +3578,8 @@ mod tests {
     };
     use std::time::{Duration, Instant};
     use uuid::Uuid;
-    use winit::event::{ElementState, TouchPhase};
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{ElementState, MouseScrollDelta, TouchPhase};
     use winit::keyboard::{Key, ModifiersState, NamedKey};
     use winit::window::CursorIcon;
 
@@ -3491,75 +4044,345 @@ mod tests {
     }
 
     #[test]
-    fn trackpad_two_finger_flick_debounces_to_single_crisp_swipe() {
-        let mut tp = TrackpadSwipeState::default();
+    fn continuous_trackpad_swipe_emits_single_1to1_touch_gesture() {
+        let (_, _, wl) = single_phone_layout("android:oppo", 1080, 2400);
+        let tile = wl.tile.as_ref().expect("tile");
+        let cx = tile.screen_rect.x + tile.screen_rect.w * 0.5;
+        let cy = tile.screen_rect.y + tile.screen_rect.h * 0.5;
+        let sf = 2.0;
         let t0 = Instant::now();
+        let mut sc = ContinuousScrollState::default();
 
-        assert!(tp.on_scroll(-10.0, 1.0, TouchPhase::Started, t0).is_none());
-        let fired = tp
-            .on_scroll(
-                -20.0,
-                2.0,
-                TouchPhase::Moved,
-                t0 + Duration::from_millis(12),
-            )
-            .expect("should trigger on threshold");
-        assert!(fired.0 < -25.0);
-
+        // macOS MayBegin + Began with zero movement arms without emitting any tap/touch.
         assert!(
-            tp.on_scroll(
-                -35.0,
-                0.0,
-                TouchPhase::Moved,
-                t0 + Duration::from_millis(24)
+            sc.on_wheel_event(
+                tile,
+                cx,
+                cy,
+                MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0)),
+                sf,
+                TouchPhase::Started,
+                false,
+                t0,
             )
-            .is_none()
+            .is_empty()
         );
-        assert!(
-            tp.on_scroll(0.0, 0.0, TouchPhase::Ended, t0 + Duration::from_millis(40))
-                .is_none()
-        );
+        assert!(!sc.is_pointer_down());
 
-        let t1 = t0 + Duration::from_millis(450);
-        let fired2 = tp
-            .on_scroll(32.0, 0.0, TouchPhase::Started, t1)
-            .expect("fresh gesture after cooldown should trigger");
-        assert!(fired2.0 > 25.0);
+        // Continuous two-finger horizontal glide of -120pt across 6 frames (~96ms).
+        let mut all_events: Vec<HumanInputEvent> = Vec::new();
+        for i in 1..=6 {
+            let now = t0 + Duration::from_millis(i * 16);
+            let evs = sc.on_wheel_event(
+                tile,
+                cx,
+                cy,
+                MouseScrollDelta::PixelDelta(PhysicalPosition::new(-20.0 * sf, 0.0)),
+                sf,
+                TouchPhase::Moved,
+                false,
+                now,
+            );
+            all_events.extend(evs.into_iter().map(|(_, ev)| ev));
+        }
+        assert!(sc.is_pointer_down());
+
+        // Finger lift emits EXACTLY ONE PointerUp.
+        let end_evs = sc.on_wheel_event(
+            tile,
+            cx,
+            cy,
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0)),
+            sf,
+            TouchPhase::Ended,
+            false,
+            t0 + Duration::from_millis(112),
+        );
+        all_events.extend(end_evs.into_iter().map(|(_, ev)| ev));
+        assert!(!sc.is_pointer_down());
+
+        let down_count = all_events
+            .iter()
+            .filter(|e| matches!(e, HumanInputEvent::PointerDown { .. }))
+            .count();
+        let move_count = all_events
+            .iter()
+            .filter(|e| matches!(e, HumanInputEvent::PointerMove { .. }))
+            .count();
+        let up_count = all_events
+            .iter()
+            .filter(|e| matches!(e, HumanInputEvent::PointerUp { .. }))
+            .count();
+        assert_eq!(down_count, 1, "must emit EXACTLY ONE PointerDown");
+        assert!(move_count >= 5, "must emit continuous 60Hz PointerMoves");
+        assert_eq!(up_count, 1, "must emit EXACTLY ONE PointerUp");
+
+        // Verify exact 1:1 displacement proportional to window screen_rect width!
+        let (x0, y0) = match all_events.first().unwrap() {
+            HumanInputEvent::PointerDown { x, y } => (*x, *y),
+            other => panic!("expected PointerDown first, got {other:?}"),
+        };
+        let (x_end, y_end) = match all_events.last().unwrap() {
+            HumanInputEvent::PointerUp { x, y } => (*x, *y),
+            other => panic!("expected PointerUp last, got {other:?}"),
+        };
+        let (expected_dx, _) = trackpad_delta_to_device(tile, -120.0, 0.0);
+        assert_eq!(y0, y_end);
+        assert!(
+            ((x_end - x0) as f64 - expected_dx).abs() <= 2.0,
+            "1:1 displacement mismatch: actual={}, expected={expected_dx}",
+            x_end - x0
+        );
     }
 
     #[test]
-    fn trackpad_swipe_points_align_with_horizontal_and_vertical_axes() {
+    fn post_ended_macos_momentum_and_stray_moved_emit_zero_events() {
+        let (_, _, wl) = single_phone_layout("android:oppo", 1080, 2400);
+        let tile = wl.tile.as_ref().expect("tile");
+        let cx = tile.screen_rect.x + tile.screen_rect.w * 0.5;
+        let cy = tile.screen_rect.y + tile.screen_rect.h * 0.5;
+        let sf = 2.0;
+        let t0 = Instant::now();
+        let mut sc = ContinuousScrollState::default();
+
+        // 1. Real two-finger swipe: Started -> Moved -> Ended.
+        let _ = sc.on_wheel_event(
+            tile,
+            cx,
+            cy,
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(-16.0 * sf, 0.0)),
+            sf,
+            TouchPhase::Started,
+            false,
+            t0,
+        );
+        let _ = sc.on_wheel_event(
+            tile,
+            cx,
+            cy,
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(-24.0 * sf, 0.0)),
+            sf,
+            TouchPhase::Moved,
+            false,
+            t0 + Duration::from_millis(20),
+        );
+        let end_evs = sc.on_wheel_event(
+            tile,
+            cx,
+            cy,
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0)),
+            sf,
+            TouchPhase::Ended,
+            false,
+            t0 + Duration::from_millis(40),
+        );
+        assert!(matches!(
+            end_evs.last().map(|(_, e)| e),
+            Some(HumanInputEvent::PointerUp { .. })
+        ));
+
+        // 2. macOS winit 0.30 maps momentumPhase::Began -> TouchPhase::Started, Changed -> Moved,
+        //    Ended -> Ended. With is_macos_momentum = true, ALL momentum events emit ZERO events!
+        assert!(
+            sc.on_wheel_event(
+                tile,
+                cx,
+                cy,
+                MouseScrollDelta::PixelDelta(PhysicalPosition::new(-40.0 * sf, 0.0)),
+                sf,
+                TouchPhase::Started,
+                true,
+                t0 + Duration::from_millis(50),
+            )
+            .is_empty()
+        );
+        for i in 1..=20 {
+            assert!(
+                sc.on_wheel_event(
+                    tile,
+                    cx,
+                    cy,
+                    MouseScrollDelta::PixelDelta(PhysicalPosition::new(-25.0 * sf, 0.0)),
+                    sf,
+                    TouchPhase::Moved,
+                    true,
+                    t0 + Duration::from_millis(50 + i * 16),
+                )
+                .is_empty(),
+                "macOS momentum tick {i} must emit ZERO touch events"
+            );
+        }
+        assert!(
+            sc.on_wheel_event(
+                tile,
+                cx,
+                cy,
+                MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0)),
+                sf,
+                TouchPhase::Ended,
+                true,
+                t0 + Duration::from_millis(400),
+            )
+            .is_empty()
+        );
+
+        // 3. Cross-platform defense: post-Ended Moved without a new Started also emits ZERO events.
+        assert!(
+            sc.on_wheel_event(
+                tile,
+                cx,
+                cy,
+                MouseScrollDelta::PixelDelta(PhysicalPosition::new(-30.0 * sf, 0.0)),
+                sf,
+                TouchPhase::Moved,
+                false,
+                t0 + Duration::from_millis(420),
+            )
+            .is_empty()
+        );
+
+        // 4. Deliberate new real finger gesture (Started, is_macos_momentum = false) starts
+        //    immediately with zero artificial cooldown stutter!
+        let fresh = sc.on_wheel_event(
+            tile,
+            cx,
+            cy,
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(15.0 * sf, 0.0)),
+            sf,
+            TouchPhase::Started,
+            false,
+            t0 + Duration::from_millis(440),
+        );
+        assert!(
+            matches!(
+                fresh.first(),
+                Some((_, HumanInputEvent::PointerDown { .. }))
+            ),
+            "fresh deliberate user gesture must start immediately"
+        );
+    }
+
+    #[test]
+    fn gentle_slow_trackpad_drag_tracks_1to1_without_amplification() {
+        let (_, _, wl) = single_phone_layout("android:oppo", 1080, 2400);
+        let tile = wl.tile.as_ref().expect("tile");
+        let cx = tile.screen_rect.x + tile.screen_rect.w * 0.5;
+        let cy = tile.screen_rect.y + tile.screen_rect.h * 0.5;
+        let sf = 2.0;
+        let t0 = Instant::now();
+        let mut sc = ContinuousScrollState::default();
+
+        // Gentle drag of 10% of the mirror window width over 200ms.
+        let total_pt = -(tile.screen_rect.w as f64) * 0.10;
+        let step_pt = total_pt / 10.0;
+        let mut events = Vec::new();
+        events.extend(sc.on_wheel_event(
+            tile,
+            cx,
+            cy,
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0)),
+            sf,
+            TouchPhase::Started,
+            false,
+            t0,
+        ));
+        for i in 1..=10 {
+            events.extend(sc.on_wheel_event(
+                tile,
+                cx,
+                cy,
+                MouseScrollDelta::PixelDelta(PhysicalPosition::new(step_pt * sf, 0.0)),
+                sf,
+                TouchPhase::Moved,
+                false,
+                t0 + Duration::from_millis(i * 20),
+            ));
+        }
+        events.extend(sc.on_wheel_event(
+            tile,
+            cx,
+            cy,
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0)),
+            sf,
+            TouchPhase::Ended,
+            false,
+            t0 + Duration::from_millis(220),
+        ));
+
+        let x_start = match events.first().unwrap().1 {
+            HumanInputEvent::PointerDown { x, .. } => x,
+            ref other => panic!("expected PointerDown, got {other:?}"),
+        };
+        let x_end = match events.last().unwrap().1 {
+            HumanInputEvent::PointerUp { x, .. } => x,
+            ref other => panic!("expected PointerUp, got {other:?}"),
+        };
+        let moved_px = (x_start - x_end) as f64;
+        let expected_px = 1079.0 * 0.10;
+        assert!(
+            (moved_px - expected_px).abs() <= 2.0,
+            "10% gentle drag must move ~10% of phone screen ({expected_px:.1}px), NOT amplified ({moved_px:.1}px)"
+        );
+    }
+
+    #[test]
+    fn trackpad_resting_fingers_cancelled_never_emits_accidental_tap() {
         let (_, _, wl) = single_phone_layout("ios:1", 1170, 2532);
         let tile = wl.tile.as_ref().expect("tile");
         let cx = tile.screen_rect.x + tile.screen_rect.w * 0.5;
         let cy = tile.screen_rect.y + tile.screen_rect.h * 0.5;
+        let t0 = Instant::now();
+        let mut sc = ContinuousScrollState::default();
 
-        let (x1, y1, x2, y2) = compute_trackpad_swipe_points(tile, cx, cy, -40.0, 4.0);
-        assert!(x1 > x2);
-        assert_eq!(y1, y2);
-
-        let (vx1, vy1, vx2, vy2) = compute_trackpad_swipe_points(tile, cx, cy, 3.0, -40.0);
-        assert_eq!(vx1, vx2);
-        assert!(vy1 > vy2);
+        assert!(
+            sc.on_wheel_event(
+                tile,
+                cx,
+                cy,
+                MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0)),
+                2.0,
+                TouchPhase::Started,
+                false,
+                t0,
+            )
+            .is_empty()
+        );
+        assert!(
+            sc.on_wheel_event(
+                tile,
+                cx,
+                cy,
+                MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0)),
+                2.0,
+                TouchPhase::Cancelled,
+                false,
+                t0 + Duration::from_millis(15),
+            )
+            .is_empty()
+        );
+        assert!(!sc.is_pointer_down());
     }
 
     #[test]
-    fn trackpad_cancelled_gesture_resets_accumulators_and_never_fires_swipe() {
-        let mut tp = TrackpadSwipeState::default();
-        let t0 = Instant::now();
-        assert!(tp.on_scroll(-18.0, 0.0, TouchPhase::Started, t0).is_none());
+    fn scroll_origin_keeps_edge_gesture_margin_and_travel_room() {
+        let (_, _, wl) = single_phone_layout("android:oppo", 1080, 2400);
+        let tile = wl.tile.as_ref().expect("tile");
+        // Cursor parked near far-left bezel while swiping left: origin shifts inside safe margin
+        // with >=65% horizontal travel room while keeping cursor Y.
+        let left_x = tile.screen_rect.x + 2.0;
+        let mid_y = tile.screen_rect.y + tile.screen_rect.h * 0.5;
+        let (ox, oy) = compute_scroll_origin(tile, left_x, mid_y, -50.0, 0.0);
         assert!(
-            tp.on_scroll(
-                0.0,
-                0.0,
-                TouchPhase::Cancelled,
-                t0 + Duration::from_millis(10)
-            )
-            .is_none()
+            ox >= (1079.0 * 0.64) as i32,
+            "expected ample left-swipe travel room, got {ox}"
         );
         assert!(
-            tp.on_scroll(0.0, 0.0, TouchPhase::Ended, t0 + Duration::from_millis(20))
-                .is_none()
+            ox <= (1079.0 * 0.89) as i32,
+            "must stay outside right edge-Back zone, got {ox}"
+        );
+        assert!(
+            (oy - 1200).abs() <= 4,
+            "must preserve cursor Y row, got {oy}"
         );
     }
 
@@ -3588,11 +4411,6 @@ mod tests {
             last_sent_move: Some((500, 1200)),
             ..Default::default()
         };
-        assert!(
-            st.trackpad
-                .on_scroll(-18.0, 0.0, TouchPhase::Started, t0)
-                .is_none()
-        );
 
         let (pointer_up, had_hover, effects) = st.on_focus_lost(
             Some(tile),
@@ -4593,23 +5411,254 @@ mod tests {
     }
 
     #[test]
-    fn trackpad_swipe_steps_produce_smooth_monotonic_eased_trajectory() {
-        let steps = compute_trackpad_swipe_steps(540, 1700, 540, 600, 7);
-        assert_eq!(steps.len(), 7);
-        assert_eq!(*steps.last().unwrap(), (540, 600));
-        // Monotonically moving upward with ease-out deceleration (larger first step than last step).
-        let mut prev_y = 1700;
-        for &(x, y) in &steps {
-            assert_eq!(x, 540);
-            assert!(y < prev_y, "expected y={y} < prev_y={prev_y}");
-            prev_y = y;
+    fn multi_notch_discrete_wheel_coalesces_into_one_smooth_settled_drag() {
+        let (_, _, wl) = single_phone_layout("android:oppo", 1080, 2400);
+        let tile = wl.tile.as_ref().expect("tile");
+        let cx = tile.screen_rect.x + tile.screen_rect.w * 0.5;
+        let cy = tile.screen_rect.y + tile.screen_rect.h * 0.5;
+        let t0 = Instant::now();
+        let mut sc = ContinuousScrollState::default();
+        let mut events: Vec<HumanInputEvent> = Vec::new();
+
+        // 3 rapid discrete wheel notches (-1.0 each, vertical scroll down feed) within 80ms.
+        for i in 0..3u64 {
+            let now = t0 + Duration::from_millis(i * 40);
+            events.extend(
+                sc.on_wheel_event(
+                    tile,
+                    cx,
+                    cy,
+                    MouseScrollDelta::LineDelta(0.0, -1.0),
+                    2.0,
+                    TouchPhase::Moved,
+                    false,
+                    now,
+                )
+                .into_iter()
+                .map(|(_, e)| e),
+            );
+            // Advance intermediate 16ms tick between notches.
+            events.extend(
+                sc.tick(now + POINTER_MOVE_COALESCE_INTERVAL)
+                    .into_iter()
+                    .map(|(_, e)| e),
+            );
         }
-        let first_delta = 1700 - steps[0].1;
-        let last_delta = steps[5].1 - steps[6].1;
+        assert!(sc.is_pointer_down());
+
+        // Step event-loop timer ticks until the settled PointerUp fires.
+        let mut cursor_t = t0 + Duration::from_millis(100);
+        let mut released = false;
+        for _ in 0..40 {
+            let Some(deadline) = sc.next_deadline() else {
+                released = true;
+                break;
+            };
+            cursor_t = cursor_t.max(deadline);
+            let tick_evs = sc.tick(cursor_t);
+            events.extend(tick_evs.into_iter().map(|(_, e)| e));
+            if !sc.is_pointer_down() {
+                released = true;
+                break;
+            }
+        }
         assert!(
-            first_delta > last_delta,
-            "ease-out swipe should start faster ({first_delta}) and decelerate ({last_delta})"
+            released,
+            "wheel gesture must release cleanly after settling"
         );
+
+        let down_count = events
+            .iter()
+            .filter(|e| matches!(e, HumanInputEvent::PointerDown { .. }))
+            .count();
+        let move_count = events
+            .iter()
+            .filter(|e| matches!(e, HumanInputEvent::PointerMove { .. }))
+            .count();
+        let up_count = events
+            .iter()
+            .filter(|e| matches!(e, HumanInputEvent::PointerUp { .. }))
+            .count();
+        assert_eq!(down_count, 1, "multi-notch wheel must stay ONE gesture");
+        assert!(
+            move_count >= 4,
+            "wheel must ease smoothly across multiple steps"
+        );
+        assert_eq!(up_count, 1, "wheel must emit ONE settled PointerUp");
+
+        let (_, expected_dy_one) = wheel_line_delta_to_device(tile, 0.0, -1.0);
+        assert!(
+            (expected_dy_one.abs() - 2399.0 * WHEEL_NOTCH_SCREEN_FRACTION).abs() <= 1.0,
+            "single notch should be ~10% of phone screen height"
+        );
+        let y_start = match events.first().unwrap() {
+            HumanInputEvent::PointerDown { y, .. } => *y,
+            other => panic!("expected PointerDown first, got {other:?}"),
+        };
+        let y_end = match events.last().unwrap() {
+            HumanInputEvent::PointerUp { y, .. } => *y,
+            other => panic!("expected PointerUp last, got {other:?}"),
+        };
+        assert!(
+            ((y_end - y_start) as f64 - expected_dy_one * 3.0).abs() <= 3.0,
+            "3 notches must advance ~30% of screen height cleanly"
+        );
+        // Ensure release occurred after WHEEL_DEBOUNCE_DURATION + WHEEL_SETTLE_PAUSE settling.
+        assert!(cursor_t >= t0 + Duration::from_millis(80) + WHEEL_DEBOUNCE_DURATION);
+        let _ = WHEEL_SETTLE_PAUSE;
+    }
+
+    #[test]
+    fn phone_touch_preemption_closes_active_scroll_synchronously_before_pointer_down() {
+        let (_, _, wl) = single_phone_layout("android:oppo", 1080, 2400);
+        let tile = wl.tile.as_ref().expect("tile");
+        let cx = tile.screen_rect.x + tile.screen_rect.w * 0.5;
+        let cy = tile.screen_rect.y + tile.screen_rect.h * 0.5;
+        let t0 = Instant::now();
+        let mut st = InteractionState::default();
+        let mut recorded: Vec<HumanInputEvent> = Vec::new();
+
+        recorded.extend(
+            st.on_wheel_scroll(
+                tile,
+                cx,
+                cy,
+                MouseScrollDelta::PixelDelta(PhysicalPosition::new(-40.0, 0.0)),
+                2.0,
+                TouchPhase::Started,
+                false,
+                t0,
+            )
+            .into_iter()
+            .map(|(_, e)| e),
+        );
+        assert!(st.scroll.is_pointer_down());
+
+        // Preempt synchronously with a left click (PhoneTouch): PointerUp MUST precede PointerDown!
+        let scroll_up = st
+            .cancel_active_scroll()
+            .expect("active scroll must emit PointerUp on PhoneTouch takeover");
+        recorded.push(scroll_up.1);
+        st.begin_drag(200, 300, t0 + Duration::from_millis(10));
+        recorded.push(HumanInputEvent::PointerDown { x: 200, y: 300 });
+
+        // Subsequent scroll ticks while dragging or timer ticks emit ZERO delayed events!
+        assert!(
+            st.on_wheel_scroll(
+                tile,
+                cx,
+                cy,
+                MouseScrollDelta::PixelDelta(PhysicalPosition::new(-40.0, 0.0)),
+                2.0,
+                TouchPhase::Moved,
+                false,
+                t0 + Duration::from_millis(20),
+            )
+            .is_empty()
+        );
+        assert!(st.tick_scroll(t0 + Duration::from_millis(500)).is_empty());
+
+        let last = recorded.len() - 1;
+        assert_eq!(
+            recorded[last],
+            HumanInputEvent::PointerDown { x: 200, y: 300 }
+        );
+        assert!(matches!(
+            recorded[last - 1],
+            HumanInputEvent::PointerUp { .. }
+        ));
+    }
+
+    #[test]
+    fn idle_timeout_and_focus_loss_release_active_trackpad_touch_with_zero_stuck_finger() {
+        let (_, _, wl) = single_phone_layout("android:oppo", 1080, 2400);
+        let tile = wl.tile.as_ref().expect("tile");
+        let cx = tile.screen_rect.x + tile.screen_rect.w * 0.5;
+        let cy = tile.screen_rect.y + tile.screen_rect.h * 0.5;
+        let t0 = Instant::now();
+
+        // Case 1: OS drops TouchPhase::Ended -> 250ms idle safety timeout emits PointerUp.
+        let mut st = InteractionState::default();
+        let _ = st.on_wheel_scroll(
+            tile,
+            cx,
+            cy,
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(-30.0, 0.0)),
+            2.0,
+            TouchPhase::Started,
+            false,
+            t0,
+        );
+        assert!(st.next_timer_deadline().is_some());
+        assert!(
+            st.tick_scroll(t0 + Duration::from_millis(100)).is_empty(),
+            "must stay down before 250ms safety timeout"
+        );
+        let timed_out = st.tick_scroll(t0 + SCROLL_IDLE_SAFETY_TIMEOUT);
+        assert!(
+            matches!(
+                timed_out.last(),
+                Some((dev, HumanInputEvent::PointerUp { .. })) if dev == "android:oppo"
+            ),
+            "250ms idle timeout must emit PointerUp so finger never gets stuck"
+        );
+        assert!(!st.scroll.is_pointer_down());
+
+        // Case 2: Window focus loss while trackpad touch is down emits PointerUp.
+        let _ = st.on_wheel_scroll(
+            tile,
+            cx,
+            cy,
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(-30.0, 0.0)),
+            2.0,
+            TouchPhase::Started,
+            false,
+            t0 + Duration::from_millis(300),
+        );
+        let (up, _, _) = st.on_focus_lost(
+            Some(tile),
+            (cx as f64 * 2.0, cy as f64 * 2.0),
+            2.0,
+            t0 + Duration::from_millis(320),
+        );
+        assert!(matches!(
+            up,
+            Some((ref dev, HumanInputEvent::PointerUp { .. })) if dev == "android:oppo"
+        ));
+        assert!(!st.scroll.is_pointer_down());
+    }
+
+    #[test]
+    fn finish_drag_flushes_fast_flick_final_move_without_zero_ms_spike() {
+        let t0 = Instant::now();
+        let mut st = InteractionState::default();
+
+        // Fast 10ms flick where PointerMove was buffered under 16ms coalesce interval:
+        // finish_drag MUST flush final PointerMove so Android recognizes the swipe.
+        st.begin_drag(500, 1200, t0);
+        assert_eq!(
+            st.on_drag_move(560, 1200, t0 + Duration::from_millis(6)),
+            None
+        );
+        let (final_move, was_dragging) = st.finish_drag(610, 1200, t0 + Duration::from_millis(10));
+        assert!(was_dragging);
+        assert_eq!(final_move, Some((610, 1200)));
+
+        // Stationary tap (<2px movement) emits NO redundant PointerMove.
+        st.begin_drag(500, 1200, t0 + Duration::from_millis(50));
+        let (tap_move, was_dragging_tap) =
+            st.finish_drag(501, 1200, t0 + Duration::from_millis(80));
+        assert!(was_dragging_tap);
+        assert_eq!(tap_move, None);
+
+        // Sub-2ms release after a just-sent move skips redundant 0ms-dt move.
+        st.begin_drag(500, 1200, t0 + Duration::from_millis(100));
+        assert_eq!(
+            st.on_drag_move(540, 1200, t0 + Duration::from_millis(120)),
+            Some((540, 1200))
+        );
+        let (too_soon_move, _) = st.finish_drag(550, 1200, t0 + Duration::from_millis(121));
+        assert_eq!(too_soon_move, None);
     }
 
     #[test]
@@ -4628,124 +5677,5 @@ mod tests {
         );
         assert_eq!(sanitize_ime_commit_text(""), None);
         assert_eq!(sanitize_ime_commit_text("\0\x01\u{F701}"), None);
-    }
-
-    #[tokio::test]
-    async fn paced_trackpad_swipe_completes_all_pointer_moves_across_event_loop_ticks() {
-        use std::collections::HashMap;
-        use std::sync::{Arc, Mutex};
-
-        let steps = compute_trackpad_swipe_steps(540, 1700, 540, 600, TRACKPAD_SWIPE_STEPS);
-        let handle = Arc::new(ActiveScrollHandle::new(540, 1700));
-        let mut active_scrolls: HashMap<String, Arc<ActiveScrollHandle>> = HashMap::new();
-        active_scrolls.insert("android:oppo".to_string(), Arc::clone(&handle));
-
-        let events: Arc<Mutex<Vec<HumanInputEvent>>> = Arc::new(Mutex::new(Vec::new()));
-        let events_sink = Arc::clone(&events);
-        let swipe_task = tokio::spawn(run_paced_trackpad_swipe(
-            Arc::clone(&handle),
-            540,
-            1700,
-            540,
-            600,
-            steps.clone(),
-            Duration::from_millis(4),
-            Duration::from_millis(4),
-            move |ev| {
-                events_sink.lock().unwrap().push(ev);
-                true
-            },
-        ));
-
-        // Simulate multiple `about_to_wait` event-loop ticks while the scroll is in flight:
-        // pruning finished handles MUST NOT cancel an active scroll swipe!
-        for _ in 0..5 {
-            active_scrolls.retain(|_, h| !h.is_done());
-            tokio::time::sleep(Duration::from_millis(3)).await;
-        }
-        swipe_task.await.expect("swipe task completed cleanly");
-        assert!(handle.is_done());
-        active_scrolls.retain(|_, h| !h.is_done());
-        assert!(active_scrolls.is_empty());
-
-        let recorded = events.lock().unwrap();
-        assert_eq!(recorded.len(), 2 + TRACKPAD_SWIPE_STEPS);
-        assert_eq!(
-            recorded[0],
-            HumanInputEvent::PointerDown { x: 540, y: 1700 }
-        );
-        for (idx, &(mx, my)) in steps.iter().enumerate() {
-            assert_eq!(
-                recorded[1 + idx],
-                HumanInputEvent::PointerMove { x: mx, y: my }
-            );
-        }
-        assert_eq!(
-            *recorded.last().unwrap(),
-            HumanInputEvent::PointerUp { x: 540, y: 600 }
-        );
-    }
-
-    #[tokio::test]
-    async fn phone_touch_preemption_closes_scroll_before_down_and_blocks_delayed_pointer_up() {
-        use std::sync::{Arc, Mutex};
-
-        let steps = compute_trackpad_swipe_steps(540, 1700, 540, 600, TRACKPAD_SWIPE_STEPS);
-        let handle = Arc::new(ActiveScrollHandle::new(540, 1700));
-        let events: Arc<Mutex<Vec<HumanInputEvent>>> = Arc::new(Mutex::new(Vec::new()));
-        let events_sink = Arc::clone(&events);
-
-        let swipe_task = tokio::spawn(run_paced_trackpad_swipe(
-            Arc::clone(&handle),
-            540,
-            1700,
-            540,
-            600,
-            steps,
-            Duration::from_millis(8),
-            Duration::from_millis(12),
-            move |ev| {
-                events_sink.lock().unwrap().push(ev);
-                true
-            },
-        ));
-
-        // Wait until the scroll has started (PointerDown + ~1-2 PointerMoves).
-        tokio::time::sleep(Duration::from_millis(18)).await;
-
-        // Preempt with a fresh PhoneTouch at (200, 300):
-        // 1) Synchronously cancel scroll and emit PointerUp(last_xy) BEFORE PhoneTouch PointerDown.
-        let preempted_xy = handle
-            .cancel_for_takeover()
-            .expect("scroll should still be active when preempted");
-        {
-            let mut guard = events.lock().unwrap();
-            guard.push(HumanInputEvent::PointerUp {
-                x: preempted_xy.0,
-                y: preempted_xy.1,
-            });
-            guard.push(HumanInputEvent::PointerDown { x: 200, y: 300 });
-        }
-
-        // Wait well past the cancelled swipe's remaining step + tail duration.
-        swipe_task.await.expect("cancelled swipe exited cleanly");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-
-        // The LAST event MUST be PhoneTouch's PointerDown(200, 300) — ZERO delayed PointerMove or
-        // PointerUp from the cancelled scroll may ever arrive on top of the new PhoneTouch!
-        let recorded = events.lock().unwrap();
-        assert_eq!(
-            *recorded.last().unwrap(),
-            HumanInputEvent::PointerDown { x: 200, y: 300 },
-            "cancelled scroll must never emit delayed PointerMove/PointerUp after PhoneTouch PointerDown: {recorded:?}"
-        );
-        let phone_down_idx = recorded.len() - 1;
-        assert!(
-            matches!(
-                recorded[phone_down_idx - 1],
-                HumanInputEvent::PointerUp { .. }
-            ),
-            "preempted scroll must be closed with PointerUp immediately before new PhoneTouch PointerDown"
-        );
     }
 }
