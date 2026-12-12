@@ -2562,9 +2562,13 @@ impl MirrorApp {
             let spec = Self::build_spec(snap);
             if let (Some(pw), Some(gpu)) = (self.windows.get_mut(&wid), self.gpu.as_ref()) {
                 pw.device_id = Some(dev_id.clone());
+                pw.surface_renderer.clear_video_texture();
                 pw.last_device_dims = Some((spec.device_width, spec.device_height));
+                pw.optimistically_cleared_approval = None;
+                pw.active_input_error_expires_at_ms = None;
                 pw.resize_to_ideal(gpu, Some(&spec));
                 pw.last_rendered_sig = None;
+                pw.needs_redraw = true;
                 info!(?wid, device_id = %dev_id, "bound waiting placeholder window to first phone");
             }
         }
@@ -5677,5 +5681,72 @@ mod tests {
         );
         assert_eq!(sanitize_ime_commit_text(""), None);
         assert_eq!(sanitize_ime_commit_text("\0\x01\u{F701}"), None);
+    }
+
+    #[test]
+    fn hotplug_swap_old_iphone_offline_to_new_usb_iphone_ready_transitions_cleanly() {
+        let mut next_wid: u32 = 1;
+        let mut alloc = || {
+            let id = next_wid;
+            next_wid += 1;
+            id
+        };
+        let mut coord = MultiWindowCoordinator::<u32>::default();
+        coord.open_placeholder(alloc()); // wid 1
+
+        // 1. iPhone A (iPhone 12 Pro) connects first -> binds placeholder wid 1.
+        let p1 = coord.reconcile(&["ios:00008101-000D0D9622B9003A"], &mut alloc);
+        assert_eq!(
+            p1.bind_placeholder,
+            Some((1, "ios:00008101-000D0D9622B9003A".to_string()))
+        );
+        assert!(p1.spawn_devices.is_empty());
+        assert!(p1.close_windows.is_empty());
+
+        // 2. Same-poll swap: iPhone A goes offline and new USB iPhone B (iPhone 8 Plus) becomes ready.
+        //    Old window wid 1 MUST close and new window wid 2 MUST spawn for iPhone B (never stuck!).
+        let p2 = coord.reconcile(
+            &["ios:c0242e3e55435f344b5e933ce3dc67988e07d4e0"],
+            &mut alloc,
+        );
+        assert_eq!(
+            p2.spawn_devices,
+            vec!["ios:c0242e3e55435f344b5e933ce3dc67988e07d4e0".to_string()]
+        );
+        assert_eq!(p2.close_windows, vec![1]);
+        assert_eq!(coord.windows.len(), 1);
+        assert_eq!(
+            coord.windows.get(&2).and_then(|w| w.device_id.as_deref()),
+            Some("ios:c0242e3e55435f344b5e933ce3dc67988e07d4e0")
+        );
+
+        // 3. Two-step swap: unplug iPhone B -> transitions wid 2 to placeholder; then plug iPhone A
+        //    and iPhone B simultaneously -> binds placeholder wid 2 + spawns independent wid 3!
+        let p3 = coord.reconcile(&[], &mut alloc);
+        assert_eq!(p3.reset_to_placeholder, Some(2));
+        assert_eq!(
+            coord.windows.get(&2).and_then(|w| w.device_id.as_deref()),
+            None
+        );
+
+        let p4 = coord.reconcile(
+            &[
+                "ios:c0242e3e55435f344b5e933ce3dc67988e07d4e0",
+                "ios:00008101-000D0D9622B9003A",
+            ],
+            &mut alloc,
+        );
+        assert_eq!(
+            p4.bind_placeholder,
+            Some((
+                2,
+                "ios:c0242e3e55435f344b5e933ce3dc67988e07d4e0".to_string()
+            ))
+        );
+        assert_eq!(
+            p4.spawn_devices,
+            vec!["ios:00008101-000D0D9622B9003A".to_string()]
+        );
+        assert_eq!(coord.windows.len(), 2);
     }
 }

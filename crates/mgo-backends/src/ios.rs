@@ -55,6 +55,12 @@ pub const USBMUXD_WINDOWS_TCP_ADDR: &str = "127.0.0.1:27015";
 const CAPTURE_HELPER_SWIFT: &str = include_str!("../ios_capture/mgo_ios_capture.swift");
 
 #[derive(Debug, Deserialize)]
+struct XcDeviceError {
+    #[serde(default)]
+    description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct XcDeviceEntry {
     identifier: String,
     name: Option<String>,
@@ -65,6 +71,8 @@ struct XcDeviceEntry {
     model_code: Option<String>,
     #[cfg(target_os = "macos")]
     interface: Option<String>,
+    #[serde(default)]
+    error: Option<XcDeviceError>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -231,24 +239,34 @@ pub fn ios_display_dimensions_px_for_product_type(product_type: &str) -> Option<
         "iPhone17,2" | "iPhone18,2" => Some((1320, 2868)),
         // iPhone Air
         "iPhone18,4" => Some((1260, 2736)),
-        // iPhone 8 / SE 2nd gen / SE 3rd gen
-        "iPhone10,1" | "iPhone10,4" | "iPhone12,8" | "iPhone14,6" => Some((750, 1334)),
-        // iPhone 8 Plus
-        "iPhone10,2" | "iPhone10,5" => Some((1080, 1920)),
+        // iPhone 6 / 6s / 7 / 8 / SE 2nd gen / SE 3rd gen
+        "iPhone7,2" | "iPhone8,1" | "iPhone9,1" | "iPhone9,3" | "iPhone10,1" | "iPhone10,4"
+        | "iPhone12,8" | "iPhone14,6" => Some((750, 1334)),
+        // iPhone 6 Plus / 6s Plus / 7 Plus / 8 Plus (physical & CoreMediaIO stream are 1080x1920)
+        "iPhone7,1" | "iPhone8,2" | "iPhone9,2" | "iPhone9,4" | "iPhone10,2" | "iPhone10,5" => {
+            Some((1080, 1920))
+        }
         _ => None,
     }
 }
 
-/// Maps an Apple hardware `ProductType` to its native UIKit portrait logical points and scale
-/// `(width_pt, height_pt, scale)`.
+/// Maps an Apple hardware `ProductType` to its native UIKit portrait logical points and physical
+/// pixel scale `(width_pt, height_pt, native_scale)`.
+///
+/// Note: Plus-series iPhones (`414x736pt` logical) downsample from virtual `@3x` (`1242x2208`) to
+/// a `1080x1920` physical / CoreMediaIO display, so their physical `nativeScale` is `1080 / 414`
+/// (`~2.6087`).
 pub fn ios_logical_screen_points_for_product_type(product_type: &str) -> Option<(f64, f64, f64)> {
     let pt = product_type.trim();
     if pt.is_empty() {
         return None;
     }
     match pt {
-        "iPhone10,1" | "iPhone10,4" | "iPhone12,8" | "iPhone14,6" => Some((375.0, 667.0, 2.0)),
-        "iPhone10,2" | "iPhone10,5" => Some((414.0, 736.0, 3.0)),
+        "iPhone7,2" | "iPhone8,1" | "iPhone9,1" | "iPhone9,3" | "iPhone10,1" | "iPhone10,4"
+        | "iPhone12,8" | "iPhone14,6" => Some((375.0, 667.0, 2.0)),
+        "iPhone7,1" | "iPhone8,2" | "iPhone9,2" | "iPhone9,4" | "iPhone10,2" | "iPhone10,5" => {
+            Some((414.0, 736.0, 1080.0 / 414.0))
+        }
         "iPhone10,3" | "iPhone10,6" | "iPhone11,2" | "iPhone12,3" | "iPhone13,1" | "iPhone14,4" => {
             Some((375.0, 812.0, 3.0))
         }
@@ -901,9 +919,12 @@ pub struct UsbmuxUsbDevice {
 }
 
 /// Parses an XML plist `ListDevices` payload from `usbmuxd` (Unix socket or Windows TCP)
-/// and returns all USB-attached devices.
+/// and returns all USB-attached devices (`ConnectionType == "USB"`), ignoring `Network` entries
+/// and deduplicating by normalized UDID so a `Network` entry can never overwrite or hide a USB
+/// attachment.
 pub fn parse_usbmux_usb_devices(xml: &str) -> Vec<UsbmuxUsbDevice> {
     let mut out = Vec::new();
+    let mut seen_norm: HashSet<String> = HashSet::new();
     // Split per `<key>Properties</key>` block because usbmuxd repeats `<key>DeviceID</key>`
     // both on the outer entry dict and inside `<key>Properties</key>` (between ConnectionType and SerialNumber).
     for section in xml.split("<key>Properties</key>").skip(1) {
@@ -917,13 +938,283 @@ pub fn parse_usbmux_usb_devices(xml: &str) -> Vec<UsbmuxUsbDevice> {
         else {
             continue;
         };
-        if let Some(serial) = extract_plist_key_string(block, "SerialNumber") {
-            out.push(UsbmuxUsbDevice {
-                device_id: dev_id,
-                serial_number: serial.to_string(),
-            });
+        let raw_udid = extract_plist_key_string(block, "UDID")
+            .or_else(|| extract_plist_key_string(block, "SerialNumber"))
+            .or_else(|| extract_plist_key_string(block, "USBSerialNumber"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(serial) = raw_udid {
+            let norm = normalize_udid(serial);
+            if !norm.is_empty() && seen_norm.insert(norm) {
+                out.push(UsbmuxUsbDevice {
+                    device_id: dev_id,
+                    serial_number: serial.to_string(),
+                });
+            }
         }
     }
+    out
+}
+
+/// Formats an iOS UDID into Apple's canonical representation used by `xcdevice`, `xcodebuild`,
+/// and CoreMediaIO:
+/// - Already-hyphenated UDIDs (e.g. `00008101-000D0D9622B9003A`) are preserved verbatim.
+/// - 24-character hex modern ECID UDIDs (e.g. `00008101000D0D9622B9003A` from `usbmuxd`
+///   `SerialNumber`) get Apple's canonical hyphen after the 8th character
+///   (`00008101-000D0D9622B9003A`).
+/// - 40-character legacy SHA-1 hex UDIDs (e.g. `c0242e3e55435f344b5e933ce3dc67988e07d4e0` on
+///   iPhone 8 Plus / X and earlier) are preserved as-is with NO hyphen.
+pub fn canonicalize_ios_udid(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains('-') {
+        return trimmed.to_string();
+    }
+    if trimmed.len() == 24 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return format!("{}-{}", &trimmed[..8], &trimmed[8..]);
+    }
+    trimmed.to_string()
+}
+
+/// Default TCP port on iOS devices served by `lockdownd` over `usbmuxd` (unauthenticated `GetValue`
+/// queries for `DeviceName`, `ProductType`, `ProductVersion`, `DeviceClass` work in <5ms without
+/// Xcode or TLS pairing).
+pub const LOCKDOWND_PORT: u16 = 62078;
+/// Maximum response size accepted from `lockdownd` metadata queries (256 KiB).
+pub const MAX_LOCKDOWN_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// Basic read-only hardware metadata fetched from iOS `lockdownd` over USB `usbmuxd`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LockdownDeviceMetadata {
+    pub device_name: Option<String>,
+    pub product_type: Option<String>,
+    pub product_version: Option<String>,
+    pub device_class: Option<String>,
+}
+
+impl LockdownDeviceMetadata {
+    pub fn has_useful_fields(&self) -> bool {
+        self.device_name.is_some() || self.product_type.is_some()
+    }
+}
+
+/// Builds a clean-room XML plist `GetValue` request for iOS `lockdownd` (port 62078).
+pub fn build_lockdown_get_value_plist(key: &str) -> String {
+    format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+            "<plist version=\"1.0\"><dict>",
+            "<key>Label</key><string>mgo</string>",
+            "<key>Request</key><string>GetValue</string>",
+            "<key>Key</key><string>{}</string>",
+            "</dict></plist>"
+        ),
+        key
+    )
+}
+
+/// Parses an XML plist `GetValue` response from iOS `lockdownd`, returning the unescaped string
+/// value when present and no `<key>Error</key>` is reported.
+pub fn parse_lockdown_get_value_string(xml: &str) -> Option<String> {
+    if xml.contains("<key>Error</key>") {
+        return None;
+    }
+    let raw = extract_plist_key_string(xml, "Value")?;
+    let decoded = decode_plist_xml_entities(raw);
+    let trimmed = decoded.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Executes a single length-prefixed XML plist `GetValue` query over a connected `lockdownd` stream.
+pub async fn lockdown_get_value_over_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    key: &str,
+    op_timeout: Duration,
+) -> Option<String> {
+    timeout(op_timeout, async {
+        let req = build_lockdown_get_value_plist(key);
+        let len_u32 = u32::try_from(req.len()).ok()?;
+        let mut frame = Vec::with_capacity(4 + req.len());
+        frame.extend_from_slice(&len_u32.to_be_bytes());
+        frame.extend_from_slice(req.as_bytes());
+        stream.write_all(&frame).await.ok()?;
+
+        let mut hdr = [0u8; 4];
+        stream.read_exact(&mut hdr).await.ok()?;
+        let resp_len = u32::from_be_bytes(hdr) as usize;
+        if resp_len == 0 || resp_len > MAX_LOCKDOWN_RESPONSE_BYTES {
+            return None;
+        }
+        let mut body = vec![0u8; resp_len];
+        stream.read_exact(&mut body).await.ok()?;
+        let xml = std::str::from_utf8(&body).ok()?;
+        parse_lockdown_get_value_string(xml)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Authoritative merged discovery record combining `/var/run/usbmuxd` (`ConnectionType == "USB"`),
+/// `lockdownd` metadata, and optional `xcrun xcdevice list` metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedIosDevice {
+    pub udid: String,
+    pub name: String,
+    pub model_code: Option<String>,
+    pub usb_attached: bool,
+    pub effective_available: bool,
+    pub xcdevice_interface: Option<String>,
+    pub xcdevice_busy_note: Option<String>,
+}
+
+/// Merges authoritative `usbmuxd` USB attachments (`ConnectionType == "USB"`), live `lockdownd`
+/// metadata (keyed by normalized UDID), and optional `xcrun xcdevice list` JSON output.
+///
+/// Guarantees:
+/// - Every USB-attached device reported by `usbmuxd` is ALWAYS included with `usb_attached = true`
+///   and `effective_available = true`, even when `xcdevice` omits it (e.g. `--timeout 1` on iOS 16
+///   legacy 40-char UDID phones), fails, or reports `available: false` (`busy: Preparing ...`).
+/// - Non-USB physical `iphoneos` devices from `xcdevice` are retained with `usb_attached = false`
+///   so offline / Wi-Fi-CoreDevice-only diagnostics remain honest and fail-closed.
+pub fn merge_macos_ios_discovery(
+    usbmux_usb: &[UsbmuxUsbDevice],
+    xcdevice_json: Option<&str>,
+    lockdown_meta: &HashMap<String, LockdownDeviceMetadata>,
+) -> Vec<MergedIosDevice> {
+    let xc_entries: Vec<XcDeviceEntry> = xcdevice_json
+        .and_then(|raw| serde_json::from_str::<Vec<XcDeviceEntry>>(raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| {
+            !e.simulator.unwrap_or(false)
+                && e.platform
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("iphoneos")
+        })
+        .collect();
+
+    let mut xc_by_norm: HashMap<String, XcDeviceEntry> = HashMap::new();
+    let mut xc_order: Vec<String> = Vec::new();
+    for entry in xc_entries {
+        let norm = normalize_udid(&entry.identifier);
+        if norm.is_empty() {
+            continue;
+        }
+        if let std::collections::hash_map::Entry::Vacant(slot) = xc_by_norm.entry(norm.clone()) {
+            xc_order.push(norm);
+            slot.insert(entry);
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut emitted_norm: HashSet<String> = HashSet::new();
+
+    // 1. Authoritative USB-attached devices from `usbmuxd` first.
+    for usb in usbmux_usb {
+        let norm = normalize_udid(&usb.serial_number);
+        if norm.is_empty() || !emitted_norm.insert(norm.clone()) {
+            continue;
+        }
+        let xc = xc_by_norm.remove(&norm);
+        let ld = lockdown_meta.get(&norm);
+
+        let udid = xc
+            .as_ref()
+            .map(|e| e.identifier.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| canonicalize_ios_udid(&usb.serial_number));
+
+        let name = ld
+            .and_then(|m| m.device_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                xc.as_ref()
+                    .and_then(|e| e.name.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("iPhone ({udid})"));
+
+        let model_code = xc
+            .as_ref()
+            .and_then(|e| e.model_code.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                ld.and_then(|m| m.product_type.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_string);
+
+        let xcdevice_busy_note = xc
+            .as_ref()
+            .filter(|e| !e.available.unwrap_or(false))
+            .and_then(|e| e.error.as_ref())
+            .and_then(|err| err.description.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        #[cfg(target_os = "macos")]
+        let xcdevice_interface = xc.as_ref().and_then(|e| e.interface.clone());
+        #[cfg(not(target_os = "macos"))]
+        let xcdevice_interface = None;
+
+        out.push(MergedIosDevice {
+            udid,
+            name,
+            model_code,
+            usb_attached: true,
+            effective_available: true,
+            xcdevice_interface,
+            xcdevice_busy_note,
+        });
+    }
+
+    // 2. Remaining non-USB physical `iphoneos` devices reported by `xcdevice` (offline or Wi-Fi).
+    for norm in xc_order {
+        let Some(xc) = xc_by_norm.remove(&norm) else {
+            continue;
+        };
+        if !emitted_norm.insert(norm) {
+            continue;
+        }
+        let udid = xc.identifier.trim().to_string();
+        let name = xc
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| udid.clone());
+        let model_code = xc
+            .model_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        #[cfg(target_os = "macos")]
+        let xcdevice_interface = xc.interface;
+        #[cfg(not(target_os = "macos"))]
+        let xcdevice_interface = None;
+        out.push(MergedIosDevice {
+            udid,
+            name,
+            model_code,
+            usb_attached: false,
+            effective_available: xc.available.unwrap_or(false),
+            xcdevice_interface,
+            xcdevice_busy_note: None,
+        });
+    }
+
     out
 }
 
@@ -1156,7 +1447,7 @@ pub async fn usbmux_connect_tcp(
 /// Parses an XML plist `Result` payload from `/var/run/usbmuxd` and returns its `<key>Number</key>` code.
 pub fn parse_usbmux_result_code(xml: &str) -> Option<i64> {
     let after = xml.split("<key>Number</key>").nth(1)?;
-    extract_xml_tag_value(after, "integer")?
+    extract_immediate_xml_tag_value(after, "integer")?
         .trim()
         .parse::<i64>()
         .ok()
@@ -1416,24 +1707,36 @@ fn normalize_udid(s: &str) -> String {
         .collect()
 }
 
-fn extract_xml_tag_value<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+fn extract_immediate_xml_tag_value<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let trimmed = xml.trim_start();
     let open = format!("<{tag}>");
+    let rest = trimmed.strip_prefix(&open)?;
     let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(&xml[start..end])
+    let end = rest.find(&close)?;
+    Some(&rest[..end])
+}
+
+fn decode_plist_xml_entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    raw.replace("&apos;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
 }
 
 fn extract_plist_key_string<'a>(xml: &'a str, key: &str) -> Option<&'a str> {
     let needle = format!("<key>{key}</key>");
     let idx = xml.find(&needle)? + needle.len();
-    extract_xml_tag_value(&xml[idx..], "string")
+    extract_immediate_xml_tag_value(&xml[idx..], "string")
 }
 
 fn extract_plist_key_integer(xml: &str, key: &str) -> Option<i64> {
     let needle = format!("<key>{key}</key>");
     let idx = xml.find(&needle)? + needle.len();
-    extract_xml_tag_value(&xml[idx..], "integer")?
+    extract_immediate_xml_tag_value(&xml[idx..], "integer")?
         .trim()
         .parse::<i64>()
         .ok()
@@ -1480,10 +1783,11 @@ pub fn build_ios_device_descriptor_with_transport(
     can_runner_stream_fallback: bool,
     runner: Option<&RunnerHealth>,
 ) -> DeviceDescriptor {
-    let control_ready = available && runner.is_some_and(|r| r.ok);
-    let live_usb_video = available && usb_attached && has_capture_toolchain;
+    let effective_available = available || usb_attached;
+    let control_ready = effective_available && runner.is_some_and(|r| r.ok);
+    let live_usb_video = usb_attached && has_capture_toolchain;
     let runner_stream_video = control_ready && can_runner_stream_fallback;
-    let state = if !available {
+    let state = if !effective_available {
         ConnectionState::Offline
     } else if live_usb_video || control_ready {
         ConnectionState::Ready
@@ -1493,7 +1797,7 @@ pub fn build_ios_device_descriptor_with_transport(
 
     let (width, height) = resolve_ios_display_dimensions_px(None, runner).unwrap_or((0, 0));
 
-    let detail = if !available {
+    let detail = if !effective_available {
         "discovered via xcdevice (offline)".to_string()
     } else if live_usb_video && control_ready {
         let pts = runner
@@ -2115,6 +2419,13 @@ pub fn classify_ios_pointer_gesture(
     IosPointerGesture::Tap { x: end_x, y: end_y }
 }
 
+#[cfg(target_os = "macos")]
+struct CachedXcdeviceList {
+    fetched_at: std::time::Instant,
+    usb_udids_sorted: Vec<String>,
+    json: Option<String>,
+}
+
 /// Honest, clean-room MIT/Apache-2.0 iOS backend (`B2: macOS -> iOS`, `B6: Windows -> iOS`):
 /// - macOS USB live mirror via CoreMediaIO (`kCMIOHardwarePropertyAllowScreenCaptureDevices = 1`)
 ///   + AVFoundation + VideoToolbox H.264 Annex-B helper (`mgo-ios-capture`).
@@ -2142,6 +2453,10 @@ pub struct IosBackend {
     runner_supervisor: crate::ios_runner_supervisor::IosRunnerSupervisor,
     #[cfg(target_os = "macos")]
     model_codes: std::sync::Mutex<HashMap<String, String>>,
+    #[cfg(target_os = "macos")]
+    lockdown_cache: std::sync::Mutex<HashMap<String, LockdownDeviceMetadata>>,
+    #[cfg(target_os = "macos")]
+    xcdevice_cache: Mutex<Option<CachedXcdeviceList>>,
 }
 
 impl IosBackend {
@@ -2170,6 +2485,10 @@ impl IosBackend {
             runner_supervisor: crate::ios_runner_supervisor::IosRunnerSupervisor::new(),
             #[cfg(target_os = "macos")]
             model_codes: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(target_os = "macos")]
+            lockdown_cache: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(target_os = "macos")]
+            xcdevice_cache: Mutex::new(None),
         }
     }
 
@@ -2370,12 +2689,12 @@ impl IosBackend {
     }
 
     #[cfg(target_os = "macos")]
-    async fn list_usbmux_usb_udids() -> HashSet<String> {
+    async fn list_usbmux_usb_devices() -> Vec<UsbmuxUsbDevice> {
         let check_timeout = Duration::from_millis(500);
         let Ok(Ok(mut list_sock)) =
             timeout(check_timeout, UnixStream::connect(USBMUXD_SOCKET_PATH)).await
         else {
-            return HashSet::new();
+            return Vec::new();
         };
         let Ok(list_xml) = usbmux_rpc_with_timeout(
             &mut list_sock,
@@ -2385,12 +2704,83 @@ impl IosBackend {
         )
         .await
         else {
-            return HashSet::new();
+            return Vec::new();
         };
         parse_usbmux_usb_devices(&list_xml)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn list_usbmux_usb_udids() -> HashSet<String> {
+        Self::list_usbmux_usb_devices()
+            .await
             .into_iter()
             .map(|d| normalize_udid(&d.serial_number))
             .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn query_lockdown_metadata(dev_id: u32) -> LockdownDeviceMetadata {
+        let connect_timeout = Duration::from_millis(500);
+        let Ok(Ok(mut sock)) =
+            timeout(connect_timeout, UnixStream::connect(USBMUXD_SOCKET_PATH)).await
+        else {
+            return LockdownDeviceMetadata::default();
+        };
+        let connect_plist = build_usbmux_connect_plist(dev_id, LOCKDOWND_PORT);
+        let Ok(conn_xml) =
+            usbmux_rpc_with_timeout(&mut sock, &connect_plist, 2, connect_timeout).await
+        else {
+            return LockdownDeviceMetadata::default();
+        };
+        if parse_usbmux_result_code(&conn_xml).unwrap_or(-1) != 0 {
+            return LockdownDeviceMetadata::default();
+        }
+        let op_timeout = Duration::from_millis(350);
+        let device_name = lockdown_get_value_over_stream(&mut sock, "DeviceName", op_timeout).await;
+        let product_type =
+            lockdown_get_value_over_stream(&mut sock, "ProductType", op_timeout).await;
+        let product_version =
+            lockdown_get_value_over_stream(&mut sock, "ProductVersion", op_timeout).await;
+        let device_class =
+            lockdown_get_value_over_stream(&mut sock, "DeviceClass", op_timeout).await;
+        LockdownDeviceMetadata {
+            device_name,
+            product_type,
+            product_version,
+            device_class,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn fetch_xcdevice_json_best_effort(&self, usb_udids_sorted: &[String]) -> Option<String> {
+        const XCDEVICE_CACHE_TTL: Duration = Duration::from_secs(4);
+        {
+            let guard = self.xcdevice_cache.lock().await;
+            if let Some(cached) = guard.as_ref()
+                && cached.fetched_at.elapsed() < XCDEVICE_CACHE_TTL
+                && cached.usb_udids_sorted.as_slice() == usb_udids_sorted
+            {
+                return cached.json.clone();
+            }
+        }
+        let fetched = match timeout(
+            Duration::from_millis(2_500),
+            Command::new("xcrun")
+                .args(["xcdevice", "list", "--timeout", "1"])
+                .output(),
+        )
+        .await
+        {
+            Ok(Ok(out)) if out.status.success() => String::from_utf8(out.stdout).ok(),
+            _ => None,
+        };
+        let mut guard = self.xcdevice_cache.lock().await;
+        *guard = Some(CachedXcdeviceList {
+            fetched_at: std::time::Instant::now(),
+            usb_udids_sorted: usb_udids_sorted.to_vec(),
+            json: fetched.clone(),
+        });
+        fetched
     }
 
     #[cfg(target_os = "macos")]
@@ -2771,39 +3161,77 @@ impl ControlBackend for IosBackend {
     async fn discover(&self) -> Vec<DeviceDescriptor> {
         #[cfg(target_os = "macos")]
         {
-            let Ok(Ok(out)) = timeout(
-                Duration::from_secs(6),
-                Command::new("xcrun")
-                    .args(["xcdevice", "list", "--timeout", "1"])
-                    .output(),
-            )
-            .await
-            else {
-                return Vec::new();
-            };
-            if !out.status.success() {
-                return Vec::new();
-            }
-            let Ok(entries) = serde_json::from_slice::<Vec<XcDeviceEntry>>(&out.stdout) else {
-                return Vec::new();
-            };
-            let has_capture = Self::has_capture_toolchain();
-            let physical: Vec<XcDeviceEntry> = entries
-                .into_iter()
-                .filter(|e| {
-                    !e.simulator.unwrap_or(false)
-                        && e.platform
-                            .as_deref()
-                            .unwrap_or("")
-                            .to_ascii_lowercase()
-                            .contains("iphoneos")
-                })
-                .collect();
-
-            let present_udids: HashSet<&str> = physical
+            // 1. `/var/run/usbmuxd` (`ConnectionType == "USB"`) is the authoritative, instant
+            //    (<2ms), OS-version-independent source of truth for USB-attached iPhones (works on
+            //    iOS 12..18, 40-char legacy AND 25-char modern UDIDs, even when `xcdevice` omits
+            //    the phone or reports `available: false` while preparing symbols).
+            let usbmux_usb = Self::list_usbmux_usb_devices().await;
+            let usb_udids: HashSet<String> = usbmux_usb
                 .iter()
-                .filter(|e| e.available.unwrap_or(false))
-                .map(|e| e.identifier.as_str())
+                .map(|d| normalize_udid(&d.serial_number))
+                .collect();
+            let mut usb_udids_sorted: Vec<String> = usb_udids.iter().cloned().collect();
+            usb_udids_sorted.sort();
+
+            self.runner_supervisor
+                .prune_absent_usb_udids(&usb_udids)
+                .await;
+
+            // Prune stale `lockdownd` metadata for unplugged phones and identify newly attached
+            // USB phones needing a fast (~3ms) unauthenticated `lockdownd` GetValue lookup.
+            let missing_lockdown: Vec<(String, u32)> = {
+                let mut cache = self
+                    .lockdown_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                cache.retain(|k, _| usb_udids.contains(k));
+                usbmux_usb
+                    .iter()
+                    .filter_map(|d| {
+                        let norm = normalize_udid(&d.serial_number);
+                        let needs_fetch = cache
+                            .get(&norm)
+                            .is_none_or(|m| m.device_name.is_none() || m.product_type.is_none());
+                        needs_fetch.then_some((norm, d.device_id))
+                    })
+                    .collect()
+            };
+
+            // Run `lockdownd` metadata lookups (concurrent across newly plugged USB iPhones) and
+            // best-effort `xcdevice` enrichment in parallel. Even if `xcdevice` fails, times out,
+            // omits the phone, or says `available: false`, USB-attached phones are NEVER dropped.
+            let lockdown_fut = join_all(missing_lockdown.into_iter().map(
+                |(norm, dev_id)| async move {
+                    let meta = Self::query_lockdown_metadata(dev_id).await;
+                    (norm, meta)
+                },
+            ));
+            let xcdevice_fut = self.fetch_xcdevice_json_best_effort(&usb_udids_sorted);
+            let (fetched_lockdown, xcdevice_json) = tokio::join!(lockdown_fut, xcdevice_fut);
+
+            let lockdown_snapshot: HashMap<String, LockdownDeviceMetadata> = {
+                let mut cache = self
+                    .lockdown_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for (norm, meta) in fetched_lockdown {
+                    if meta.has_useful_fields() {
+                        cache.insert(norm, meta);
+                    }
+                }
+                cache.clone()
+            };
+
+            let merged = merge_macos_ios_discovery(
+                &usbmux_usb,
+                xcdevice_json.as_deref(),
+                &lockdown_snapshot,
+            );
+
+            let present_udids: HashSet<&str> = merged
+                .iter()
+                .filter(|d| d.effective_available)
+                .map(|d| d.udid.as_str())
                 .collect();
             self.runner_pool.prune_absent_udids(&present_udids);
             {
@@ -2819,68 +3247,59 @@ impl ControlBackend for IosBackend {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 codes.retain(|k, _| present_udids.contains(k.as_str()));
-                for e in &physical {
-                    if let Some(code) = e.model_code.as_deref()
+                for d in &merged {
+                    if let Some(code) = d.model_code.as_deref()
                         && !code.trim().is_empty()
                     {
-                        codes.insert(e.identifier.clone(), code.trim().to_string());
+                        codes.insert(d.udid.clone(), code.trim().to_string());
                     }
                 }
             }
 
-            // Query `/var/run/usbmuxd` once per discovery cycle for actual USB-attached UDIDs.
-            // Xcode's `xcdevice list` can report `"interface": "usb", "available": true` even for
-            // paired Wi-Fi (`localNetwork`) CoreDevice iPhones that are NOT physically attached
-            // over USB; macOS CoreMediaIO screen capture requires real USB attachment.
-            let usb_udids = Self::list_usbmux_usb_udids().await;
-            self.runner_supervisor
-                .prune_absent_usb_udids(&usb_udids)
-                .await;
+            let has_capture = Self::has_capture_toolchain();
             let has_runner_override = Self::runner_url_override().is_some();
-            let conflict_apps = if physical.is_empty() {
-                Vec::new()
-            } else {
+            let conflict_apps = if merged.iter().any(|d| d.usb_attached) {
                 Self::detect_capture_conflict_apps().await
+            } else {
+                Vec::new()
             };
 
             // Probe all attached iPhones concurrently so a stalled iPhone #2 NEVER delays
             // discovery of iPhones #1, #3, #4, #5.
-            let futures = physical.into_iter().map(|e| {
-                let usb_udids_ref = &usb_udids;
+            let futures = merged.into_iter().map(|d| {
                 let conflict_apps_ref = &conflict_apps;
                 async move {
-                    let avail = e.available.unwrap_or(false);
-                    let usb_attached = resolve_usbmux_usb_attachment(&e.identifier, usb_udids_ref);
+                    let avail = d.effective_available;
+                    let usb_attached = d.usb_attached;
                     if avail
                         && !usb_attached
-                        && e.interface
+                        && d.xcdevice_interface
                             .as_deref()
                             .is_some_and(|i| i.eq_ignore_ascii_case("usb"))
                     {
                         debug!(
-                            udid = %e.identifier,
+                            udid = %d.udid,
                             "xcdevice reported interface=usb but usbmuxd has no USB attachment (Wi-Fi/CoreDevice paired only); failing closed for CoreMediaIO USB video"
                         );
                     }
-                    let name = e.name.unwrap_or_else(|| e.identifier.clone());
                     let runner_health = if avail && (usb_attached || has_runner_override) {
-                        self.probe_runner_health(&e.identifier, Duration::from_millis(500))
+                        self.probe_runner_health(&d.udid, Duration::from_millis(500))
                             .await
                     } else {
-                        self.runner_pool.invalidate_device(&e.identifier);
-                        self.clear_pointer_start(&e.identifier);
+                        self.runner_pool.invalidate_device(&d.udid);
+                        self.clear_pointer_start(&d.udid);
                         None
                     };
                     if avail && usb_attached && !has_runner_override && runner_health.is_none() {
                         self.runner_supervisor.ensure_started(
-                            &e.identifier,
+                            &d.udid,
                             Self::runner_port(),
                             self.runner_pool.clone(),
                         );
                     }
                     let mut desc = build_ios_device_descriptor_with_transport(
-                        &e.identifier,
-                        &name,
+                        &d.udid,
+                        &d.name,
                         &self.node_id,
                         avail,
                         usb_attached,
@@ -2888,28 +3307,30 @@ impl ControlBackend for IosBackend {
                         true,
                         runner_health.as_ref(),
                     );
-                    if runner_health.is_none()
-                        && avail
-                        && usb_attached
-                        && let Some(sup_diag) = self.runner_supervisor.diagnostic(&e.identifier)
-                    {
-                        desc.detail = Some(format!(
-                            "USB CoreMediaIO live video ready; Apple XCUITest runner: {sup_diag}"
-                        ));
+                    if runner_health.is_none() && avail && usb_attached {
+                        if let Some(sup_diag) = self.runner_supervisor.diagnostic(&d.udid) {
+                            desc.detail = Some(format!(
+                                "USB CoreMediaIO live video ready; Apple XCUITest runner: {sup_diag}"
+                            ));
+                        } else if let Some(busy_note) = d.xcdevice_busy_note.as_deref() {
+                            desc.detail = Some(format!(
+                                "USB CoreMediaIO live video ready; Xcode device prep: {busy_note}"
+                            ));
+                        }
                     }
                     desc.display_corner_radii_px = resolve_ios_display_corner_radii_px(
-                        e.model_code.as_deref(),
+                        d.model_code.as_deref(),
                         runner_health.as_ref(),
                     );
                     if let Some((w, h)) = resolve_ios_display_dimensions_px(
-                        e.model_code.as_deref(),
+                        d.model_code.as_deref(),
                         runner_health.as_ref(),
                     ) {
                         desc.width = w;
                         desc.height = h;
                     }
                     if let Some(st) =
-                        get_live_stream_or_prune(&self.streams, &e.identifier).await
+                        get_live_stream_or_prune(&self.streams, &d.udid).await
                     {
                         let (sw, sh) = st.dimensions();
                         if sw > 0
@@ -6347,6 +6768,334 @@ mod tests {
         assert!(
             (guarded_x - (193.0 / 3.0)).abs() < 0.01 && (guarded_y - 308.0).abs() < 0.01,
             "legacy 320x480 runner must not shrink coordinate space: got ({guarded_x}, {guarded_y})"
+        );
+    }
+
+    #[test]
+    fn usbmuxd_legacy_40char_udid_network_and_usb_keeps_usb_and_marks_ready() {
+        // Exact live macOS usbmuxd payload shape for iPhone 8 Plus (40-char legacy hex UDID)
+        // where BOTH a Network entry (271) and a USB entry (270) exist for the same device.
+        let list_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>DeviceList</key>
+	<array>
+		<dict>
+			<key>DeviceID</key>
+			<integer>271</integer>
+			<key>MessageType</key>
+			<string>Attached</string>
+			<key>Properties</key>
+			<dict>
+				<key>ConnectionType</key>
+				<string>Network</string>
+				<key>DeviceID</key>
+				<integer>271</integer>
+				<key>SerialNumber</key>
+				<string>c0242e3e55435f344b5e933ce3dc67988e07d4e0</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>DeviceID</key>
+			<integer>270</integer>
+			<key>MessageType</key>
+			<string>Attached</string>
+			<key>Properties</key>
+			<dict>
+				<key>ConnectionSpeed</key>
+				<integer>480000000</integer>
+				<key>ConnectionType</key>
+				<string>USB</string>
+				<key>DeviceID</key>
+				<integer>270</integer>
+				<key>SerialNumber</key>
+				<string>c0242e3e55435f344b5e933ce3dc67988e07d4e0</string>
+				<key>UDID</key>
+				<string>c0242e3e55435f344b5e933ce3dc67988e07d4e0</string>
+			</dict>
+		</dict>
+	</array>
+</dict>
+</plist>"#;
+
+        let usb_devices = parse_usbmux_usb_devices(list_xml);
+        assert_eq!(usb_devices.len(), 1);
+        assert_eq!(usb_devices[0].device_id, 270);
+        assert_eq!(
+            usb_devices[0].serial_number,
+            "c0242e3e55435f344b5e933ce3dc67988e07d4e0"
+        );
+        assert_eq!(
+            parse_usbmux_device_id(list_xml, "c0242e3e55435f344b5e933ce3dc67988e07d4e0"),
+            Some(270)
+        );
+
+        // UDID canonicalization: 40-char legacy stays unhyphenated; 24-char modern gets hyphen.
+        assert_eq!(
+            canonicalize_ios_udid("c0242e3e55435f344b5e933ce3dc67988e07d4e0"),
+            "c0242e3e55435f344b5e933ce3dc67988e07d4e0"
+        );
+        assert_eq!(
+            canonicalize_ios_udid("00008101000D0D9622B9003A"),
+            "00008101-000D0D9622B9003A"
+        );
+        assert_eq!(
+            canonicalize_ios_udid("00008101-000D0D9622B9003A"),
+            "00008101-000D0D9622B9003A"
+        );
+
+        // Even when xcdevice --timeout 1 completely OMITS the USB phone (only reporting an offline
+        // iPhone 12 Pro), usbmuxd + lockdownd still discovers the USB iPhone 8 Plus as Ready!
+        let xcdevice_missing_new_phone = r#"[
+            {
+                "identifier": "00008101-000D0D9622B9003A",
+                "name": "詹平的iPhone",
+                "platform": "com.apple.platform.iphoneos",
+                "available": false,
+                "simulator": false,
+                "modelCode": "iPhone13,3",
+                "interface": "usb"
+            }
+        ]"#;
+        let mut ld = HashMap::new();
+        ld.insert(
+            normalize_udid("c0242e3e55435f344b5e933ce3dc67988e07d4e0"),
+            LockdownDeviceMetadata {
+                device_name: Some("詹平的iPhone 8 Plus".into()),
+                product_type: Some("iPhone10,2".into()),
+                product_version: Some("16.7.12".into()),
+                device_class: Some("iPhone".into()),
+            },
+        );
+        let merged = merge_macos_ios_discovery(&usb_devices, Some(xcdevice_missing_new_phone), &ld);
+        assert_eq!(merged.len(), 2);
+        let iphone8p = &merged[0];
+        assert_eq!(iphone8p.udid, "c0242e3e55435f344b5e933ce3dc67988e07d4e0");
+        assert_eq!(iphone8p.name, "詹平的iPhone 8 Plus");
+        assert_eq!(iphone8p.model_code.as_deref(), Some("iPhone10,2"));
+        assert!(iphone8p.usb_attached);
+        assert!(iphone8p.effective_available);
+
+        let desc = build_ios_device_descriptor_with_transport(
+            &iphone8p.udid,
+            &iphone8p.name,
+            "node-mac",
+            iphone8p.effective_available,
+            iphone8p.usb_attached,
+            true,
+            true,
+            None,
+        );
+        assert_eq!(desc.id, "ios:c0242e3e55435f344b5e933ce3dc67988e07d4e0");
+        assert_eq!(desc.state, ConnectionState::Ready);
+        assert!(desc.capabilities.video_stream);
+        assert!(desc.capabilities.screenshot_rgba);
+
+        // The unplugged iPhone 12 Pro remains honestly Offline.
+        let offline_12p = &merged[1];
+        assert_eq!(offline_12p.udid, "00008101-000D0D9622B9003A");
+        assert!(!offline_12p.usb_attached);
+        assert!(!offline_12p.effective_available);
+    }
+
+    #[test]
+    fn usbmuxd_usb_overrides_xcdevice_busy_preparing_available_false() {
+        let usb_devices = vec![UsbmuxUsbDevice {
+            device_id: 270,
+            serial_number: "c0242e3e55435f344b5e933ce3dc67988e07d4e0".into(),
+        }];
+        let xcdevice_busy_json = r#"[
+            {
+                "identifier": "c0242e3e55435f344b5e933ce3dc67988e07d4e0",
+                "name": "詹平的iPhone 8 Plus",
+                "platform": "com.apple.platform.iphoneos",
+                "available": false,
+                "simulator": false,
+                "modelCode": "iPhone10,2",
+                "interface": "usb",
+                "error": {
+                    "code": -10,
+                    "description": "is busy: Preparing 詹平的iPhone 8 Plus for development (100% completed)"
+                }
+            }
+        ]"#;
+
+        let merged =
+            merge_macos_ios_discovery(&usb_devices, Some(xcdevice_busy_json), &HashMap::new());
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0].usb_attached);
+        assert!(merged[0].effective_available);
+        assert_eq!(merged[0].name, "詹平的iPhone 8 Plus");
+        assert_eq!(merged[0].model_code.as_deref(), Some("iPhone10,2"));
+        assert!(
+            merged[0]
+                .xcdevice_busy_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Preparing")
+        );
+
+        // Even if called directly with available=false, usb_attached=true MUST yield Ready + video_stream!
+        let mut desc = build_ios_device_descriptor_with_transport(
+            &merged[0].udid,
+            &merged[0].name,
+            "node-mac",
+            false,
+            true,
+            true,
+            true,
+            None,
+        );
+        desc.display_corner_radii_px =
+            resolve_ios_display_corner_radii_px(merged[0].model_code.as_deref(), None);
+        if let Some((w, h)) =
+            resolve_ios_display_dimensions_px(merged[0].model_code.as_deref(), None)
+        {
+            desc.width = w;
+            desc.height = h;
+        }
+        assert_eq!(desc.state, ConnectionState::Ready);
+        assert!(desc.capabilities.video_stream);
+        assert_eq!(desc.width, 1080);
+        assert_eq!(desc.height, 1920);
+        assert_eq!(desc.display_corner_radii_px, Some([0.0; 4]));
+    }
+
+    #[test]
+    fn iphone_plus_downsampled_3x_coordinates_and_square_corners() {
+        // iPhone 8 Plus (iPhone10,2): Home-button rectangular screen, 414x736pt logical,
+        // 1080x1920 physical / CoreMediaIO stream (@~2.6087x downsampled nativeScale).
+        assert_eq!(
+            ios_display_corner_radii_px_for_product_type("iPhone10,2"),
+            Some([0.0; 4])
+        );
+        assert_eq!(
+            ios_display_dimensions_px_for_product_type("iPhone10,2"),
+            Some((1080, 1920))
+        );
+        let (pt_w, pt_h, native_scale) =
+            ios_logical_screen_points_for_product_type("iPhone10,2").expect("iPhone10,2 metrics");
+        assert_eq!((pt_w, pt_h), (414.0, 736.0));
+        assert!((native_scale - (1080.0 / 414.0)).abs() < 1e-6);
+
+        // Portrait 1080x1920 CoreMediaIO video -> exact 414x736pt logical space (NO 1.15x offset!).
+        let (cx, cy) =
+            map_ios_pixel_to_logical_points(540.0, 960.0, (1080, 1920), Some("iPhone10,2"), None)
+                .expect("portrait center");
+        assert!((cx - 207.0).abs() < 0.01, "expected 207.0pt, got {cx}");
+        assert!((cy - 368.0).abs() < 0.01, "expected 368.0pt, got {cy}");
+
+        // Landscape 1920x1080 -> 736x414pt logical space.
+        let (lx, ly) =
+            map_ios_pixel_to_logical_points(960.0, 540.0, (1920, 1080), Some("iPhone10,2"), None)
+                .expect("landscape center");
+        assert!((lx - 368.0).abs() < 0.01, "expected 368.0pt, got {lx}");
+        assert!((ly - 207.0).abs() < 0.01, "expected 207.0pt, got {ly}");
+
+        // Scale-only fallback (when product_type & screen_points absent) with nativeScale 1080/414
+        // maps 1080x1920 -> 414x736pt with zero 1.15x drift.
+        let scale_only_runner = RunnerHealth {
+            ok: true,
+            runner: Some("mgo-ios-xcuitest".into()),
+            screen_points: None,
+            screen_pixels: None,
+            scale: Some(1080.0 / 414.0),
+            product_type: None,
+            display_corner_radius_px: None,
+            display_corner_radius_pt: None,
+        };
+        let (sx, sy) = map_ios_pixel_to_logical_points(
+            540.0,
+            960.0,
+            (1080, 1920),
+            None,
+            Some(&scale_only_runner),
+        )
+        .expect("scale-only center");
+        assert!((sx - 207.0).abs() < 0.01, "expected 207.0pt, got {sx}");
+        assert!((sy - 368.0).abs() < 0.01, "expected 368.0pt, got {sy}");
+    }
+
+    #[tokio::test]
+    async fn lockdown_get_value_parses_xml_entities_rejects_errors_and_reads_framed_stream() {
+        let ok_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>Key</key><string>DeviceName</string>
+    <key>Request</key><string>GetValue</string>
+    <key>Value</key><string>Zhanping&apos;s iPhone 8 &amp; Plus</string>
+</dict></plist>"#;
+        assert_eq!(
+            parse_lockdown_get_value_string(ok_xml).as_deref(),
+            Some("Zhanping's iPhone 8 & Plus")
+        );
+
+        let err_xml = r#"<plist version="1.0"><dict>
+            <key>Error</key><string>InvalidHostID</string>
+            <key>Request</key><string>GetValue</string>
+        </dict></plist>"#;
+        assert_eq!(parse_lockdown_get_value_string(err_xml), None);
+
+        // Full framed async roundtrip over an in-memory duplex stream.
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let srv = tokio::spawn(async move {
+            let mut hdr = [0u8; 4];
+            server.read_exact(&mut hdr).await.unwrap();
+            let req_len = u32::from_be_bytes(hdr) as usize;
+            let mut req_buf = vec![0u8; req_len];
+            server.read_exact(&mut req_buf).await.unwrap();
+            let req_str = String::from_utf8(req_buf).unwrap();
+            assert!(req_str.contains("<key>Key</key><string>ProductType</string>"));
+
+            let resp = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Key</key><string>ProductType</string>
+<key>Request</key><string>GetValue</string>
+<key>Value</key><string>iPhone10,2</string>
+</dict></plist>"#;
+            let len_be = (resp.len() as u32).to_be_bytes();
+            server.write_all(&len_be).await.unwrap();
+            server.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let val =
+            lockdown_get_value_over_stream(&mut client, "ProductType", Duration::from_secs(1))
+                .await;
+        assert_eq!(val.as_deref(), Some("iPhone10,2"));
+        srv.await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "live read-only probe against locally attached physical USB iPhone"]
+    async fn live_readonly_ios_backend_discover_probe() {
+        let backend = IosBackend::new("node-live-probe");
+        let t0 = std::time::Instant::now();
+        let devs1 = backend.discover().await;
+        let d1_ms = t0.elapsed().as_millis();
+        let t1 = std::time::Instant::now();
+        let devs2 = backend.discover().await;
+        let d2_ms = t1.elapsed().as_millis();
+        println!("discover_poll_1_ms={d1_ms} count={}", devs1.len());
+        for d in &devs1 {
+            println!(
+                "  id={} name={:?} state={:?} video_stream={} screenshot_rgba={} dims={}x{} corners={:?} detail={:?}",
+                d.id,
+                d.name,
+                d.state,
+                d.capabilities.video_stream,
+                d.capabilities.screenshot_rgba,
+                d.width,
+                d.height,
+                d.display_corner_radii_px,
+                d.detail
+            );
+        }
+        println!("discover_poll_2_cached_ms={d2_ms} count={}", devs2.len());
+        assert!(
+            devs1
+                .iter()
+                .any(|d| d.state == ConnectionState::Ready && d.capabilities.video_stream),
+            "expected at least one Ready USB iPhone with video_stream=true"
         );
     }
 }

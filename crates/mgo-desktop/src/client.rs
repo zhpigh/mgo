@@ -802,7 +802,10 @@ async fn poll_devices(
         }
         for dev in &ready_devices {
             if let Some(entry) = guard.tiles.get_mut(&dev.id) {
-                entry.descriptor = dev.clone();
+                if entry.descriptor != *dev {
+                    entry.descriptor = dev.clone();
+                    dirty = true;
+                }
             } else {
                 guard
                     .tiles
@@ -831,12 +834,21 @@ async fn poll_devices(
         }
     }
 
-    // Tear down workers and sessions for unplugged devices.
-    let removed_ids: Vec<String> = workers
+    // Tear down workers and sessions for unplugged devices, and prune any stale tiles whose
+    // worker already exited so offline phones can never block a newly hot-plugged phone.
+    let mut removed_ids: Vec<String> = workers
         .keys()
         .filter(|id| !live_ids.contains(*id))
         .cloned()
         .collect();
+    {
+        let guard = store.lock().expect("tile store lock");
+        for id in guard.tiles.keys() {
+            if !live_ids.contains(id) && !removed_ids.contains(id) {
+                removed_ids.push(id.clone());
+            }
+        }
+    }
 
     for id in removed_ids {
         teardown_single_device(http, base_url, store, workers, &id).await;
